@@ -47,11 +47,25 @@ jobs:
       - run: cargo clippy --locked -p emupilot-machine -p emupilot-tools-proto --all-targets -- -D warnings
       - run: cargo test --locked -p emupilot-machine -p emupilot-tools-proto
       - run: cargo test --locked -p emupilot-core --lib --test local_host
-      - run: cargo rustc --locked --release -p emupilot-core --lib --crate-type staticlib
+      - name: Build the native Rust console
+        run: |
+          cargo build --locked --release -p emupilot-core --example emupilot-console
+          target/release/examples/emupilot-console --help
+          tar -czf emupilot-console.tar.gz LICENSE -C target/release/examples emupilot-console
+      - name: Boot an x86_64 ISO and verify a guest shell
+        if: matrix.os == 'ubuntu-24.04'
+        timeout-minutes: 8
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y qemu-system-x86 qemu-utils
+          export EMUPILOT_X64_ISO="$RUNNER_TEMP/alpine.iso"
+          curl -fsSL --retry 3 https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-virt-3.25.1-x86_64.iso -o "$EMUPILOT_X64_ISO"
+          echo "898a1dbca84095f8d154feb34c190d2e7d0c158057bf4013b41b666212d57352  $EMUPILOT_X64_ISO" | sha256sum -c -
+          EMUPILOT_BIOS=1 cargo test --locked -p emupilot-core --test local_host x64_iso -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:
-          name: engine-${{ matrix.os }}
-          path: target/release/libemupilot_core.a
+          name: console-${{ matrix.os }}
+          path: emupilot-console.tar.gz
           if-no-files-found: error
   android-native:
     runs-on: ubuntu-latest

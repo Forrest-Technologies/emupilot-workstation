@@ -28,12 +28,24 @@ Boot a VM. Save a checkpoint. Let an AI agent try the risky part while you watch
 | --- | --- | --- |
 | Windows | x86_64 and ARM64 | Native Win32 and Direct2D desktop, MCP server and both Windows guest tools |
 | Android | ARM64 | Local device preview with ARM64 and x86_64 guests, ISO import, serial and graphical consoles, snapshots and suspend |
-| Linux | x86_64 and ARM64 | Engine library, unit tests and [opt-in QEMU boot tests](crates/core/tests/local_host.rs) |
-| macOS | Intel and Apple Silicon | Engine library and unit tests |
+| Linux | x86_64 and ARM64 | Rust serial console, engine tests and [opt-in QEMU boot tests](crates/core/tests/local_host.rs) |
+| macOS | Intel and Apple Silicon | Rust serial console and engine tests |
 
 Open a successful **Rust** run on main, sign in to GitHub and download **windows-x86_64** or **windows-arm64** under **Artifacts**. Extract the archive and keep both guest tools beside the workstation executable in `dist`. Install QEMU separately. These are development builds.
 
 The [machine crate](crates/machine) plans guest hardware. The [core crate](crates/core) drives QEMU, manages disks and snapshots, and connects the console. The [Windows desktop](crates/app) and [Android NativeActivity](crates/android) put different controls on that engine. Linux and macOS have no desktop frontend yet. Android uses software emulation and [has a smaller feature set](crates/android/README.md#desktop-parity). CI signs and verifies a temporary Android test build. Bundled third-party binaries stay out of public artifacts.
+
+### Run a guest from a Linux or macOS terminal
+
+Download the matching **console** artifact and extract the tarball. Install QEMU with `qemu-img` and `qemu-system-x86_64` on your PATH. Use a trusted, BIOS-bootable x86_64 ISO with a serial login, such as Alpine Virt. The example creates a new folder with a sparse disk and networking disabled.
+
+~~~sh
+tar -xzf emupilot-console.tar.gz
+./emupilot-console create-pc lab alpine-virt-3.25.1-x86_64.iso
+./emupilot-console run lab/Linux.ftvm
+~~~
+
+Type commands one line at a time. Enter `~pause`, `~resume`, `~snapshot clean`, `~suspend` or `~shutdown` on a line of its own to control the VM. Run the same machine again to resume. The terminal echoes typed input, including passwords. Use disposable test accounts. Only open trusted configurations and guests, since guest output goes directly to your terminal.
 
 ### Branch an experiment
 
