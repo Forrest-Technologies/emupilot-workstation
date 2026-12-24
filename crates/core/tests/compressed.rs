@@ -627,3 +627,86 @@ fn a_disk_added_again_below_snapshots_can_be_cloned() {
     vm.delete_from_disk().unwrap();
     assert!(!vm.folder().exists());
 }
+
+#[test]
+fn raw_disks_are_never_taken_for_something_else() {
+    let Some(lab) = Lab::new() else { return };
+    let secret = lab.dir.join("secret");
+    std::fs::write(&secret, vec![b's'; MIB as usize]).unwrap();
+    let vm = lab.create("A", false);
+    let run = |args: &[&str]| {
+        assert!(Command::new(lab.qemu.img()).args(args).current_dir(vm.folder()).output().unwrap().status.success());
+    };
+    // What a guest could write to its disk: an image on top of a file of the host.
+    run(&["create", "-q", "-f", "qcow2", "-b", &secret.to_string_lossy(), "-F", "raw", "disk.raw", "1M"]);
+    let mut evil = std::fs::read(vm.folder().join("disk.raw")).unwrap();
+    evil.resize(2 * MIB as usize, 7);
+    std::fs::write(vm.folder().join("disk.raw"), &evil).unwrap();
+    vm.edit(true, |c| c.disks[0].file = "disk.raw".into()).unwrap();
+
+    assert_eq!(vm.disk_info("disk.raw").unwrap().virtual_size, 2 * MIB);
+    vm.compact_disk("disk0").unwrap();
+    assert!(contents(&lab, &vm) == evil);
+    let full = lab.open(&vm.clone_to(None, false, "Full", &lab.dir).unwrap());
+    assert!(contents(&lab, &full) == evil);
+    let package = vm.export_ovf(&lab.dir.join("export")).unwrap();
+    for compress in [true, false] {
+        let import = Import::read(&package).unwrap();
+        let file = import.create(&lab.qemu, &lab.dir.join("imported"), compress, &|_| {}).unwrap();
+        assert!(contents(&lab, &lab.open(&file)) == evil);
+        let import = Import::read(&vm.folder().join("disk.raw")).unwrap();
+        let refused = import.create(&lab.qemu, &lab.dir.join("refused"), compress, &|_| {}).unwrap_err();
+        assert!(format!("{refused:#}").contains("another image"), "{refused:#}");
+    }
+    vm.take_snapshot("one", "", false).unwrap();
+    assert!(contents(&lab, &vm) == evil);
+    let one = vm.status().config.snapshots.items[0].id;
+    let linked = lab.open(&vm.clone_to(Some(one), true, "Linked", &lab.dir).unwrap());
+    assert!(contents(&lab, &linked) == evil);
+    linked.delete_from_disk().unwrap();
+    vm.delete_snapshot(one).unwrap();
+    assert!(contents(&lab, &vm) == evil);
+}
+
+#[test]
+fn images_cannot_take_in_files_of_other_folders() {
+    let Some(lab) = Lab::new() else { return };
+    let secret = lab.dir.join("secret");
+    std::fs::write(&secret, vec![b's'; MIB as usize]).unwrap();
+    let folder = lab.dir.join("given");
+    std::fs::create_dir(&folder).unwrap();
+    let images = Images { qemu: &lab.qemu, folder: &folder };
+    let refused = |file: &str| {
+        let import = Import::read(&folder.join(file)).unwrap();
+        for compress in [true, false] {
+            let e = import.create(&lab.qemu, &lab.dir.join("made"), compress, &|_| {}).unwrap_err();
+            assert!(format!("{e:#}").contains("in another folder"), "{e:#}");
+        }
+    };
+    let accepted = |file: &str| {
+        let import = Import::read(&folder.join(file)).unwrap();
+        import.create(&lab.qemu, &lab.dir.join("made"), true, &|_| {}).unwrap();
+    };
+    sample(&folder.join("a.raw"), 2 * MIB);
+    images.convert("a.raw", "flat.vmdk", "vmdk", "subformat=monolithicFlat", &|_| {}).unwrap();
+    images.convert("a.raw", "split.vmdk", "vmdk", "subformat=twoGbMaxExtentSparse", &|_| {}).unwrap();
+    accepted("flat.vmdk");
+    accepted("split.vmdk");
+    let text = std::fs::read_to_string(folder.join("flat.vmdk")).unwrap();
+    std::fs::write(folder.join("flat.vmdk"), text.replace("flat-flat.vmdk", "../secret")).unwrap();
+    refused("flat.vmdk");
+
+    let create = |options: &str, file: &str| {
+        let mut command = Command::new(lab.qemu.img());
+        command.args(["create", "-q", "-f", "qcow2", "-o", options, file, "1M"]).current_dir(&folder);
+        assert!(command.output().unwrap().status.success());
+    };
+    create(&format!("data_file={}", folder.join("data.bin").display()), "good.qcow2");
+    accepted("good.qcow2");
+    // Creating it would clear the file, so it is only named afterwards.
+    create(&format!("data_file={}", lab.dir.join("abcdef").display()), "evil.qcow2");
+    let evil = std::fs::read(folder.join("evil.qcow2")).unwrap();
+    let at = evil.windows(6).position(|w| w == b"abcdef").unwrap();
+    std::fs::write(folder.join("evil.qcow2"), [&evil[..at], b"secret", &evil[at + 6..]].concat()).unwrap();
+    refused("evil.qcow2");
+}

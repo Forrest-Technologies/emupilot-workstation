@@ -17,6 +17,7 @@ For native UI changes, run these tests on an interactive Windows host with QEMU.
 $env:EMUPILOT_UI_SHOTS = Join-Path $env:TEMP emupilot-review
 cargo test --locked -p emupilot-workstation ui_tests::ui_dialogs -- --ignored
 cargo test --locked -p emupilot-workstation ui_tests::ui_new_vm_wizard -- --ignored
+cargo test --locked -p emupilot-workstation ui_tests::ui_compressed_disks -- --ignored
 cargo test --locked -p emupilot-workstation ui_inspector -- --ignored
 ~~~
 

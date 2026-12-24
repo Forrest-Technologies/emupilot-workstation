@@ -169,14 +169,14 @@ impl NewVm {
                 NewDisk::Create { gib, preallocate } => images.create(&disk_file, gib << 30, *preallocate)?,
                 NewDisk::Copy { from, min_gib } => {
                     let source = from.to_string_lossy();
-                    let info = images.info(&source)?;
+                    let info = images.inspect(&source)?;
                     // Whoever made the image decides what this refers to.
                     if let Some(other) = info.backing_filename {
                         bail!("'{source}' only holds the differences to another image, '{other}'.");
                     }
                     match &compressed {
                         Some(packed) => images.compress(&source, None, &disk_file, packed, &|_| {})?,
-                        None => images.convert(&source, &disk_file, "qcow2", "", &|_| {})?,
+                        None => images.import(&source, &disk_file, &|_| {})?,
                     }
                     if info.virtual_size < min_gib << 30 {
                         images.resize(&disk_file, min_gib << 30)?;
@@ -291,7 +291,7 @@ impl Vm {
                     let source = Images { qemu: &qemu, folder: self.folder() };
                     if disk.compressed.is_some() {
                         let packed = packed_name(&folder, &file);
-                        source.compress_to(frozen, &images, &file, &packed, &progress)?;
+                        source.compress_to(frozen, "qcow2", &images, &file, &packed, &progress)?;
                         disk.compressed = Some(packed);
                     } else {
                         source.convert(frozen, &folder.join(&file).to_string_lossy(), "qcow2", "", &progress)?;
@@ -427,7 +427,7 @@ impl Vm {
 /// Checks that a file is a disk image QEMU can use, and returns its size in bytes.
 pub fn inspect_disk(qemu: &Qemu, path: &Path) -> Result<u64> {
     let folder = path.parent().unwrap_or(Path::new("."));
-    let info = Images { qemu, folder }.info(&path.to_string_lossy())?;
+    let info = Images { qemu, folder }.inspect(&path.to_string_lossy())?;
     if is_copy(path) {
         bail!(
             "'{}' only holds the changes to a compressed disk that another file or folder uses. Clone or export the \

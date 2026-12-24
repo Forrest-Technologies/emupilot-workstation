@@ -30,6 +30,34 @@ pub struct ImageInfo {
     pub format: String,
     #[serde(default)]
     pub backing_filename: Option<String>,
+    #[serde(default)]
+    format_specific: serde_json::Value,
+}
+
+impl ImageInfo {
+    /// A file in another folder that holds a part of the image `file`, apart from its backing file.
+    fn part_elsewhere(&self, folder: &Path, file: &str) -> Option<String> {
+        let data = &self.format_specific["data"];
+        let path = folder.join(file);
+        let beside = path.parent().unwrap_or(folder);
+        let real = path.canonicalize().ok();
+        let folders = [beside.canonicalize().ok(), real.as_deref().and_then(Path::parent).map(Path::to_owned)];
+        let extents = data["extents"].as_array().into_iter().flatten().map(|e| &e["filename"]);
+        let mut parts = extents.chain([&data["data-file"]]).filter_map(|name| name.as_str());
+        // Relative names begin where QEMU runs, or where the image is. What is not a file here is something else.
+        let inside = |name: &str| {
+            let found: Vec<_> = [folder, beside].iter().filter_map(|f| f.join(name).canonicalize().ok()).collect();
+            !found.is_empty() && found.iter().all(|p| folders.iter().flatten().any(|f| p.parent() == Some(f)))
+        };
+        parts.find(|name| !inside(name)).map(str::to_owned)
+    }
+}
+
+/// The format of a disk that a machine uses, where its name decides. A guest can write anything to a raw disk, also
+/// what looks like an image that refers to files of the host, so QEMU must never guess.
+fn known_format(file: &str) -> Option<&'static str> {
+    let extension = Path::new(file).extension()?;
+    ["raw", "img"].iter().any(|e| extension.eq_ignore_ascii_case(e)).then_some("raw")
 }
 
 pub struct Images<'a> {
@@ -73,7 +101,20 @@ impl Images<'_> {
 
     /// `-U` lets a running VM's disks be inspected.
     pub fn info(&self, file: &str) -> Result<ImageInfo> {
-        self.info_as(file, None)
+        self.info_as(file, known_format(file))
+    }
+
+    /// Looks at an image from elsewhere, whose format has to be found out. Whoever made it decides what it refers
+    /// to, so it may not take in other files of this computer.
+    pub fn inspect(&self, file: &str) -> Result<ImageInfo> {
+        let info = self.info_as(file, None)?;
+        if let Some(other) = info.part_elsewhere(self.folder, file) {
+            bail!("A part of '{file}' is in another folder: '{other}'. Move it next to the image first.");
+        }
+        if let (Some("raw"), Some(other)) = (known_format(file), &info.backing_filename) {
+            bail!("'{file}' only holds the differences to another image, '{other}'.");
+        }
+        Ok(info)
     }
 
     /// The same for an image of a known format. What a raw disk holds may look like another one.
@@ -83,7 +124,13 @@ impl Images<'_> {
             // What a guest sees is always raw, even if it looks like an image that refers to other files.
             let (virtual_size, actual_size) = (Image::open(&path)?.size(), std::fs::metadata(&path)?.len());
             let format = packed::FORMAT.to_owned();
-            return Ok(ImageInfo { virtual_size, actual_size, format, backing_filename: None });
+            return Ok(ImageInfo {
+                virtual_size,
+                actual_size,
+                format,
+                backing_filename: None,
+                format_specific: serde_json::Value::Null,
+            });
         }
         let mut args = vec!["info", "-U", "--output=json"];
         if let Some(format) = format {
@@ -96,13 +143,31 @@ impl Images<'_> {
 
     /// Copies any supported image, flattening its backing chain. `progress` receives 0 to 100.
     pub fn convert(&self, from: &str, to: &str, format: &str, options: &str, progress: &dyn Fn(f32)) -> Result<()> {
+        self.convert_from(from, known_format(from), to, format, options, progress)
+    }
+
+    /// Copies an image from elsewhere as qcow2, see [`Images::inspect`].
+    pub fn import(&self, from: &str, to: &str, progress: &dyn Fn(f32)) -> Result<()> {
+        let found = self.inspect(from)?.format;
+        self.convert_from(from, Some(&found), to, "qcow2", "", progress)
+    }
+
+    fn convert_from(
+        &self,
+        from: &str,
+        known: Option<&str>,
+        to: &str,
+        format: &str,
+        options: &str,
+        progress: &dyn Fn(f32),
+    ) -> Result<()> {
         let mut args = vec!["convert", "-p", "-O", format];
         if !options.is_empty() {
             args.extend(["-o", options]);
         }
         let source = self.source(from)?;
-        if source._export.is_some() {
-            args.extend(["-f", "raw"]);
+        if let Some(known) = if source._export.is_some() { Some("raw") } else { known } {
+            args.extend(["-f", known]);
         }
         args.extend([source.name.as_str(), to]);
         self.run_with_progress(&args, progress)
@@ -160,18 +225,25 @@ impl Images<'_> {
 
     pub fn resize(&self, file: &str, bytes: u64) -> Result<()> {
         self.serve(&[file])?;
-        self.run(&["resize", "-q", file, &bytes.to_string()])?;
+        let bytes = bytes.to_string();
+        let mut args = vec!["resize", "-q"];
+        if let Some(format) = known_format(file) {
+            args.extend(["-f", format]);
+        }
+        args.extend([file, &bytes]);
+        self.run(&args)?;
         Ok(())
     }
 
     /// Compresses any supported image, flattening its backing chain. Nothing is stored but the result.
-    /// `format` is that of the source, unless it has to be found out.
+    /// `format` is that of the source, unless it is from elsewhere, see [`Images::inspect`].
     fn pack(&self, from: &str, format: Option<&str>, to: &Path, progress: &dyn Fn(f32)) -> Result<()> {
-        let size = self.info_as(from, format)?.virtual_size;
+        let info = format.map_or_else(|| self.inspect(from), |format| self.info_as(from, Some(format)))?;
+        let (size, format) = (info.virtual_size, format.unwrap_or(&info.format));
         let source = self.source(from)?;
-        let format = if source._export.is_some() { Some("raw") } else { format };
+        let format = if source._export.is_some() { "raw" } else { format };
         let writer = Writer::create(to, size)?;
-        let result = self.fill(&source.name, format, Sink::new(writer, None, Arc::default()), progress);
+        let result = self.fill(&source.name, Some(format), Sink::new(writer, None, Arc::default()), progress);
         if result.is_err() {
             let _ = std::fs::remove_file(to);
         }
@@ -195,12 +267,13 @@ impl Images<'_> {
     pub fn compress_to(
         &self,
         from: &str,
+        format: &str,
         other: &Images,
         file: &str,
         packed: &str,
         progress: &dyn Fn(f32),
     ) -> Result<()> {
-        self.compress_into(other, from, None, file, packed, progress)
+        self.compress_into(other, from, Some(format), file, packed, progress)
     }
 
     fn compress_into(
@@ -374,6 +447,9 @@ fn dependents(folder: &Path, wanted: &dyn Fn(&str) -> bool, except: Option<&str>
         if path.extension().is_some_and(|e| e == "new") || except.as_ref().is_some_and(own) {
             continue;
         }
+        if known_format(&path.to_string_lossy()).is_some() {
+            continue;
+        }
         let depends = match read_backing_name(&path) {
             Ok(backing) => backing.is_some_and(|b| wanted(&b)),
             Err(e) if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("qcow2")) => {
@@ -449,6 +525,9 @@ pub fn compressed_base(folder: &Path, file: &str) -> Option<Option<PathBuf>> {
     let mut path = folder.join(file);
     // Longer chains than this are not made by the app, and could go in circles.
     for _ in 0..256 {
+        if known_format(&path.to_string_lossy()).is_some() {
+            return None;
+        }
         let backing = backing_name(&path)?;
         if server::is_address(&backing) {
             return Some(server::resolve(folder, &backing));
