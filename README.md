@@ -53,7 +53,7 @@ For clients that use an `mcpServers` block:
 {
   "mcpServers": {
     "emupilot-workstation": {
-      "command": "C:\Apps\EmuPilot\emupilot-workstation.exe",
+      "command": "C:\\Apps\\EmuPilot\\emupilot-workstation.exe",
       "args": ["mcp"]
     }
   }
@@ -110,7 +110,7 @@ Changing registers requires an emulated guest. Stepping and virtual addresses wo
 | Host | Status |
 | --- | --- |
 | Android, ARM64 | Preview app that runs one ARM64 or x86_64 guest at a time, emulated. You have to build the APK yourself. See the [Android README](crates/android/README.md). |
-| Linux, x86_64 and ARM64 | Serial console only, emulated |
+| Linux, x86_64 and ARM64 | Serial console only, emulated. The builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. |
 | macOS, Intel and Apple Silicon | Serial console only, emulated |
 
 For the serial console, download `emupilot-console` for your system from the same release. You need `qemu-img` and `qemu-system-x86_64` on your PATH, and an x86_64 ISO that boots from BIOS and has a serial login. Alpine Virt works:
