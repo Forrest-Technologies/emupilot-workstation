@@ -144,9 +144,58 @@ pub fn text_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// The name of a file the way QEMU prints it as JSON. That can only hold UTF-8, so on Windows most letters outside of
+/// ASCII are lost.
+pub fn as_printed(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        let convert = |to: Option<&mut [u8]>| unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, to, None, None) as usize };
+        let mut bytes = vec![0; convert(None)];
+        let length = convert(Some(&mut bytes));
+        json_text(&bytes[..length])
+    }
+    #[cfg(not(windows))]
+    json_text(name.as_bytes())
+}
+
+/// What QEMU makes of bytes that may not be UTF-8: one replacement character for each sequence that is not valid.
+fn json_text(mut bytes: &[u8]) -> String {
+    let mut text = String::new();
+    while let Some(first) = bytes.first() {
+        let announced = match first.leading_ones() as usize {
+            n @ 2..=6 => n - 1,
+            _ => 0,
+        };
+        let following = bytes[1..].iter().take(announced).take_while(|b| **b & 0xC0 == 0x80).count();
+        let (sequence, rest) = bytes.split_at(1 + following);
+        text.push_str(std::str::from_utf8(sequence).unwrap_or("\u{FFFD}"));
+        bytes = rest;
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prints_names_like_qemu() {
+        let cases: [(&[u8], &str); 6] = [
+            (b"plain.qcow2", "plain.qcow2"),
+            ("Bücher 日本 😀".as_bytes(), "Bücher 日本 😀"),
+            (b"B\xFCcher", "B\u{FFFD}cher"),
+            // The second one looks like it belongs to the first.
+            (b"\xFC\xB0.vmdk", "\u{FFFD}.vmdk"),
+            (b"\xB0\xFF\xFE", "\u{FFFD}\u{FFFD}\u{FFFD}"),
+            // Japanese Windows has letters that end in a backslash.
+            (b"\x83\x5C", "\u{FFFD}\\"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(json_text(bytes), expected);
+        }
+    }
+
     #[test]
     fn parses_version_banners() {
         assert_eq!(parse_version("qemu-img version 11.1.0 (v11.1.0)\nCopyright"), Some((11, 1, 0)));

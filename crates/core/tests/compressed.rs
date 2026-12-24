@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use emupilot_core::catalog::guest;
@@ -470,15 +470,27 @@ fn powering_on_twice_while_changes_are_compressed() {
     while vm.status().activity.is_none() {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let start = || {
-        let vm = vm.clone();
-        std::thread::spawn(move || vm.power_on(false).is_ok())
-    };
-    let started = [start(), start()].map(|t| t.join().unwrap());
+    // Linux ends QEMU together with the thread that started it, so both stay until the machine is off.
+    let done = Arc::new(Barrier::new(3));
+    let (tell, started) = mpsc::channel();
+    let threads = [tell.clone(), tell].map(|tell| {
+        let (vm, done) = (vm.clone(), done.clone());
+        std::thread::spawn(move || {
+            tell.send(vm.power_on(false).is_ok()).unwrap();
+            done.wait();
+        })
+    });
+    let started: Vec<_> = started.iter().take(2).collect();
     fold.join().unwrap();
-    assert_eq!(started.iter().filter(|ok| **ok).count(), 1);
-    assert_eq!(vm.power(), Power::Running);
+    let happened = || {
+        let log = std::fs::read(vm.log_file()).unwrap_or_default();
+        format!("{:?}\n{}", lab.problems.lock().unwrap(), String::from_utf8_lossy(&log))
+    };
+    assert_eq!(started.iter().filter(|ok| **ok).count(), 1, "{}", happened());
+    assert_eq!(vm.power(), Power::Running, "{}", happened());
     vm.power_off().unwrap();
+    done.wait();
+    threads.into_iter().for_each(|t| t.join().unwrap());
     vm.store_changes().unwrap();
     lab.io(&vm, &["read -P 1 0 600M"]);
 }
@@ -765,6 +777,46 @@ fn images_cannot_take_in_files_of_other_folders() {
         refused(&format!("net{n}.qcow2"));
     }
     assert!(listener.accept().is_err());
+}
+
+#[test]
+fn names_can_have_letters_outside_of_ascii() {
+    let Some(lab) = Lab::new() else { return };
+    let vm = lab.create("Büro, größer", false);
+    lab.io(&vm, &["write -P 1 0 12M"]);
+    vm.compress_disk("disk0").unwrap();
+    lab.io(&vm, &["write -P 2 4M 6M"]);
+    vm.store_changes().unwrap();
+    assert!(overlay(&vm) < MIB);
+    vm.take_snapshot("one", "", false).unwrap();
+    let one = vm.status().config.snapshots.items[0].id;
+    lab.io(&vm, &["write -P 3 8M 1M"]);
+    let check = ["read -P 1 0 4M", "read -P 2 4M 4M", "read -P 3 8M 1M", "read -P 2 9M 1M", "read -P 1 10M 2M"];
+    if lab.qemu.system_binary(Arch::X86_64).is_file() {
+        vm.power_on(false).unwrap();
+        vm.power_off().unwrap();
+        vm.store_changes().unwrap();
+    }
+    let linked = lab.open(&vm.clone_to(Some(one), true, "Verknüpft", &lab.dir).unwrap());
+    lab.io(&linked, &["read -P 2 4M 6M", "read -P 1 10M 2M"]);
+    linked.delete_from_disk().unwrap();
+    vm.delete_snapshot(one).unwrap();
+    vm.compact_disk("disk0").unwrap();
+    lab.io(&vm, &check);
+    vm.decompress_disk("disk0").unwrap();
+    lab.io(&vm, &check);
+
+    // An image that builds on another one, next to a name that looks the same where such letters are lost.
+    let images = Images { qemu: &lab.qemu, folder: &lab.dir };
+    for name in ["Tür.qcow2", "Tor.qcow2", "Tör.qcow2"] {
+        images.create(name, MIB, false).unwrap();
+    }
+    images.create_overlay("Über.qcow2", "Tür.qcow2").unwrap();
+    let below = images.inspect("Über.qcow2").unwrap().backing_filename;
+    assert_eq!(below.as_deref(), Some("Tür.qcow2"));
+    let path = lab.dir.join("Über.qcow2").to_string_lossy().into_owned();
+    images.compress(&path, None, "Packed.qcow2", "Packed.brimg", &|_| {}).unwrap();
+    assert_eq!(*lab.problems.lock().unwrap(), Vec::<String>::new());
 }
 
 #[test]

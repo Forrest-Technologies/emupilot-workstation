@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use emupilot_core::agents::{Folder, Permission};
@@ -63,6 +64,30 @@ impl Driver {
         found
     }
 
+    /// What the open dialogs say.
+    fn open(&self) -> Vec<Vec<String>> {
+        unsafe extern "system" fn collect(hwnd: HWND, l: LPARAM) -> BOOL {
+            unsafe { (*(l.0 as *mut Vec<String>)).push(text_of(hwnd)) };
+            true.into()
+        }
+        let say = |dialog: HWND| {
+            let mut texts = vec![text_of(dialog)];
+            let _ = unsafe { EnumChildWindows(Some(dialog), Some(collect), LPARAM(&mut texts as *mut _ as isize)) };
+            texts.retain(|text| !text.is_empty());
+            texts
+        };
+        self.dialogs().into_iter().map(say).collect()
+    }
+
+    /// Closes dialogs until nothing holds the other end of `shown`.
+    fn close_all(&self, shown: &std::sync::mpsc::Receiver<()>) {
+        while shown.recv_timeout(Duration::from_millis(200)) == Err(RecvTimeoutError::Timeout) {
+            for dialog in self.dialogs().into_iter().filter(|h| unsafe { IsWindowEnabled(*h) }.as_bool()) {
+                let _ = unsafe { PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+
     /// The dialog that accepts input, once its title contains `title`.
     fn dialog(&self, title: &str) -> HWND {
         let start = Instant::now();
@@ -77,13 +102,7 @@ impl Driver {
                 return hwnd;
             }
             if start.elapsed() > Duration::from_secs(20) {
-                let open: Vec<_> = self.dialogs().into_iter().map(text_of).collect();
-                eprintln!("'{title}' did not open; open: {open:?}");
-                self.dialogs()
-                    .into_iter()
-                    .rev()
-                    .for_each(|h| drop(unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) }));
-                panic!("'{title}' did not open");
+                panic!("'{title}' did not open; open: {:?}", self.open());
             }
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -241,6 +260,7 @@ impl Fixture {
     ) -> R {
         let thread = unsafe { GetCurrentThreadId() };
         let desktop = self.desktop.0 as isize;
+        let (shown, finished) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
             unsafe {
                 let _ = SetThreadDesktop(HDESK(desktop as *mut _));
@@ -249,10 +269,23 @@ impl Fixture {
                     windows::Win32::System::Com::COINIT_MULTITHREADED,
                 );
             }
-            script(&Driver { thread })
+            let driver = Driver { thread };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| script(&driver)));
+            // Nobody else would answer a dialog that stays open, and the test would never end.
+            let limit = Duration::from_secs(if result.is_ok() { 60 } else { 0 });
+            let stuck = (finished.recv_timeout(limit) == Err(RecvTimeoutError::Timeout)).then(|| driver.open());
+            driver.close_all(&finished);
+            (result, stuck)
         });
         show(&self.app);
-        worker.join().unwrap()
+        drop(shown);
+        let (result, stuck) = worker.join().unwrap();
+        let result = result.unwrap_or_else(|problem| {
+            eprintln!("still open: {stuck:?}");
+            std::panic::resume_unwind(problem)
+        });
+        assert!(stuck.is_none(), "nothing answered {stuck:?}");
+        result
     }
 
     /// Lets posted work happen for a moment.
@@ -341,12 +374,14 @@ fn ui_dialogs() {
         send(hwnd, WM_LBUTTONUP, 0, point);
         f.settle(Duration::from_millis(250));
     };
+    // Windows makes the window smaller than asked for on a small screen.
+    let before = window_rect(hwnd);
     maximize();
     assert!(unsafe { IsZoomed(hwnd).as_bool() });
     capture(hwnd, "maximized");
     maximize();
     assert!(!unsafe { IsZoomed(hwnd).as_bool() });
-    assert_eq!(window_rect(hwnd).right - window_rect(hwnd).left, 1440);
+    assert_eq!(window_rect(hwnd), before);
 
     let close = |title: &'static str, name: &'static str| {
         move |d: &Driver| {
