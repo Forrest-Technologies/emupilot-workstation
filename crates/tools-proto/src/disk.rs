@@ -245,8 +245,19 @@ mod platform {
         File::open(path)
     }
 
-    pub fn space(_path: &Path) -> Option<(u64, u64)> {
-        None
+    pub fn space(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut out = std::mem::MaybeUninit::uninit();
+        // SAFETY: path is NUL-terminated and statvfs initializes out on success.
+        let stats = unsafe {
+            if libc::statvfs(path.as_ptr(), out.as_mut_ptr()) != 0 {
+                return None;
+            }
+            out.assume_init()
+        };
+        let bytes = |blocks: libc::fsblkcnt_t| u64::try_from(u128::from(blocks) * u128::from(stats.f_frsize)).ok();
+        Some((bytes(stats.f_bavail)?, bytes(stats.f_blocks)?))
     }
 }
 

@@ -258,7 +258,8 @@ mod tests {
         assert_eq!(call(&shared, to("Open/a.txt", false)).unwrap_err(), FileError::Exists);
         assert_eq!(call(&shared, to("Open/sub", true)).unwrap_err(), FileError::Exists);
         call(&shared, to("Open/sub/NEW.txt", false)).unwrap();
-        call(&shared, to("Open/a.txt", true)).unwrap();
+        let renamed = FileCall::Move { from: "Open/sub/NEW.txt".into(), to: "Open/a.txt".into(), replace: true };
+        call(&shared, renamed).unwrap();
         assert_eq!(names(&shared, "Open/sub"), [""; 0]);
         let times = FileCall::SetTimes { path: "Open/a.txt".into(), created: None, modified: Some(1_000_000_000) };
         call(&shared, times).unwrap();
@@ -298,14 +299,21 @@ mod tests {
         }
         // A link somebody made on this computer. Junctions need no special rights.
         let link = base.join("open").join("way-out");
+        #[cfg(windows)]
         let made =
             std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&base).output().unwrap();
+        #[cfg(windows)]
         assert!(made.status.success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&base, &link).unwrap();
         assert_eq!(names(&shared, "Open"), ["a.txt", "sub"]);
         for path in ["Open/way-out", "Open/way-out/secret.txt", "Open/way-out/open/a.txt"] {
             assert_eq!(look(path), Some(FileError::Denied), "{path}");
         }
+        #[cfg(windows)]
         fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
 
         for change in [
             FileCall::Create { path: "Fixed/new".into() },

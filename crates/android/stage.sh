@@ -11,6 +11,7 @@ mkdir -p "$assets/keymaps" "$assets/licenses" "$libs"
 echo "Building private device staging tree in $work"
 while read -r path hash rest; do
     [[ "$path" == pool/main/* ]] || continue
+    echo "Verifying $path"
     deb="$work/package.deb"
     if [[ -n "${TERMUX_DEBS:-}" && -f "$TERMUX_DEBS/$(basename "$(dirname "$path")").deb" ]]; then
         cp "$TERMUX_DEBS/$(basename "$(dirname "$path")").deb" "$deb"

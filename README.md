@@ -3,9 +3,18 @@
 [![Rust](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/ci.yml/badge.svg)](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache_2.0-57e5c1)](LICENSE)
 
-**Give your agent a machine you can watch, pause, and take back.**
+[![Rust 2024](https://img.shields.io/badge/Rust-2024-e98a55?logo=rust)](Cargo.toml)
+[![Windows builds](https://img.shields.io/badge/Windows-x86__64%20%7C%20ARM64-5088cf)](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/ci.yml)
 
-EmuPilot is a native Windows desktop for QEMU, written in Rust. Open a guest console, take a snapshot, then let an authorized MCP client work in that same VM. Watch what it does and take control when you need to.
+# Give your agent a machine you can take back
+
+Boot a VM. Save a checkpoint. Let an AI agent try the risky part while you watch the console. If the experiment goes sideways, pause it and roll back. If it works, clone it.
+
+**EmuPilot Workstation** is an Apache-2.0 virtual machine manager written in Rust. The Windows desktop and ARM64 Android preview share a local QEMU engine. The desktop’s built-in MCP server lets an authorized client work in the same guest you see on screen.
+
+[Get a Windows build](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/ci.yml?query=branch%3Amain) · [Build from source](#start-from-source) · [Try Android](crates/android/README.md) · [Contribute](CONTRIBUTING.md)
+
+![EmuPilot’s dark Windows workspace with machine creation, import and agent controls](docs/screenshots/workspace.png)
 
 ## One lab, two ways to drive it
 
@@ -13,7 +22,31 @@ EmuPilot is a native Windows desktop for QEMU, written in Rust. Open a guest con
 - **From an MCP client** — Inspect screens, send input, and manage machines. Guest commands and file operations require a supported guest agent. Separate permissions govern machine operations, hardware access, deletion, and host folders.
 - **When an experiment goes sideways** — Pause the guest, restore a snapshot, or branch into a clone. Memory snapshots depend on the accelerator. Keep independent backups of important disks.
 
-QEMU runs the guests. EmuPilot manages them through QEMU processes and protocols. The desktop currently depends on Win32 and Direct2D. Windows ARM64 and x64 are the build targets. Linux and macOS hosts are future work.
+## One Rust engine across four hosts
+
+| Host | Architectures | What you can run |
+| --- | --- | --- |
+| Windows | x86_64 and ARM64 | Native Win32 and Direct2D desktop, MCP server and both Windows guest tools |
+| Android | ARM64 | Local device preview with ARM64 and x86_64 guests, ISO import, serial and graphical consoles, snapshots and suspend |
+| Linux | x86_64 and ARM64 | Engine library, unit tests and [opt-in QEMU boot tests](crates/core/tests/local_host.rs) |
+| macOS | Intel and Apple Silicon | Engine library and unit tests |
+
+Open a successful **Rust** run on main, sign in to GitHub and download **windows-x86_64** or **windows-arm64** under **Artifacts**. Extract the archive and keep both guest tools beside the workstation executable in `dist`. Install QEMU separately. These are development builds.
+
+The [machine crate](crates/machine) plans guest hardware. The [core crate](crates/core) drives QEMU, manages disks and snapshots, and connects the console. The [Windows desktop](crates/app) and [Android NativeActivity](crates/android) put different controls on that engine. Linux and macOS have no desktop frontend yet. Android uses software emulation and [has a smaller feature set](crates/android/README.md#desktop-parity). CI signs and verifies a temporary Android test build. Bundled third-party binaries stay out of public artifacts.
+
+### Branch an experiment
+
+<img align="right" width="320" src="docs/screenshots/snapshots.png" alt="Snapshot history showing Clean install, Configured and Current state">
+
+1. Install the guest and take a **Clean install** snapshot.
+2. Set up your tools and take a **Configured** snapshot.
+3. Let an agent run a task with the permissions you choose.
+4. Use **Go To** to return to a checkpoint or **Clone** to keep a separate machine.
+
+Snapshots cover the guest. Writes to shared host folders survive a rollback.
+
+<br clear="right">
 
 ## Start from source
 
@@ -55,6 +88,6 @@ Use **Review permissions** on Home before granting access. Check **Machine confi
 
 ## Build and contribute
 
-Run `./build.ps1` from PowerShell for a release-mode workstation and both Windows guest companions in the dist directory. This requires the ARM64 and x64 MSVC libraries. Windows guest integration uses EmuPilot Tools. Drivers, OS media, and QEMU are separate downloads.
+Run `./build.ps1` from PowerShell for both release-mode Windows desktops and both Windows guest companions in the dist directory. This requires the ARM64 and x64 MSVC libraries. Windows guest integration uses EmuPilot Tools. Drivers, OS media, and QEMU are separate downloads.
 
 [Contributing](CONTRIBUTING.md) · [Migration and verification](docs/MIGRATION.md) · [Third-party software](THIRD_PARTY.md) · [Apache 2.0](LICENSE)

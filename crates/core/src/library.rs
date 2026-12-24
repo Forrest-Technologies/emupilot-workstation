@@ -200,6 +200,13 @@ pub fn relative_to(folder: &Path, file: &Path) -> String {
     }
 }
 
+#[cfg(unix)]
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
+    a == b || absolute(a) == absolute(b)
+}
+
+#[cfg(windows)]
 pub fn same_path(a: &Path, b: &Path) -> bool {
     let canonical = |p: &Path| std::path::absolute(p).unwrap_or(p.to_owned()).to_string_lossy().to_lowercase();
     a == b || canonical(a).trim_end_matches('\\') == canonical(b).trim_end_matches('\\')
@@ -380,6 +387,15 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
+    fn unix_disk_paths_preserve_case() {
+        let folder = Path::new("/VMs/A");
+        assert_eq!(relative_to(folder, Path::new("/VMs/A/Disk.qcow2")), "Disk.qcow2");
+        assert_eq!(relative_to(folder, Path::new("/VMs/a/Disk.qcow2")), "/VMs/a/Disk.qcow2");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn disks_in_the_folder_are_stored_by_name() {
         let folder = Path::new(r"C:\VMs\A");
         assert_eq!(relative_to(folder, Path::new(r"c:\vms\a\Disk.qcow2")), "Disk.qcow2");

@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
       - run: cargo clippy --locked -p emupilot-machine -p emupilot-tools-proto --all-targets -- -D warnings
       - run: cargo test --locked -p emupilot-machine -p emupilot-tools-proto
-      - run: cargo check --locked -p emupilot-core --test local_host
+      - run: cargo test --locked -p emupilot-core --lib --test local_host
       - run: cargo rustc --locked --release -p emupilot-core --lib --crate-type staticlib
       - uses: actions/upload-artifact@v4
         with:
@@ -72,5 +72,5 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libarchive-tools fonts-dejavu-core
-          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
           bash crates/android/ci-package.sh

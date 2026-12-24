@@ -10,3 +10,6 @@ description = "Wire protocol between EmuPilot Workstation and EmuPilot Tools"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
