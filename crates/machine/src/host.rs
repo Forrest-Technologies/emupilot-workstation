@@ -83,7 +83,7 @@ impl Qemu {
         let output =
             probe.arg("--version").output().with_context(|| format!("running qemu-img in {}", dir.display()))?;
         if !output.status.success() {
-            bail!("qemu-img --version failed ({}): {}", output.status, String::from_utf8_lossy(&output.stderr).trim());
+            bail!("qemu-img --version failed ({}): {}", output.status, text_of(&output.stderr).trim());
         }
         let text = String::from_utf8_lossy(&output.stdout);
         let version = parse_version(&text).with_context(|| format!("unrecognised QEMU version: {}", text.trim()))?;
@@ -121,6 +121,27 @@ impl Qemu {
 fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     let mut parts = text.split_once("version ")?.1.split(|c: char| !c.is_ascii_digit()).map(str::parse);
     Some((parts.next()?.ok()?, parts.next()?.ok()?, parts.next().and_then(Result::ok).unwrap_or(0)))
+}
+
+/// Text that QEMU printed or wrote to an image. On Windows that is in the code page of the system, for example when
+/// the name of a file has an umlaut.
+pub fn text_of(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+        let convert = |to: Option<&mut [u16]>| unsafe {
+            MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, to) as usize
+        };
+        let mut wide = vec![0; convert(None)];
+        let length = convert(Some(&mut wide));
+        if length > 0 {
+            return String::from_utf16_lossy(&wide[..length]);
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 #[cfg(test)]

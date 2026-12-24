@@ -31,19 +31,22 @@ jobs:
       - name: Work with compressed disks
         run: cargo +stable test --locked -p emupilot-core --test compressed -- --test-threads=1
       - name: The same with the disk server of the app
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $env:EMUPILOT_DISK_SERVER = Join-Path $PWD 'target\debug\emupilot-workstation.exe'
           cargo +stable test --locked -p emupilot-core --test compressed -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Operate the dialogs
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $env:EMUPILOT_UI_SHOTS = Join-Path $env:RUNNER_TEMP 'shots'
           foreach ($name in 'ui_dialogs', 'ui_new_vm_wizard', 'ui_compressed_disks') {
             cargo +stable test --locked -p emupilot-workstation "ui_tests::$name" -- --ignored
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) { $failed = $LASTEXITCODE }
           }
+          if ($failed) { exit $failed }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

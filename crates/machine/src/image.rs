@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::host::Qemu;
+use crate::host::{Qemu, text_of};
 use crate::model::{CONFIG_EXTENSION, VmConfig, is_own_file};
 use crate::packed::server::{self, Cached, Private};
 use crate::packed::sink::{Below, Sink};
@@ -127,9 +127,9 @@ impl Images<'_> {
     fn run(&self, args: &[&str]) -> Result<String> {
         let output = self.command(args).output().context("running qemu-img")?;
         if !output.status.success() {
-            bail!("{}", image_error(&String::from_utf8_lossy(&output.stderr)));
+            bail!("{}", image_error(&text_of(&output.stderr)));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(text_of(&output.stdout))
     }
 
     pub fn create(&self, file: &str, bytes: u64, preallocate: bool) -> Result<()> {
@@ -486,9 +486,9 @@ impl Images<'_> {
             self.command(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("running qemu-img")?;
         let mut stderr = child.stderr.take().unwrap();
         let errors = std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            text_of(&text)
         });
         // qemu-img repeats "    (12.34/100%)\r", so only the end of the output matters.
         let mut stdout = child.stdout.take().unwrap();
@@ -649,7 +649,7 @@ fn read_backing_name(path: &Path) -> std::io::Result<Option<String>> {
     let mut name = vec![0; length as usize];
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(&mut name)?;
-    Ok(String::from_utf8(name).ok())
+    Ok(Some(text_of(&name)))
 }
 
 /// Where a qcow2 image holds the name of its backing file, and how long it is. `None` for any other file.
