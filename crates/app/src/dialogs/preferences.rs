@@ -19,6 +19,8 @@ const FOLDER: Id = 10;
 const BROWSE: Id = 11;
 const REOPEN: Id = 12;
 const ON_CLOSE: Id = 13;
+const UPDATE: Id = 14;
+const PREVIEWS: Id = 15;
 
 const GRAB_KEY: Id = 20;
 const GRAB_CLICK: Id = 21;
@@ -67,7 +69,10 @@ fn form() -> Form {
         .group("Start and end", X, 56, W, 62)
         .check(REOPEN, "Open the tabs from last time when the app &starts", X + 8, 70, 230)
         .label("&When closing with virtual machines still running:", X + 8, 86, 230, 9)
-        .combo(ON_CLOSE, X + 8, 97, 150);
+        .combo(ON_CLOSE, X + 8, 97, 150)
+        .group("Updates", X, 124, W, 44)
+        .check(UPDATE, "&Update the app from its releases on GitHub", X + 8, 137, 234)
+        .check(PREVIEWS, "Also &get previews", X + 8, 151, 234);
 
     form.page(1)
         .group("Keyboard and mouse", X, 6, W, 62)
@@ -111,6 +116,7 @@ fn form() -> Form {
 pub fn show(app: &App, page: usize) {
     let prefs = app.prefs(|p| p.clone());
     let mut folders = prefs.agents.folders.clone();
+    let previews = app.wants_previews();
     let drivers = |d: &Dlg| {
         let size = std::fs::metadata(app.software().virtio_iso).map(|m| m.len()).ok();
         let text = match size {
@@ -127,6 +133,7 @@ pub fn show(app: &App, page: usize) {
         RIGHTS.iter().for_each(|id| d.enable(*id, on));
         d.enable(FORGET, d.selected(FOLDERS).is_some());
     };
+    let sync_updates = |d: &Dlg| d.enable(PREVIEWS, d.checked(UPDATE));
     // A problem has to be seen where it is.
     let complain = |d: &Dlg, page: usize, id: Id, problem: &str| {
         d.select(PAGES, page);
@@ -139,9 +146,11 @@ pub fn show(app: &App, page: usize) {
                 d.set_columns(PAGES, &[("", 90)]);
                 d.fill_list(PAGES, &NAMES.map(|(icon, name)| (Some(icon), vec![name.to_owned()])));
                 fill(d, &prefs);
+                d.set_checked(PREVIEWS, previews);
                 d.set_columns(FOLDERS, &[("Path", 180), ("Access", 62)]);
                 fill_folders(d, &folders);
                 sync_agents(d);
+                sync_updates(d);
                 show_qemu(d);
                 drivers(d);
                 d.select(PAGES, page);
@@ -170,6 +179,7 @@ pub fn show(app: &App, page: usize) {
                 drivers(d);
             }
             Event::Click(AGENTS) | Event::Change(FOLDERS) => sync_agents(d),
+            Event::Click(UPDATE) => sync_updates(d),
             Event::Click(CONNECT) => agents::connect(d.hwnd),
             Event::Click(FORGET) => {
                 if let Some(index) = d.selected(FOLDERS) {
@@ -202,6 +212,11 @@ pub fn show(app: &App, page: usize) {
                     p.qemu_dir = qemu;
                     p.on_close = ON_CLOSE_CHOICES[d.selected(ON_CLOSE).unwrap_or(0)].0;
                     p.reopen_tabs = d.checked(REOPEN);
+                    p.update = d.checked(UPDATE);
+                    // What the user did not touch goes on following the version in use.
+                    if d.checked(PREVIEWS) != previews {
+                        p.update_to_previews = Some(d.checked(PREVIEWS));
+                    }
                     p.grab_on_click = d.checked(GRAB_CLICK);
                     p.grab_on_key = d.checked(GRAB_KEY);
                     p.grab_on_motion = d.checked(GRAB_MOTION);
@@ -224,6 +239,7 @@ pub fn show(app: &App, page: usize) {
 fn fill(d: &Dlg, prefs: &Prefs) {
     d.set_text(FOLDER, &prefs.vm_folder().to_string_lossy());
     d.set_checked(REOPEN, prefs.reopen_tabs);
+    d.set_checked(UPDATE, prefs.update);
     let selected = ON_CLOSE_CHOICES.iter().position(|c| c.0 == prefs.on_close);
     d.fill_combo(ON_CLOSE, ON_CLOSE_CHOICES.iter().map(|c| c.1), selected);
     d.set_checked(GRAB_CLICK, prefs.grab_on_click);

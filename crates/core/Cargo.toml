@@ -17,6 +17,7 @@ uuid.workspace = true
 socket2.workspace = true
 time.workspace = true
 sha2.workspace = true
+semver.workspace = true
 fatfs.workspace = true
 roxmltree.workspace = true
 memchr.workspace = true

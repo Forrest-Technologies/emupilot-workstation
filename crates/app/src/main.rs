@@ -27,12 +27,14 @@ mod tray;
 #[cfg(test)]
 mod ui_tests;
 mod unity;
+mod updates;
 mod win;
 
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use emupilot_core::vm::Power;
 use windows::Win32::Foundation::*;
@@ -103,12 +105,26 @@ fn main() {
     let mut hasher = DefaultHasher::new();
     data_dir.to_string_lossy().to_lowercase().hash(&mut hasher);
     let mark = HSTRING::from(format!("EmuPilotWorkstation-{:016x}", hasher.finish()));
-    let _mutex = unsafe { CreateMutexW(None, false, &mark) };
+    let mutex = unsafe { CreateMutexW(None, false, &mark) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         if !in_background {
             hand_over(&mark, file.as_deref());
         }
         return;
+    }
+
+    // Another process of the app may only start once this one no longer counts as running.
+    let start_again = |arguments: &[OsString]| {
+        if let Ok(mutex) = mutex {
+            let _ = unsafe { CloseHandle(mutex) };
+        }
+        updates::start(arguments, in_background)
+    };
+    let mut problem = None;
+    match updates::install(&data_dir) {
+        Some(Ok(())) if start_again(&arguments).is_ok() => return,
+        Some(Err(e)) => problem = Some(e),
+        _ => {}
     }
 
     let app = App::start(data_dir.clone());
@@ -129,6 +145,11 @@ fn main() {
             app.run(Cmd::PowerOn, vm);
         }
     }
+    if let Some(e) = problem
+        && !in_background
+    {
+        show_error(app.hwnd.get(), "The update could not be installed", &format!("{e:#}"));
+    }
     drop(app);
 
     let mut message = MSG::default();
@@ -139,6 +160,9 @@ fn main() {
                 DispatchMessageW(&message);
             }
         }
+    }
+    if updates::RESTART.load(Ordering::SeqCst) {
+        let _ = start_again(&[]);
     }
     // Threads that watch detached VMs must not keep the process alive.
     std::process::exit(0);

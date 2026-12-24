@@ -207,7 +207,7 @@ impl Shell {
         let _ = unsafe { ShowWindow(hwnd, command) };
     }
 
-    fn save_window(&self, app: &App) {
+    pub fn save_window(&self, app: &App) {
         if app.is_hidden() {
             return;
         }
@@ -502,7 +502,7 @@ impl Shell {
         }
     }
 
-    fn save_notes(&self, app: &App) {
+    pub fn save_notes(&self, app: &App) {
         let Some(vm) = self.notes_of.get().and_then(|id| app.vm(id)) else { return };
         let text = text_of(self.notes.get()).replace("\r\n", "\n");
         if vm.status().config.description != text
@@ -850,6 +850,7 @@ impl Shell {
                 action: Some(("Enable acceleration", Target::Link("optionalfeatures.exe"))),
             });
         }
+        notices.extend(app.updates.notice());
         notices
     }
 
@@ -1248,6 +1249,7 @@ impl Shell {
                         app.task(vm, "Scheduled snapshot failed", |vm| vm.auto_protect());
                     }
                 }
+                app.look_for_updates();
                 app.exit_when_idle();
             }
             WM_MOUSEMOVE => {
@@ -1444,10 +1446,10 @@ fn taskbar_created() -> u32 {
     *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
 
-struct Notice {
-    icon: Icon,
-    text: String,
-    action: Option<(&'static str, Target)>,
+pub struct Notice {
+    pub icon: Icon,
+    pub text: String,
+    pub action: Option<(&'static str, Target)>,
 }
 
 /// Buttons that act on the current VM, on the tool bar and the full-screen bar.

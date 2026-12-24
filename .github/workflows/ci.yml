@@ -6,6 +6,11 @@ on:
   workflow_dispatch:
   # release.yml publishes what this builds.
   workflow_call:
+    inputs:
+      version:
+        description: The version that the app compares with those of newer releases.
+        type: string
+        required: true
 permissions:
   contents: read
 jobs:
@@ -56,6 +61,41 @@ jobs:
           name: dialogs
           path: ${{ runner.temp }}/shots
           if-no-files-found: ignore
+      - name: Install an update
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          EMUPILOT_RELEASE: 0.0.1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo +stable build --locked -p emupilot-workstation
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $folder = Join-Path $env:RUNNER_TEMP 'Büro app'
+          $env:EMUPILOT_DATA = Join-Path $env:RUNNER_TEMP 'data'
+          $update = Join-Path $env:EMUPILOT_DATA 'update\0.0.2'
+          New-Item -ItemType Directory -Force $folder, $update | Out-Null
+          $app = Join-Path $folder 'emupilot-workstation.exe'
+          foreach ($place in $folder, $update) {
+            Copy-Item target\debug\emupilot-workstation.exe $place
+            foreach ($arch in 'arm64', 'x64') { Set-Content (Join-Path $place "emupilot-tools-$arch.exe") $place }
+          }
+          # The same program, but another file.
+          Add-Content (Join-Path $update 'emupilot-workstation.exe') 'new'
+          $new = (Get-FileHash (Join-Path $update 'emupilot-workstation.exe')).Hash
+          function Get-App { Get-Process emupilot-workstation -ErrorAction Ignore | Where-Object Path -eq $app }
+          Start-Process $app
+          Start-Sleep 15
+          Get-ChildItem $folder | Select-Object Name, Length | Out-Host
+          if ((Get-FileHash $app).Hash -ne $new) { throw 'The app was not replaced.' }
+          if ((Get-Content (Join-Path $folder 'emupilot-tools-x64.exe')) -ne $update) { throw 'The tools were not replaced.' }
+          if (Test-Path $update) { throw 'The update is still waiting.' }
+          if (@(Get-App).Count -ne 1) { throw 'The new app does not run.' }
+          Get-App | Stop-Process -Force
+          Start-Sleep 2
+          Start-Process $app
+          Start-Sleep 5
+          Get-App | Stop-Process -Force
+          if (Get-ChildItem $folder -Filter *.old) { throw 'The old files are still there.' }
   windows-packages:
     runs-on: windows-latest
     steps:
@@ -64,6 +104,8 @@ jobs:
           persist-credentials: false
       - name: Build and verify both Windows architectures
         shell: pwsh
+        env:
+          EMUPILOT_RELEASE: ${{ inputs.version }}
         run: ./build.ps1
       - uses: actions/upload-artifact@v4
         with:

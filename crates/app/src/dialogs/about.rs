@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use emupilot_core::model::validate_name;
+use emupilot_core::update;
 use emupilot_core::vm::Vm;
 use windows::Win32::Foundation::HWND;
 
@@ -18,8 +19,9 @@ pub fn show(app: &App) {
     let qemu = app.env.qemu().map_or_else(|_| "not installed".into(), |q| q.version_text());
     let host = &app.env.host;
     let text = format!(
-        "Version {}\n\nQEMU: {qemu}\nHardware acceleration: {}\nProcessors: {}\nMemory: {}",
-        env!("CARGO_PKG_VERSION"),
+        "Version {}{}\n\nQEMU: {qemu}\nHardware acceleration: {}\nProcessors: {}\nMemory: {}",
+        update::VERSION,
+        if update::IS_RELEASE { "" } else { ", not from a release" },
         if host.whpx { "available" } else { "turned off in Windows Features" },
         host.cpus,
         size_text(host.memory_mib << 20)

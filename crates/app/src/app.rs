@@ -28,6 +28,7 @@ use crate::inspector::Inspector;
 use crate::shell::Shell;
 use crate::tray::Tray;
 use crate::unity::Seamless;
+use crate::updates::Updates;
 use crate::win::*;
 use crate::{APP_NAME, inspector, pace, seamless, shell};
 
@@ -99,6 +100,9 @@ pub enum Cmd {
     PreviousTab,
     Shortcuts,
     About,
+    CheckForUpdates,
+    /// Starts the app again, which puts the update in place.
+    InstallUpdate,
     /// Text for menu entries that only inform.
     Nothing,
 }
@@ -107,7 +111,8 @@ pub struct App {
     pub hwnd: Cell<HWND>,
     pub env: Arc<Env>,
     pub agents: Arc<Agents>,
-    data_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub updates: Updates,
     pub vms: RefCell<Vec<Arc<Vm>>>,
     /// Open tabs; `None` is the home page.
     pub tabs: RefCell<Vec<Option<Uuid>>>,
@@ -211,6 +216,7 @@ impl App {
             agents: Agents::new(env.clone()),
             env,
             data_dir,
+            updates: Updates::default(),
             vms: RefCell::default(),
             tabs: RefCell::new(vec![None]),
             active: Cell::new(0),
@@ -482,12 +488,12 @@ impl App {
         }
     }
 
-    fn running(&self) -> Vec<Arc<Vm>> {
+    pub fn running(&self) -> Vec<Arc<Vm>> {
         self.vms.borrow().iter().filter(|v| v.power().is_live()).cloned().collect()
     }
 
     /// Whether something would be cut off if the app ended now.
-    fn is_working(&self) -> bool {
+    pub fn is_working(&self) -> bool {
         self.agents.is_working() || self.vms.borrow().iter().any(|vm| vm.status().activity.is_some())
     }
 
@@ -796,6 +802,8 @@ impl App {
             Cmd::Quit => self.quit(),
             Cmd::Shortcuts => dialogs::about::shortcuts(owner),
             Cmd::About => dialogs::about::show(self),
+            Cmd::CheckForUpdates => self.check_for_updates(),
+            Cmd::InstallUpdate => self.restart_for_update(),
             _ => {
                 if let Some(vm) = vm {
                     self.run_for(cmd, vm);
