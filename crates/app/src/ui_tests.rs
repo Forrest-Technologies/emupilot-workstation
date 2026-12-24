@@ -747,6 +747,7 @@ fn ui_compressed_disks() {
         assert_eq!((disk.file == original.file, disk.compressed.is_some()), (true, compress));
         packed = disk.compressed.or(packed);
         assert_eq!(vm.folder().join(packed.as_ref().unwrap()).exists(), compress);
+        f.wait("the settings", 20, &|| vm.status().activity.is_none());
         vm.take_snapshot("one", "", false).unwrap();
         vm.delete_snapshot(vm.status().config.snapshots.items[0].id).unwrap();
         let disk = vm.status().config.disks[0].clone();
