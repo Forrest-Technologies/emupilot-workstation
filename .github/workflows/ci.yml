@@ -15,7 +15,13 @@ jobs:
       - run: cargo +stable build --locked --workspace
       - run: cargo +stable test --locked --workspace -- --test-threads=1
       - run: cargo +stable check --locked --workspace --target aarch64-pc-windows-msvc
-      - name: Build both Windows architectures
+  windows-packages:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and verify both Windows architectures
         shell: pwsh
         run: ./build.ps1
       - uses: actions/upload-artifact@v4
@@ -25,6 +31,7 @@ jobs:
             dist/emupilot-workstation-x64.exe
             dist/emupilot-tools-*.exe
             LICENSE
+            THIRD_PARTY.md
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -33,6 +40,7 @@ jobs:
             dist/emupilot-workstation-arm64.exe
             dist/emupilot-tools-*.exe
             LICENSE
+            THIRD_PARTY.md
           if-no-files-found: error
   shared:
     strategy:

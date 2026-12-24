@@ -11,7 +11,7 @@ cargo test --locked --workspace -- --test-threads=1
 
 Run VM tests serially to limit peak guest memory. Some tests return early without QEMU or hardware acceleration. A green CI job alone cannot validate guest behavior.
 
-For native UI changes, run these tests on an interactive Windows host with QEMU. Each process opens a private desktop. Use a disposable test environment. Screenshots may contain personal paths or guest data and must stay outside the repository.
+For native UI changes, run these tests on an interactive Windows host with QEMU. Each process opens a private desktop. Use a disposable test environment. Keep raw captures outside the repository. Only add approved EmuPilot screenshots after checking them for personal paths, guest data and third-party artwork.
 
 ~~~powershell
 $env:EMUPILOT_UI_SHOTS = Join-Path $env:TEMP emupilot-review
@@ -20,6 +20,16 @@ cargo test --locked -p emupilot-workstation ui_tests::ui_new_vm_wizard -- --igno
 ~~~
 
 For guest tests set EMUPILOT_UI_ISO to a verified Alpine Standard ARM64 ISO, then run ui_running_guest, ui_input and ui_tools_and_unity individually with the same command. Without the variable those tests return early.
+
+## Linux and macOS
+
+~~~sh
+cargo test --locked -p emupilot-machine -p emupilot-tools-proto
+cargo test --locked -p emupilot-core --lib --test local_host
+cargo run --locked -p emupilot-core --example emupilot-console -- --help
+~~~
+
+The local_host boot tests require QEMU and verified guest media. See the [integration instructions](crates/android/README.md) for the environment variables. CI exercises BIOS boot on Linux x86_64. Android CI builds a temporary signed package and verifies the signature, alignment, and emulator entries. Testing the touch interface still requires a device.
 
 ## Workspace
 

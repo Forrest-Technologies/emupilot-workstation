@@ -28,6 +28,20 @@ function Build-Package([string]$Package, [string]$Architecture) {
     if ($LASTEXITCODE -ne 0) { throw "Building $Package for $Architecture failed" }
 }
 
+function Test-PackageMachine([string]$File, [string]$Architecture) {
+    $expected = @{ arm64 = 0xAA64; x64 = 0x8664 }
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Resolve-Path -LiteralPath $File).Path))
+    try {
+        $reader.BaseStream.Position = 0x3c
+        $reader.BaseStream.Position = $reader.ReadUInt32()
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne $expected[$Architecture]) {
+            throw "$File is not a valid $Architecture PE image"
+        }
+    } finally {
+        $reader.Dispose()
+    }
+}
+
 $originalPath = $env:Path
 Push-Location -LiteralPath $PSScriptRoot
 try {
@@ -40,9 +54,11 @@ try {
         Build-Package 'emupilot-workstation' $architecture
         $app = "target\$($guests[$architecture])\release\emupilot-workstation.exe"
         Copy-Item $app "dist\emupilot-workstation-$architecture.exe"
+        Test-PackageMachine "dist\emupilot-workstation-$architecture.exe" $architecture
         if ($architecture -eq $hostArch) { Copy-Item $app dist\ }
         Build-Package 'emupilot-tools' $architecture
         Copy-Item "target\$($guests[$architecture])\release\emupilot-tools.exe" "dist\emupilot-tools-$architecture.exe"
+        Test-PackageMachine "dist\emupilot-tools-$architecture.exe" $architecture
     }
     Get-ChildItem dist | Select-Object Name, Length
 
