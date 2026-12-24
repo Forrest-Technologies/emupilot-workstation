@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use emupilot_core::agents::{Folder, Permission};
 use emupilot_core::catalog;
 use emupilot_core::library::{NewDisk, NewVm};
-use emupilot_core::model::{Arch, DriveKind, Media};
+use emupilot_core::model::{Arch, DriveKind, Media, VmConfig};
 use emupilot_core::vm::Vm;
 use emupilot_winkit::image::{Image, encode_png};
 use windows::Win32::Foundation::*;
@@ -316,6 +316,14 @@ impl Fixture {
         }
     }
 
+    /// Waits until a dialog has saved what it changed, which happens on another thread.
+    fn wait_for_config(&self, vm: &Vm, done: &dyn Fn(&VmConfig) -> bool) {
+        self.wait("the settings", 20, &|| {
+            let status = vm.status();
+            status.activity.is_none() && done(&status.config)
+        });
+    }
+
     /// Types into the console the way Windows delivers keys when no hook is involved.
     fn type_text(&self, text: &str) {
         const ROWS: [(&str, isize); 4] =
@@ -537,7 +545,7 @@ fn ui_dialogs() {
         },
         move |a| dialogs::settings::show(a, &shown, Some("memory".into())),
     );
-    f.settle(Duration::from_millis(800));
+    f.wait_for_config(&vm, &|c| c.name == "Alpine Edge");
     let config = vm.status().config;
     assert_eq!(
         (config.name.as_str(), config.memory_mib, config.disks.len(), config.serial_ports.len()),
@@ -569,8 +577,7 @@ fn ui_dialogs() {
         },
         move |a| dialogs::settings::show(a, &shown, Some("net0".into())),
     );
-    f.settle(Duration::from_millis(500));
-    assert_eq!(vm.status().config.nics[0].forwards.len(), 1);
+    f.wait_for_config(&vm, &|c| c.nics[0].forwards.len() == 1);
 
     // An older PC with its floppy drive, and rules of its own for agents.
     let old = f.add_vm("templeos", "Older PC");
@@ -599,7 +606,7 @@ fn ui_dialogs() {
         },
         move |a| dialogs::settings::show(a, &shown, Some("memory".into())),
     );
-    f.settle(Duration::from_millis(500));
+    f.wait_for_config(&old, &|c| c.drives.len() == 3);
     let config = old.status().config;
     assert!(config.is_old_pc() && config.drives.len() == 3 && config.drives[2].kind == DriveKind::Floppy);
     let grant = app.prefs(|p| p.agents.machines[&old.id].clone());
@@ -688,8 +695,7 @@ fn ui_new_vm_wizard() {
         },
         dialogs::new_vm::show,
     );
-    f.settle(Duration::from_millis(500));
-    assert_eq!(app.vms.borrow().len(), 1);
+    f.wait("the new machine", 20, &|| app.vms.borrow().len() == 1);
     capture(app.hwnd.get(), "main-created");
 
     // With a disc that is recognized, and Automated setup.
@@ -724,6 +730,7 @@ fn ui_compressed_disks() {
     let mut packed = None;
     for (compress, name) in [(true, "compress"), (false, "decompress")] {
         let shown = vm.clone();
+        let memory = if compress { 1536 } else { 2048 };
         f.with(
             move |d| {
                 let w = d.dialog("Machine configuration");
@@ -738,16 +745,18 @@ fn ui_compressed_disks() {
                 }
                 let w = d.dialog("Machine configuration");
                 assert_eq!(d.text(w, 47), if compress { "Dec&ompress" } else { "C&ompress" });
+                // The disk is done already. This shows when the dialog has saved as well.
+                d.pick_in_list(w, 11, 0);
+                d.set(w, 20, &memory.to_string());
                 d.click(w, OK);
             },
             move |a| dialogs::settings::show(a, &shown, Some("memory".into())),
         );
-        f.settle(Duration::from_millis(500));
+        f.wait_for_config(&vm, &|c| c.memory_mib == memory);
         let disk = vm.status().config.disks[0].clone();
         assert_eq!((disk.file == original.file, disk.compressed.is_some()), (true, compress));
         packed = disk.compressed.or(packed);
         assert_eq!(vm.folder().join(packed.as_ref().unwrap()).exists(), compress);
-        f.wait("the settings", 20, &|| vm.status().activity.is_none());
         vm.take_snapshot("one", "", false).unwrap();
         vm.delete_snapshot(vm.status().config.snapshots.items[0].id).unwrap();
         let disk = vm.status().config.disks[0].clone();
