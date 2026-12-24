@@ -5,6 +5,7 @@
 //! the user had started it.
 
 use std::io;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 
@@ -13,23 +14,23 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 use windows::core::*;
 
-/// Starts the app without a window.
-pub fn in_background() -> io::Result<()> {
+/// Starts the app without a window, and returns its process.
+pub fn in_background() -> io::Result<OwnedHandle> {
     let exe = std::env::current_exe()?;
     let command = format!("\"{}\" --background", exe.display());
-    if as_child_of_the_desktop(&command).is_ok() {
-        return Ok(());
+    if let Ok(process) = as_child_of_the_desktop(&command) {
+        return Ok(process);
     }
     // Without a desktop shell. A job may not let go of its processes, which makes this fail as well.
     let start = |flags: PROCESS_CREATION_FLAGS| {
         let mut command = Command::new(&exe);
         command.arg("--background").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        command.creation_flags((flags | CREATE_DEFAULT_ERROR_MODE).0).spawn().map(drop)
+        command.creation_flags(flags.0).spawn().map(OwnedHandle::from)
     };
     start(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS).or_else(|_| start(DETACHED_PROCESS))
 }
 
-fn as_child_of_the_desktop(command: &str) -> Result<()> {
+fn as_child_of_the_desktop(command: &str) -> Result<OwnedHandle> {
     unsafe {
         let mut shell = 0;
         GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell));
@@ -40,7 +41,7 @@ fn as_child_of_the_desktop(command: &str) -> Result<()> {
     }
 }
 
-fn with_parent(command: &str, parent: HANDLE) -> Result<()> {
+fn with_parent(command: &str, parent: HANDLE) -> Result<OwnedHandle> {
     let mut command: Vec<u16> = command.encode_utf16().chain([0]).collect();
     unsafe {
         let mut size = 0;
@@ -70,15 +71,15 @@ fn with_parent(command: &str, parent: HANDLE) -> Result<()> {
                 None,
                 None,
                 false,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_DEFAULT_ERROR_MODE,
+                EXTENDED_STARTUPINFO_PRESENT,
                 None,
                 None,
                 &info.StartupInfo,
                 &mut started,
             )?;
-            let _ = CloseHandle(started.hProcess);
             let _ = CloseHandle(started.hThread);
-            Ok(())
+            // SAFETY: Nothing else has or closes this handle.
+            Ok(OwnedHandle::from_raw_handle(started.hProcess.0))
         });
         DeleteProcThreadAttributeList(list);
         result

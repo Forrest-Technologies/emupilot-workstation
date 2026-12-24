@@ -42,6 +42,7 @@ use emupilot_core::vm::Power;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
 use windows::Win32::System::Threading::{CreateMutexW, GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -72,6 +73,9 @@ fn data_dir() -> PathBuf {
 }
 
 fn main() {
+    // Starting a program that cannot run must fail, and not wait until someone closes a message from Windows. The
+    // programs that are started from here take this over.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let [switch, socket] = arguments.as_slice()
         && switch == "--lan-switch"

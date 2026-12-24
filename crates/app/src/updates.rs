@@ -2,20 +2,19 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
-use std::os::windows::process::CommandExt;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use emupilot_core::download::download;
 use emupilot_core::prefs::Prefs;
 use emupilot_core::update::{self, Start, Update};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION_TYPE, TokenElevationType, TokenElevationTypeFull};
-use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
-use windows::Win32::System::Threading::CREATE_DEFAULT_ERROR_MODE;
+use windows::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 use crate::app::{App, Cmd, PREFERENCES, app};
@@ -124,40 +123,34 @@ fn wants_previews(prefs: &Prefs) -> bool {
     prefs.update_to_previews.unwrap_or_else(update::is_preview)
 }
 
-/// Does not let Windows show a message about a program that cannot run. Until someone closes it, the start of that
-/// program does not even fail.
-fn without_messages<T>(work: impl FnOnce() -> T) -> T {
-    let before = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
-    let result = work();
-    unsafe { SetErrorMode(before) };
-    result
-}
-
-/// Starts the program that is in the place of `app` now, and makes sure that it does not fail right away.
+/// Starts the program that is in the place of `app` now, and makes sure that it runs.
 pub fn start(app: &Path, arguments: &[OsString], in_background: bool) -> Result<()> {
-    if in_background {
-        without_messages(launch::in_background)?;
-        // Nobody sees it fail. After an update, it at least has to say that it runs.
-        let start = Instant::now();
-        while !update::has_started(app) {
-            ensure!(start.elapsed() < Duration::from_secs(30), "The new version did not start.");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        return Ok(());
-    }
-    let mut command = Command::new(app);
-    // The new process would not show messages either.
-    command.args(arguments).creation_flags(CREATE_DEFAULT_ERROR_MODE.0);
-    let mut child = without_messages(|| command.spawn())?;
-    for _ in 0..30 {
+    let child: OwnedHandle = match in_background {
+        true => launch::in_background()?,
+        false => Command::new(app).args(arguments).spawn()?.into(),
+    };
+    let process = HANDLE(child.as_raw_handle());
+    let start = Instant::now();
+    let mut has_ended = false;
+    loop {
         std::thread::sleep(Duration::from_millis(100));
-        if let Some(status) = child.try_wait()? {
+        if !has_ended && unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0 {
+            let mut code = 0;
+            unsafe { GetExitCodeProcess(process, &mut code) }?;
+            ensure!(code == 0, "The new version ended right after its start (exit code {code:#x}).");
             // It leaves again when the user has started yet another one in the meantime.
-            ensure!(status.success(), "The new version ended right after its start ({status}).");
-            break;
+            has_ended = true;
+        }
+        // Before it says so, it may still wait for someone to close a message that something it needs is missing.
+        let has_started = update::has_started(app);
+        if has_started && (has_ended || start.elapsed() > Duration::from_secs(3)) {
+            return Ok(());
+        }
+        if !has_started && start.elapsed() > Duration::from_secs(30) {
+            let _ = unsafe { TerminateProcess(process, 1) };
+            bail!("The new version did not start.");
         }
     }
-    Ok(())
 }
 
 /// Ends the trial of this version, which has run for a while or ended as it should.

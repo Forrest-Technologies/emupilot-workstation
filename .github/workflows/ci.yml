@@ -139,9 +139,31 @@ jobs:
           # The same when nobody watches.
           Add-Update '0.0.5' (Join-Path $env:SystemRoot 'System32\where.exe') | Out-Null
           Start-Process $app '--background'
-          Start-Sleep 45
+          Start-Sleep 10
           Assert-Installed 'An update in the background that ends' $new '0.0.2'
           Assert-Failed '0.0.5'
+          Stop-App
+
+          # This one needs a function that Windows does not have, which only shows once its process exists.
+          $latin1 = [Text.Encoding]::Latin1
+          $code = $latin1.GetString([IO.File]::ReadAllBytes($app))
+          if (-not $code.Contains("GetTokenInformation`0")) { throw 'There is no import to break.' }
+          $unlinked = Join-Path $env:RUNNER_TEMP 'unlinked.exe'
+          $code = $code.Replace("GetTokenInformation`0", "GetTokenInformatioX`0")
+          [IO.File]::WriteAllBytes($unlinked, $latin1.GetBytes($code))
+          Add-Update '0.0.7' $unlinked | Out-Null
+          Start-Process $app
+          Start-Sleep 10
+          Assert-Installed 'An update that lacks something' $new '0.0.2'
+          Assert-Failed '0.0.7'
+          Stop-App
+
+          # In the background, Windows may show a message about it. The app gives up after half a minute.
+          Add-Update '0.0.8' $unlinked | Out-Null
+          Start-Process $app '--background'
+          Start-Sleep 45
+          Assert-Installed 'An update in the background that lacks something' $new '0.0.2'
+          Assert-Failed '0.0.8'
           Stop-App
 
           # This one starts, but never runs for long.
