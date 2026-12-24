@@ -1,7 +1,7 @@
 //! What AI agents may do. They connect through the control interface in `emupilot-mcp`.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -162,12 +162,18 @@ impl Agents {
 
 /// Whether `path` is `folder` or in it. Both are complete, without `..`.
 pub fn contains(folder: &Path, path: &Path) -> bool {
-    let words = |p: &Path| -> Vec<String> {
-        // Windows does not care about case. Being strict elsewhere only costs a question.
-        let word = |c: Component| c.as_os_str().to_string_lossy().into_owned();
-        p.components().map(|c| if cfg!(windows) { word(c).to_lowercase() } else { word(c) }).collect()
-    };
-    words(path).starts_with(&words(folder))
+    #[cfg(unix)]
+    {
+        // Compare raw components. Lossy UTF-8 conversion can collapse distinct filenames.
+        path.starts_with(folder)
+    }
+    #[cfg(windows)]
+    {
+        let words = |p: &Path| -> Vec<String> {
+            p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
+        };
+        words(path).starts_with(&words(folder))
+    }
 }
 
 /// Where a path really leads, with all links followed, also if the end of it does not exist yet.
@@ -176,7 +182,7 @@ pub fn real_path(path: &str) -> Result<PathBuf> {
     if !path.is_absolute() {
         bail!("'{}' is not a full path on this computer.", path.display());
     }
-    if path.components().any(|c| c == Component::ParentDir) {
+    if path.components().any(|c| c == std::path::Component::ParentDir) {
         bail!("Name '{}' without '..'.", path.display());
     }
     let mut missing = Vec::new();
@@ -189,6 +195,12 @@ pub fn real_path(path: &str) -> Result<PathBuf> {
                 return Ok(real);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink is an existing redirect, never an ordinary missing name.
+                match std::fs::symlink_metadata(present) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                    Ok(_) => bail!("Cannot resolve {}", present.display()),
+                }
                 missing.push(present.file_name().context("This drive or folder does not exist.")?);
                 present = present.parent().context("This drive does not exist.")?;
             }
@@ -230,6 +242,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn folders_are_granted_with_what_is_in_them() {
         let files = |path: &str, write| Right::Files { path: path.into(), write };
         let mut agents = Agents::default();
@@ -243,13 +256,51 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn unix_folder_grants_are_exact() {
+        use std::os::unix::ffi::OsStrExt;
+        let files = |path: &str, write| Right::Files { path: path.into(), write };
+        let mut agents = Agents::default();
+        agents.remember(&files("/Work", false), Permission::Allow);
+        assert_eq!(agents.decide(&files("/Work/a/b.txt", false)), Permission::Allow);
+        for other in ["/work/a", "/Workshop", "/elsewhere"] {
+            assert_eq!(agents.decide(&files(other, false)), Permission::Ask);
+        }
+        assert_eq!(agents.decide(&files("/Work/a", true)), Permission::Ask);
+        agents.remember(&files("/Work", true), Permission::Allow);
+        assert_eq!(agents.folders.len(), 1);
+        assert_eq!(agents.decide(&files("/Work/a", true)), Permission::Allow);
+        let first = Path::new(std::ffi::OsStr::from_bytes(b"/a/\xff"));
+        let second = Path::new(std::ffi::OsStr::from_bytes(b"/a/\xfe"));
+        assert!(!contains(first, second));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_cannot_extend_a_folder_grant() {
+        let root = std::env::temp_dir().join(format!("ep-links-{}", uuid::Uuid::new_v4()));
+        let grant = root.join("grant");
+        std::fs::create_dir_all(&grant).unwrap();
+        let link = grant.join("redirect");
+        std::os::unix::fs::symlink(root.join("outside"), &link).unwrap();
+        let request = link.join("file");
+        assert!(real_path(request.to_str().unwrap()).is_err());
+        std::fs::create_dir(root.join("outside")).unwrap();
+        assert!(!contains(&grant.canonicalize().unwrap(), &real_path(request.to_str().unwrap()).unwrap()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn paths_are_followed_to_where_they_lead() {
         let dir = std::env::temp_dir().join(format!("emupilot-agents-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let real = real_path(&dir.join("new").join("file.txt").to_string_lossy()).unwrap();
-        assert!(real.ends_with(r"new\file.txt") && !real.to_string_lossy().starts_with(r"\\?\"), "{real:?}");
+        assert!(
+            real.ends_with(Path::new("new").join("file.txt")) && !real.to_string_lossy().starts_with(r"\\?\"),
+            "{real:?}"
+        );
         assert!(contains(&real_path(&dir.to_string_lossy()).unwrap(), &real));
-        assert!(real_path("file.txt").is_err() && real_path(&format!(r"{}\..\x", dir.display())).is_err());
+        assert!(real_path("file.txt").is_err() && real_path(&dir.join("..").join("x").to_string_lossy()).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

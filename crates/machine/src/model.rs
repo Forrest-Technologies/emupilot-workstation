@@ -687,10 +687,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     write().with_context(|| format!("writing {}", path.display()))
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures {
     use super::*;
-
     pub fn sample() -> VmConfig {
         VmConfig {
             format: FORMAT,
@@ -729,7 +728,11 @@ pub(crate) mod tests {
             unknown: Map::new(),
         }
     }
-
+}
+#[cfg(test)]
+mod tests {
+    use super::fixtures::sample;
+    use super::*;
     #[test]
     fn foreign_settings_can_be_turned_off() {
         let mut config = sample();

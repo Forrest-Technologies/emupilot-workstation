@@ -1,0 +1,143 @@
+//! Locate an installed or application-packaged QEMU distribution.
+use crate::model::Arch;
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accel {
+    Whpx,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Kvm,
+    #[cfg(target_os = "macos")]
+    Hvf,
+    Tcg,
+}
+
+impl Accel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Accel::Whpx => "Hardware virtualization (Windows Hypervisor Platform)",
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Accel::Kvm => "Hardware virtualization (KVM)",
+            #[cfg(target_os = "macos")]
+            Accel::Hvf => "Hardware virtualization (Hypervisor.framework)",
+            Accel::Tcg => "Software emulation",
+        }
+    }
+}
+
+fn executable(name: &str) -> String {
+    if cfg!(target_os = "android") {
+        format!("lib{name}.so")
+    } else {
+        format!("{name}{}", std::env::consts::EXE_SUFFIX)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Qemu {
+    pub dir: PathBuf,
+    pub version: (u32, u32, u32),
+}
+
+impl Qemu {
+    /// Uses `configured` when set, otherwise the first standard location that has QEMU.
+    pub fn locate(configured: Option<&Path>) -> Result<Self> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = configured {
+            candidates.push(dir.to_owned());
+        } else {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                candidates.push(dir.join("qemu"));
+            }
+            #[cfg(windows)]
+            for var in ["ProgramW6432", "ProgramFiles", "LOCALAPPDATA"] {
+                if let Some(base) = std::env::var_os(var) {
+                    candidates.push(Path::new(&base).join("qemu"));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            candidates.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+            #[cfg(not(target_os = "android"))]
+            if let Some(path) = std::env::var_os("PATH") {
+                candidates.extend(std::env::split_paths(&path));
+            }
+        }
+        let Some(dir) = candidates.into_iter().find(|d| d.join(executable("qemu-img")).is_file()) else {
+            bail!(
+                "QEMU was not found. Install the matching host build from qemu.org, or choose its folder in \
+                 Edit > Preferences."
+            );
+        };
+        let mut probe = Command::new(dir.join(executable("qemu-img")));
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut probe, CREATE_NO_WINDOW);
+        let output =
+            probe.arg("--version").output().with_context(|| format!("running qemu-img in {}", dir.display()))?;
+        if !output.status.success() {
+            bail!("qemu-img --version failed ({}): {}", output.status, String::from_utf8_lossy(&output.stderr).trim());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let version = parse_version(&text).with_context(|| format!("unrecognised QEMU version: {}", text.trim()))?;
+        Ok(Self { dir, version })
+    }
+
+    pub fn system_binary(&self, arch: Arch) -> PathBuf {
+        self.dir.join(match arch {
+            Arch::Aarch64 => executable("qemu-system-aarch64"),
+            Arch::X86_64 => executable("qemu-system-x86_64"),
+        })
+    }
+
+    pub fn img(&self) -> PathBuf {
+        self.dir.join(executable("qemu-img"))
+    }
+
+    pub fn share(&self, file: &str) -> PathBuf {
+        let adjacent = self.dir.join("share").join(file);
+        if cfg!(windows) || adjacent.is_file() {
+            return adjacent;
+        }
+        self.dir.join("../share/qemu").join(file)
+    }
+
+    pub fn version_text(&self) -> String {
+        format!("{}.{}.{}", self.version.0, self.version.1, self.version.2)
+    }
+}
+
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = text.split_once("version ")?.1.split(|c: char| !c.is_ascii_digit()).map(str::parse);
+    Some((parts.next()?.ok()?, parts.next()?.ok()?, parts.next().and_then(Result::ok).unwrap_or(0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_version_banners() {
+        assert_eq!(parse_version("qemu-img version 11.1.0 (v11.1.0)\nCopyright"), Some((11, 1, 0)));
+        assert_eq!(parse_version("qemu-img version 10.2.50"), Some((10, 2, 50)));
+        assert_eq!(parse_version("nonsense"), None);
+    }
+
+    #[test]
+    fn resolves_local_programs() {
+        let q = Qemu { dir: PathBuf::from("bin"), version: (11, 1, 0) };
+        let expected = if cfg!(windows) {
+            "qemu-img.exe"
+        } else if cfg!(target_os = "android") {
+            "libqemu-img.so"
+        } else {
+            "qemu-img"
+        };
+        assert_eq!(q.img(), Path::new("bin").join(expected));
+        assert_ne!(q.system_binary(Arch::X86_64), q.system_binary(Arch::Aarch64));
+    }
+}

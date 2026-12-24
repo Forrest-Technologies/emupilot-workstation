@@ -1,104 +1,17 @@
 //! What this machine and its QEMU installation can do.
 
-use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+#[cfg(test)]
+use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use crate::model::{AccelChoice, Arch};
 
-pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 /// Oldest release whose ARM64 Windows build has WHPX.
 const MIN_WHPX_ARM: (u32, u32) = (11, 0);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Accel {
-    Whpx,
-    Tcg,
-}
-
-impl Accel {
-    pub fn label(self) -> &'static str {
-        match self {
-            Accel::Whpx => "Hardware virtualization (Windows Hypervisor Platform)",
-            Accel::Tcg => "Software emulation",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Qemu {
-    pub dir: PathBuf,
-    pub version: (u32, u32, u32),
-}
-
-impl Qemu {
-    /// Uses `configured` when set, otherwise the first standard location that has QEMU.
-    pub fn locate(configured: Option<&Path>) -> Result<Self> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(dir) = configured {
-            candidates.push(dir.to_owned());
-        } else {
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(dir) = exe.parent()
-            {
-                candidates.push(dir.join("qemu"));
-            }
-            for var in ["ProgramW6432", "ProgramFiles", "LOCALAPPDATA"] {
-                if let Some(base) = std::env::var_os(var) {
-                    candidates.push(Path::new(&base).join("qemu"));
-                }
-            }
-            if let Some(path) = std::env::var_os("PATH") {
-                candidates.extend(std::env::split_paths(&path));
-            }
-        }
-        let Some(dir) = candidates.into_iter().find(|d| d.join("qemu-img.exe").is_file()) else {
-            bail!(
-                "QEMU was not found. Install the matching Windows build from qemu.org, or choose its folder in \
-                 Edit > Preferences."
-            );
-        };
-        let output = Command::new(dir.join("qemu-img.exe"))
-            .arg("--version")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .with_context(|| format!("running qemu-img in {}", dir.display()))?;
-        if !output.status.success() {
-            bail!("qemu-img --version failed ({}): {}", output.status, String::from_utf8_lossy(&output.stderr).trim());
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let version = parse_version(&text).with_context(|| format!("unrecognised QEMU version: {}", text.trim()))?;
-        Ok(Self { dir, version })
-    }
-
-    pub fn system_binary(&self, arch: Arch) -> PathBuf {
-        self.dir.join(match arch {
-            Arch::Aarch64 => "qemu-system-aarch64.exe",
-            Arch::X86_64 => "qemu-system-x86_64.exe",
-        })
-    }
-
-    pub fn img(&self) -> PathBuf {
-        self.dir.join("qemu-img.exe")
-    }
-
-    pub fn share(&self, file: &str) -> PathBuf {
-        self.dir.join("share").join(file)
-    }
-
-    pub fn version_text(&self) -> String {
-        format!("{}.{}.{}", self.version.0, self.version.1, self.version.2)
-    }
-}
-
-fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = text.split_once("version ")?.1.split(|c: char| !c.is_ascii_digit()).map(str::parse);
-    Some((parts.next()?.ok()?, parts.next()?.ok()?, parts.next().and_then(Result::ok).unwrap_or(0)))
-}
+pub use emupilot_machine::host::{Accel, CREATE_NO_WINDOW, Qemu};
 
 #[derive(Debug, Clone)]
 pub struct Host {
@@ -212,13 +125,6 @@ mod tests {
 
     fn foreign() -> Arch {
         if Arch::HOST == Arch::Aarch64 { Arch::X86_64 } else { Arch::Aarch64 }
-    }
-
-    #[test]
-    fn parses_version_banners() {
-        assert_eq!(parse_version("qemu-img version 11.1.0 (v11.1.0)\nCopyright"), Some((11, 1, 0)));
-        assert_eq!(parse_version("qemu-img version 10.2.50"), Some((10, 2, 50)));
-        assert_eq!(parse_version("nonsense"), None);
     }
 
     #[test]

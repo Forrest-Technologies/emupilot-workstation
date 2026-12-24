@@ -1,0 +1,21 @@
+[package]
+name = "emupilot-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "EmuPilot Workstation Android local console"
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+emupilot-machine.workspace = true
+android-activity = { version = "0.6", features = ["native-activity"] }
+ndk = "0.9"
+jni = "0.21"
+fontdue = "0.9"
+anyhow.workspace = true
+serde_json.workspace = true
+libc = "0.2"

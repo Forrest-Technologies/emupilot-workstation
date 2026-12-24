@@ -1,6 +1,6 @@
 # Contributing
 
-Use stable Rust with the MSVC toolchain. Keep Cargo.lock committed, and include tests with behavior changes.
+Use stable Rust with the MSVC toolchain for the Windows workspace. See [the Android preview](crates/android/README.md) for the shared engine checks and ARM64 build. Keep Cargo.lock committed, and include tests with behavior changes.
 
 ~~~powershell
 cargo fmt --all --check
@@ -26,7 +26,9 @@ For guest tests set EMUPILOT_UI_ISO to a verified Alpine Standard ARM64 ISO, the
 | Crate | Responsibility |
 | --- | --- |
 | app | Desktop, console, native dialogs, approval prompts and stdio entry point |
-| core | VM model, lifecycle, QEMU control, storage, networking and policy |
+| core | Windows VM lifecycle, storage orchestration and hardware services |
+| machine | Shared VM model, QEMU command planning, local protocols, display, image tools and permissions |
+| android | Experimental ARM64 NativeActivity and local VM console |
 | mcp | Protocol negotiation and tools |
 | tools | Windows guest companion |
 | tools-proto | Guest communication contract |

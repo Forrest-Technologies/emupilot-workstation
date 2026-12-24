@@ -1,14 +1,14 @@
 //! Disk images, through `qemu-img`.
 
 use std::io::Read;
-use std::os::windows::process::CommandExt;
+
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::host::{CREATE_NO_WINDOW, Qemu};
+use crate::host::Qemu;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -30,7 +30,9 @@ pub struct Images<'a> {
 impl Images<'_> {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(self.qemu.img());
-        command.args(args).current_dir(self.folder).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, crate::host::CREATE_NO_WINDOW);
+        command.args(args).current_dir(self.folder).stdin(Stdio::null());
         command
     }
 

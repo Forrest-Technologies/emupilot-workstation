@@ -8,3 +8,9 @@
 *.ftvm
 *.vhdx
 *.log
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+*.idsig

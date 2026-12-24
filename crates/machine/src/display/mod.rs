@@ -4,9 +4,11 @@
 //! once. [`rfb`] is the VNC server, which looks for changes 30 times a second and sends them as pixels. It serves
 //! the simple adapters, whose memory cannot be shared, and steps in whenever the other one is not available.
 
+#[cfg(windows)]
 mod bus;
 mod rfb;
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::io;
 use std::path::Path;
@@ -16,7 +18,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
 use windows::Win32::System::Memory::{
     FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile, VirtualQuery,
 };
@@ -88,6 +92,7 @@ pub struct Frame {
 enum Pixels {
     Own(Vec<u32>),
     /// The GPU draws into this while we look at it.
+    #[cfg(windows)]
     Shared {
         memory: Mapping,
         offset: usize,
@@ -106,6 +111,7 @@ impl Frame {
     }
 
     /// None when the memory is too small for such a picture. `offset` and `stride` are in bytes.
+    #[cfg(windows)]
     fn shared(memory: Mapping, offset: usize, width: usize, height: usize, stride: usize) -> Option<Self> {
         let end = stride.checked_mul(height)?.checked_add(offset)?;
         let fits = stride / 4 >= width && stride.is_multiple_of(4) && offset.is_multiple_of(4) && end <= memory.size;
@@ -122,6 +128,7 @@ impl Frame {
         assert!(x < self.width && y < self.height);
         let start = match &self.pixels {
             Pixels::Own(pixels) => pixels.as_ptr(),
+            #[cfg(windows)]
             Pixels::Shared { memory, offset } => memory.start.wrapping_byte_add(*offset).cast(),
         };
         start.wrapping_add(y * self.stride + x)
@@ -146,25 +153,30 @@ impl Frame {
 
     /// The pixels when they are our own, which they become if they are not yet.
     fn own(&mut self) -> &mut Vec<u32> {
+        #[cfg(windows)]
         if let Pixels::Shared { .. } = self.pixels {
             *self = Self::blank(self.width, self.height);
         }
         match &mut self.pixels {
             Pixels::Own(pixels) => pixels,
+            #[cfg(windows)]
             Pixels::Shared { .. } => unreachable!(),
         }
     }
 }
 
 /// Read access to memory that another process shares.
+#[cfg(windows)]
 struct Mapping {
     start: *const u8,
     size: usize,
 }
 
 // SAFETY: nothing about the view belongs to a thread.
+#[cfg(windows)]
 unsafe impl Send for Mapping {}
 
+#[cfg(windows)]
 impl Mapping {
     /// Takes over the handle.
     fn new(handle: HANDLE) -> io::Result<Self> {
@@ -183,6 +195,7 @@ impl Mapping {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Mapping {
     fn drop(&mut self) {
         let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: self.start as *mut c_void };
@@ -335,12 +348,16 @@ impl Display {
     /// `on_event` runs on the threads that hear from QEMU.
     pub fn connect(route: &Route, on_event: impl Fn(DisplayEvent) + Send + Sync + 'static) -> Result<Self> {
         let on_event: OnEvent = Arc::new(on_event);
+        #[cfg(windows)]
         let fast = route.shared_memory.then(|| bus::connect(route.qmp, route.process, on_event.clone()));
+        #[cfg(windows)]
         let detour = match fast {
             Some(Ok(display)) => return Ok(display),
             Some(Err(e)) => Some(format!("{e:#}")),
             None => None,
         };
+        #[cfg(unix)]
+        let detour = None;
         let mut display = rfb::connect(route.vnc, on_event)?;
         display.detour = detour;
         Ok(display)

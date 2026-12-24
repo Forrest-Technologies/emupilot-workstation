@@ -80,7 +80,7 @@ impl Link for Vnc {
         m.extend_from_slice(&(down as u16).to_be_bytes());
         m.extend_from_slice(&0u32.to_be_bytes());
         m.extend_from_slice(&code.to_be_bytes());
-        self.send(m);
+        let _ = self.outbox.send(Outgoing::Key(m));
     }
 
     fn pointer(&self, x: usize, y: usize, buttons: u8) {

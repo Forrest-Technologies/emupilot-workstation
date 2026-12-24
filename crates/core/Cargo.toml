@@ -8,6 +8,7 @@ repository.workspace = true
 description = "UI-free engine for EmuPilot Workstation: VM model, QEMU control, snapshots, display protocol"
 
 [dependencies]
+emupilot-machine.workspace = true
 anyhow.workspace = true
 emupilot-tools-proto.workspace = true
 serde.workspace = true
@@ -26,3 +27,6 @@ windows = { version = "0.101", features = [
   "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security",
   "Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_Networking_WinSock",
 ] }
+
+[dev-dependencies]
+emupilot-machine = { workspace = true, features = ["test-fixtures"] }

@@ -1,4 +1,4 @@
-//! Unix-domain stream sockets on Windows.
+//! Unix-domain stream sockets for local QEMU channels.
 //!
 //! Every channel to QEMU (monitor, display, guest agent, saved state) uses one of these rather than
 //! loopback TCP. A socket file inherits the ACL of the user's profile directory, so other accounts on
@@ -6,17 +6,20 @@
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+#[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use socket2::{Domain, SockAddr, Socket, Type};
+#[cfg(windows)]
 use windows::Win32::Networking::WinSock::{SOCKET, WSADuplicateSocketW, WSAPROTOCOL_INFOW};
 
 /// Longest path `sockaddr_un` can carry, excluding the terminator.
-pub const MAX_SOCKET_PATH: usize = 107;
+pub const MAX_SOCKET_PATH: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
 /// Clones share the handle. Windows lets programs that are started inherit copies of it, whatever one asks for, and
 /// they would keep the connection open.
@@ -31,6 +34,7 @@ impl Stream {
     }
 
     /// Two ends of a connection.
+    #[cfg(windows)]
     pub fn pair() -> io::Result<(Self, Self)> {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let name = format!("emupilot-pair-{}-{}", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed));
@@ -41,7 +45,14 @@ impl Stream {
         ends
     }
 
+    #[cfg(unix)]
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let (a, b) = std::os::unix::net::UnixStream::pair()?;
+        Ok((Self(Arc::new(a.into())), Self(Arc::new(b.into()))))
+    }
+
     /// What another process needs to open this socket as its own, which it has to do before this one is closed.
+    #[cfg(windows)]
     pub fn share_with(&self, process: u32) -> io::Result<Vec<u8>> {
         let mut info = WSAPROTOCOL_INFOW::default();
         let socket = SOCKET(self.0.as_raw_socket() as usize);
@@ -156,7 +167,15 @@ mod tests {
         let mut buf = [0u8; 5];
         b.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"there");
+        #[cfg(windows)]
         assert!(a.share_with(std::process::id()).unwrap().len() > 600);
+        b.write_all(b"reply").unwrap();
+        a.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"reply");
+        a.finish();
+        b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        drop(a);
+        assert_eq!(b.read(&mut buf).unwrap(), 0);
     }
 
     /// A virtual machine that is started later must not keep the connection of another one open.

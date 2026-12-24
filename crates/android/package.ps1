@@ -1,0 +1,62 @@
+# Private device build only. The staging directory contains third-party Android binaries and media.
+param(
+    [Parameter(Mandatory)][string]$Stage,
+    [Parameter(Mandatory)][string]$Iso,
+    [Parameter(Mandatory)][string]$Sdk,
+    [string]$Ndk = "$env:LOCALAPPDATA\Android\Sdk\ndk\28.2.13676358",
+    [string]$BuildTools = '37.0.0'
+)
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path "$PSScriptRoot\..\..").Path
+$tools = "$Sdk\build-tools\$BuildTools"
+$Stage = (Resolve-Path $Stage).Path
+$Iso = (Resolve-Path $Iso).Path
+if ((Get-FileHash $Iso).Hash -ne '81f50cab6bf7737a24e5fcac660d70fac1109f713d00856997177f8d3e37cd45') { throw 'Expected Alpine Standard 3.25.1 aarch64 ISO' }
+$dest = "$repo\dist"
+New-Item -ItemType Directory -Force $dest | Out-Null
+$out = "$dest\EmuPilot-ARM64-preview-1.apk"
+$temp = Join-Path ([IO.Path]::GetTempPath()) ("emupilot-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory $temp | Out-Null
+$unsigned = "$temp\unsigned.apk"
+$aligned = "$temp\aligned.apk"
+$keystore = "$env:USERPROFILE\.android\emupilot-preview.p12"
+function Test-ExitCode { if ($LASTEXITCODE -ne 0) { throw "External tool exited with $LASTEXITCODE" } }
+Push-Location $repo
+try {
+    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$Ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android28-clang.cmd"
+    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = '-C link-arg=-Wl,-z,max-page-size=16384'
+    cargo build --locked --target aarch64-linux-android -p emupilot-android --release
+    Test-ExitCode
+    & "$tools\aapt2.exe" link -I "$Sdk\platforms\android-36\android.jar" --manifest "$PSScriptRoot\AndroidManifest.xml" -o $unsigned
+    Test-ExitCode
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::Open($unsigned, 'Update')
+    try {
+        $files = Get-ChildItem -LiteralPath $Stage -Recurse -File
+        foreach ($f in $files) {
+            $name = $f.FullName.Substring($Stage.Length+1).Replace('\','/')
+            if ($name -notmatch '^(assets/|lib/arm64-v8a/lib[^/]+\.so$)') { throw "Unexpected staged file $name" }
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$f.FullName,$name,'Optimal') | Out-Null
+        }
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$repo\target\aarch64-linux-android\release\libemupilot_android.so",'lib/arm64-v8a/libemupilot_android.so','Optimal') | Out-Null
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$Iso,'assets/alpine.iso','NoCompression') | Out-Null
+    } finally { $zip.Dispose() }
+    & "$tools\zipalign.exe" -P 16 -f 4 $unsigned $aligned
+    Test-ExitCode
+    if (!(Test-Path $keystore)) {
+        New-Item -Force -ItemType Directory "$env:USERPROFILE\.android" | Out-Null
+        keytool -genkeypair -keystore $keystore -storetype PKCS12 -storepass android -alias preview -keyalg RSA -keysize 3072 -validity 3650 -dname 'CN=EmuPilot local testing only'
+        Test-ExitCode
+    }
+    & "$tools\apksigner.bat" sign --ks $keystore --ks-pass pass:android --ks-key-alias preview --v4-signing-enabled false --out $out $aligned
+    Test-ExitCode
+    & "$tools\apksigner.bat" verify --verbose $out
+    Test-ExitCode
+    & "$tools\zipalign.exe" -c -P 16 4 $out
+    Test-ExitCode
+    Get-FileHash $out
+} finally {
+    Pop-Location
+    foreach ($path in $unsigned,$aligned) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }
+    if (!(Get-ChildItem -LiteralPath $temp -Force)) { Remove-Item -LiteralPath $temp }
+}

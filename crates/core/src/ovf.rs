@@ -572,7 +572,7 @@ pub fn write(config: &VmConfig, disks: &[(String, u64, u64)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::tests::sample;
+    use crate::model::fixtures::sample;
 
     #[test]
     fn reads_a_vmware_configuration() {

@@ -47,7 +47,7 @@ impl Sockets {
         self.path("mig")
     }
 
-    /// Reads and writes device registers, see [`crate::hardware`].
+    /// Reads and writes device registers, via the hardware monitor.
     pub fn probe(&self) -> PathBuf {
         self.path("probe")
     }
@@ -140,11 +140,14 @@ fn esc(value: &str) -> String {
 }
 
 fn path_arg(path: &Path) -> String {
-    esc(&path.to_string_lossy().replace('\\', "/"))
+    file_arg(&path.to_string_lossy())
 }
 
 fn file_arg(file: &str) -> String {
-    esc(&file.replace('\\', "/"))
+    #[cfg(windows)]
+    return esc(&file.replace('\\', "/"));
+    #[cfg(unix)]
+    esc(file)
 }
 
 struct Args(Vec<String>);
@@ -184,19 +187,24 @@ pub fn command_line(input: &PlanInput) -> Vec<String> {
     a.add(
         "-accel",
         match input.accel {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Accel::Kvm => "kvm",
+            #[cfg(target_os = "macos")]
+            Accel::Hvf => "hvf",
             Accel::Whpx => "whpx",
+            Accel::Tcg if cfg!(target_os = "android") => "tcg,thread=multi,tb-size=128",
             Accel::Tcg => "tcg,thread=multi,tb-size=1024",
         },
     );
     a.add(
         "-cpu",
         match (input.accel, c.arch) {
-            (Accel::Whpx, _) => "host",
             // Architected pointer authentication is very slow to emulate.
             (Accel::Tcg, Arch::Aarch64) => "max,pauth-impdef=on",
             (Accel::Tcg, _) if guest.processor.is_some() => guest.processor.unwrap(),
             // Several operating systems mishandle 5-level paging on emulated CPUs.
             (Accel::Tcg, Arch::X86_64) => "max,la57=off",
+            _ => "host",
         },
     );
     a.add("-smp", format!("{},sockets={},cores={},threads=1", c.cpu.total(), c.cpu.sockets, c.cpu.cores));
@@ -241,7 +249,13 @@ pub fn command_line(input: &PlanInput) -> Vec<String> {
     display(&mut a, input);
 
     if c.sound {
-        a.add("-audiodev", "dsound,id=snd0");
+        let backend = match std::env::consts::OS {
+            "windows" => "dsound",
+            "macos" => "coreaudio",
+            "android" => "sdl",
+            _ => "pa",
+        };
+        a.add("-audiodev", format!("{backend},id=snd0"));
         if old_pc {
             a.device("AC97,audiodev=snd0");
             a.device("sb16,audiodev=snd0");
@@ -278,7 +292,7 @@ pub fn command_line(input: &PlanInput) -> Vec<String> {
 
     a.add("-qmp", format!("unix:{},server=on,wait=off", path_arg(&input.sockets.monitor())));
     if input.restore {
-        a.add("-incoming", format!("unix:{}", input.sockets.state().to_string_lossy().replace('\\', "/")));
+        a.add("-incoming", format!("unix:{}", path_arg(&input.sockets.state())));
     }
     a.0.extend(c.options.extra_args.iter().cloned());
     a.0
@@ -489,7 +503,7 @@ fn network(a: &mut Args, input: &PlanInput) {
 
 /// Whether the display adapter draws into memory that QEMU can share with us.
 pub fn shares_screen(c: &VmConfig) -> bool {
-    effective_adapter(c) == Adapter::Virtio
+    cfg!(windows) && effective_adapter(c) == Adapter::Virtio
 }
 
 fn display(a: &mut Args, input: &PlanInput) {
@@ -510,18 +524,18 @@ fn display(a: &mut Args, input: &PlanInput) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{MediaDrive, PortForward, SerialPort, tests::sample};
+    use crate::model::{MediaDrive, PortForward, SerialPort, fixtures::sample};
 
     fn plan_with(config: &VmConfig, accel: Accel, tweak: impl FnOnce(&mut PlanInput)) -> String {
-        let qemu = Qemu { dir: PathBuf::from(r"C:\Program Files\qemu"), version: (11, 1, 0) };
-        let sockets = Sockets::new(Path::new(r"C:\run"), config.id);
+        let qemu = Qemu { dir: PathBuf::from(r"C:/Program Files/qemu"), version: (11, 1, 0) };
+        let sockets = Sockets::new(Path::new(r"C:/run"), config.id);
         let networks = Networks::default();
         let mut input = PlanInput {
             config,
             qemu: &qemu,
             accel,
             sockets: &sockets,
-            run_dir: Path::new(r"C:\run"),
+            run_dir: Path::new(r"C:/run"),
             networks: &networks,
             nvram: Some("nvram.qcow2"),
             seed: None,
@@ -546,14 +560,16 @@ mod tests {
         c.disks[0].bus = DiskBus::Virtio;
         let line = plan(&c, Accel::Whpx);
         assert_has(&line, "-M virt,gic-version=3 -accel whpx -cpu host -smp 4,sockets=1,cores=4,threads=1 -m 4096M");
-        assert_has(&line, "readonly=on,file=C:/Program Files/qemu/share/edk2-aarch64-code.fd");
+        let share = if cfg!(windows) { "share" } else { "../share/qemu" };
+        assert_has(&line, &format!("readonly=on,file=C:/Program Files/qemu/{share}/edk2-aarch64-code.fd"));
         assert_has(&line, "if=pflash,unit=1,format=qcow2,file=nvram.qcow2");
         assert_has(&line, "-object iothread,id=disks");
         assert_has(&line, "virtio-blk-pci,iothread=disks,drive=disk0,serial=00000000disk0,bootindex=1");
         assert_has(&line, "virtio-scsi-pci,id=scsi");
         assert_has(&line, "scsi-cd,bus=scsi.0,drive=cd0,id=cd0-dev,bootindex=2");
         assert_has(&line, "virtio-gpu-pci,xres=1280,yres=800");
-        assert_has(&line, "-display dbus,p2p=yes -vnc unix:C:/run/000000000000.vnc");
+        let backend = if cfg!(windows) { "dbus,p2p=yes" } else { "none" };
+        assert_has(&line, &format!("-display {backend} -vnc unix:C:/run/000000000000.vnc"));
         assert_has(&line, "chardev=tools,id=tools-port,name=com.forresttechnologies.tools.0");
         assert!(!line.contains("ahci") && !line.contains("ehci") && !line.contains("cd0-boot"));
     }
@@ -643,7 +659,7 @@ mod tests {
     #[test]
     fn disconnected_media_is_not_opened() {
         let mut c = sample();
-        c.drives[0].media = Media::Image(r"C:\iso\a.iso".into());
+        c.drives[0].media = Media::Image(r"C:/iso/a.iso".into());
         assert_has(&plan(&c, Accel::Whpx), "readonly=on,format=raw,file=C:/iso/a.iso");
         c.drives[0].connect_at_power_on = false;
         assert!(!plan(&c, Accel::Whpx).contains("a.iso"));
@@ -656,7 +672,7 @@ mod tests {
     fn optional_devices_and_modes() {
         let mut c = sample();
         c.sound = false;
-        c.serial_ports.push(SerialPort { id: "serial0".into(), target: SerialTarget::File(r"C:\out.txt".into()) });
+        c.serial_ports.push(SerialPort { id: "serial0".into(), target: SerialTarget::File(r"C:/out.txt".into()) });
         c.options.extra_args = vec!["-global".into(), "a.b=c".into()];
         let line = plan_with(&c, Accel::Tcg, |i| {
             i.restore = true;
@@ -740,5 +756,153 @@ mod tests {
         let line = plan(&c, Accel::Tcg);
         assert_has(&line, "ide-hd,bus=ide.0,unit=1,drive=disk1");
         assert_has(&line, "ide-cd,bus=ide.1,unit=1,drive=cd1");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod local_tests {
+    use super::*;
+    use crate::{
+        display::{Display, Route},
+        image::Images,
+        model::fixtures::sample,
+        qmp::Qmp,
+    };
+    use serde_json::Value;
+    use std::{
+        fs,
+        os::unix::fs::DirBuilderExt,
+        process::{Child, Command},
+        time::{Duration, Instant},
+    };
+
+    struct Lab(PathBuf, Option<Child>);
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            if let Some(child) = self.1.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local qemu-system-aarch64, qemu-img and ARM UEFI"]
+    fn local_arm64_machine() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("ep-{}", uuid::Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let mut lab = Lab(path, None);
+        let qemu = Qemu::locate(std::env::var_os("EMUPILOT_QEMU_BIN").as_deref().map(Path::new))?;
+        let mut vm = sample();
+        let iso = std::env::var("EMUPILOT_TEST_ISO").ok();
+        vm.memory_mib = 512;
+        vm.cpu.cores = 1;
+        vm.sound = false;
+        vm.nics.clear();
+        if let Some(path) = &iso {
+            vm.guest = "alpine-arm64".into();
+            vm.disks[0].bus = DiskBus::Virtio;
+            vm.display.width = 1024;
+            vm.display.height = 768;
+            vm.cpu.cores = 2;
+            vm.memory_mib = 1024;
+            vm.drives[0] = crate::model::MediaDrive::disc("cd0", Media::Image(path.clone()));
+        }
+        vm.serial_ports
+            .push(crate::model::SerialPort { id: "serial0".into(), target: SerialTarget::File("uefi.log".into()) });
+        vm.options.board.firmware = std::env::var("EMUPILOT_ARM_UEFI").ok();
+        let images = Images { qemu: &qemu, folder: &lab.0 };
+        let disk = &vm.disks[0].file;
+        images.create(disk, 64 << 20, false)?;
+        assert_eq!(images.info(disk)?.virtual_size, 64 << 20);
+        let sockets = Sockets::new(&lab.0, vm.id);
+        let args = command_line(&PlanInput {
+            config: &vm,
+            qemu: &qemu,
+            accel: Accel::Tcg,
+            sockets: &sockets,
+            run_dir: &lab.0,
+            networks: &Networks::default(),
+            nvram: None,
+            seed: None,
+            restore: false,
+            enter_firmware: iso.is_none(),
+        });
+        let child = Command::new(qemu.system_binary(vm.arch)).current_dir(&lab.0).args(args).spawn()?;
+        let pid = child.id();
+        lab.1 = Some(child);
+        let child = std::cell::RefCell::new(lab.1.as_mut().unwrap());
+        let qmp = Qmp::connect_retry(
+            &sockets.monitor(),
+            Duration::from_secs(15),
+            || matches!(child.borrow_mut().try_wait(), Ok(None)),
+            |_| {},
+        )?;
+        let display = Display::connect(
+            &Route { qmp: &qmp, process: pid, vnc: &sockets.display(), shared_memory: shares_screen(&vm) },
+            |_| {},
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let serial = lab.0.join("uefi.log");
+        while !fs::read(&serial).is_ok_and(|bytes| {
+            bytes.windows(4).any(|chunk| chunk == b"UEFI" || chunk == b"BdsD" || chunk == b"EDK " || chunk == b"Boot")
+        }) || !display.with_frame(|f| {
+            let pixels = f.read(&crate::display::Area { x: 0, y: 0, w: f.width, h: f.height });
+            pixels.windows(2).any(|pair| (pair[0] ^ pair[1]) & 0xffffff != 0)
+        }) {
+            assert!(Instant::now() < deadline && !display.is_closed(), "no visible firmware output");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(display.size().0 > 0 && display.size().1 > 0);
+        if iso.is_some() {
+            // Confirm that input traverses the same guest USB keyboard that the mobile console uses.
+            let deadline = Instant::now() + Duration::from_secs(180);
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                for key in "root\necho emupilot-ok >/dev/ttyAMA0\n".chars() {
+                    let name = key.to_string();
+                    let label = match key {
+                        ' ' => "space",
+                        '\n' => "enter",
+                        '>' => ".",
+                        _ => &name,
+                    };
+                    let k = crate::keys::find(label).unwrap();
+                    if key == '>' {
+                        display.key(42, false, true);
+                    }
+                    display.key(k.scancode, k.extended, true);
+                    display.key(k.scancode, k.extended, false);
+                    if key == '>' {
+                        display.key(42, false, false);
+                    }
+                    if key == '\n' {
+                        std::thread::sleep(Duration::from_millis(1200));
+                    }
+                }
+                if fs::read(&serial)?.windows(11).any(|part| part == b"emupilot-ok") {
+                    break;
+                }
+                assert!(!display.is_closed() && Instant::now() < deadline, "no Alpine console confirmation");
+            }
+        }
+        display.key(1, false, true);
+        display.key(1, false, false);
+        for (command, running) in [("stop", false), ("cont", true)] {
+            qmp.execute(command, Value::Null)?;
+            assert_eq!(qmp.execute("query-status", Value::Null)?["running"], running);
+        }
+        qmp.execute("quit", Value::Null)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.borrow_mut().try_wait()? {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
     }
 }
