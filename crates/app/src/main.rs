@@ -30,6 +30,7 @@ mod unity;
 mod updates;
 mod win;
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -105,7 +106,7 @@ fn main() {
     let mut hasher = DefaultHasher::new();
     data_dir.to_string_lossy().to_lowercase().hash(&mut hasher);
     let mark = HSTRING::from(format!("EmuPilotWorkstation-{:016x}", hasher.finish()));
-    let mutex = unsafe { CreateMutexW(None, false, &mark) };
+    let mutex = Cell::new(unsafe { CreateMutexW(None, false, &mark) }.ok());
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         if !in_background {
             hand_over(&mark, file.as_deref());
@@ -114,17 +115,16 @@ fn main() {
     }
 
     // Another process of the app may only start once this one no longer counts as running.
-    let start_again = |arguments: &[OsString]| {
-        if let Ok(mutex) = mutex {
-            let _ = unsafe { CloseHandle(mutex) };
-        }
-        updates::start(arguments, in_background)
-    };
-    let mut problem = None;
-    match updates::install(&data_dir) {
-        Some(Ok(())) if start_again(&arguments).is_ok() => return,
-        Some(Err(e)) => problem = Some(e),
-        _ => {}
+    let let_go = || drop(mutex.take().map(|mutex| unsafe { CloseHandle(mutex) }));
+    let installed = updates::install(&data_dir, || {
+        let_go();
+        updates::start(&arguments, in_background)
+    });
+    if matches!(installed, Ok(true)) {
+        return;
+    }
+    if mutex.get().is_none() {
+        mutex.set(unsafe { CreateMutexW(None, false, &mark) }.ok());
     }
 
     let app = App::start(data_dir.clone());
@@ -145,7 +145,7 @@ fn main() {
             app.run(Cmd::PowerOn, vm);
         }
     }
-    if let Some(e) = problem
+    if let Err(e) = installed
         && !in_background
     {
         show_error(app.hwnd.get(), "The update could not be installed", &format!("{e:#}"));
@@ -162,7 +162,8 @@ fn main() {
         }
     }
     if updates::RESTART.load(Ordering::SeqCst) {
-        let _ = start_again(&[]);
+        let_go();
+        let _ = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
     }
     // Threads that watch detached VMs must not keep the process alive.
     std::process::exit(0);

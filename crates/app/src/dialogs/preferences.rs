@@ -227,6 +227,9 @@ pub fn show(app: &App, page: usize) {
                     agents.folders.retain(|f| folders.contains(f) || !prefs.agents.folders.contains(f));
                 });
                 app.agents.start_over();
+                if (d.checked(UPDATE), d.checked(PREVIEWS)) != (prefs.update, previews) {
+                    app.forget_updates();
+                }
                 return false;
             }
             _ => return false,

@@ -517,11 +517,16 @@ impl App {
         }
     }
 
-    /// Continues without a window.
-    pub fn hide(&self) {
+    /// Closes what belongs to guests besides the main window. Guests in Seamless mode get their desktop back.
+    pub fn close_guest_windows(&self) {
         let in_unity: Vec<Uuid> = self.unity.borrow().keys().copied().collect();
         in_unity.into_iter().for_each(|id| seamless::leave(self, id));
         inspector::close_all(self);
+    }
+
+    /// Continues without a window.
+    pub fn hide(&self) {
+        self.close_guest_windows();
         self.hidden.set(Some(Instant::now()));
         self.refresh();
         show(self.hwnd.get(), false);

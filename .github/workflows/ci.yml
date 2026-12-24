@@ -99,6 +99,17 @@ jobs:
           Start-Sleep 5
           Get-App | Stop-Process -Force
           if (Get-ChildItem $folder -Filter *.old) { throw 'The old files are still there.' }
+          # An update that Windows refuses to start must not stay.
+          $broken = Join-Path $env:EMUPILOT_DATA 'update\0.0.3'
+          New-Item -ItemType Directory $broken | Out-Null
+          foreach ($name in 'workstation', 'tools-arm64', 'tools-x64') { Set-Content (Join-Path $broken "emupilot-$name.exe") 'broken' }
+          Start-Process $app
+          Start-Sleep 10
+          if ((Get-FileHash $app).Hash -ne $new) { throw 'The working app did not come back.' }
+          if ((Get-Content (Join-Path $folder 'emupilot-tools-x64.exe')) -ne $update) { throw 'The working tools did not come back.' }
+          if (@(Get-App).Count -ne 1) { throw 'The working app does not run.' }
+          if ((Get-Content (Join-Path $env:EMUPILOT_DATA 'failed-update')) -ne '0.0.3') { throw 'The failure was not remembered.' }
+          Get-App | Stop-Process -Force
   windows-packages:
     runs-on: windows-latest
     steps:

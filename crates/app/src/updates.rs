@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use emupilot_core::download::download;
 use emupilot_core::update::{self, Update};
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
@@ -54,23 +54,43 @@ impl Updates {
     }
 }
 
-/// Installs the update that waits for it, if there is one.
-pub fn install(data_dir: &Path) -> Option<Result<()>> {
-    let app = std::env::current_exe().ok()?;
+/// Installs the update that waits for it, if there is one, and starts it with `start`. Returns whether the new version
+/// runs. If it does not, the old one is back.
+pub fn install(data_dir: &Path, start: impl FnOnce() -> Result<()>) -> Result<bool> {
     if !update::IS_RELEASE {
-        return None;
+        return Ok(false);
     }
+    let app = std::env::current_exe()?;
     update::clean_up(&app);
-    let staged = update::staged(data_dir)?;
-    Some(update::install(&staged, &app))
+    let Some(staged) = update::staged(data_dir) else { return Ok(false) };
+    let result = update::install(&staged, &app).and_then(|installed| {
+        let started = start();
+        if started.is_err() {
+            installed.undo();
+        }
+        started
+    });
+    if result.is_err() {
+        update::has_failed(data_dir, &staged);
+    }
+    result.map(|()| true)
 }
 
-/// Starts the program that is in the place of this one now.
-pub fn start(arguments: &[OsString], in_background: bool) -> std::io::Result<()> {
+/// Starts the program that is in the place of this one now, and makes sure that it does not fail right away.
+pub fn start(arguments: &[OsString], in_background: bool) -> Result<()> {
     if in_background {
-        return launch::in_background();
+        return Ok(launch::in_background()?);
     }
-    Command::new(std::env::current_exe()?).args(arguments).spawn().map(drop)
+    let mut child = Command::new(std::env::current_exe()?).args(arguments).spawn()?;
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(status) = child.try_wait()? {
+            // It leaves again when the user has started yet another one in the meantime.
+            ensure!(status.success(), "The new version ended right after its start ({status}).");
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn can_install() -> bool {
@@ -94,17 +114,35 @@ impl App {
         std::thread::spawn(move || {
             let fetch = |url: &str, target: &Path| download(url, target, &|_| true);
             // Without a connection there is nothing to say. The next attempt is tomorrow.
-            let Ok(Some(found)) = update::find(&data, previews, &fetch) else { return };
+            let Ok(Some(found)) = update::find(previews, &fetch) else { return };
+            if update::failed_before(&data, &found) {
+                return;
+            }
             let version = found.version.to_string();
             let news = if !can_install() {
                 News::Available(version)
-            } else if update::prepare(&data, &found, &fetch).is_ok() {
+            } else if update::prepare(&data, &found, &fetch, &|| true).is_ok() {
                 News::Ready(version)
             } else {
                 return;
             };
-            on_ui(move || app().tell(news));
+            on_ui(move || {
+                let app = app();
+                // The user may have changed the preferences since.
+                if app.prefs(|p| p.update) && app.wants_previews() == previews {
+                    app.tell(news);
+                } else {
+                    update::forget(&data);
+                }
+            });
         });
+    }
+
+    /// Starts over after the user has changed what updates to get.
+    pub fn forget_updates(&self) {
+        update::forget(&self.data_dir);
+        *self.updates.news.borrow_mut() = None;
+        self.updates.last_look.set(None);
     }
 
     fn tell(&self, news: News) {
@@ -123,9 +161,9 @@ impl App {
             }
             return;
         }
-        let (data, previews) = (self.data_dir.clone(), self.wants_previews());
+        let previews = self.wants_previews();
         let found = with_progress(owner, "Looking for updates", true, move |p| {
-            update::find(&data, previews, &|url, target| download(url, target, &|_| !p.is_cancelled()))
+            update::find(previews, &|url, target| download(url, target, &|_| !p.is_cancelled()))
         });
         let found = match found {
             None => return,
@@ -156,12 +194,16 @@ impl App {
     fn update_to(&self, found: Update) {
         let (data, version) = (self.data_dir.clone(), found.version.to_string());
         let ready = with_progress(self.hwnd.get(), "Downloading the update", true, move |p| {
-            update::prepare(&data, &found, &|url, target| {
+            let fetch = |url: &str, target: &Path| {
                 download(url, target, &|size| {
                     p.label(&format!("Downloading the update: {:.1} MB", size as f64 / 1e6));
                     !p.is_cancelled()
                 })
-            })
+            };
+            update::prepare(&data, &found, &fetch, &|| !p.is_cancelled())?;
+            // It may have been there already.
+            ensure!(!p.is_cancelled(), "The download was cancelled.");
+            Ok(())
         });
         match ready {
             None => {}
@@ -176,19 +218,28 @@ impl App {
     /// Ends the app and starts it again. Virtual machines do not notice.
     pub fn restart_for_update(&self) {
         let owner = self.hwnd.get();
-        if self.is_working() {
+        let is_busy = || {
+            if !self.is_working() {
+                return false;
+            }
             let detail = "Something is still being done for a virtual machine or an agent. The update is installed the \
                           next time the app starts, or choose Restart now on the home page later.";
             ask(owner, "The app cannot restart right now", detail, Tone::Info, &["OK"], 0);
+            true
+        };
+        if is_busy() {
             return;
         }
-        let running = self.running();
         let detail = "They keep running while the app starts again, and appear in it afterwards. A virtual machine that \
                       restarts itself in that moment turns off instead.";
         let buttons = ["Restart the App", "Cancel"];
-        if !running.is_empty()
+        if !self.running().is_empty()
             && ask(owner, "Virtual machines are still running", detail, Tone::Info, &buttons, 0) != Some(0)
         {
+            return;
+        }
+        // Work can begin while the question is open.
+        if is_busy() {
             return;
         }
         if self.full_screen.get().is_some() {
@@ -196,7 +247,8 @@ impl App {
         }
         self.shell.save_notes(self);
         self.shell.save_window(self);
-        running.iter().for_each(|vm| vm.detach());
+        self.close_guest_windows();
+        self.running().iter().for_each(|vm| vm.detach());
         RESTART.store(true, Ordering::SeqCst);
         let _ = unsafe { DestroyWindow(owner) };
     }
