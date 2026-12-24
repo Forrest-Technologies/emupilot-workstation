@@ -1,0 +1,477 @@
+//! The server as agents use it, over a pair of pipes, and with a real QEMU where it is installed.
+
+#[path = "../../core/tests/lab/mod.rs"]
+mod lab;
+
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use emupilot_core::agents::Right;
+use emupilot_core::base64;
+use emupilot_core::setup::Software;
+use emupilot_core::vm::{Env, Power, Vm};
+use emupilot_mcp::{Caller, Host, Server, transport};
+use lab::Lab;
+use serde_json::{Value, json};
+
+/// Stands in for the application.
+struct Site {
+    env: Arc<Env>,
+    vms: Mutex<Vec<Arc<Vm>>>,
+    /// What the user has not allowed, by the first word of the right.
+    denied: Mutex<HashSet<&'static str>>,
+    asked: Mutex<Vec<String>>,
+    noticed: Mutex<Vec<String>>,
+}
+
+impl Site {
+    fn new(env: Arc<Env>) -> Arc<Self> {
+        Arc::new(Self {
+            env,
+            vms: Mutex::default(),
+            denied: Mutex::default(),
+            asked: Mutex::default(),
+            noticed: Mutex::default(),
+        })
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        self.vms.lock().unwrap().iter().for_each(|vm| drop(vm.power_off()));
+    }
+}
+
+impl Host for Site {
+    fn env(&self) -> Arc<Env> {
+        self.env.clone()
+    }
+
+    fn vms(&self) -> Vec<Arc<Vm>> {
+        self.vms.lock().unwrap().clone()
+    }
+
+    fn add(&self, _: &Caller, file: &Path) -> Result<Arc<Vm>> {
+        let vm = Vm::open(self.env.clone(), file)?;
+        self.vms.lock().unwrap().push(vm.clone());
+        Ok(vm)
+    }
+
+    fn delete(&self, vm: &Arc<Vm>) -> Result<()> {
+        self.vms.lock().unwrap().retain(|v| v.id != vm.id);
+        vm.delete_from_disk()
+    }
+
+    fn software(&self) -> Result<Software> {
+        bail!("There are no drivers.")
+    }
+
+    fn region(&self) -> (String, String) {
+        ("en-US".into(), "UTC".into())
+    }
+
+    fn allow(&self, _: &Caller, right: &Right) -> Result<()> {
+        let text = format!("{right:?}");
+        let refused = self.denied.lock().unwrap().iter().any(|d| text.starts_with(d));
+        self.asked.lock().unwrap().push(text);
+        if refused { bail!("The user does not allow that.") } else { Ok(()) }
+    }
+
+    fn notice(&self, caller: &Caller, _: &Arc<Vm>, what: &str, acts: bool) -> Result<()> {
+        self.noticed.lock().unwrap().push(format!("{}: {what} {acts}", caller.name));
+        Ok(())
+    }
+}
+
+struct Agent {
+    output: PipeWriter,
+    input: BufReader<PipeReader>,
+    last: u64,
+    progress: Vec<Value>,
+}
+
+impl Agent {
+    fn connect(server: &Arc<Server>) -> Self {
+        let (theirs, output) = std::io::pipe().unwrap();
+        let (input, answers) = std::io::pipe().unwrap();
+        let server = server.clone();
+        std::thread::spawn(move || transport::serve(&server, theirs, answers));
+        Self { output, input: BufReader::new(input), last: 0, progress: Vec::new() }
+    }
+
+    fn write(&mut self, line: &str) {
+        self.output.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        assert!(self.input.read_line(&mut line).unwrap() > 0, "the server has hung up");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> u64 {
+        self.last += 1;
+        let message = json!({ "jsonrpc": "2.0", "id": self.last, "method": method, "params": params });
+        self.write(&message.to_string());
+        self.last
+    }
+
+    fn answer(&mut self, id: u64) -> Value {
+        loop {
+            let message = self.read();
+            if message["id"] == id {
+                return message;
+            }
+            assert_eq!(message["method"], "notifications/progress", "{message}");
+            self.progress.push(message);
+        }
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        self.answer(id)
+    }
+
+    fn try_tool(&mut self, name: &str, arguments: Value) -> Outcome {
+        let params = json!({ "name": name, "arguments": arguments, "_meta": { "progressToken": "t" } });
+        let answer = self.ask("tools/call", params);
+        let result = &answer["result"];
+        assert!(result.is_object(), "{name}: {answer}");
+        let parts = |kind: &str, key: &str| -> Vec<String> {
+            let all = result["content"].as_array().unwrap().iter().filter(|c| c["type"] == kind);
+            all.map(|c| c[key].as_str().unwrap().to_owned()).collect()
+        };
+        Outcome {
+            text: parts("text", "text").join("\n"),
+            pictures: parts("image", "data").iter().map(|p| base64::decode(p).unwrap()).collect(),
+            failed: result["isError"] == true,
+        }
+    }
+
+    fn tool(&mut self, name: &str, arguments: Value) -> Outcome {
+        let outcome = self.try_tool(name, arguments.clone());
+        assert!(!outcome.failed, "{name} {arguments}: {}", outcome.text);
+        outcome
+    }
+
+    fn data(&mut self, name: &str, arguments: Value) -> Value {
+        serde_json::from_str(&self.tool(name, arguments).text).unwrap()
+    }
+
+    fn refusal(&mut self, name: &str, arguments: Value) -> String {
+        let outcome = self.try_tool(name, arguments.clone());
+        assert!(outcome.failed, "{name} {arguments}: {}", outcome.text);
+        outcome.text
+    }
+}
+
+struct Outcome {
+    text: String,
+    pictures: Vec<Vec<u8>>,
+    failed: bool,
+}
+
+fn size_of(png: &[u8]) -> (u32, u32) {
+    let number = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    (number(16), number(20))
+}
+
+#[test]
+fn both_versions_of_the_protocol_are_spoken() {
+    let Some(lab) = Lab::new("mcp-protocol") else { return };
+    let site = Site::new(lab.env.clone());
+    let server = Server::new(site.clone());
+    let mut agent = Agent::connect(&server);
+
+    // With a handshake, as older programs do.
+    let client = json!({ "name": "test", "title": "Test Agent", "version": "1" });
+    let hello = json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client });
+    let answer = agent.ask("initialize", hello);
+    assert_eq!(answer["result"]["protocolVersion"], "2025-06-18");
+    assert!(answer["result"]["capabilities"]["tools"].is_object() && answer["result"]["instructions"].is_string());
+    agent.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    assert_eq!(agent.ask("ping", json!({}))["id"], 2);
+    let tools = agent.ask("tools/list", json!({}));
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for name in ["list_vms", "create_vm", "computer", "read_screen", "run_command", "memory", "firmware"] {
+        assert!(names.contains(&name), "{names:?}");
+    }
+    let whole = serde_json::to_string(tools).unwrap().len();
+    println!("{} tools in {whole} bytes", tools.len());
+    assert!(whole < 48_000, "the tools take too much space: {whole}");
+
+    // Without one, as newer programs do.
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": { "name": "newer" },
+    });
+    let answer = agent.ask("server/discover", json!({ "_meta": meta }));
+    assert_eq!(answer["result"]["resultType"], "complete");
+    assert_eq!(answer["result"]["supportedVersions"][0], "2026-07-28");
+    let unknown = json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "1999-01-01" } });
+    assert_eq!(agent.ask("tools/list", unknown)["error"]["code"], -32022);
+    let incomplete = json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } });
+    assert_eq!(agent.ask("tools/list", incomplete)["error"]["code"], -32602);
+
+    // Mistakes.
+    agent.write("nonsense");
+    assert_eq!(agent.read()["error"]["code"], -32700);
+    agent.write("[]");
+    assert_eq!(agent.read()["error"]["code"], -32600);
+    assert_eq!(agent.ask("tools/none", json!({}))["error"]["code"], -32601);
+    assert_eq!(agent.ask("tools/call", json!({ "name": "none" }))["error"]["code"], -32602);
+    assert_eq!(agent.ask("resources/read", json!({ "uri": "vm://none" }))["error"]["code"], -32602);
+    let refusal = agent.refusal("list_vms", json!({ "all": true }));
+    assert!(refusal.contains("unknown field"), "{refusal}");
+    let refusal = agent.refusal("get_vm", json!({}));
+    assert!(refusal.contains("create_vm"), "{refusal}");
+
+    // Tools that nobody may use are not offered.
+    lab.env.prefs.lock().unwrap().agents.hardware = emupilot_core::agents::Permission::Deny;
+    let tools = agent.ask("tools/list", json!({}));
+    let has = |name: &str| tools["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == name);
+    assert!(has("computer") && !has("memory"));
+}
+
+#[test]
+fn a_machine_from_beginning_to_end() {
+    let Some(lab) = Lab::new("mcp-machine") else { return };
+    lab.env.prefs.lock().unwrap().vm_folder = Some(lab.dir.clone());
+    let site = Site::new(lab.env.clone());
+    let server = Server::new(site.clone());
+    let mut agent = Agent::connect(&server);
+    agent.ask("initialize", json!({ "clientInfo": { "name": "Tester" } }));
+
+    site.denied.lock().unwrap().insert("Create");
+    let new = json!({ "name": "One", "guest": "linux-arm64", "disk_gb": 1, "memory_mb": 512, "cpus": 2 });
+    assert!(agent.refusal("create_vm", new.clone()).contains("does not allow"));
+    site.denied.lock().unwrap().clear();
+    let made = agent.data("create_vm", new.clone());
+    assert_eq!((&made["name"], &made["power"]), (&json!("One"), &json!("Powered on")));
+    assert!(agent.refusal("create_vm", new).contains("already"));
+    assert_eq!(agent.data("list_vms", json!({}))["virtual_machines"].as_array().unwrap().len(), 1);
+
+    // The firmware needs a moment until there is a picture.
+    let changed = agent.tool("wait_for", json!({ "event": "screen_change", "timeout_seconds": 60 }));
+    assert!(changed.text.contains("happened"), "{}", changed.text);
+    let still = json!({ "event": "screen_still", "timeout_seconds": 60, "screenshot": true });
+    let shot = agent.tool("wait_for", still);
+    let (width, height) = size_of(&shot.pictures[0]);
+    assert!(width >= 640 && shot.text.contains(&format!("{width} x {height}")), "{}", shot.text);
+
+    // Several actions at once, one of them impossible.
+    let actions = json!([
+        { "action": "key", "text": "down down" },
+        { "action": "wait", "duration": 0.1 },
+        { "action": "zoom", "region": [0, 0, 100, 50] },
+        { "action": "left_click", "coordinate": [9999, 5] },
+        { "action": "type", "text": "never" }
+    ]);
+    let outcome = agent.try_tool("computer", json!({ "actions": actions }));
+    assert!(outcome.failed && outcome.text.contains("Action 4 of 5 (left_click)"), "{}", outcome.text);
+    assert_eq!(size_of(&outcome.pictures[0]), (400, 200));
+    assert_eq!(outcome.pictures.len(), 2);
+    let noticed = site.noticed.lock().unwrap().clone();
+    assert!(noticed.contains(&"Tester: Pressing down down true".to_owned()), "{noticed:?}");
+    assert!(!noticed.iter().any(|n| n.contains("Typing")), "{noticed:?}");
+    let nothing = agent.tool("computer", json!({ "action": "key", "text": "up", "screenshot": false }));
+    assert!(nothing.pictures.is_empty());
+
+    // Nobody is in there to answer these.
+    assert!(agent.refusal("read_screen", json!({})).contains("computer"));
+    assert!(agent.refusal("run_command", json!({ "command": "ls" })).contains("guest agent"));
+
+    let details = agent.data("get_vm", json!({ "log_lines": 0 }));
+    assert_eq!((&details["memory_mb"], &details["processors"]), (&json!(512), &json!(2)));
+    let forwarded = agent.tool("forward_port", json!({ "guest_port": 22 }));
+    assert!(forwarded.text.starts_with("127.0.0.1:"), "{}", forwarded.text);
+    agent.tool("change_vm", json!({ "description": "Made by a test", "connected": false }));
+    assert!(agent.refusal("change_vm", json!({ "memory_mb": 1024 })).contains("powered off"));
+
+    agent.tool("snapshots", json!({ "action": "take", "name": "First" }));
+    let list = agent.data("snapshots", json!({ "action": "list" }));
+    assert_eq!(list["snapshots"][0]["name"], "First");
+    let copy = agent.data("clone_vm", json!({ "name": "Two", "snapshot": "first" }));
+    assert_eq!(copy["power"], "Powered off");
+    let reverted = agent.data("snapshots", json!({ "vm": "One", "action": "revert", "snapshot": "First" }));
+    assert_eq!(reverted["power"], "Powered off");
+    assert_eq!(agent.data("get_vm", json!({ "vm": "one" }))["name"], "One");
+
+    let resources = agent.ask("resources/list", json!({}));
+    assert_eq!(resources["result"]["resources"].as_array().unwrap().len(), 2);
+    let uri = resources["result"]["resources"][0]["uri"].clone();
+    let read = agent.ask("resources/read", json!({ "uri": uri }));
+    assert!(read["result"]["contents"][0]["text"].as_str().unwrap().contains("One"), "{read}");
+
+    agent.tool("delete_vm", json!({ "vm": "Two" }));
+    agent.tool("delete_vm", json!({ "vm": "One" }));
+    assert!(site.vms().is_empty() && !lab.dir.join("One").exists());
+}
+
+#[test]
+fn hardware_from_the_outside() {
+    let Some(lab) = Lab::new("mcp-hardware") else { return };
+    let site = Site::new(lab.env.clone());
+    for guest in ["linux-arm64", "linux-x64"] {
+        let vm = lab.create(guest, |_| {});
+        site.vms.lock().unwrap().push(vm);
+    }
+    let server = Server::new(site.clone());
+    let mut agent = Agent::connect(&server);
+
+    let arm = "linux-arm64";
+    agent.tool("firmware", json!({ "vm": arm, "action": "set_identity", "identity": { "product": "Test Bench" } }));
+    let config = json!({ "vm": arm, "action": "set_config_file", "name": "opt/org.test/note", "text": "hello" });
+    agent.tool("firmware", config);
+    agent.tool("set_power", json!({ "vm": arm, "action": "start" }));
+    agent.tool("wait_for", json!({ "vm": arm, "event": "screen_change", "timeout_seconds": 60 }));
+
+    let map = agent.tool("memory", json!({ "vm": arm, "action": "map" })).text;
+    assert!(map.contains("ram mach-virt.ram") && map.contains("flash"), "{map}");
+    let write = json!({ "vm": arm, "action": "write", "address": "0x5f000000", "text": "needle in RAM" });
+    agent.tool("memory", write);
+    let read = agent.tool("memory", json!({ "vm": arm, "action": "read", "address": "0x5f000000", "length": 32 }));
+    assert!(read.text.contains("|needle in RAM"), "{}", read.text);
+    let search = json!({ "vm": arm, "action": "search", "bytes": "6e 65 65 64 6c 65 20 69 6e 20 52 41 4d" });
+    assert!(agent.tool("memory", search).text.contains("0x5f000000"));
+    // PL011: the identification registers of the serial port.
+    let device = json!({ "vm": arm, "action": "read", "address": 0x0900_0fe0, "length": 4, "as": "words" });
+    assert_eq!(agent.tool("memory", device).text, "9000fe0: 0x00000011\n");
+
+    let registers = agent.tool("processor", json!({ "vm": arm, "action": "registers" })).text;
+    assert!(registers.contains("PC="), "{registers}");
+    let code = json!({ "vm": arm, "action": "disassemble", "address": "pc", "physical": true, "count": 3 });
+    assert_eq!(agent.tool("processor", code).text.lines().count(), 3);
+
+    let pci = agent.tool("devices", json!({ "vm": arm, "action": "pci" })).text;
+    assert!(pci.contains("00:00.0 1b36:0008"), "{pci}");
+    let config = json!({ "vm": arm, "action": "read_config", "slot": "00:00.0", "length": 4 });
+    assert!(agent.tool("devices", config).text.starts_with("0: 36 1b 08 00"));
+    let monitor = json!({ "vm": arm, "action": "monitor", "command": "info version" });
+    assert!(agent.tool("devices", monitor).text.contains('.'));
+    let escape = json!({ "vm": arm, "action": "monitor", "command": "migrate exec:calc" });
+    assert!(agent.refusal("devices", escape).contains("Only these"));
+
+    let tree = json!({ "vm": arm, "action": "device_tree", "name": "pl011@9000000" });
+    assert!(agent.tool("firmware", tree).text.contains("compatible = \"arm,pl011\""));
+    let tables = agent.tool("firmware", json!({ "vm": arm, "action": "acpi_tables" })).text;
+    assert!(tables.contains("FACP"), "{tables}");
+    let table = json!({ "vm": arm, "action": "read_acpi_table", "name": "facp" });
+    assert!(agent.tool("firmware", table).text.contains("|FACP"));
+
+    agent.tool("trace", json!({ "vm": arm, "action": "start_events", "patterns": ["pl011_*"] }));
+    let port = json!({ "vm": arm, "action": "read", "address": "0x09000fe4", "length": 4 });
+    agent.tool("memory", port);
+    let recorded = agent.tool("trace", json!({ "vm": arm, "action": "read", "filter": "pl011_read" })).text;
+    assert!(recorded.contains("0xfe4") || recorded.contains("fe4"), "{recorded}");
+    assert!(agent.tool("trace", json!({ "vm": arm, "action": "stop_events" })).text.contains(".log"));
+
+    // Variables of the running and of the stopped machine.
+    let variables = json!({ "vm": arm, "action": "variables", "name": "Boot" });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !agent.tool("firmware", variables.clone()).text.contains("BootOrder") {
+        assert!(Instant::now() < deadline, "the firmware stores nothing");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let set = json!({ "vm": arm, "action": "set_variable", "name": "TestNote", "text": "hi", "wide": true });
+    assert!(agent.refusal("firmware", set.clone()).contains("powered off"));
+    agent.tool("set_power", json!({ "vm": arm, "action": "power_off" }));
+    agent.tool("firmware", set);
+    let note = agent.tool("firmware", json!({ "vm": arm, "action": "variables", "name": "TestNote" })).text;
+    assert!(note.contains("(NV+BS+RT, 4 bytes) [68 00 69 00]"), "{note}");
+    agent.tool("firmware", json!({ "vm": arm, "action": "delete_variable", "name": "TestNote" }));
+
+    // An emulated PC can do more.
+    let pc = "linux-x64";
+    agent.tool("set_power", json!({ "vm": pc, "action": "start" }));
+    agent.tool("wait_for", json!({ "vm": pc, "event": "screen_change", "timeout_seconds": 60 }));
+    let stepped = agent.tool("processor", json!({ "vm": pc, "action": "step", "count": 2 })).text;
+    assert!(stepped.contains("paused"), "{stepped}");
+    agent.tool("processor", json!({ "vm": pc, "action": "set_register", "register": "rax", "value": "0x1234" }));
+    let registers = agent.tool("processor", json!({ "vm": pc, "action": "registers" })).text;
+    assert!(registers.contains("RAX=0000000000001234"), "{registers}");
+    let port = agent.tool("devices", json!({ "vm": pc, "action": "read_port", "port": "0x64" })).text;
+    assert!(port.starts_with("0x"), "{port}");
+    let click = json!({ "vm": pc, "action": "key", "text": "a" });
+    assert!(agent.refusal("computer", click).contains("paused"));
+    agent.tool("set_power", json!({ "vm": pc, "action": "resume" }));
+
+    // Nothing below the system without that right.
+    site.denied.lock().unwrap().insert("Hardware");
+    assert!(agent.refusal("memory", json!({ "vm": pc, "action": "map" })).contains("does not allow"));
+    assert_eq!(site.vms()[0].power(), Power::Off);
+}
+
+/// Makes a machine from a cloud image and works in it. `EMUPILOT_MCP_IMAGE` names the image and
+/// `EMUPILOT_MCP_GUEST` the guest, such as `debian-arm64`. The machine downloads the guest agent.
+#[test]
+#[ignore = "needs an image and the internet"]
+fn a_cloud_image_becomes_a_machine() {
+    let Some(image) = std::env::var_os("EMUPILOT_MCP_IMAGE").map(PathBuf::from) else { return };
+    let guest = std::env::var("EMUPILOT_MCP_GUEST").unwrap();
+    let Some(lab) = Lab::new("mcp-cloud") else { return };
+    lab.env.prefs.lock().unwrap().vm_folder = Some(lab.dir.clone());
+    let site = Site::new(lab.env.clone());
+    let server = Server::new(site.clone());
+    let mut agent = Agent::connect(&server);
+    let start = Instant::now();
+    agent.tool(
+        "create_vm",
+        json!({
+            "name": "Cloud", "guest": guest, "disk_image": image, "disk_gb": 6,
+            "user": { "name": "tester", "password": "secret-123" },
+        }),
+    );
+    println!("created after {:?}", start.elapsed());
+    let mut state = Value::Null;
+    for _ in 0..4 {
+        state = agent.data("set_power", json!({ "action": "wait", "wait_seconds": 150 }));
+        if state.get("note").is_none() {
+            break;
+        }
+    }
+    let shot = agent.tool("computer", json!({}));
+    if let Some(folder) = std::env::var_os("EMUPILOT_UI_SHOTS") {
+        std::fs::write(PathBuf::from(folder).join("mcp-cloud.png"), &shot.pictures[0]).unwrap();
+    }
+    println!("ready after {:?}: {state}", start.elapsed());
+    assert!(state.get("note").is_none(), "{state}");
+
+    let ran = agent.tool("run_command", json!({ "command": "id -un; uname -m; echo oops >&2; exit 3" })).text;
+    assert!(ran.starts_with("root\naarch64\n[errors]\noops\n[exit code 3"), "{ran}");
+    let input = json!({ "command": "tr a-z A-Z", "input": "hello", "environment": { "X": "1" }, "folder": "/tmp" });
+    assert!(agent.tool("run_command", input).text.starts_with("HELLO\n"));
+    let long = agent.tool("run_command", json!({ "command": "sleep 4; echo done", "wait_seconds": 1 })).text;
+    assert!(long.contains("still running") && long.contains("command 3"), "{long}");
+    let end = agent.tool("background_command", json!({ "command": 3, "wait_seconds": 20 })).text;
+    assert!(end.starts_with("done\n[exit code 0"), "{end}");
+
+    agent.tool("write_file", json!({ "path": "~/a/b.txt", "content": "one\ntwo\n" }));
+    agent.tool("write_file", json!({ "path": "~/a/b.txt", "content": "2", "replace": "two" }));
+    agent.tool("write_file", json!({ "path": "~/a/b.txt", "content": "three\n", "append": true }));
+    let read = agent.tool("read_file", json!({ "path": "/root/a/b.txt" })).text;
+    assert!(read.starts_with("one\n2\nthree\n"), "{read}");
+    let listed = agent.tool("list_files", json!({ "path": "~", "depth": 2 })).text;
+    assert!(listed.contains("a/\n  b.txt"), "{listed}");
+    // Not next to the machines, where agents may not write.
+    let to = std::env::temp_dir().join(format!("fte-mcp-out-{}", std::process::id()));
+    std::fs::create_dir_all(&to).unwrap();
+    let copy = json!({ "direction": "from_guest", "guest_path": "~/a", "host_path": to });
+    agent.tool("copy_files", copy);
+    assert_eq!(std::fs::read_to_string(to.join("a").join("b.txt")).unwrap(), "one\n2\nthree\n");
+    let copy = json!({ "direction": "to_guest", "guest_path": "/srv/", "host_path": to.join("a") });
+    agent.tool("copy_files", copy);
+    assert!(agent.tool("run_command", json!({ "command": "cat /srv/a/b.txt" })).text.starts_with("one\n2\n"));
+
+    let _ = std::fs::remove_dir_all(&to);
+    let who = agent.tool("run_command", json!({ "command": "su tester -c 'sudo -n id -un'" })).text;
+    println!("sudo: {who}");
+    let off = agent.data("set_power", json!({ "action": "shut_down", "wait_seconds": 90 }));
+    assert_eq!(off["power"], "Powered off", "{off}");
+}

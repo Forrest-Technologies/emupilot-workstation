@@ -1,0 +1,117 @@
+//! A QEMU process we started, or found again after the app restarted.
+
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::process::Child;
+use std::time::Duration;
+
+use windows::Win32::Foundation::{FILETIME, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Diagnostics::Debug::{FlushInstructionCache, ReadProcessMemory, WriteProcessMemory};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, TerminateProcess, WaitForSingleObject,
+};
+
+pub struct Process {
+    handle: OwnedHandle,
+    pub pid: u32,
+}
+
+impl Process {
+    pub fn from_child(child: Child) -> Self {
+        let pid = child.id();
+        Self { handle: child.into(), pid }
+    }
+
+    /// `created` tells the original process apart from an unrelated one that got the same id.
+    pub fn reopen(pid: u32, created: u64) -> Option<Self> {
+        let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+        let handle = unsafe { OpenProcess(access, false, pid) }.ok()?;
+        let process = Self { handle: unsafe { OwnedHandle::from_raw_handle(handle.0) }, pid };
+        (process.created() == created && process.is_alive()).then_some(process)
+    }
+
+    fn raw(&self) -> HANDLE {
+        HANDLE(self.handle.as_raw_handle())
+    }
+
+    pub fn created(&self) -> u64 {
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+        match unsafe { GetProcessTimes(self.raw(), &mut created, &mut exited, &mut kernel, &mut user) } {
+            Ok(()) => (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64,
+            Err(_) => 0,
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.wait(Duration::ZERO)
+    }
+
+    /// True once the process has exited.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let millis = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        unsafe { WaitForSingleObject(self.raw(), millis) == WAIT_OBJECT_0 }
+    }
+
+    pub fn exit_code(&self) -> u32 {
+        let mut code = 0;
+        let _ = unsafe { GetExitCodeProcess(self.raw(), &mut code) };
+        code
+    }
+
+    pub fn kill(&self) {
+        let _ = unsafe { TerminateProcess(self.raw(), 1) };
+        self.wait(Duration::from_secs(5));
+    }
+}
+
+/// The memory of another process.
+pub struct Memory(OwnedHandle);
+
+impl Memory {
+    pub fn of(pid: u32) -> io::Result<Self> {
+        let access = PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_LIMITED_INFORMATION;
+        let handle = unsafe { OpenProcess(access, false, pid) }?;
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle.0) }))
+    }
+
+    fn raw(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+
+    pub fn read(&self, address: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let mut done = 0;
+        let to = buffer.as_mut_ptr().cast();
+        // SAFETY: the buffer is as long as stated.
+        unsafe { ReadProcessMemory(self.raw(), address as *const _, to, buffer.len(), Some(&mut done)) }?;
+        if done == buffer.len() { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
+    }
+
+    pub fn write(&self, address: u64, bytes: &[u8]) -> io::Result<()> {
+        // SAFETY: the source is as long as stated.
+        unsafe { WriteProcessMemory(self.raw(), address as *const _, bytes.as_ptr().cast(), bytes.len(), None) }?;
+        self.code_changed(address, bytes.len())
+    }
+
+    /// Makes processors forget what they had already fetched from there.
+    pub fn code_changed(&self, address: u64, length: usize) -> io::Result<()> {
+        Ok(unsafe { FlushInstructionCache(self.raw(), Some(address as *const _), length) }?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaches_the_memory_of_a_process() {
+        let memory = Memory::of(std::process::id()).unwrap();
+        let mut place = vec![1u8, 2, 3, 4];
+        let address = place.as_mut_ptr() as u64;
+        memory.write(address + 1, &[9, 8]).unwrap();
+        let mut seen = [0; 4];
+        memory.read(address, &mut seen).unwrap();
+        assert_eq!(seen, [1, 9, 8, 4]);
+        assert!(memory.read(16, &mut seen).is_err());
+    }
+}

@@ -1,0 +1,412 @@
+//! The guest's address map: memory, firmware and the registers of its devices.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Serialize;
+
+use super::Hardware;
+use super::paging::{self, Format, Mapping, PAGE};
+use crate::host::Accel;
+use crate::model::Arch;
+use crate::process::Memory;
+
+/// Bytes looked at in one go. More would only push everything else out of the processor's cache.
+const PIECE: usize = 4 << 20;
+/// The most that is read into one answer.
+pub const MAX_READ: usize = 64 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Ram,
+    Rom,
+    /// Reads like memory, but writes are commands to the flash chip.
+    Flash,
+    Device,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Region {
+    pub start: u64,
+    /// The last address, because a region can end where addresses do.
+    pub last: u64,
+    pub kind: Kind,
+    pub name: String,
+}
+
+/// Which addresses are meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Space {
+    Physical,
+    /// As the program or kernel on a processor sees them.
+    Virtual {
+        cpu: u32,
+        /// Physical address of the top page table, if it is not the one in use on the processor.
+        table: Option<u64>,
+    },
+}
+
+/// What the machine's memory looks like at one moment.
+pub struct View<'a> {
+    hardware: &'a Hardware,
+    regions: Vec<Region>,
+    process: Memory,
+    /// Where regions start in the memory of QEMU.
+    hosts: RefCell<HashMap<u64, u64>>,
+    cache: RefCell<HashMap<u64, Vec<u8>>>,
+}
+
+impl View<'_> {
+    pub fn regions(&self) -> &[Region] {
+        &self.regions
+    }
+
+    fn region(&self, address: u64) -> Option<&Region> {
+        let at = self.regions.partition_point(|r| r.last < address);
+        self.regions.get(at).filter(|r| r.start <= address)
+    }
+
+    fn host_address(&self, region: &Region) -> Result<u64> {
+        if let Some(host) = self.hosts.borrow().get(&region.start) {
+            return Ok(*host);
+        }
+        let answer = self.hardware.monitor(None, &format!("gpa2hva {:#x}", region.start))?;
+        let host = answer.rsplit(' ').next().and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok());
+        let host = host.with_context(|| format!("QEMU does not say where {} is: {answer}", region.name))?;
+        self.hosts.borrow_mut().insert(region.start, host);
+        Ok(host)
+    }
+
+    /// Reads memory within one region.
+    fn read_content(&self, region: &Region, address: u64, buffer: &mut [u8]) -> Result<()> {
+        let host = self.host_address(region)? + (address - region.start);
+        self.process.read(host, buffer).with_context(|| format!("reading memory at {address:#x}"))
+    }
+
+    /// One entry of a page table. Tables are looked at again and again, so their pages are kept.
+    fn entry(&self, address: u64) -> Option<u64> {
+        let page = address & !(PAGE - 1);
+        if !self.cache.borrow().contains_key(&page) {
+            let region = self.region(page).filter(|r| r.kind != Kind::Device)?;
+            let mut bytes = vec![0; PAGE as usize];
+            self.read_content(region, page, &mut bytes).ok()?;
+            self.cache.borrow_mut().insert(page, bytes);
+        }
+        let cache = self.cache.borrow();
+        let at = (address - page) as usize & !7;
+        Some(u64::from_le_bytes(cache[&page][at..at + 8].try_into().unwrap()))
+    }
+
+    fn walk(&self, format: Format, table: u64, address: u64) -> Option<Mapping> {
+        paging::walk(format, table, address, |at| self.entry(at))
+    }
+
+    /// Finds the top page table that knows all of `probes`, the first of them for certain.
+    fn find_table(&self, format: Format, probes: &[u64]) -> Result<Option<u64>> {
+        let is_ram = |at: u64| self.region(at).is_some_and(|r| r.kind == Kind::Ram);
+        let mut buffer = vec![0; PIECE];
+        for region in self.regions.iter().filter(|r| r.kind == Kind::Ram) {
+            for start in (region.start..region.last).step_by(PIECE) {
+                let length = ((region.last - start).saturating_add(1)).min(PIECE as u64) as usize;
+                let piece = &mut buffer[..length & !(PAGE as usize - 1)];
+                self.read_content(region, start, piece)?;
+                for (page, at) in piece.as_chunks::<{ PAGE as usize }>().0.iter().zip((start..).step_by(PAGE as usize))
+                {
+                    if paging::may_be_top(format, page, probes[0], is_ram)
+                        && probes.iter().all(|p| self.walk(format, at, *p).is_some_and(|m| is_ram(m.physical)))
+                    {
+                        return Ok(Some(at));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Hardware {
+    fn format(&self) -> Format {
+        if self.arch == Arch::Aarch64 { Format::Arm } else { Format::X86 }
+    }
+
+    /// The regions of the machine's memory, or of the ports of a PC.
+    pub fn map(&self, ports: bool) -> Result<Vec<Region>> {
+        Ok(parse_map(&self.monitor(None, "info mtree -f")?, ports))
+    }
+
+    pub fn view(&self) -> Result<View<'_>> {
+        Ok(View {
+            hardware: self,
+            regions: self.map(false)?,
+            process: Memory::of(self.session.pid()).context("opening the memory of the virtual machine")?,
+            hosts: RefCell::default(),
+            cache: RefCell::default(),
+        })
+    }
+
+    /// Calls `each` with the parts of a range of virtual or physical addresses that are in one piece.
+    fn pieces(
+        &self,
+        view: &View,
+        space: Space,
+        address: u64,
+        length: usize,
+        mut each: impl FnMut(&Region, u64, Range<usize>) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(address.checked_add(length as u64).is_some() || length == 0, "This goes beyond the last address.");
+        let mut done = 0;
+        while done < length {
+            let at = address + done as u64;
+            let (physical, left) = match space {
+                Space::Physical => (at, u64::MAX),
+                Space::Virtual { cpu, table } => {
+                    let page = self.translate(view, cpu, table, at)?;
+                    (page.physical, page.left)
+                }
+            };
+            let region = view.region(physical).with_context(|| match space {
+                Space::Physical => format!("Nothing is at the physical address {physical:#x}. See the memory map."),
+                Space::Virtual { .. } => {
+                    format!("{at:#x} leads to the physical address {physical:#x}, where nothing is.")
+                }
+            })?;
+            let end = (region.last - physical).saturating_add(1).min(left).min((length - done) as u64) as usize;
+            each(region, physical, done..done + end)?;
+            done += end;
+        }
+        Ok(())
+    }
+
+    /// `width` is how many bytes devices are asked for at a time; memory does not care.
+    pub fn read(&self, space: Space, address: u64, length: usize, width: u8) -> Result<Vec<u8>> {
+        ensure!(length <= MAX_READ, "Read at most {} MB at a time.", MAX_READ >> 20);
+        let view = self.view()?;
+        let mut bytes = vec![0; length];
+        self.pieces(&view, space, address, length, |region, physical, part| {
+            let part = &mut bytes[part];
+            if region.kind != Kind::Device {
+                return view.read_content(region, physical, part);
+            }
+            check_access(physical, part.len(), width)?;
+            self.with_probe(|probe| {
+                for (value, at) in part.chunks_exact_mut(width as usize).zip((physical..).step_by(width as usize)) {
+                    value.copy_from_slice(&probe.read(at, width)?.to_le_bytes()[..width as usize]);
+                }
+                Ok(())
+            })
+        })?;
+        Ok(bytes)
+    }
+
+    /// Writes memory, device registers, or the content of the firmware chips. The last is gone when the machine
+    /// is powered off, and only guests that use the real processor notice it at once.
+    pub fn write(&self, space: Space, address: u64, bytes: &[u8], width: u8) -> Result<()> {
+        let view = self.view()?;
+        // Nothing should be half written because the end turns out to be out of reach.
+        self.pieces(&view, space, address, bytes.len(), |region, physical, part| match region.kind {
+            Kind::Device => check_access(physical, part.len(), width),
+            _ => Ok(()),
+        })?;
+        self.pieces(&view, space, address, bytes.len(), |region, physical, part| {
+            let part = &bytes[part];
+            match region.kind {
+                Kind::Device => self.with_probe(|probe| {
+                    for (value, at) in part.chunks_exact(width as usize).zip((physical..).step_by(width as usize)) {
+                        let mut whole = [0; 8];
+                        whole[..width as usize].copy_from_slice(value);
+                        probe.write(at, width, u64::from_le_bytes(whole))?;
+                    }
+                    Ok(())
+                }),
+                Kind::Ram => {
+                    self.with_probe(|probe| probe.write_memory(physical, part))?;
+                    let host = view.host_address(region)? + (physical - region.start);
+                    Ok(view.process.code_changed(host, part.len())?)
+                }
+                Kind::Rom | Kind::Flash => {
+                    let host = view.host_address(region)? + (physical - region.start);
+                    Ok(view.process.write(host, part)?)
+                }
+            }
+        })
+    }
+
+    /// Physical addresses in memory where `pattern` is. Stops after `limit`.
+    pub fn search(&self, pattern: &[u8], within: Range<u64>, limit: usize) -> Result<Vec<u64>> {
+        ensure!(!pattern.is_empty(), "There is nothing to search for.");
+        ensure!(pattern.len() < PIECE, "The pattern is too long.");
+        // The guest can move the memory of its devices around meanwhile.
+        self.search_once(pattern, &within, limit).or_else(|_| self.search_once(pattern, &within, limit))
+    }
+
+    fn search_once(&self, pattern: &[u8], within: &Range<u64>, limit: usize) -> Result<Vec<u64>> {
+        let view = self.view()?;
+        let finder = memchr::memmem::Finder::new(pattern);
+        let mut buffer = vec![0; PIECE + pattern.len() - 1];
+        let mut found = Vec::new();
+        for region in view.regions.iter().filter(|r| r.kind != Kind::Device) {
+            let (first, last) = (region.start.max(within.start), region.last.min(within.end.saturating_sub(1)));
+            // While the guest writes to a flash chip, nothing can be read there.
+            if first > last || (region.kind == Kind::Flash && view.host_address(region).is_err()) {
+                continue;
+            }
+            for start in (first..=last).step_by(PIECE) {
+                // Every piece reaches into the next one, or matches across the border would be missed.
+                let length = (last - start).saturating_add(1).min(buffer.len() as u64) as usize;
+                view.read_content(region, start, &mut buffer[..length])?;
+                for at in finder.find_iter(&buffer[..length]) {
+                    if at < PIECE {
+                        found.push(start + at as u64);
+                    }
+                    if found.len() == limit {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Where a virtual address is in the machine's memory.
+    pub fn translate(&self, view: &View, cpu: u32, table: Option<u64>, address: u64) -> Result<Mapping> {
+        let nowhere = || anyhow!("{address:#x} is not in memory for this processor and address space.");
+        if let Some(table) = table {
+            return view.walk(self.format(), table, address).with_context(nowhere);
+        }
+        let answer = self.monitor(Some(cpu), &format!("gva2gpa {address:#x}"))?;
+        if let Some(physical) = answer.strip_prefix("gpa: 0x").and_then(|p| u64::from_str_radix(p.trim(), 16).ok()) {
+            return Ok(Mapping { physical, left: PAGE - address % PAGE });
+        }
+        // Without the registers that say where the tables are, QEMU cannot know. That is how it is for ARM guests
+        // on the real processor.
+        ensure!(self.arch == Arch::Aarch64 && self.session.accel == Accel::Whpx, nowhere());
+        let table = self.table_in_use(view, cpu, address)?;
+        view.walk(Format::Arm, table, address).with_context(nowhere)
+    }
+
+    /// The top page table for an address, recognized by what the processor is doing: its registers hold addresses
+    /// that only this table can translate.
+    pub fn table_in_use(&self, view: &View, cpu: u32, address: u64) -> Result<u64> {
+        let upper = |a: u64| a >> 55 & 1;
+        let registers = self.registers(cpu)?;
+        let mut probes: Vec<u64> = ["PC", "X30", "X29"].iter().filter_map(|r| registers.get(r)).collect();
+        probes.retain(|p| *p != 0 && upper(*p) == upper(address));
+        if probes.is_empty() {
+            let (side, other) = if upper(address) == 1 { ("a program", "kernel") } else { ("the kernel", "program") };
+            bail!(
+                "Processor {cpu} is running {side} right now, so its {other} addresses cannot be followed. \
+                 Try again, use another processor, or name the page table."
+            );
+        }
+        let bench = &self.session.bench;
+        let known = *bench.table.lock().unwrap();
+        let fits = |table| probes.iter().all(|p| view.walk(Format::Arm, table, *p).is_some());
+        if let Some(table) = known.filter(|t| fits(*t)) {
+            return Ok(table);
+        }
+        // The other two are often not what they are supposed to be, such as in code without a stack frame.
+        let mut table = view.find_table(Format::Arm, &probes)?;
+        if table.is_none() && probes.len() > 1 {
+            table = view.find_table(Format::Arm, &probes[..1])?;
+        }
+        let table = table.context(
+            "The page tables in use could not be found. Only tables with pages of 4 KB and four levels are known.",
+        )?;
+        *bench.table.lock().unwrap() = Some(table);
+        Ok(table)
+    }
+}
+
+fn check_access(address: u64, length: usize, width: u8) -> Result<()> {
+    ensure!(matches!(width, 1 | 2 | 4 | 8), "Devices are accessed 1, 2, 4 or 8 bytes at a time.");
+    ensure!(
+        length.is_multiple_of(width as usize) && address.is_multiple_of(width as u64),
+        "{address:#x} belongs to a device, which is accessed {width} bytes at a time. \
+         Use an address and length that are multiples of that, or another width."
+    );
+    ensure!(length <= 64 << 10, "Access at most 64 KB of device registers at a time.");
+    Ok(())
+}
+
+/// Reads the output of `info mtree -f`.
+fn parse_map(text: &str, ports: bool) -> Vec<Region> {
+    let wanted = if ports { " AS \"I/O\"," } else { " AS \"memory\"," };
+    let views = text.split("FlatView #").filter(|v| v.lines().any(|l| l.starts_with(wanted)));
+    let mut regions: Vec<Region> = Vec::new();
+    for line in views.flat_map(str::lines) {
+        let parse = || {
+            let (range, rest) = line.trim_start().split_once(" (")?;
+            let (start, last) = range.split_once('-')?;
+            let (properties, name) = rest.split_once("): ")?;
+            let name = name.split(" @").next()?;
+            let kind = match properties.rsplit(' ').next()? {
+                "ram" | "ramd" | "nv-ram" => Kind::Ram,
+                "rom" | "nv-rom" => Kind::Rom,
+                "romd" => Kind::Flash,
+                // Parts of a bus where no device is.
+                "container" if !name.contains("mmcfg") && !name.contains("ecam") => return None,
+                _ => Kind::Device,
+            };
+            Some(Region {
+                start: u64::from_str_radix(start, 16).ok()?,
+                last: u64::from_str_radix(last, 16).ok()?,
+                kind,
+                name: name.to_owned(),
+            })
+        };
+        regions.extend(parse());
+    }
+    regions.sort_by_key(|r| r.start);
+    regions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAP: &str = r#"FlatView #0
+ AS "I/O", root: io
+ Root memory region: io
+  0000000000000000-0000000000000007 (prio 0, i/o): dma-chan
+  0000000000000010-000000000000001f (prio 0, container): io @0000000000000010
+
+FlatView #1
+ AS "memory", root: system
+ AS "cpu-memory-0", root: system
+ Root memory region: system
+  0000000000000000-0000000003ffffff (prio 0, romd): virt.flash0
+  0000000008000000-000000000800ffff (prio 0, i/o): gicv3_dist
+  0000000010002410-0000000010002fff (prio 0, container): gpex_mmio_window @0000000010002410
+  000000003f000000-000000003fffffff (prio 0, container): pcie-mmcfg-mmio
+  0000000040000000-000000007fffffff (prio 0, ram): mach-virt.ram
+  0000000100000000-00000001bfffffff (prio 0, ram): pc.ram @0000000080000000
+"#;
+
+    #[test]
+    fn reads_the_address_map() {
+        let map = parse_map(MAP, false);
+        let names: Vec<_> = map.iter().map(|r| (r.name.as_str(), r.kind)).collect();
+        assert_eq!(
+            names,
+            [
+                ("virt.flash0", Kind::Flash),
+                ("gicv3_dist", Kind::Device),
+                ("pcie-mmcfg-mmio", Kind::Device),
+                ("mach-virt.ram", Kind::Ram),
+                ("pc.ram", Kind::Ram)
+            ]
+        );
+        assert_eq!((map[3].start, map[3].last), (0x4000_0000, 0x7FFF_FFFF));
+        assert_eq!(parse_map(MAP, true).len(), 1);
+    }
+
+    #[test]
+    fn devices_want_aligned_accesses() {
+        assert!(check_access(0x1000, 8, 4).is_ok());
+        assert!(check_access(0x1002, 8, 4).is_err() && check_access(0x1000, 6, 4).is_err());
+        assert!(check_access(0x1000, 3, 3).is_err() && check_access(0, 1 << 20, 4).is_err());
+    }
+}

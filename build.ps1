@@ -1,0 +1,50 @@
+# Builds everything that ships into dist\: the app and EmuPilot Tools for both kinds of Windows guests.
+$ErrorActionPreference = 'Stop'
+$installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+$vswhere = Join-Path $installer 'vswhere.exe'
+if (-not (Test-Path -LiteralPath $vswhere)) { throw 'Install Visual Studio C++ Build Tools first.' }
+$installations = & $vswhere -products '*' -property installationPath
+
+$hostArch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
+    'Arm64' { 'arm64' }
+    'X64' { 'x64' }
+    default { throw 'A Windows ARM64 or x64 host is required' }
+}
+$guests = [ordered]@{ arm64 = 'aarch64-pc-windows-msvc'; x64 = 'x86_64-pc-windows-msvc' }
+
+# The newest Visual Studio is not always the one with libraries for every architecture, and the compiler only
+# looks at the newest. Inside a developer environment it uses what the environment says.
+function Build-Package([string]$Package, [string]$Architecture) {
+    $toolset = $installations | ForEach-Object {
+        Get-ChildItem "$_\VC\Tools\MSVC\*\lib\$Architecture\libcmt.lib" -ErrorAction SilentlyContinue
+    } |
+        Sort-Object { [version]$_.Directory.Parent.Parent.Name } | Select-Object -Last 1
+    if (-not $toolset) { throw "No Visual Studio with C++ libraries for $Architecture was found" }
+    # VC/Tools/MSVC/<version>/lib/<architecture>
+    $vc = $toolset.Directory.Parent.Parent.Parent.Parent.Parent.FullName
+    $setup = Join-Path $vc 'Auxiliary\Build\vcvarsall.bat'
+    $environment = if ($Architecture -eq $hostArch) { $hostArch } else { "$($hostArch)_$Architecture" }
+    cmd /d /c "`"$setup`" $environment >nul && cargo build --locked --release --package $Package --target $($guests[$Architecture])"
+    if ($LASTEXITCODE -ne 0) { throw "Building $Package for $Architecture failed" }
+}
+
+$originalPath = $env:Path
+Push-Location -LiteralPath $PSScriptRoot
+try {
+    $env:Path = "$installer;$originalPath"
+    rustup target add $guests.Values
+    if ($LASTEXITCODE -ne 0) { throw 'The compiler targets could not be installed' }
+
+    New-Item -ItemType Directory -Force dist | Out-Null
+    Build-Package 'emupilot-workstation' $hostArch
+    Copy-Item "target\$($guests[$hostArch])\release\emupilot-workstation.exe" dist\
+    foreach ($architecture in $guests.Keys) {
+        Build-Package 'emupilot-tools' $architecture
+        Copy-Item "target\$($guests[$architecture])\release\emupilot-tools.exe" "dist\emupilot-tools-$architecture.exe"
+    }
+    Get-ChildItem dist | Select-Object Name, Length
+
+} finally {
+    $env:Path = $originalPath
+    Pop-Location
+}

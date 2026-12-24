@@ -1,0 +1,35 @@
+# Contributing
+
+Use stable Rust with the MSVC toolchain. Keep Cargo.lock committed, and include tests with behavior changes.
+
+~~~powershell
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --workspace
+cargo test --locked --workspace -- --test-threads=1
+~~~
+
+Run VM tests serially to limit peak guest memory. Some tests return early without QEMU or hardware acceleration. A green CI job alone cannot validate guest behavior.
+
+For native UI changes, run these tests on an interactive Windows host with QEMU. Each process opens a private desktop. Use a disposable test environment. Screenshots may contain personal paths or guest data and must stay outside the repository.
+
+~~~powershell
+$env:EMUPILOT_UI_SHOTS = Join-Path $env:TEMP emupilot-review
+cargo test --locked -p emupilot-workstation ui_tests::ui_dialogs -- --ignored
+cargo test --locked -p emupilot-workstation ui_tests::ui_new_vm_wizard -- --ignored
+~~~
+
+For guest tests set EMUPILOT_UI_ISO to a verified Alpine Standard ARM64 ISO, then run ui_running_guest, ui_input and ui_tools_and_unity individually with the same command. Without the variable those tests return early.
+
+## Workspace
+
+| Crate | Responsibility |
+| --- | --- |
+| app | Desktop, console, native dialogs, approval prompts and stdio entry point |
+| core | VM model, lifecycle, QEMU control, storage, networking and policy |
+| mcp | Protocol negotiation and tools |
+| tools | Windows guest companion |
+| tools-proto | Guest communication contract |
+| winkit | Windows integration utilities |
+
+Keep the guest wire format, persisted VM identifiers and MCP tool contracts stable. Document any compatibility change and test both sides. Include the host architecture, QEMU version, reproduction steps and verification limits in pull requests.

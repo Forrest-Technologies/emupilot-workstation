@@ -1,0 +1,397 @@
+//! Creating, cloning and deleting virtual machines.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use uuid::Uuid;
+
+use crate::agents::{LOG, OLD_LOG};
+use crate::catalog::{Guest, Usb};
+use crate::hardware::CAPTURES;
+use crate::host::Qemu;
+use crate::image::Images;
+use crate::model::{
+    AccelChoice, CONFIG_EXTENSION, Cpu, Disk, DiskBus, Display, FORMAT, Firmware, Media, MediaDrive, Network, Nic,
+    NicModel, Options, VmConfig, random_mac, validate_name,
+};
+use crate::plan;
+use crate::vm::{Power, Vm};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NewDisk {
+    None,
+    Create {
+        gib: u64,
+        preallocate: bool,
+    },
+    /// Attached where it is, not copied.
+    Existing(PathBuf),
+    /// A copy of an image in any format, such as those that Linux distributions offer for clouds.
+    Copy {
+        from: PathBuf,
+        /// Images made to be copied leave little space for anything else.
+        min_gib: u64,
+    },
+}
+
+/// Answers collected by the Create machine wizard.
+#[derive(Debug, Clone)]
+pub struct NewVm {
+    pub name: String,
+    pub folder: PathBuf,
+    pub guest: &'static Guest,
+    pub firmware: Firmware,
+    pub cpu: Cpu,
+    pub memory_mib: u64,
+    pub disk: NewDisk,
+    pub disk_bus: DiskBus,
+    pub media: Media,
+    pub network: Option<Network>,
+    pub nic_model: NicModel,
+    /// Raw disk image with unattended-setup files.
+    pub setup_volume: Option<Vec<u8>>,
+}
+
+impl NewVm {
+    pub fn recommended(guest: &'static Guest, name: &str, folder: PathBuf, host_cpus: u32) -> Self {
+        Self {
+            name: name.to_owned(),
+            folder,
+            guest,
+            firmware: guest.firmware,
+            cpu: Cpu { sockets: 1, cores: guest.cores.min(host_cpus.max(1)) },
+            memory_mib: guest.memory_mib,
+            disk: NewDisk::Create { gib: guest.disk_gib, preallocate: false },
+            disk_bus: guest.disk_bus,
+            media: Media::None,
+            network: Some(Network::Nat),
+            nic_model: guest.nic,
+            setup_volume: None,
+        }
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.folder.join(format!("{}.{CONFIG_EXTENSION}", self.name))
+    }
+
+    pub fn create(&self, qemu: &Qemu) -> Result<PathBuf> {
+        validate_name(&self.name)?;
+        let path = self.config_path();
+        if path.exists() {
+            bail!("A virtual machine named '{}' already exists in this folder.", self.name);
+        }
+        let mut config = VmConfig {
+            format: FORMAT,
+            id: Uuid::new_v4(),
+            name: self.name.clone(),
+            description: String::new(),
+            guest: self.guest.id.into(),
+            arch: self.guest.arch,
+            firmware: self.firmware,
+            accel: AccelChoice::Auto,
+            cpu: self.cpu.clone(),
+            memory_mib: self.memory_mib,
+            disks: Vec::new(),
+            drives: vec![MediaDrive::disc("cd0", self.media.clone())],
+            nics: Vec::new(),
+            display: Display::default(),
+            sound: true,
+            usb: self.guest.usb != Usb::None,
+            serial_ports: Vec::new(),
+            options: Options::default(),
+            saved_state: None,
+            setup_volume: None,
+            snapshots: Default::default(),
+            unknown: Default::default(),
+        };
+        config.options.board.old_pc = self.guest.old_pc;
+        if self.guest.old_pc {
+            config.drives.push(MediaDrive::floppy("floppy0", Media::None));
+        }
+        if let Some(network) = &self.network {
+            config.nics.push(Nic {
+                id: "net0".into(),
+                network: network.clone(),
+                model: self.nic_model,
+                mac: random_mac(),
+                connect_at_power_on: true,
+                forwards: Vec::new(),
+            });
+        }
+        let disk_file = format!("{}.qcow2", self.name);
+        let file = match &self.disk {
+            NewDisk::None => None,
+            NewDisk::Create { .. } | NewDisk::Copy { .. } => Some(disk_file.clone()),
+            NewDisk::Existing(path) if path.is_file() => Some(relative_to(&self.folder, path)),
+            NewDisk::Existing(path) => bail!("The virtual disk '{}' could not be found.", path.display()),
+        };
+        config.disks.extend(file.map(|file| Disk { id: "disk0".into(), file, bus: self.disk_bus, independent: false }));
+        if self.setup_volume.is_some() {
+            config.setup_volume = Some(format!("{}-setup.img", self.name));
+        }
+        let problems = config.problems();
+        if !problems.is_empty() {
+            bail!("{}", problems.join("\n"));
+        }
+
+        let created_folder = !self.folder.exists();
+        std::fs::create_dir_all(&self.folder)
+            .with_context(|| format!("creating the folder {}", self.folder.display()))?;
+        let mut written = Vec::new();
+        let result = (|| {
+            let images = Images { qemu, folder: &self.folder };
+            if matches!(self.disk, NewDisk::Create { .. } | NewDisk::Copy { .. }) {
+                if self.folder.join(&disk_file).exists() {
+                    bail!("'{disk_file}' already exists in this folder.");
+                }
+                written.push(disk_file.clone());
+            }
+            match &self.disk {
+                NewDisk::Create { gib, preallocate } => images.create(&disk_file, gib << 30, *preallocate)?,
+                NewDisk::Copy { from, min_gib } => {
+                    let source = from.to_string_lossy();
+                    let info = images.info(&source)?;
+                    // Whoever made the image decides what this refers to.
+                    if let Some(other) = info.backing_filename {
+                        bail!("'{source}' only holds the differences to another image, '{other}'.");
+                    }
+                    images.convert(&source, &disk_file, "qcow2", "", &|_| {})?;
+                    if info.virtual_size < min_gib << 30 {
+                        images.resize(&disk_file, min_gib << 30)?;
+                    }
+                }
+                NewDisk::None | NewDisk::Existing(_) => {}
+            }
+            if let (Some(bytes), Some(name)) = (&self.setup_volume, &config.setup_volume) {
+                written.push(name.clone());
+                std::fs::write(self.folder.join(name), bytes)?;
+            }
+            config.save(&path)
+        })();
+        if let Err(e) = result {
+            written.iter().for_each(|f| drop(std::fs::remove_file(self.folder.join(f))));
+            if created_folder {
+                let _ = std::fs::remove_dir(&self.folder);
+            }
+            return Err(e);
+        }
+        Ok(path)
+    }
+}
+
+/// `name`, or `name (2)` and so on, whichever does not exist in `parent` yet.
+pub fn free_name(parent: &Path, name: &str) -> String {
+    if !parent.join(name).exists() {
+        return name.to_owned();
+    }
+    (2..).map(|n| format!("{name} ({n})")).find(|n| !parent.join(n).exists()).unwrap()
+}
+
+/// Files inside the VM folder are stored by name so the folder can be moved.
+pub fn relative_to(folder: &Path, file: &Path) -> String {
+    match file.parent() {
+        Some(parent) if same_path(parent, folder) => {
+            file.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        }
+        _ => file.to_string_lossy().into_owned(),
+    }
+}
+
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let canonical = |p: &Path| std::path::absolute(p).unwrap_or(p.to_owned()).to_string_lossy().to_lowercase();
+    a == b || canonical(a).trim_end_matches('\\') == canonical(b).trim_end_matches('\\')
+}
+
+impl Vm {
+    /// Copies this VM, or one of its snapshots, into a new folder below `parent`.
+    ///
+    /// A linked clone only stores differences, so it needs a snapshot that will not change. A full clone is
+    /// independent and starts without snapshots.
+    pub fn clone_to(&self, snapshot: Option<Uuid>, linked: bool, name: &str, parent: &Path) -> Result<PathBuf> {
+        validate_name(name)?;
+        let _operation = self.begin("Cloning")?;
+        let source = self.status().config;
+        if snapshot.is_none() && (linked || !matches!(self.power(), Power::Off)) {
+            bail!("Choose a snapshot to clone, or power off the virtual machine first.");
+        }
+        let folder = parent.join(name);
+        if folder.exists() {
+            bail!("The folder '{}' already exists. Choose another name.", folder.display());
+        }
+        let snapshot = snapshot.map(|id| source.snapshots.get(id).cloned()).transpose()?;
+        let mut config = snapshot.as_ref().map_or_else(|| source.clone(), |s| (*s.config).clone());
+        config.id = Uuid::new_v4();
+        config.name = name.to_owned();
+        config.snapshots = Default::default();
+        config.saved_state = None;
+        config.setup_volume = None;
+        config.nics.iter_mut().for_each(|n| n.mac = random_mac());
+
+        let nvram = match &snapshot {
+            Some(s) => s.nvram.clone(),
+            None => Some(self.nvram_file()),
+        };
+        let path = folder.join(format!("{name}.{CONFIG_EXTENSION}"));
+        std::fs::create_dir_all(&folder).with_context(|| format!("creating the folder {}", folder.display()))?;
+        let result = (|| -> Result<()> {
+            let qemu = self.env.qemu()?;
+            let images = Images { qemu: &qemu, folder: &folder };
+            let count = config.disks.len();
+            for (index, disk) in config.disks.iter_mut().enumerate() {
+                let frozen = snapshot.as_ref().and_then(|s| s.disks.get(&disk.id)).unwrap_or(&disk.file);
+                let from = std::path::absolute(self.folder().join(frozen))?.to_string_lossy().into_owned();
+                let file = if index == 0 { format!("{name}.qcow2") } else { format!("{name}-{}.qcow2", disk.id) };
+                if linked && !disk.independent {
+                    images.create_overlay(&file, &from)?;
+                } else {
+                    let progress = |p: f32| self.report_progress((index as f32 * 100.0 + p) / count as f32);
+                    images.convert(&from, &file, "qcow2", "", &progress)?;
+                }
+                disk.file = file;
+            }
+            if let Some(nvram) = nvram.filter(|f| self.folder().join(f).exists()) {
+                std::fs::copy(self.folder().join(nvram), folder.join(format!("{name}.nvram")))?;
+            }
+            for file in config.options.board.files().filter(|f| self.folder().join(f).is_file()) {
+                std::fs::copy(self.folder().join(file), folder.join(file))?;
+            }
+            config.save(&path)?;
+            if let (true, Some(snapshot)) = (linked, &snapshot) {
+                // Registered last, so a failed clone never protects a snapshot forever.
+                let mut parent = source.clone();
+                let entry = parent.snapshots.items.iter_mut().find(|s| s.id == snapshot.id).unwrap();
+                entry.clones.push(std::path::absolute(&path)?);
+                self.save_config(&parent)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_dir_all(&folder);
+            return Err(e);
+        }
+        Ok(path)
+    }
+
+    /// Paths of linked clones that still exist.
+    pub fn linked_clones(&self) -> Vec<PathBuf> {
+        let config = self.status().config;
+        config.snapshots.items.iter().flat_map(|s| &s.clones).filter(|c| c.exists()).cloned().collect()
+    }
+
+    /// Removes the VM's own files. Anything the user put in the folder stays.
+    pub fn delete_from_disk(&self) -> Result<()> {
+        let _operation = self.begin("Deleting")?;
+        if !matches!(self.power(), Power::Off | Power::Suspended) {
+            bail!("Power off the virtual machine before deleting it.");
+        }
+        if let Some(clone) = self.linked_clones().first() {
+            bail!("The linked clone '{}' depends on this virtual machine. Delete it first.", clone.display());
+        }
+        let config = self.status().config;
+        let mut files: Vec<String> = config.disks.iter().map(|d| d.file.clone()).collect();
+        for s in &config.snapshots.items {
+            files.extend(s.disks.values().cloned());
+            files.extend(s.nvram.iter().chain(&s.memory).cloned());
+            files.extend(s.config.disks.iter().map(|d| d.file.clone()));
+        }
+        files.extend(config.saved_state.iter().map(|s| s.file.clone()));
+        files.extend(config.setup_volume.clone());
+        files.extend(config.options.board.files().cloned());
+        files.push(self.nvram_file());
+        files
+            .extend(["emupilot-workstation.log", "emupilot-workstation-previous.log", LOG, OLD_LOG].map(str::to_owned));
+        files.sort();
+        files.dedup();
+        // The configuration goes first: a partly deleted VM must not look usable.
+        std::fs::remove_file(&self.file).with_context(|| format!("deleting {}", self.file.display()))?;
+        let mut failed = Vec::new();
+        // Disks outside the folder were attached by the user and may be shared, so they are left alone.
+        for file in files.iter().filter(|f| Path::new(f).components().count() == 1) {
+            let path = self.folder().join(file);
+            if path.exists() && std::fs::remove_file(&path).is_err() {
+                failed.push(path.display().to_string());
+            }
+        }
+        let _ = std::fs::remove_dir_all(self.folder().join(CAPTURES));
+        let _ = std::fs::remove_dir(self.folder());
+        if !failed.is_empty() {
+            bail!("Some files could not be deleted:\n{}", failed.join("\n"));
+        }
+        Ok(())
+    }
+
+    /// Writes `<name>.ovf` and stream-optimized VMDK disks that VMware and VirtualBox can import.
+    pub fn export_ovf(&self, target: &Path) -> Result<PathBuf> {
+        let _operation = self.begin("Exporting")?;
+        if self.power() != Power::Off {
+            bail!("Power off the virtual machine before exporting it.");
+        }
+        let config = self.status().config;
+        std::fs::create_dir_all(target)?;
+        let ovf = target.join(format!("{}.ovf", config.name));
+        if ovf.exists() {
+            bail!("'{}' already exists.", ovf.display());
+        }
+        let qemu = self.env.qemu()?;
+        let images = Images { qemu: &qemu, folder: self.folder() };
+        let mut disks = Vec::new();
+        let count = config.disks.len();
+        for (index, disk) in config.disks.iter().enumerate() {
+            let name = format!("{}-disk{}.vmdk", config.name, index + 1);
+            let to = target.join(&name);
+            let progress = |p: f32| self.report_progress((index as f32 * 100.0 + p) / count as f32);
+            images.convert(&disk.file, &to.to_string_lossy(), "vmdk", "subformat=streamOptimized", &progress)?;
+            let size = std::fs::metadata(&to)?.len();
+            disks.push((name, size, images.info(&disk.file)?.virtual_size));
+        }
+        std::fs::write(&ovf, crate::ovf::write(&config, &disks))?;
+        Ok(ovf)
+    }
+
+    /// Creates an empty virtual disk in the VM's folder and returns its file name. It only becomes part of the
+    /// VM once a [`Disk`] refers to it.
+    pub fn create_disk(&self, gib: u64, preallocate: bool) -> Result<String> {
+        let _operation = self.begin("Creating disk")?;
+        let name = self.status().config.name;
+        let file = (1..).map(|n| format!("{name}-disk{n}.qcow2")).find(|f| !self.folder().join(f).exists()).unwrap();
+        let qemu = self.env.qemu()?;
+        Images { qemu: &qemu, folder: self.folder() }.create(&file, gib << 30, preallocate)?;
+        Ok(file)
+    }
+}
+
+/// Checks that a file is a disk image QEMU can use, and returns its size in bytes.
+pub fn inspect_disk(qemu: &Qemu, path: &Path) -> Result<u64> {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let info = Images { qemu, folder }.info(&path.to_string_lossy())?;
+    let probe =
+        Disk { id: String::new(), file: path.to_string_lossy().into_owned(), bus: DiskBus::Nvme, independent: false };
+    if info.format != plan::image_format(&probe) {
+        bail!("'{}' contains a {} image. Import it instead.", path.display(), info.format);
+    }
+    Ok(info.virtual_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disks_in_the_folder_are_stored_by_name() {
+        let folder = Path::new(r"C:\VMs\A");
+        assert_eq!(relative_to(folder, Path::new(r"c:\vms\a\Disk.qcow2")), "Disk.qcow2");
+        assert_eq!(relative_to(folder, Path::new(r"C:\VMs\B\Disk.qcow2")), r"C:\VMs\B\Disk.qcow2");
+        assert!(same_path(Path::new(r"C:\VMs\A\"), folder));
+    }
+
+    #[test]
+    fn free_names_count_up() {
+        let dir = std::env::temp_dir().join(format!("emupilot-names-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("VM")).unwrap();
+        assert_eq!(free_name(&dir, "VM"), "VM (2)");
+        std::fs::create_dir_all(dir.join("VM (2)")).unwrap();
+        assert_eq!(free_name(&dir, "VM"), "VM (3)");
+        assert_eq!(free_name(&dir, "Other"), "Other");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

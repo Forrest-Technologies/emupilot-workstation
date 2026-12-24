@@ -1,0 +1,28 @@
+[package]
+name = "emupilot-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "UI-free engine for EmuPilot Workstation: VM model, QEMU control, snapshots, display protocol"
+
+[dependencies]
+anyhow.workspace = true
+emupilot-tools-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+socket2.workspace = true
+time.workspace = true
+sha2.workspace = true
+fatfs.workspace = true
+roxmltree.workspace = true
+memchr.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+  "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Registry",
+  "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security",
+  "Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_Networking_WinSock",
+] }

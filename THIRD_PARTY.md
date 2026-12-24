@@ -1,0 +1,22 @@
+# Third-party software and provenance
+
+EmuPilot Workstation is maintained by Forrest Technologies. Its Rust workspace comes from the company’s ForTech Virt Rust worktree. The project owner selected Apache-2.0 for the source in this repository. See [LICENSE](LICENSE). The old workspace manifest used a proprietary identifier. No old repository history, compiled assets or alternative application sources are included.
+
+The application icon and vector flight mark were drawn for EmuPilot. Control glyphs are drawn from the project’s Rust path definitions. Segoe UI is requested from Windows. No font files, stock imagery, vendor logos or screenshots are distributed.
+
+## Runtime dependencies
+
+- [QEMU licensing](https://www.qemu.org/docs/master/about/license.html) covers the separate QEMU programs. QEMU is GPL version 2 with component-specific terms. EmuPilot invokes locally installed executables and communicates over protocols including QMP. This source tree and its packaging script do not redistribute QEMU, firmware or QEMU libraries.
+- Windows guest drivers are obtained separately from the [virtio-win project](https://github.com/virtio-win/virtio-win-pkg-scripts). Users supply their own guest operating systems and installation media. Names of other products and formats identify interoperability.
+- Before distributing a bundle containing third-party binaries, review the exact builds, preserve applicable notices, and fulfill corresponding source obligations where required. This repository does not provide a redistribution package for those components.
+
+## Rust dependencies
+
+Cargo.lock pins the dependency graph. Run the following from PowerShell to inspect the resolved packages, including conditional targets.
+
+~~~powershell
+(cargo metadata --locked --format-version 1 | ConvertFrom-Json).packages |
+    Sort-Object name,version | Select-Object name,version,license,license_file,repository
+~~~
+
+The initial graph has 101 external package versions. Each declares a permissive license or an available permissive option. Keep the applicable notices, including Unicode terms, when distributing binaries. Review the exact target graph and include the selected license texts before publishing binary packages. The project license does not replace dependency licenses.

@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/app", "crates/core", "crates/mcp", "crates/tools", "crates/tools-proto", "crates/winkit"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/Forrest-Technologies/emupilot-workstation"
+
+[workspace.dependencies]
+emupilot-core = { path = "crates/core" }
+emupilot-mcp = { path = "crates/mcp" }
+emupilot-tools-proto = { path = "crates/tools-proto" }
+emupilot-winkit = { path = "crates/winkit" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+socket2 = { version = "0.6", features = ["all"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset", "serde"] }
+sha2 = "0.11"
+fatfs = "0.3"
+roxmltree = "0.21"
+memchr = "2"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

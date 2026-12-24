@@ -1,0 +1,10 @@
+/target/
+/dist/
+.env
+.env.*
+*.pdb
+*.iso
+*.qcow2
+*.ftvm
+*.vhdx
+*.log
