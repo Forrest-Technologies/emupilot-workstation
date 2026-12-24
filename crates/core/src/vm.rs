@@ -31,7 +31,7 @@ use crate::hardware::Bench;
 use crate::host::CREATE_NO_WINDOW;
 use crate::host::{Accel, Host, Qemu};
 use crate::image::{ImageInfo, Images, compressed_base};
-use crate::model::{Adapter, Disk, DriveKind, Media, Network, Nic, SavedState, VmConfig, write_atomic};
+use crate::model::{Adapter, Disk, DriveKind, Media, Network, Nic, SavedState, VmConfig, file_stem_for, write_atomic};
 use crate::net::{Listener, Stream};
 use crate::packed;
 use crate::plan::{self, PlanInput, Sockets};
@@ -280,7 +280,7 @@ impl Vm {
     }
 
     fn stem(&self) -> String {
-        self.file.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+        file_stem_for(&self.file.file_stem().unwrap_or_default().to_string_lossy())
     }
 
     pub fn nvram_file(&self) -> String {

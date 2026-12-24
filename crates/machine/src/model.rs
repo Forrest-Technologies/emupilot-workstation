@@ -655,6 +655,16 @@ pub fn is_own_file(name: &str) -> bool {
     single && !name.contains(['/', '\\']) && !(cfg!(windows) && name.contains(':'))
 }
 
+/// What the files of a machine that QEMU opens begin with. On Windows it takes names as UTF-8 and opens them in another
+/// code page, so only ASCII works for both.
+pub fn file_stem_for(name: &str) -> String {
+    if cfg!(windows) { ascii_only(name) } else { name.to_owned() }
+}
+
+fn ascii_only(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii() { c.to_string() } else { format!("_{:x}", c as u32) }).collect()
+}
+
 /// Accepts names that are safe as a folder and file name on Windows.
 pub fn validate_name(name: &str) -> Result<()> {
     let trimmed = name.trim();
@@ -752,6 +762,12 @@ pub mod fixtures {
 mod tests {
     use super::fixtures::sample;
     use super::*;
+    #[test]
+    fn file_names_for_qemu_are_ascii() {
+        assert_eq!(ascii_only("Büro 2, größer"), "B_fcro 2, gr_f6_dfer");
+        assert_eq!(ascii_only("Plain-000001"), "Plain-000001");
+    }
+
     #[test]
     fn foreign_settings_can_be_turned_off() {
         let mut config = sample();

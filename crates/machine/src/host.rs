@@ -123,25 +123,48 @@ fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     Some((parts.next()?.ok()?, parts.next()?.ok()?, parts.next().and_then(Result::ok).unwrap_or(0)))
 }
 
-/// Text that QEMU printed or wrote to an image. On Windows that is in the code page of the system, for example when
-/// the name of a file has an umlaut.
+/// The code page in which Windows hands file names to QEMU. The app itself asks for UTF-8, so `CP_ACP` is another one.
+#[cfg(windows)]
+fn code_page() -> u32 {
+    use windows::Win32::Globalization::CP_ACP;
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::w;
+    static FOUND: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let key = w!(r"SYSTEM\CurrentControlSet\Control\Nls\CodePage");
+        let mut text = [0u16; 16];
+        let mut size = size_of_val(&text) as u32;
+        let to = Some(text.as_mut_ptr().cast());
+        let result =
+            unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("ACP"), RRF_RT_REG_SZ, None, to, Some(&mut size)) };
+        let text = String::from_utf16_lossy(&text);
+        result.ok().ok().and_then(|()| text.trim_end_matches('\0').parse().ok()).unwrap_or(CP_ACP)
+    })
+}
+
+/// A name of a file the way QEMU has it, for example in an image. `None` if it is not text here.
+#[cfg(windows)]
+pub fn name_of(bytes: &[u8]) -> Option<String> {
+    use windows::Win32::Globalization::{MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+    let convert =
+        |to: Option<&mut [u16]>| unsafe { MultiByteToWideChar(code_page(), MB_ERR_INVALID_CHARS, bytes, to) as usize };
+    if bytes.is_ascii() {
+        return String::from_utf8(bytes.to_vec()).ok();
+    }
+    let mut wide = vec![0; convert(None)];
+    let length = convert(Some(&mut wide));
+    (length > 0).then(|| String::from_utf16(&wide[..length]).ok())?
+}
+
+#[cfg(not(windows))]
+pub fn name_of(bytes: &[u8]) -> Option<String> {
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
+/// A message of QEMU, which can be in any encoding.
 pub fn text_of(bytes: &[u8]) -> String {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_owned();
-    }
-    #[cfg(windows)]
-    {
-        use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
-        let convert = |to: Option<&mut [u16]>| unsafe {
-            MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, to) as usize
-        };
-        let mut wide = vec![0; convert(None)];
-        let length = convert(Some(&mut wide));
-        if length > 0 {
-            return String::from_utf16_lossy(&wide[..length]);
-        }
-    }
-    String::from_utf8_lossy(bytes).into_owned()
+    let text = std::str::from_utf8(bytes).ok().map(str::to_owned);
+    text.or_else(|| name_of(bytes)).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// The name of a file the way QEMU prints it as JSON. That can only hold UTF-8, so on Windows most letters outside of
@@ -149,9 +172,10 @@ pub fn text_of(bytes: &[u8]) -> String {
 pub fn as_printed(name: &str) -> String {
     #[cfg(windows)]
     {
-        use windows::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+        use windows::Win32::Globalization::WideCharToMultiByte;
         let wide: Vec<u16> = name.encode_utf16().collect();
-        let convert = |to: Option<&mut [u8]>| unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, to, None, None) as usize };
+        let convert =
+            |to: Option<&mut [u8]>| unsafe { WideCharToMultiByte(code_page(), 0, &wide, to, None, None) as usize };
         let mut bytes = vec![0; convert(None)];
         let length = convert(Some(&mut bytes));
         json_text(&bytes[..length])

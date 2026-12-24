@@ -13,7 +13,7 @@ use crate::image::{
     Images, backing_name, compressed_base, delete_file, is_only_dependent, is_used_by_machines, is_used_by_others,
     stands_alone,
 };
-use crate::model::{Disk, VmConfig, is_own_file};
+use crate::model::{Disk, VmConfig, file_stem_for, is_own_file};
 use crate::packed::{self, server};
 use crate::plan;
 use crate::vm::{Event, Power, Vm};
@@ -28,6 +28,7 @@ pub(crate) fn packed_name(folder: &Path, file: &str) -> String {
 }
 
 fn free(folder: &Path, stem: &str, extension: &str) -> String {
+    let stem = file_stem_for(stem);
     let numbered = (2..).map(|n| format!("{stem}-{n}.{extension}"));
     let mut names = std::iter::once(format!("{stem}.{extension}")).chain(numbered);
     names.find(|n| !folder.join(n).exists()).unwrap()

@@ -235,6 +235,9 @@ impl Fixture {
             desktop
         };
         crate::init_controls();
+        if let Some(program) = std::env::var_os("EMUPILOT_DISK_SERVER") {
+            let _ = emupilot_core::packed::server::PROGRAM.set(program.into());
+        }
         let app = App::start(folder.join("data"));
         app.change_prefs(|p| p.vm_folder = Some(folder.join("Virtual Machines")));
         app.shell.create(&app);
@@ -713,8 +716,12 @@ fn ui_new_vm_wizard() {
 fn ui_compressed_disks() {
     let f = Fixture::start("compressed");
     let app = f.app.clone();
-    let vm = f.add_vm("alpine-arm64", "Packed");
+    // QEMU has another idea of such a name than the app, which asks Windows for UTF-8.
+    let vm = f.add_vm("alpine-arm64", "Gepäck");
+    std::fs::rename(vm.folder().join(&vm.status().config.disks[0].file), vm.folder().join("Gepäck.qcow2")).unwrap();
+    vm.edit(true, |c| c.disks[0].file = "Gepäck.qcow2".into()).unwrap();
     let original = vm.status().config.disks[0].clone();
+    let mut packed = None;
     for (compress, name) in [(true, "compress"), (false, "decompress")] {
         let shown = vm.clone();
         f.with(
@@ -738,7 +745,13 @@ fn ui_compressed_disks() {
         f.settle(Duration::from_millis(500));
         let disk = vm.status().config.disks[0].clone();
         assert_eq!((disk.file == original.file, disk.compressed.is_some()), (true, compress));
-        assert_eq!(vm.folder().join("Packed.brimg").exists(), compress);
+        packed = disk.compressed.or(packed);
+        assert_eq!(vm.folder().join(packed.as_ref().unwrap()).exists(), compress);
+        vm.take_snapshot("one", "", false).unwrap();
+        vm.delete_snapshot(vm.status().config.snapshots.items[0].id).unwrap();
+        let disk = vm.status().config.disks[0].clone();
+        assert_eq!((&disk.file, disk.compressed.is_some()), (&original.file, compress));
+        assert!(vm.folder().join(&disk.file).exists() && vm.disk_info(&disk.file).is_ok());
     }
 
     f.with(

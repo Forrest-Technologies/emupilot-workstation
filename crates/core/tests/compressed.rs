@@ -477,10 +477,11 @@ fn powering_on_twice_while_changes_are_compressed() {
         let (vm, done) = (vm.clone(), done.clone());
         std::thread::spawn(move || {
             tell.send(vm.power_on(false).is_ok()).unwrap();
+            drop(tell);
             done.wait();
         })
     });
-    let started: Vec<_> = started.iter().take(2).collect();
+    let started: Vec<_> = started.iter().collect();
     fold.join().unwrap();
     let happened = || {
         let log = std::fs::read(vm.log_file()).unwrap_or_default();
@@ -719,7 +720,13 @@ fn images_cannot_take_in_files_of_other_folders() {
         for compress in [true, false] {
             let e = import.create(&lab.qemu, &lab.dir.join("made"), compress, &|_| {}).unwrap_err();
             let e = format!("{e:#}");
-            assert!(e.contains("in another folder") || e.contains("not a file") || e.contains("too many"), "{e}");
+            assert!(
+                e.contains("in another folder")
+                    || e.contains("not a file")
+                    || e.contains("too many")
+                    || e.contains("cannot be read"),
+                "{e}"
+            );
         }
     };
     let accepted = |file: &str| {
@@ -776,45 +783,95 @@ fn images_cannot_take_in_files_of_other_folders() {
         overlay(&format!("net{n}.qcow2"), &format!("nbd://127.0.0.1:{port}/x"), format);
         refused(&format!("net{n}.qcow2"));
     }
+    // QEMU opens these parts already to describe the image.
+    let extent = format!("RW 2048 FLAT \"nbd://127.0.0.1:{port}/x\" 0\n");
+    let description =
+        format!("# Disk DescriptorFile\nversion=1\nCID=1\nparentCID=ffffffff\ncreateType=\"monolithicFlat\"\n{extent}");
+    std::fs::write(folder.join("net.vmdk"), &description).unwrap();
+    refused("net.vmdk");
+    let mut packed = vec![0; 512];
+    packed[..5].copy_from_slice(b"KDMV\x01");
+    packed[28] = 1;
+    std::fs::write(folder.join("inner.vmdk"), [&packed[..], description.as_bytes()].concat()).unwrap();
+    refused("inner.vmdk");
+    let outer = description
+        .replace(&format!("nbd://127.0.0.1:{port}/x"), "inner.vmdk")
+        .replace("FLAT", "SPARSE")
+        .replace("\" 0\n", "\"\n");
+    std::fs::write(folder.join("outer.vmdk"), outer).unwrap();
+    refused("outer.vmdk");
+    std::fs::write(folder.join("text"), format!("createType=\"monolithicFlat\"\n{extent}")).unwrap();
+    overlay("forced.qcow2", "text", "vmdk");
+    refused("forced.qcow2");
+    let patched = |file: &str, from: &[u8], to: &[u8]| {
+        let data = std::fs::read(folder.join(file)).unwrap();
+        let at = data.windows(from.len()).position(|w| w == from).unwrap();
+        std::fs::write(folder.join(file), [&data[..at], to, &data[at + from.len()..]].concat()).unwrap();
+    };
+    let address = format!("nbd://127.0.0.1:{port}/x");
+    create(&format!("data_file={}", "d".repeat(address.len())), "data.qcow2");
+    patched("data.qcow2", "d".repeat(address.len()).as_bytes(), address.as_bytes());
+    refused("data.qcow2");
+    // A name that is not text must not lead to a harmless file that is only shown the same.
+    images.create("plain.qcow2", MIB, false).unwrap();
+    std::fs::copy(folder.join("plain.qcow2"), folder.join("\u{FFFD}.qcow2")).unwrap();
+    overlay("bytes.qcow2", "Y.qcow2", "qcow2");
+    patched("bytes.qcow2", b"Y.qcow2", b"\xFF.qcow2");
+    refused("bytes.qcow2");
+    #[cfg(windows)]
+    {
+        images.create("ü.qcow2", MIB, false).unwrap();
+        overlay("decoy.qcow2", "YY.qcow2", "qcow2");
+        patched("decoy.qcow2", b"YY.qcow2", "ü.qcow2".as_bytes());
+        refused("decoy.qcow2");
+    }
     assert!(listener.accept().is_err());
 }
 
 #[test]
 fn names_can_have_letters_outside_of_ascii() {
     let Some(lab) = Lab::new() else { return };
-    let vm = lab.create("Büro, größer", false);
-    lab.io(&vm, &["write -P 1 0 12M"]);
-    vm.compress_disk("disk0").unwrap();
-    lab.io(&vm, &["write -P 2 4M 6M"]);
-    vm.store_changes().unwrap();
-    assert!(overlay(&vm) < MIB);
-    vm.take_snapshot("one", "", false).unwrap();
-    let one = vm.status().config.snapshots.items[0].id;
-    lab.io(&vm, &["write -P 3 8M 1M"]);
-    let check = ["read -P 1 0 4M", "read -P 2 4M 4M", "read -P 3 8M 1M", "read -P 2 9M 1M", "read -P 1 10M 2M"];
-    if lab.qemu.system_binary(Arch::X86_64).is_file() {
-        vm.power_on(false).unwrap();
-        vm.power_off().unwrap();
+    for (name, older) in [("Büro, größer", false), ("Älter", true)] {
+        let vm = lab.create(name, false);
+        if older {
+            // Earlier versions named the disk like the machine, which QEMU cannot start with on Windows.
+            std::fs::rename(vm.folder().join(&vm.status().config.disks[0].file), vm.folder().join("Größer, ä.qcow2"))
+                .unwrap();
+            vm.edit(true, |c| c.disks[0].file = "Größer, ä.qcow2".into()).unwrap();
+        }
+        lab.io(&vm, &["write -P 1 0 12M"]);
+        vm.compress_disk("disk0").unwrap();
+        lab.io(&vm, &["write -P 2 4M 6M"]);
         vm.store_changes().unwrap();
+        assert!(overlay(&vm) < MIB);
+        vm.take_snapshot("one", "", false).unwrap();
+        let one = vm.status().config.snapshots.items[0].id;
+        lab.io(&vm, &["write -P 3 8M 1M"]);
+        let check = ["read -P 1 0 4M", "read -P 2 4M 4M", "read -P 3 8M 1M", "read -P 2 9M 1M", "read -P 1 10M 2M"];
+        if lab.qemu.system_binary(Arch::X86_64).is_file() && !(older && cfg!(windows)) {
+            vm.power_on(false).unwrap();
+            vm.power_off().unwrap();
+            vm.store_changes().unwrap();
+        }
+        let linked = lab.open(&vm.clone_to(Some(one), true, &format!("{name}, verknüpft"), &lab.dir).unwrap());
+        lab.io(&linked, &["read -P 2 4M 6M", "read -P 1 10M 2M"]);
+        linked.delete_from_disk().unwrap();
+        vm.delete_snapshot(one).unwrap();
+        vm.compact_disk("disk0").unwrap();
+        lab.io(&vm, &check);
+        vm.decompress_disk("disk0").unwrap();
+        lab.io(&vm, &check);
     }
-    let linked = lab.open(&vm.clone_to(Some(one), true, "Verknüpft", &lab.dir).unwrap());
-    lab.io(&linked, &["read -P 2 4M 6M", "read -P 1 10M 2M"]);
-    linked.delete_from_disk().unwrap();
-    vm.delete_snapshot(one).unwrap();
-    vm.compact_disk("disk0").unwrap();
-    lab.io(&vm, &check);
-    vm.decompress_disk("disk0").unwrap();
-    lab.io(&vm, &check);
 
     // An image that builds on another one, next to a name that looks the same where such letters are lost.
     let images = Images { qemu: &lab.qemu, folder: &lab.dir };
     for name in ["Tür.qcow2", "Tor.qcow2", "Tör.qcow2"] {
         images.create(name, MIB, false).unwrap();
     }
-    images.create_overlay("Über.qcow2", "Tür.qcow2").unwrap();
-    let below = images.inspect("Über.qcow2").unwrap().backing_filename;
+    images.create_overlay("Tär.qcow2", "Tür.qcow2").unwrap();
+    let below = images.inspect("Tär.qcow2").unwrap().backing_filename;
     assert_eq!(below.as_deref(), Some("Tür.qcow2"));
-    let path = lab.dir.join("Über.qcow2").to_string_lossy().into_owned();
+    let path = lab.dir.join("Tär.qcow2").to_string_lossy().into_owned();
     images.compress(&path, None, "Packed.qcow2", "Packed.brimg", &|_| {}).unwrap();
     assert_eq!(*lab.problems.lock().unwrap(), Vec::<String>::new());
 }
