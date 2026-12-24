@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +14,8 @@ use emupilot_core::prefs::Prefs;
 use emupilot_core::update::{self, Start, Update};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION_TYPE, TokenElevationType, TokenElevationTypeFull};
+use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
+use windows::Win32::System::Threading::CREATE_DEFAULT_ERROR_MODE;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 use crate::app::{App, Cmd, PREFERENCES, app};
@@ -121,10 +124,19 @@ fn wants_previews(prefs: &Prefs) -> bool {
     prefs.update_to_previews.unwrap_or_else(update::is_preview)
 }
 
+/// Does not let Windows show a message about a program that cannot run. Until someone closes it, the start of that
+/// program does not even fail.
+fn without_messages<T>(work: impl FnOnce() -> T) -> T {
+    let before = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    let result = work();
+    unsafe { SetErrorMode(before) };
+    result
+}
+
 /// Starts the program that is in the place of `app` now, and makes sure that it does not fail right away.
 pub fn start(app: &Path, arguments: &[OsString], in_background: bool) -> Result<()> {
     if in_background {
-        launch::in_background()?;
+        without_messages(launch::in_background)?;
         // Nobody sees it fail. After an update, it at least has to say that it runs.
         let start = Instant::now();
         while !update::has_started(app) {
@@ -133,7 +145,10 @@ pub fn start(app: &Path, arguments: &[OsString], in_background: bool) -> Result<
         }
         return Ok(());
     }
-    let mut child = Command::new(app).args(arguments).spawn()?;
+    let mut command = Command::new(app);
+    // The new process would not show messages either.
+    command.args(arguments).creation_flags(CREATE_DEFAULT_ERROR_MODE.0);
+    let mut child = without_messages(|| command.spawn())?;
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(status) = child.try_wait()? {

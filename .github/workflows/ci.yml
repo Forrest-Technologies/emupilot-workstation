@@ -91,6 +91,7 @@ jobs:
           }
           function Assert-Installed($when, $hash, $tools) {
             Get-ChildItem $folder | Select-Object Name, Length | Out-Host
+            Get-Process | Where-Object MainWindowTitle | Select-Object Name, Path, MainWindowTitle | Out-Host
             if ((Get-FileHash $app).Hash -ne $hash) { throw "${when}: another app is installed." }
             foreach ($arch in 'arm64', 'x64') {
               if ((Get-Content (Join-Path $folder "emupilot-tools-$arch.exe")) -ne $tools) { throw "${when}: other tools are installed." }

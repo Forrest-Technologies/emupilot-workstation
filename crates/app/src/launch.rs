@@ -24,7 +24,7 @@ pub fn in_background() -> io::Result<()> {
     let start = |flags: PROCESS_CREATION_FLAGS| {
         let mut command = Command::new(&exe);
         command.arg("--background").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        command.creation_flags(flags.0).spawn().map(drop)
+        command.creation_flags((flags | CREATE_DEFAULT_ERROR_MODE).0).spawn().map(drop)
     };
     start(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS).or_else(|_| start(DETACHED_PROCESS))
 }
@@ -70,7 +70,7 @@ fn with_parent(command: &str, parent: HANDLE) -> Result<()> {
                 None,
                 None,
                 false,
-                EXTENDED_STARTUPINFO_PRESENT,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_DEFAULT_ERROR_MODE,
                 None,
                 None,
                 &info.StartupInfo,
