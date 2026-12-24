@@ -493,7 +493,8 @@ fn a_cloud_image_becomes_a_machine() {
     std::thread::sleep(Duration::from_millis(300));
     let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } });
     agent.write(&cancel.to_string());
-    std::thread::sleep(Duration::from_secs(3));
+    let answer = agent.answer(id);
+    assert_eq!(answer["result"]["isError"], true, "{answer}");
     let left = agent.tool("run_command", json!({ "command": "ls /srv" })).text;
     assert!(left.contains("big") && !left.contains("half"), "{left}");
 
@@ -503,7 +504,7 @@ fn a_cloud_image_becomes_a_machine() {
     agent.tool("run_command", json!({ "command": "su tester -c 'mkdir ~/Desktop'" }));
     vm.send_files(&[to.join("a")]).unwrap();
     vm.send_files(&[to.join("a"), big.clone()]).unwrap();
-    let find = r"cd /home/tester && find . -name '[aDb]*' -printf '%p %u:%g\n'";
+    let find = r"cd /home/tester && find . -name '[aDb]*' ! -path './.*' -printf '%p %u:%g\n'";
     let found = agent.tool("run_command", json!({ "command": find })).text;
     let names = found.lines().filter(|l| l.starts_with("./"));
     let mut names: Vec<&str> = names.map(|l| l.strip_suffix(" tester:tester").expect(l)).collect();
