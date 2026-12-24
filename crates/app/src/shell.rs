@@ -28,7 +28,7 @@ use crate::menus::{self, numbered};
 use crate::surface::{Surface, Target, color};
 use crate::tray::WM_TRAY;
 use crate::win::*;
-use crate::{APP_NAME, seamless};
+use crate::{APP_NAME, inspector, seamless};
 
 pub const CLASS: PCWSTR = w!("EmuPilotWorkstationMain");
 /// Another instance was started and wants this one to show itself.
@@ -619,6 +619,12 @@ impl Shell {
         s.divider(c, &mut x, r);
         s.tool_button(c, app, &mut x, r, Icon::Stretch, Cmd::FitGuest, "Fit the guest to the window now");
         s.drop_button(c, &mut x, r, Target::StretchMenu, "How to scale the guest");
+        if limit - x < c.u(38.0) {
+            return;
+        }
+        s.divider(c, &mut x, r);
+        let tip = "Inspect the hardware: processors, memory, devices and firmware (Ctrl+I)";
+        s.tool_button(c, app, &mut x, r, Icon::Cpu, Cmd::InspectHardware, tip);
     }
 
     fn paint_library(&self, c: &Canvas, r: Rect) {
@@ -1638,7 +1644,7 @@ pub fn accelerator(message: &MSG) -> bool {
         return false;
     }
     let app = app();
-    if app.console.has_input() {
+    if app.console.has_input() || inspector::owns(&app, message.hwnd) {
         return false;
     }
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
@@ -1653,6 +1659,7 @@ pub fn accelerator(message: &MSG) -> bool {
         (true, false, false, 'D') => Cmd::Settings,
         (true, false, false, 'M') => Cmd::SnapshotManager,
         (true, false, false, 'G') => Cmd::GrabInput,
+        (true, false, false, 'I') => Cmd::InspectHardware,
         (true, false, true, 'P') => Cmd::TogglePause,
         (true, false, shift, _) if key == VK_TAB.0 => {
             if shift {

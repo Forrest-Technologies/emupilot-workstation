@@ -62,6 +62,7 @@ pub fn shortcuts(owner: HWND) {
              Ctrl+Shift+P|Pause or continue\n\
              Ctrl+D|Virtual machine settings\n\
              Ctrl+M|Snapshot manager\n\
+             Ctrl+I|Inspect the hardware\n\
              Ctrl+Tab, Ctrl+W|Next tab, close tab\n\
              F9|Show or hide the library\n\
              F2|Rename in the library",

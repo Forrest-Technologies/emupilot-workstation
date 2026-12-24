@@ -348,6 +348,11 @@ fn parse_registers(text: &str) -> Vec<(String, u64)> {
     values
 }
 
+/// Whether the debugger knows this register, so that it can be changed on an emulated processor.
+pub fn can_change_register(arch: Arch, name: &str) -> bool {
+    register_number(arch, name).is_some()
+}
+
 /// Numbers of registers in the debugger protocol, and how many bytes they have.
 fn register_number(arch: Arch, name: &str) -> Option<(u32, usize)> {
     let name = name.to_ascii_lowercase();

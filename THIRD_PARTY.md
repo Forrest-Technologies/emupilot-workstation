@@ -2,7 +2,7 @@
 
 EmuPilot Workstation is maintained by Forrest Technologies. Its Rust workspace comes from the company’s ForTech Virt Rust worktree. The project owner selected Apache-2.0 for the source in this repository. See [LICENSE](LICENSE). The old workspace manifest used a proprietary identifier. No old repository history, compiled assets or alternative application sources are included.
 
-The application icon and vector flight mark were drawn for EmuPilot. Control glyphs are drawn from the project’s Rust path definitions. Segoe UI is requested from Windows. No font files, stock imagery, vendor logos or third-party screenshots are distributed.
+The application icon and vector flight mark were drawn for EmuPilot. Control glyphs are drawn from the project’s Rust path definitions. Segoe UI and Consolas are requested from Windows. No font files, stock imagery, vendor logos or third-party screenshots are distributed.
 
 ## Runtime dependencies
 

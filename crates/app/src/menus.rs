@@ -263,6 +263,7 @@ pub fn machine(app: &App, vm: Option<&Arc<Vm>>, context: bool) -> Vec<Entry> {
         .item("Connect with SS&H...", Cmd::Ssh)
         .sub("&Snapshot", snapshots(app, vm))
         .item("&Capture Screen...", Cmd::CaptureScreen)
+        .full("&Inspect Hardware...", "Ctrl+I", Some(Icon::Cpu), Cmd::InspectHardware)
         .separator();
     let mut manage = Builder::new(app, vm);
     manage

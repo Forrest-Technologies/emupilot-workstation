@@ -20,9 +20,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-pub use cpu::{Registers, Stop};
+pub use cpu::{Registers, Stop, can_change_register};
 pub use gdb::Trap;
-pub use memory::{Kind, MAX_READ, Region, Space, View};
+pub use memory::{Glance, Kind, MAX_READ, Region, Space, View};
 use probe::Probe;
 pub use trace::Recording;
 
@@ -261,13 +261,22 @@ impl Hardware {
     }
 
     fn find_device(&self, wanted: impl Fn(&str) -> bool) -> Result<Option<String>> {
-        let path = "/machine/unattached";
-        let devices = self.session.qmp.execute("qom-list", json!({ "path": path }))?;
-        let mut devices = devices.as_array().into_iter().flatten();
-        Ok(devices.find_map(|d| {
-            let kind = d["type"].as_str()?.strip_prefix("child<")?.strip_suffix('>')?;
-            wanted(kind).then(|| format!("{path}/{}", d["name"].as_str().unwrap_or_default()))
-        }))
+        // The chipset of a PC keeps some to itself, and a machine only has the place of its own chipset.
+        for path in ["/machine/unattached", "/machine/q35", "/machine/i440fx"] {
+            let devices = match self.session.qmp.execute("qom-list", json!({ "path": path })) {
+                Err(e) if path == "/machine/unattached" => return Err(e),
+                devices => devices.unwrap_or(Value::Null),
+            };
+            let mut devices = devices.as_array().into_iter().flatten();
+            let found = devices.find_map(|d| {
+                let kind = d["type"].as_str()?.strip_prefix("child<")?.strip_suffix('>')?;
+                wanted(kind).then(|| format!("{path}/{}", d["name"].as_str().unwrap_or_default()))
+            });
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
     }
 
     /// Objects and properties at a place in QEMU's tree, such as `/machine/peripheral`.

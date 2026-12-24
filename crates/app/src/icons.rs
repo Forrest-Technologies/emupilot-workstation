@@ -152,6 +152,18 @@ icons! {
         line("M12 5V2.5", 0xE8F1F9, 1.8), fill("M12 0.8A1.7 1.7 0 1 1 11.99 0.8Z M4 6H20V19H4Z M1 10H3V15H1Z M21 10H23V15H21Z", 0xE8F1F9),
         fill("M8.6 9.4A1.7 1.7 0 1 1 8.59 9.4Z M15.4 9.4A1.7 1.7 0 1 1 15.39 9.4Z M8 15H16V16.6H8Z", 0x12466F),
     ],
+    Lock: [line("M8 11V7.5A4 4 0 0 1 16 7.5V11", INK, 2.0), fill("M5 10.5H19V21H5Z", INK), fill("M10.8 14H13.2V18H10.8Z", SKY)],
+    Unlocked: [line("M8 11V6.5A4 4 0 0 1 15.8 5.2", AMBER, 2.0), fill("M5 10.5H19V21H5Z", AMBER), fill("M10.8 14H13.2V18H10.8Z", SKY)],
+    Step: [fill("M4 4L14 12L4 20Z", GREEN), fill("M16 4H19.5V20H16Z", GREEN)],
+    Refresh: [line("M19 12A7 7 0 1 1 16.6 6.7", INK, 2.2), fill("M14 1.5L21 5.5L14.5 10Z", INK)],
+    Board: [
+        fill("M2 5H22V17H2Z", 0x5C6C7A), fill("M5 8H11V14H5Z", INK),
+        line("M14 8.5H19 M14 11H19 M14 13.5H17", 0x9FC3DF, 1.4), line("M5 17V20 M8 17V20 M11 17V20 M14 17V20", AMBER, 1.6),
+    ],
+    Firmware: [
+        line("M8 3V6 M12 3V6 M16 3V6 M8 18V21 M12 18V21 M16 18V21", 0x8A97A3, 1.6), fill("M3 6H21V18H3Z", INK),
+        line("M6.5 10H17.5 M6.5 14H13", SKY, 1.6),
+    ],
     Search: [line("M10 3.5A6.5 6.5 0 1 1 9.99 3.5Z M15 15L21 21", 0x77838F, 2.0)],
     Close: [line("M6 6L18 18 M18 6L6 18", INK, 2.0)],
     Maximize: [line("M5 5H19V19H5Z",INK,1.7)],

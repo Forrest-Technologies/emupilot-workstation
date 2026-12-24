@@ -17,6 +17,7 @@ It is version 0.1 and there are no releases yet, only CI builds. There is also a
 - Connects VMs over private networks.
 - Runs guests that match the host CPU at hardware speed through Windows Hypervisor Platform. Other guests are emulated, which is much slower.
 - Shares folders with Windows guests that have EmuPilot Tools installed.
+- Shows and changes the registers, memory and devices of a running guest.
 
 ## Install on Windows
 
@@ -34,6 +35,7 @@ If the app can't find QEMU, set the folder in **Edit > Preferences > QEMU and Dr
 | Switch tabs | Ctrl+Alt+Left / Right |
 | Full screen | Ctrl+Alt+Enter |
 | Snapshots | Ctrl+M |
+| Inspect the hardware | Ctrl+I |
 | Show or hide the machine list | F9 |
 
 ## Connect an agent
@@ -74,6 +76,21 @@ Snapshots don't cover shared folders, so files a guest changed on your computer 
 Snapshots live with the VM and are not backups.
 
 <br clear="right">
+
+## Inspect the hardware
+
+**VM > Inspect Hardware** (Ctrl+I) opens a window with the same low-level access that agents have:
+
+![The Hardware Inspector with the registers and next instructions of a paused x64 guest](docs/screenshots/inspector.png)
+
+- **Processor**: registers, privilege level, flags and the next instructions. Click a register to change it, or an instruction to run until the guest gets there.
+- **Memory**: a map of the machine and a hex view that highlights bytes as they change. Type over bytes and press Enter to write them.
+- **Devices**: PCI devices with their addresses and configuration space, which you can edit. You can also raise interrupts.
+- **Firmware**: ACPI tables and UEFI variables, for viewing only.
+
+The window can pause and resume the guest, but does nothing else to it until you choose **Allow Changes**. A wrong write can crash the guest or damage its data, so take a snapshot first.
+
+Changing registers requires an emulated guest. Stepping and virtual addresses work on emulated guests and on hardware-accelerated ARM64 guests, not on accelerated x86_64 guests.
 
 ## Other platforms
 

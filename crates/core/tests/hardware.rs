@@ -31,6 +31,18 @@ fn memory_and_devices_work(vm: &Arc<Vm>) {
     let nowhere = hardware.read(Space::Physical, 0x7F_FFFF_0000, 4, 4).unwrap_err();
     assert!(nowhere.to_string().contains("Nothing is at"), "{nowhere}");
 
+    // Watching stops where a device begins, and says so instead of reading it.
+    let seen = hardware.glance(Space::Physical, across, text.len()).unwrap();
+    assert_eq!((seen.physical, seen.kind, seen.bytes.as_slice()), (across, Kind::Ram, text.as_slice()));
+    let map = hardware.map(false).unwrap();
+    // Flash counts as a device for as long as the firmware writes to it.
+    let device = map.iter().find(|r| r.kind == Kind::Device && !r.name.contains("flash")).unwrap();
+    let seen = hardware.glance(Space::Physical, device.start, 16).unwrap();
+    assert_eq!((seen.kind, seen.name.as_str(), seen.bytes.len()), (Kind::Device, device.name.as_str(), 0));
+    let ram = map.iter().rfind(|r| r.kind == Kind::Ram).unwrap();
+    assert_eq!(hardware.glance(Space::Physical, ram.last - 7, 64).unwrap().bytes.len(), 8);
+    assert!(hardware.glance(Space::Physical, 0x7F_FFFF_0000, 4).is_err());
+
     // The firmware could still be setting up the same devices.
     vm.pause().unwrap();
     // The first device on the first bus is the host bridge, and the network adapter is somewhere behind it.
@@ -49,7 +61,10 @@ fn memory_and_devices_work(vm: &Arc<Vm>) {
     assert!(tables.iter().any(|t| t.signature == "DSDT") && tables.iter().any(|t| t.signature == "FACP"));
     let properties = hardware.properties("/machine/peripheral/net0-dev").unwrap();
     assert!(properties.iter().any(|p| p.name == "mac" && p.value.is_string()));
-    assert!(hardware.set_interrupt(9999, true).is_err());
+    hardware.set_interrupt(20, true).unwrap();
+    hardware.set_interrupt(20, false).unwrap();
+    let missing = hardware.set_interrupt(9999, true).unwrap_err();
+    assert!(missing.to_string().contains("no interrupt line"), "{missing}");
     assert!(hardware.ask_monitor(None, "info version").unwrap().contains("11."));
     assert!(hardware.ask_monitor(None, "quit").is_err());
 
