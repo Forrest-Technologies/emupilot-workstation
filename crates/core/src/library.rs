@@ -349,7 +349,6 @@ impl Vm {
         files.extend(config.saved_state.iter().map(|s| s.file.clone()));
         files.extend(config.setup_volume.clone());
         files.extend(config.options.board.files().cloned());
-        let served = files.iter().any(|f| packed::is_packed(&self.folder().join(f)));
         files.push(self.nvram_file());
         files
             .extend(["emupilot-workstation.log", "emupilot-workstation-previous.log", LOG, OLD_LOG].map(str::to_owned));
@@ -368,8 +367,8 @@ impl Vm {
             }
         }
         let _ = std::fs::remove_dir_all(self.folder().join(CAPTURES));
-        dismiss(self.folder());
-        // A server on Windows occupies the folder until it notices that it is no longer needed.
+        let served = dismiss(self.folder());
+        // A server on Windows may occupy the folder until it notices that it is no longer needed.
         for _ in 0..if served { 20 } else { 1 } {
             if std::fs::remove_dir(self.folder()).is_ok()
                 || self.folder().read_dir().is_ok_and(|mut d| d.next().is_some())
@@ -427,6 +426,7 @@ impl Vm {
 /// Checks that a file is a disk image that a machine in the folder `machine` can use, and returns its size in bytes.
 pub fn inspect_disk(qemu: &Qemu, path: &Path, machine: &Path) -> Result<u64> {
     let folder = path.parent().unwrap_or(Path::new("."));
+    let info = Images { qemu, folder }.inspect(&path.to_string_lossy())?;
     if is_bound_elsewhere(path, machine) {
         bail!(
             "'{}' only holds the changes to a compressed disk that another file or folder uses. Clone or export the \
@@ -434,7 +434,6 @@ pub fn inspect_disk(qemu: &Qemu, path: &Path, machine: &Path) -> Result<u64> {
             path.display()
         );
     }
-    let info = Images { qemu, folder }.inspect(&path.to_string_lossy())?;
     let probe = Disk {
         id: String::new(),
         file: path.to_string_lossy().into_owned(),

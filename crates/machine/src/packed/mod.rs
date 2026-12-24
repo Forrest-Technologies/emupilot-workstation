@@ -300,8 +300,10 @@ struct Known {
     used: BTreeSet<PathBuf>,
     /// Everything else, such as copies.
     other: Vec<PathBuf>,
-    /// Some that machines use are not there.
-    missing: bool,
+    /// Those that disks of machines belong to, whether they are there or not.
+    needed: BTreeSet<Uuid>,
+    /// There is a disk that is damaged so badly that nobody knows what it belongs to.
+    unclear: bool,
 }
 
 impl Known {
@@ -315,12 +317,15 @@ impl Known {
                 && let Ok(config) = crate::model::VmConfig::load(&path)
             {
                 let snapshots = config.snapshots.items.iter().flat_map(|s| &s.config.disks);
-                let names = config.disks.iter().chain(snapshots).filter_map(|d| d.compressed.as_ref());
-                for path in names.map(|n| folder.join(n)) {
+                for disk in config.disks.iter().chain(snapshots) {
+                    let Some(name) = &disk.compressed else { continue };
+                    let path = folder.join(name);
                     if path.is_file() {
                         known.used.insert(path);
-                    } else {
-                        known.missing = true;
+                    }
+                    match crate::image::lowest_overlay(folder, &disk.file) {
+                        Ok(lowest) => known.needed.extend(lowest.and_then(|(_, address)| server::id_in(&address))),
+                        Err(e) => known.unclear |= e.kind() != io::ErrorKind::NotFound,
                     }
                 }
             }
@@ -345,8 +350,8 @@ impl Known {
         if used.is_some() {
             return used.filter(|_| !several);
         }
-        // What is left could be an older copy of one that is damaged or not there.
-        if self.missing || self.used.iter().any(|p| Image::open(p).is_err()) {
+        // What is left would be an older copy of one that is damaged, replaced or not there.
+        if self.unclear || self.needed.contains(&id) {
             return None;
         }
         let (other, several) = only(&mut self.other.iter());

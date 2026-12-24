@@ -619,6 +619,10 @@ fn an_older_copy_does_not_replace_a_missing_disk() {
     refused();
     std::fs::write(vm.folder().join("M.brimg"), "damaged").unwrap();
     refused();
+    // Somebody restored the wrong file.
+    let other = lab.create("Other", true);
+    std::fs::copy(other.folder().join("Other.brimg"), vm.folder().join("M.brimg")).unwrap();
+    refused();
     std::fs::remove_file(vm.folder().join("M.brimg")).unwrap();
     std::fs::rename(lab.dir.join("M.brimg"), vm.folder().join("M.brimg")).unwrap();
     vm.store_changes().unwrap();
@@ -695,7 +699,7 @@ fn images_cannot_take_in_files_of_other_folders() {
     let Some(lab) = Lab::new() else { return };
     let secret = lab.dir.join("secret");
     std::fs::write(&secret, vec![b's'; MIB as usize]).unwrap();
-    let folder = lab.dir.join("given");
+    let folder = lab.dir.join("Bücher");
     std::fs::create_dir(&folder).unwrap();
     let images = Images { qemu: &lab.qemu, folder: &folder };
     let refused = |file: &str| {
@@ -772,9 +776,40 @@ fn a_disk_of_two_machines_keeps_its_changes() {
     std::fs::copy(&vm.file, &second).unwrap();
     let before = std::fs::read(vm.folder().join("A.qcow2")).unwrap();
     vm.store_changes().unwrap();
+    assert!(vm.compact_disk("disk0").is_err() && vm.decompress_disk("disk0").is_err());
     assert!(std::fs::read(vm.folder().join("A.qcow2")).unwrap() == before);
     std::fs::remove_file(second).unwrap();
     vm.store_changes().unwrap();
     assert!(std::fs::metadata(vm.folder().join("A.qcow2")).unwrap().len() < MIB);
     lab.io(&vm, &["read -P 1 0 6M"]);
+}
+
+#[test]
+fn a_missing_disk_does_not_affect_other_machines() {
+    let Some(lab) = Lab::new() else { return };
+    let broken = lab.create("B", true);
+    let folder = broken.folder().to_owned();
+    std::fs::remove_file(folder.join("B.brimg")).unwrap();
+    let vm = lab.open(&NewVm { folder, ..lab.spec("A") }.create(&lab.qemu).unwrap());
+    lab.io(&vm, &["write -P 1 0 6M"]);
+    let before = std::fs::read(&vm.file).unwrap();
+    vm.compress_disk("disk0").unwrap();
+    // As if this had been interrupted before the configuration was saved.
+    std::fs::write(&vm.file, before).unwrap();
+    let vm = lab.open(&vm.file);
+    vm.store_changes().unwrap();
+    assert_eq!(compressed(&vm), "A.brimg");
+    lab.io(&vm, &["read -P 1 0 6M"]);
+    assert!(broken.power_on(false).is_err());
+}
+
+#[test]
+fn a_disk_with_snapshots_can_be_attached_again() {
+    let Some(lab) = Lab::new() else { return };
+    let vm = lab.create("A", true);
+    vm.take_snapshot("one", "", false).unwrap();
+    let file = vm.status().config.disks[0].file.clone();
+    assert_ne!(file, "A.qcow2");
+    inspect_disk(&lab.qemu, &vm.folder().join(&file), vm.folder()).unwrap();
+    assert!(inspect_disk(&lab.qemu, &vm.folder().join(&file), &lab.dir).is_err());
 }

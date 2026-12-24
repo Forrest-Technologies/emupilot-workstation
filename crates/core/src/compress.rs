@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::image::{
     Images, backing_name, compressed_base, delete_file, is_only_dependent, is_used_by_machines, is_used_by_others,
-    read_backing_name,
+    stands_alone,
 };
 use crate::model::{Disk, VmConfig, is_own_file};
 use crate::packed::{self, server};
@@ -44,6 +44,9 @@ impl Vm {
         }
         let config = self.corrected(&config).unwrap_or(config);
         let disk = config.disks.iter().find(|d| d.id == id).cloned().context("The disk no longer exists.")?;
+        if plan::image_format(&disk) == "qcow2" && is_used_by_machines(self.folder(), &disk.file, &self.file) {
+            bail!("Another virtual machine in the folder uses '{}' as well.", disk.file);
+        }
         Ok((config, disk))
     }
 
@@ -65,7 +68,7 @@ impl Vm {
             if disk.compressed.is_none() {
                 let path = packed.filter(adopts);
                 disk.compressed = path.and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
-            } else if matches!(read_backing_name(&file), Ok(None)) && disk.own_compressed().is_some() {
+            } else if stands_alone(&file) && disk.own_compressed().is_some() {
                 disk.compressed = None;
             }
         }
@@ -100,6 +103,8 @@ impl Vm {
         let _operation = self.begin("Compressing disk")?;
         let (config, disk) = self.compressible(id, "compress")?;
         ensure!(disk.own_compressed().is_none(), "The disk is already compressed.");
+        // Otherwise the new compressed disk would look like a copy of one that an interruption left behind.
+        self.correct()?;
         let qemu = self.env.qemu()?;
         let images = Images { qemu: &qemu, folder: self.folder() };
         let format = plan::image_format(&disk);

@@ -40,12 +40,17 @@ pub fn address(id: Uuid) -> String {
 
 /// The compressed disk that an overlay in `folder` refers to.
 pub fn resolve(folder: &Path, backing: &str) -> Option<PathBuf> {
-    let name = backing.strip_prefix("nbd+unix:///")?.strip_suffix(&format!("?socket={SOCKET}"))?;
-    find(folder, name).map(|(path, _)| path)
+    Known::of(folder).find(id_in(backing)?).map(|(path, _)| path)
+}
+
+/// The identity of the compressed disk with this address, if it is one.
+pub(super) fn id_in(address: &str) -> Option<Uuid> {
+    let name = address.strip_prefix("nbd+unix:///")?.strip_suffix(&format!("?socket={SOCKET}"))?;
+    Uuid::try_parse(name).ok()
 }
 
 pub fn is_address(backing: &str) -> bool {
-    backing.starts_with("nbd+unix:///") && backing.ends_with(&format!("?socket={SOCKET}"))
+    id_in(backing).is_some()
 }
 
 fn find(folder: &Path, name: &str) -> Option<(PathBuf, Image)> {
@@ -120,7 +125,10 @@ pub fn run(folder: &Path) -> Result<()> {
         // The path of a socket is short, but it may be relative.
         std::env::set_current_dir(folder)?;
         let socket = Path::new(SOCKET);
-        if answers(socket) { Ok(None) } else { Ok(Some(Listener::bind(socket)?)) }
+        let listener = if answers(socket) { None } else { Some(Listener::bind(socket)?) };
+        // Windows cannot delete a folder that a process works in.
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+        Ok(listener)
     };
     let started = start();
     let answer = started.as_ref().map_or_else(|e| format!("{e:#}").replace(['\r', '\n'], " "), |_| READY.to_owned());
@@ -128,14 +136,14 @@ pub fn run(folder: &Path) -> Result<()> {
     writeln!(out, "{answer}")?;
     out.flush()?;
     if let Some(listener) = started? {
-        serve(&listener, folder, Near { folder: PathBuf::new(), link: false });
+        serve(&listener, folder, Near { folder: folder.clone(), link: false });
     }
     Ok(())
 }
 
-/// Ends the server of `folder`, so that the folder can be deleted.
-pub fn dismiss(folder: &Path) {
-    let _ = std::fs::remove_file(folder.join(SOCKET));
+/// Ends the server of `folder`, so that the folder can be deleted. Returns whether there was one.
+pub fn dismiss(folder: &Path) -> bool {
+    std::fs::remove_file(folder.join(SOCKET)).is_ok()
 }
 
 /// A path to a folder that is short enough for a socket.

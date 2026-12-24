@@ -52,14 +52,41 @@ impl ImageInfo {
         let beside = folder.join(&self.filename);
         let beside = beside.parent().unwrap_or(folder);
         let extents = data["extents"].as_array().into_iter().flatten().map(|e| &e["filename"]);
-        let mut parts = extents.chain([&data["data-file"]]).filter_map(|name| name.as_str());
+        let parts = extents.chain([&data["data-file"]]).filter_map(|name| name.as_str());
+        let mut parts = parts.filter(|name| *name != self.filename);
         // Relative names begin where QEMU runs, or where the image is. What is not a file here is something else.
         let inside = |name: &str| {
+            if !is_path(name) {
+                return false;
+            }
             let found: Vec<_> = [folder, beside].iter().map(|f| f.join(name)).filter(|p| p.exists()).collect();
             !found.is_empty() && found.iter().all(|part| is_beside(part, &folder.join(&self.filename)))
         };
         parts.find(|name| !inside(name)).map(str::to_owned)
     }
+}
+
+/// Whether QEMU takes a name for a path. Before a colon it expects the kind of address, unless the path is complete.
+fn is_path(name: &str) -> bool {
+    Path::new(name).is_absolute() || !name.contains(':')
+}
+
+/// Whether a path leads to another computer or a device, unless `folder` is there as well. Windows would sign in to
+/// that computer only to see whether the file exists.
+fn is_remote(path: &Path, folder: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let place = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                Some((server.to_ascii_lowercase(), share.to_ascii_lowercase()))
+            }
+            _ => Some((prefix.as_os_str().to_owned(), Default::default())),
+        },
+        _ => None,
+    };
+    let there = place(path);
+    there.is_some() && there != place(folder)
 }
 
 /// The path without links, as far as the drive can tell.
@@ -131,8 +158,6 @@ impl Images<'_> {
         if packed::is_packed(&self.folder.join(file)) {
             return self.info(file);
         }
-        self.require_base(file)?;
-        self.serve(&[file])?;
         let first = self.info_as(file, None)?;
         if let (Some("raw"), Some(other)) = (known_format(file), &first.backing_filename) {
             bail!("'{file}' only holds the differences to another image, '{other}'.");
@@ -145,18 +170,21 @@ impl Images<'_> {
             }
             let Some(below) = info.full_backing_filename.or(info.backing_filename) else { return Ok(first) };
             if server::is_address(&below) {
+                ensure!(server::resolve(self.folder, &below).is_some(), "{}", without_base(file));
                 return Ok(first);
             }
-            // Before a colon QEMU expects the kind of address, unless the path is complete.
             let path = self.folder.join(&below);
             ensure!(
-                path.is_file() && (Path::new(&below).is_absolute() || !below.contains(':')),
+                is_path(&below) && !is_remote(&path, self.folder) && path.is_file(),
                 "'{file}' depends on '{below}', which is not a file on this computer."
             );
             info = self.info_as(&below, info.backing_filename_format.as_deref())?;
             // Any file can pass for a raw disk.
             if !IMAGES.contains(&&*info.format) && !is_beside(&path, &self.folder.join(file)) {
-                bail!("A part of '{file}' is in another folder: '{below}'. Move it next to the image first.");
+                bail!(
+                    "A part of '{file}' is in another folder: '{below}'. Clone or export the virtual machine it \
+                     belongs to, or move it next to the image."
+                );
             }
         }
         bail!("'{file}' depends on too many other images.")
@@ -165,10 +193,7 @@ impl Images<'_> {
     /// Fails for an overlay without the compressed disk that it depends on.
     fn require_base(&self, file: &str) -> Result<()> {
         if compressed_base(self.folder, file) == Some(None) {
-            bail!(
-                "'{file}' only holds the changes to a compressed disk, which could not be found, is damaged, or of \
-                 which there is more than one copy. Clone or export the virtual machine it belongs to."
-            );
+            bail!(without_base(file));
         }
         Ok(())
     }
@@ -539,8 +564,7 @@ pub fn is_used_by_others(folder: &Path, file: &str, own: &Path) -> bool {
 
 /// Whether a machine in `folder` other than `own` has one of its files as a disk.
 pub fn is_used_by_machines(folder: &Path, file: &str, own: &Path) -> bool {
-    configurations(folder)
-        .any(|(p, c)| p.file_name() != own.file_name() && files_of(&c).iter().any(|f| is_same(f, file)))
+    configurations(folder).any(|(p, c)| real(&p) != real(own) && files_of(&c).iter().any(|f| is_same(f, file)))
 }
 
 /// Whether a name in a configuration or an overlay means this file of its folder.
@@ -563,7 +587,7 @@ pub fn delete_file(path: &Path) -> Result<()> {
     Ok(std::fs::remove_file(path)?)
 }
 
-/// Whether an overlay is the only one that depends on a compressed disk.
+/// Whether an overlay is the only one that depends on a compressed disk, and does so directly.
 pub fn is_only_dependent(folder: &Path, file: &str, packed: &Path) -> bool {
     let others = |image: Image| dependents(folder, &|b| b == server::address(image.id()), Some(file));
     Image::open(packed).and_then(others).is_ok_and(|others| others.is_empty())
@@ -573,30 +597,40 @@ pub fn is_only_dependent(folder: &Path, file: &str, packed: &Path) -> bool {
 /// overlay does or it is somewhere else.
 pub fn is_bound_elsewhere(path: &Path, folder: &Path) -> bool {
     let (Some(beside), Some(name)) = (path.parent(), path.file_name()) else { return false };
-    let name = name.to_string_lossy();
-    match compressed_base(beside, &name) {
-        None => false,
-        Some(None) => true,
-        Some(Some(packed)) => real(beside) != real(folder) || !is_only_dependent(beside, &name, &packed),
-    }
+    let Ok(Some((lowest, address))) = lowest_overlay(beside, &name.to_string_lossy()) else { return false };
+    let Some(packed) = server::resolve(beside, &address) else { return true };
+    // With snapshots, there are more overlays between the file and the compressed disk. A machine that writes to
+    // one of them would damage what is above.
+    let written = |(_, config): (PathBuf, VmConfig)| {
+        config.disks.iter().any(|d| lowest != path && real(&beside.join(&d.file)) == real(&lowest))
+    };
+    real(beside) != real(folder)
+        || !is_only_dependent(beside, &lowest.to_string_lossy(), &packed)
+        || configurations(beside).any(written)
 }
 
 /// The compressed disk at the end of the chain that `file` begins. The inner `None` says that there is one, but
 /// it cannot be found from `folder`.
 pub fn compressed_base(folder: &Path, file: &str) -> Option<Option<PathBuf>> {
+    let (_, address) = lowest_overlay(folder, file).ok()??;
+    Some(server::resolve(folder, &address))
+}
+
+/// The overlay in the chain that `file` begins that is directly on a compressed disk, and the disk's address.
+pub fn lowest_overlay(folder: &Path, file: &str) -> std::io::Result<Option<(PathBuf, String)>> {
     let mut path = folder.join(file);
     // Longer chains than this are not made by the app, and could go in circles.
     for _ in 0..256 {
         if known_format(&path.to_string_lossy()).is_some() {
-            return None;
+            return Ok(None);
         }
-        let backing = backing_name(&path)?;
+        let Some(backing) = read_backing_name(&path)? else { return Ok(None) };
         if server::is_address(&backing) {
-            return Some(server::resolve(folder, &backing));
+            return Ok(Some((path, backing)));
         }
         path = path.parent().unwrap_or(folder).join(backing);
     }
-    None
+    Ok(None)
 }
 
 /// The backing file that a qcow2 image names, without the help of QEMU.
@@ -604,23 +638,40 @@ pub fn backing_name(path: &Path) -> Option<String> {
     read_backing_name(path).ok().flatten()
 }
 
-/// The same, for when it matters whether the file could be read.
-pub fn read_backing_name(path: &Path) -> std::io::Result<Option<String>> {
+fn read_backing_name(path: &Path) -> std::io::Result<Option<String>> {
     let mut file = std::fs::File::open(path)?;
-    let mut header = Vec::new();
-    file.by_ref().take(20).read_to_end(&mut header)?;
-    if header.len() < 20 || &header[..4] != b"QFI\xfb" {
+    let Some((offset, length)) = backing_place(&mut file)?.filter(|(offset, length)| *offset != 0 && *length <= 1023)
+    else {
         return Ok(None);
-    }
-    let offset = u64::from_be_bytes(header[8..16].try_into().unwrap());
-    let length = u32::from_be_bytes(header[16..].try_into().unwrap());
-    if offset == 0 || length > 1023 {
-        return Ok(None);
-    }
+    };
     let mut name = vec![0; length as usize];
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(&mut name)?;
     Ok(String::from_utf8(name).ok())
+}
+
+/// Where a qcow2 image holds the name of its backing file, and how long it is. `None` for any other file.
+fn backing_place(file: &mut std::fs::File) -> std::io::Result<Option<(u64, u32)>> {
+    let mut header = Vec::new();
+    file.take(20).read_to_end(&mut header)?;
+    let whole = header.len() == 20 && header.starts_with(b"QFI\xfb");
+    let place = || {
+        (u64::from_be_bytes(header[8..16].try_into().unwrap()), u32::from_be_bytes(header[16..].try_into().unwrap()))
+    };
+    Ok(whole.then(place))
+}
+
+/// Whether a file certainly is a qcow2 image without a backing file.
+pub fn stands_alone(path: &Path) -> bool {
+    let place = std::fs::File::open(path).and_then(|mut file| backing_place(&mut file));
+    place.is_ok_and(|place| place.is_some_and(|(offset, _)| offset == 0))
+}
+
+fn without_base(file: &str) -> String {
+    format!(
+        "'{file}' only holds the changes to a compressed disk, which could not be found, is damaged, or of which \
+         there is more than one copy. Clone or export the virtual machine it belongs to."
+    )
 }
 
 /// An image under the name that QEMU can open it by.
