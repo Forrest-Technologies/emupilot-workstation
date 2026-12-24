@@ -36,9 +36,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'The compiler targets could not be installed' }
 
     New-Item -ItemType Directory -Force dist | Out-Null
-    Build-Package 'emupilot-workstation' $hostArch
-    Copy-Item "target\$($guests[$hostArch])\release\emupilot-workstation.exe" dist\
     foreach ($architecture in $guests.Keys) {
+        Build-Package 'emupilot-workstation' $architecture
+        $app = "target\$($guests[$architecture])\release\emupilot-workstation.exe"
+        Copy-Item $app "dist\emupilot-workstation-$architecture.exe"
+        if ($architecture -eq $hostArch) { Copy-Item $app dist\ }
         Build-Package 'emupilot-tools' $architecture
         Copy-Item "target\$($guests[$architecture])\release\emupilot-tools.exe" "dist\emupilot-tools-$architecture.exe"
     }

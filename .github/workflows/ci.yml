@@ -1,5 +1,5 @@
 name: Rust
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
@@ -15,11 +15,30 @@ jobs:
       - run: cargo +stable build --locked --workspace
       - run: cargo +stable test --locked --workspace -- --test-threads=1
       - run: cargo +stable check --locked --workspace --target aarch64-pc-windows-msvc
+      - name: Build both Windows architectures
+        shell: pwsh
+        run: ./build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: |
+            dist/emupilot-workstation-x64.exe
+            dist/emupilot-tools-*.exe
+            LICENSE
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64
+          path: |
+            dist/emupilot-workstation-arm64.exe
+            dist/emupilot-tools-*.exe
+            LICENSE
+          if-no-files-found: error
   shared:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -28,6 +47,12 @@ jobs:
       - run: cargo clippy --locked -p emupilot-machine -p emupilot-tools-proto --all-targets -- -D warnings
       - run: cargo test --locked -p emupilot-machine -p emupilot-tools-proto
       - run: cargo check --locked -p emupilot-core --test local_host
+      - run: cargo rustc --locked --release -p emupilot-core --lib --crate-type staticlib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.os }}
+          path: target/release/libemupilot_core.a
+          if-no-files-found: error
   android-native:
     runs-on: ubuntu-latest
     steps:
@@ -42,3 +67,10 @@ jobs:
           cargo clippy --locked -p emupilot-android --target aarch64-linux-android -- -D warnings
           cargo build --locked -p emupilot-android --target aarch64-linux-android --release
           cargo test --locked -p emupilot-machine -p emupilot-tools-proto --target aarch64-linux-android --no-run
+
+      - name: Assemble, sign and verify a private test APK
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libarchive-tools fonts-dejavu-core
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          bash crates/android/ci-package.sh
