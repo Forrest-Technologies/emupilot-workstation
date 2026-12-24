@@ -123,8 +123,9 @@ fn wants_previews(prefs: &Prefs) -> bool {
     prefs.update_to_previews.unwrap_or_else(update::is_preview)
 }
 
-/// Starts the program that is in the place of `app` now, and makes sure that it runs.
-pub fn start(app: &Path, arguments: &[OsString], in_background: bool) -> Result<()> {
+/// Starts the program that is in the place of `app` now, and makes sure that it runs. `is_running` tells whether any
+/// process is the running app.
+pub fn start(app: &Path, arguments: &[OsString], in_background: bool, is_running: impl Fn() -> bool) -> Result<()> {
     let child: OwnedHandle = match in_background {
         true => launch::in_background()?,
         false => Command::new(app).args(arguments).spawn()?.into(),
@@ -142,12 +143,15 @@ pub fn start(app: &Path, arguments: &[OsString], in_background: bool) -> Result<
             has_ended = true;
         }
         // Before it says so, it may still wait for someone to close a message that something it needs is missing.
-        let has_started = update::has_started(app);
+        let has_started = update::has_started(app) || is_running();
         if has_started && (has_ended || start.elapsed() > Duration::from_secs(3)) {
             return Ok(());
         }
         if !has_started && start.elapsed() > Duration::from_secs(30) {
-            let _ = unsafe { TerminateProcess(process, 1) };
+            unsafe {
+                let _ = TerminateProcess(process, 1);
+                WaitForSingleObject(process, 5000);
+            }
             bail!("The new version did not start.");
         }
     }

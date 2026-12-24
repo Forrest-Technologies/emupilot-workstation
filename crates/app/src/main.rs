@@ -43,7 +43,9 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
-use windows::Win32::System::Threading::{CreateMutexW, GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetStartupInfoW, OpenMutexW, STARTF_USESHOWWINDOW, STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
@@ -113,12 +115,18 @@ fn main() {
     let mark = HSTRING::from(format!("EmuPilotWorkstation-{:016x}", hasher.finish()));
     let mutex = Cell::new(None);
     let is_first = || {
-        mutex.set(unsafe { CreateMutexW(None, false, &mark) }.ok());
+        let handle = unsafe { CreateMutexW(None, false, &mark) }.ok();
         let is_first = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
-        if !is_first && !in_background {
+        if is_first {
+            mutex.set(handle);
+            return true;
+        }
+        // While this one waits, a new version that takes over must not believe that the app runs already.
+        let _ = handle.map(|handle| unsafe { CloseHandle(handle) });
+        if !in_background {
             hand_over(&mark, file.as_deref());
         }
-        is_first
+        false
     };
     if !is_first() {
         return;
@@ -126,9 +134,13 @@ fn main() {
 
     // Another process of the app may only start once this one no longer counts as running.
     let let_go = || drop(mutex.take().map(|mutex| unsafe { CloseHandle(mutex) }));
+    let is_running = || {
+        let mutex = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &mark) };
+        mutex.map(|mutex| unsafe { CloseHandle(mutex) }).is_ok()
+    };
     let installed = updates::install(&data_dir, |app| {
         let_go();
-        updates::start(app, &arguments, in_background)
+        updates::start(app, &arguments, in_background, is_running)
     });
     if matches!(installed, Ok(true)) {
         return;

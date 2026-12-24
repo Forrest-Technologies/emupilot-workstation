@@ -179,6 +179,14 @@ jobs:
           Assert-Installed 'After two crashes' $new '0.0.2'
           Assert-Failed '0.0.6'
           Stop-App
+
+          # The user is impatient, and starts the app again while it installs the update.
+          $twice = Add-Update '0.0.9' $app 'twice'
+          foreach ($attempt in 1..3) { Start-Process $app }
+          Start-Sleep 45
+          Assert-Installed 'After several starts at once' $twice '0.0.9'
+          Assert-Failed '0.0.6'
+          Stop-App
   windows-packages:
     runs-on: windows-latest
     steps:
