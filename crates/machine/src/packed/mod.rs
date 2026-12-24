@@ -300,6 +300,8 @@ struct Known {
     used: BTreeSet<PathBuf>,
     /// Everything else, such as copies.
     other: Vec<PathBuf>,
+    /// Some that machines use are not there.
+    missing: bool,
 }
 
 impl Known {
@@ -314,7 +316,13 @@ impl Known {
             {
                 let snapshots = config.snapshots.items.iter().flat_map(|s| &s.config.disks);
                 let names = config.disks.iter().chain(snapshots).filter_map(|d| d.compressed.as_ref());
-                known.used.extend(names.map(|n| folder.join(n)).filter(|p| p.is_file()));
+                for path in names.map(|n| folder.join(n)) {
+                    if path.is_file() {
+                        known.used.insert(path);
+                    } else {
+                        known.missing = true;
+                    }
+                }
             }
         }
         known.other.retain(|p| !known.used.contains(p));
@@ -336,6 +344,10 @@ impl Known {
         let (used, several) = only(&mut self.used.iter());
         if used.is_some() {
             return used.filter(|_| !several);
+        }
+        // What is left could be an older copy of one that is damaged or not there.
+        if self.missing || self.used.iter().any(|p| Image::open(p).is_err()) {
+            return None;
         }
         let (other, several) = only(&mut self.other.iter());
         other.filter(|_| !several)

@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::image::{Images, backing_name, compressed_base, delete_file, is_only_dependent, is_used_by_others};
+use crate::image::{
+    Images, backing_name, compressed_base, delete_file, is_only_dependent, is_used_by_machines, is_used_by_others,
+    read_backing_name,
+};
 use crate::model::{Disk, VmConfig, is_own_file};
 use crate::packed::{self, server};
 use crate::plan;
@@ -62,7 +65,7 @@ impl Vm {
             if disk.compressed.is_none() {
                 let path = packed.filter(adopts);
                 disk.compressed = path.and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
-            } else if backing_name(&file).is_none() && file.is_file() && disk.own_compressed().is_some() {
+            } else if matches!(read_backing_name(&file), Ok(None)) && disk.own_compressed().is_some() {
                 disk.compressed = None;
             }
         }
@@ -157,7 +160,9 @@ impl Vm {
             }
             let size = |file: &str| std::fs::metadata(self.folder().join(file)).map_or(0, |m| m.len());
             let own = config.disks.iter().filter_map(|d| Some((d.file.clone(), d.own_compressed()?.to_owned())));
-            own.filter(|(file, _)| is_own_file(file) && size(file) >= WORTHWHILE).collect()
+            // Another machine could be running from the same file.
+            let shared = |file: &str| is_used_by_machines(self.folder(), file, &self.file);
+            own.filter(|(file, _)| is_own_file(file) && size(file) >= WORTHWHILE && !shared(file)).collect()
         };
         let config = self.status().config;
         if pending(&config).is_empty() && self.corrected(&config).is_none() {

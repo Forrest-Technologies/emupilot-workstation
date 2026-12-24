@@ -13,7 +13,7 @@ use crate::hardware::CAPTURES;
 #[cfg(unix)]
 const CAPTURES: &str = "captures";
 use crate::host::Qemu;
-use crate::image::{Images, compressed_base, delete_file, is_copy};
+use crate::image::{Images, compressed_base, delete_file, is_bound_elsewhere};
 use crate::model::{
     AccelChoice, CONFIG_EXTENSION, Cpu, Disk, DiskBus, Display, FORMAT, Firmware, Media, MediaDrive, Network, Nic,
     NicModel, Options, VmConfig, random_mac, validate_name,
@@ -424,17 +424,17 @@ impl Vm {
     }
 }
 
-/// Checks that a file is a disk image QEMU can use, and returns its size in bytes.
-pub fn inspect_disk(qemu: &Qemu, path: &Path) -> Result<u64> {
+/// Checks that a file is a disk image that a machine in the folder `machine` can use, and returns its size in bytes.
+pub fn inspect_disk(qemu: &Qemu, path: &Path, machine: &Path) -> Result<u64> {
     let folder = path.parent().unwrap_or(Path::new("."));
-    let info = Images { qemu, folder }.inspect(&path.to_string_lossy())?;
-    if is_copy(path) {
+    if is_bound_elsewhere(path, machine) {
         bail!(
             "'{}' only holds the changes to a compressed disk that another file or folder uses. Clone or export the \
              virtual machine it belongs to.",
             path.display()
         );
     }
+    let info = Images { qemu, folder }.inspect(&path.to_string_lossy())?;
     let probe = Disk {
         id: String::new(),
         file: path.to_string_lossy().into_owned(),

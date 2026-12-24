@@ -749,7 +749,7 @@ impl Wizard<'_> {
                     },
                     1 => {
                         let checked = path_from(&d.text(DISK_PATH)).and_then(|path| {
-                            inspect_disk(&self.app.env.qemu()?, &path)?;
+                            inspect_disk(&self.app.env.qemu()?, &path, &self.vm.folder)?;
                             Ok(path)
                         });
                         match checked {

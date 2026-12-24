@@ -1489,7 +1489,7 @@ impl Editor<'_> {
                         }
                     } else {
                         let checked = path_from(&n.text(PATH)).and_then(|path| {
-                            inspect_disk(&self.app.env.qemu()?, &path)?;
+                            inspect_disk(&self.app.env.qemu()?, &path, self.vm.folder())?;
                             Ok(path)
                         });
                         let path = match checked {

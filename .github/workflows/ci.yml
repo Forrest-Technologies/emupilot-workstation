@@ -18,6 +18,8 @@ jobs:
   windows-qemu:
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      EMUPILOT_REQUIRE_QEMU: 1
     steps:
       - uses: actions/checkout@v6
         with:
@@ -99,6 +101,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y qemu-system-x86 qemu-utils
+          export EMUPILOT_REQUIRE_QEMU=1
           export EMUPILOT_X64_ISO="$RUNNER_TEMP/alpine.iso"
           curl -fsSL --retry 3 https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-virt-3.25.1-x86_64.iso -o "$EMUPILOT_X64_ISO"
           echo "898a1dbca84095f8d154feb34c190d2e7d0c158057bf4013b41b666212d57352  $EMUPILOT_X64_ISO" | sha256sum -c -

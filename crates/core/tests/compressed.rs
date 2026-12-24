@@ -29,11 +29,15 @@ impl Lab {
     /// `None` when QEMU is not installed, so the suite still passes on a bare machine.
     fn new() -> Option<Self> {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
+        // Where a test that does nothing must not pass.
+        let required = std::env::var_os("EMUPILOT_REQUIRE_QEMU").is_some();
         let configured = std::env::var_os("EMUPILOT_QEMU_BIN").map(PathBuf::from);
         let Ok(qemu) = Qemu::locate(configured.as_deref()) else {
+            assert!(!required, "QEMU is not installed");
             eprintln!("skipped: QEMU is not installed");
             return None;
         };
+        assert!(!required || qemu.system_binary(Arch::X86_64).is_file(), "qemu-system-x86_64 is not installed");
         // The console or the app, to test with the server as a process of its own.
         if let Some(program) = std::env::var_os("EMUPILOT_DISK_SERVER") {
             let _ = server::PROGRAM.set(program.into());
@@ -487,10 +491,11 @@ fn a_copied_overlay_keeps_the_compressed_disk() {
     vm.store_changes().unwrap();
     lab.io(&vm, &["write -P 2 0 5M"]);
     std::fs::copy(vm.folder().join("A.qcow2"), vm.folder().join("B.qcow2")).unwrap();
-    assert!(inspect_disk(&lab.qemu, &vm.folder().join("B.qcow2")).is_err());
+    assert!(inspect_disk(&lab.qemu, &vm.folder().join("B.qcow2"), vm.folder()).is_err());
     let away = lab.dir.join("away.qcow2");
     std::fs::copy(vm.folder().join("A.qcow2"), &away).unwrap();
-    assert!(inspect_disk(&lab.qemu, &away).is_err());
+    assert!(inspect_disk(&lab.qemu, &vm.folder().join("A.qcow2"), &lab.dir).is_err());
+    assert!(inspect_disk(&lab.qemu, &away, vm.folder()).is_err());
     let mut second = vm.status().config.disks[0].clone();
     (second.id, second.file, second.compressed) = ("disk1".into(), "B.qcow2".into(), None);
     vm.edit(true, |c| c.disks.push(second)).unwrap();
@@ -519,7 +524,7 @@ fn a_disk_that_was_added_again_can_be_cloned() {
     lab.io(&vm, &["write -P 1 0 6M"]);
     let disk = vm.status().config.disks[0].clone();
     vm.edit(true, |c| c.disks.clear()).unwrap();
-    inspect_disk(&lab.qemu, &vm.folder().join("A.qcow2")).unwrap();
+    inspect_disk(&lab.qemu, &vm.folder().join("A.qcow2"), vm.folder()).unwrap();
     vm.edit(true, |c| c.disks.push(Disk { compressed: None, ..disk })).unwrap();
     vm.take_snapshot("one", "", false).unwrap();
     let one = vm.status().config.snapshots.items[0].id;
@@ -601,9 +606,26 @@ fn an_older_copy_does_not_replace_a_missing_disk() {
     assert!(vm.power_on(false).is_err());
     assert_eq!(compressed(&vm), "M.brimg");
     assert!(std::fs::read(vm.folder().join("M - Copy.brimg")).unwrap() == copy);
+    // Nothing may be made of the copy, also when the disk is there and damaged.
+    let overlay = std::fs::read(vm.folder().join("M.qcow2")).unwrap();
+    let refused = || {
+        assert!(vm.power_on(false).is_err() && vm.decompress_disk("disk0").is_err());
+        assert!(vm.compact_disk("disk0").is_err());
+        assert!(vm.clone_to(None, false, "Full", &lab.dir).is_err());
+        assert!(vm.export_ovf(&lab.dir.join("export")).is_err());
+        assert!(std::fs::read(vm.folder().join("M.qcow2")).unwrap() == overlay);
+        assert!(std::fs::read(vm.folder().join("M - Copy.brimg")).unwrap() == copy);
+    };
+    refused();
+    std::fs::write(vm.folder().join("M.brimg"), "damaged").unwrap();
+    refused();
+    std::fs::remove_file(vm.folder().join("M.brimg")).unwrap();
     std::fs::rename(lab.dir.join("M.brimg"), vm.folder().join("M.brimg")).unwrap();
     vm.store_changes().unwrap();
     lab.io(&vm, &["read -P 2 0 5M", "read -P 1 5M 1M"]);
+    std::fs::remove_file(vm.folder().join("M.brimg")).unwrap();
+    vm.delete_from_disk().unwrap();
+    assert!(std::fs::read(vm.folder().join("M - Copy.brimg")).unwrap() == copy);
 }
 
 #[test]
@@ -680,7 +702,8 @@ fn images_cannot_take_in_files_of_other_folders() {
         let import = Import::read(&folder.join(file)).unwrap();
         for compress in [true, false] {
             let e = import.create(&lab.qemu, &lab.dir.join("made"), compress, &|_| {}).unwrap_err();
-            assert!(format!("{e:#}").contains("in another folder"), "{e:#}");
+            let e = format!("{e:#}");
+            assert!(e.contains("in another folder") || e.contains("not a file") || e.contains("too many"), "{e}");
         }
     };
     let accepted = |file: &str| {
@@ -709,4 +732,49 @@ fn images_cannot_take_in_files_of_other_folders() {
     let at = evil.windows(6).position(|w| w == b"abcdef").unwrap();
     std::fs::write(folder.join("evil.qcow2"), [&evil[..at], b"secret", &evil[at + 6..]].concat()).unwrap();
     refused("evil.qcow2");
+    // A backing file elsewhere is fine if it is an image, as for a linked clone.
+    let base = lab.dir.join("base.qcow2").to_string_lossy().into_owned();
+    Images { qemu: &lab.qemu, folder: &lab.dir }.create(&base, MIB, false).unwrap();
+    let overlay = |file: &str, backing: &str, format: &str| {
+        let mut command = Command::new(lab.qemu.img());
+        command.args(["create", "-q", "-u", "-f", "qcow2", "-b", backing, "-F", format, file, "2M"]);
+        command.current_dir(&folder);
+        assert!(command.output().unwrap().status.success());
+    };
+    overlay("clone.qcow2", &base, "qcow2");
+    accepted("clone.qcow2");
+    overlay("near.qcow2", "a.raw", "raw");
+    accepted("near.qcow2");
+    overlay("far.qcow2", &secret.to_string_lossy(), "raw");
+    refused("far.qcow2");
+    overlay("farther.qcow2", "far.qcow2", "qcow2");
+    refused("farther.qcow2");
+    overlay("circle.qcow2", "back.qcow2", "qcow2");
+    overlay("back.qcow2", "circle.qcow2", "qcow2");
+    refused("circle.qcow2");
+    // Nobody may be made to connect to something either.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    for (n, format) in ["raw", "qcow2"].iter().enumerate() {
+        overlay(&format!("net{n}.qcow2"), &format!("nbd://127.0.0.1:{port}/x"), format);
+        refused(&format!("net{n}.qcow2"));
+    }
+    assert!(listener.accept().is_err());
+}
+
+#[test]
+fn a_disk_of_two_machines_keeps_its_changes() {
+    let Some(lab) = Lab::new() else { return };
+    let vm = lab.create("A", true);
+    lab.io(&vm, &["write -P 1 0 6M"]);
+    let second = vm.folder().join("B").with_extension(vm.file.extension().unwrap());
+    std::fs::copy(&vm.file, &second).unwrap();
+    let before = std::fs::read(vm.folder().join("A.qcow2")).unwrap();
+    vm.store_changes().unwrap();
+    assert!(std::fs::read(vm.folder().join("A.qcow2")).unwrap() == before);
+    std::fs::remove_file(second).unwrap();
+    vm.store_changes().unwrap();
+    assert!(std::fs::metadata(vm.folder().join("A.qcow2")).unwrap().len() < MIB);
+    lab.io(&vm, &["read -P 1 0 6M"]);
 }
