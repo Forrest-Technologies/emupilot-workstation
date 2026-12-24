@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -41,8 +41,9 @@ use crate::prefs::Prefs;
 use crate::process::Process;
 use crate::qmp::{Qmp, QmpEvent};
 use crate::remote::Calls;
-use crate::shares::Desk;
+use crate::shares::{Desk, Pasted};
 use crate::snapshot::{Captured, Snapshots};
+use crate::transfer::Offers;
 
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -195,6 +196,8 @@ pub struct Session {
     pub(crate) bench: Bench,
     process: Process,
     tools: Mutex<Option<(ToolsLink, Arc<Calls>)>>,
+    /// What the user has copied for it.
+    pub(crate) offers: Offers,
     game_mouse: AtomicBool,
     /// The exit that follows was asked for.
     expected_exit: AtomicBool,
@@ -769,6 +772,7 @@ impl Vm {
             bench: Bench::default(),
             process,
             tools: Mutex::new(None),
+            offers: Offers::default(),
             game_mouse: AtomicBool::new(game_mouse),
             expected_exit: AtomicBool::new(false),
             detached: AtomicBool::new(false),
@@ -1529,6 +1533,10 @@ impl Vm {
                 Some((GuestMessage::Files { request, call }, payload)) => {
                     desk.get_or_insert_with(|| Desk::open(vm.clone(), outbox.clone())).take(request, call, payload);
                 }
+                Some((GuestMessage::ClipboardFile { request, offer, file, offset, length }, _)) => {
+                    let desk = desk.get_or_insert_with(|| Desk::open(vm.clone(), outbox.clone()));
+                    desk.paste(request, Pasted { offer, file, offset, length });
+                }
                 Some((message, payload)) => {
                     if let Some((message, payload)) = waiting.take(message, payload)
                         && let Some(vm) = vm.upgrade()
@@ -1620,39 +1628,6 @@ impl Vm {
     /// Never waits for the guest.
     pub fn send_tools(&self, message: &HostMessage, payload: &[u8]) -> Result<()> {
         self.tools_line()?.0.send(message, payload)
-    }
-
-    /// Copies files to the guest's desktop. Refusals arrive later as [`GuestMessage::FileFailed`].
-    pub fn send_files(&self, files: &[PathBuf]) -> Result<()> {
-        let (outbox, _) = self.tools_line()?;
-        let _operation = self.begin("Copying files to the guest")?;
-        if let Some(folder) = files.iter().find(|f| f.is_dir()) {
-            bail!("'{}' is a folder. Only files can be copied this way.", folder.display());
-        }
-        let mut opened = Vec::new();
-        for path in files {
-            let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            opened.push((name, file.metadata()?.len(), file));
-        }
-        let total = opened.iter().map(|f| f.1).sum::<u64>().max(1);
-        let mut sent = 0u64;
-        let mut chunk = vec![0u8; emupilot_tools_proto::FILE_CHUNK];
-        for (name, size, mut file) in opened {
-            let transfer = Uuid::new_v4().as_u128() as u64;
-            outbox.send_bulk(&HostMessage::FileStart { transfer, name, size }, &[])?;
-            loop {
-                let n = file.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                outbox.send_bulk(&HostMessage::FileData { transfer }, &chunk[..n])?;
-                sent += n as u64;
-                self.report_progress((sent as f32 / total as f32 * 100.0).min(100.0));
-            }
-            outbox.send_bulk(&HostMessage::FileEnd { transfer }, &[])?;
-        }
-        Ok(())
     }
 
     // ---- Log -----------------------------------------------------------------------------------------

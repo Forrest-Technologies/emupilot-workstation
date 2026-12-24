@@ -75,6 +75,7 @@ pub enum Cmd {
     Clone,
     Delete,
     InstallTools,
+    TransferFiles,
     Settings,
     /// Settings opened at one device.
     DeviceSettings(String),
@@ -741,6 +742,7 @@ impl App {
                 enabled(idle && status.as_ref().is_some_and(|s| s.config.snapshots.current.is_some()))
             }
             Cmd::GoToSnapshot(id) => (idle, status.as_ref().is_some_and(|s| s.config.snapshots.current == Some(*id))),
+            Cmd::TransferFiles => enabled(live && vm.is_some_and(|v| v.reach().is_ok())),
             Cmd::InstallTools => {
                 let windows = status
                     .as_ref()
@@ -930,6 +932,7 @@ impl App {
                 None => p.favorites.push(vm.file.clone()),
             }),
             Cmd::InstallTools => self.install_tools(&vm),
+            Cmd::TransferFiles => dialogs::transfer::show(self, &vm),
             Cmd::Settings => dialogs::settings::show(self, &vm, None),
             Cmd::DeviceSettings(id) => dialogs::settings::show(self, &vm, Some(id)),
             Cmd::ConnectMedia(id, connect) => {

@@ -1,26 +1,32 @@
 //! The screen of a guest: pictures of it, mouse and keyboard, and the controls in its windows.
 
+use std::fmt::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use emupilot_core::base64;
 use emupilot_core::display::{Area, Display, button};
 use emupilot_core::model::Arch;
 use emupilot_core::vm::{Power, Session, Vm};
+use emupilot_tools_proto::copied::CopiedFiles;
 use emupilot_tools_proto::{
-    Answer, Ask, ClipboardKind, Element, ElementAction, GuestWindow, HostMessage, Rect, TASKBAR, WindowAction,
+    Answer, Ask, ClipboardKind, Element, ElementAction, GuestWindow, HostMessage, MAX_PAYLOAD, Rect, TASKBAR,
+    WindowAction,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use super::state::Desk;
-use super::{Call, Effect, Reply, Tool, shortened, tool, yes};
+use super::{Call, Effect, Reply, Tool, shortened, size, tool, yes};
 use crate::image::{self, Picture};
 
 /// Between the parts of a click, so that programs that look only now and then notice them.
 const BEAT: Duration = Duration::from_millis(40);
 const MOST_ACTIONS: usize = 50;
+/// Of files in the clipboard.
+const MOST_COPIED: usize = 200;
 /// How a mouse that only knows movements goes somewhere. Guests make fast movements longer than they are.
 const STRIDE: i32 = 4;
 const STRIDE_TIME: Duration = Duration::from_millis(8);
@@ -82,7 +88,9 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "clipboard",
             "Use the guest's clipboard",
-            "Reads what was copied in a Windows guest, or puts text there to be pasted.",
+            "Reads what was copied in a Windows guest: text, a picture, or which files. Or puts a text, a picture or \
+             files of the guest there to be pasted. The clipboard of this computer stays as it is. Needs EmuPilot \
+             Tools and somebody signed in.",
             Effect::Changes,
             clipboard,
         ),
@@ -1183,32 +1191,122 @@ fn differ(a: &Picture, b: &Picture) -> bool {
 struct Clipboard {
     /// Name or id of the virtual machine. Not needed while only one is running.
     vm: Option<String>,
-    /// Text to put there. Reads the clipboard when left out.
+    /// Text to put there.
     text: Option<String>,
+    /// Picture to put there, as Base64 of a PNG file.
+    image: Option<String>,
+    /// Picture to put there, as the full path of a PNG file on this computer.
+    image_path: Option<String>,
+    /// Files and folders of the guest to put there, by their full paths, ready to be pasted in the guest. Files of
+    /// this computer have to be copied into the guest first, with copy_files.
+    #[serde(default)]
+    files: Vec<String>,
+    /// For reading: full path of a file on this computer that gets the text, or the picture as PNG in full size.
+    save_to: Option<String>,
 }
 
 fn clipboard(call: &Call, input: Clipboard) -> Result<Reply> {
-    let acts = input.text.is_some();
-    let vm = call.vm(input.vm.as_deref(), "Using the clipboard", acts)?;
+    let given = [input.text.is_some(), input.image.is_some(), input.image_path.is_some(), !input.files.is_empty()];
+    let given = given.into_iter().filter(|g| *g).count();
+    ensure!(given <= 1, "Put one thing there: `text`, `image`, `image_path` or `files`.");
+    ensure!(given == 0 || input.save_to.is_none(), "`save_to` only goes with reading.");
+    let vm = call.vm(input.vm.as_deref(), "Using the clipboard", given > 0)?;
     need_desktop(&vm)?;
     if let Some(text) = input.text {
-        vm.send_tools(&HostMessage::Clipboard { kind: ClipboardKind::Text }, text.replace("\r\n", "\n").as_bytes())?;
+        put(&vm, ClipboardKind::Text, text.replace("\r\n", "\n").as_bytes())?;
         return Ok(Reply::text("The text is in the clipboard of the guest."));
     }
-    let (answer, content) = vm.ask(false, Ask::Clipboard, &[], PATIENCE)?;
-    match answer {
-        Answer::Clipboard { kind: Some(ClipboardKind::Text) } => {
-            Ok(Reply::text(shortened(&String::from_utf8_lossy(&content), 60_000)))
+    let picture = match (input.image, input.image_path) {
+        (Some(image), _) => Some(base64::decode(image.trim()).context("`image` is not Base64.")?),
+        (None, Some(path)) => {
+            let path = call.local(&path, false)?;
+            let length = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?.len();
+            ensure!(length <= MAX_PAYLOAD as u64, "This picture is too large.");
+            Some(std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?)
         }
-        Answer::Clipboard { kind: Some(ClipboardKind::Image) } => {
+        (None, None) => None,
+    };
+    if let Some(png) = picture {
+        let picture = Picture::from_png(&png).context("This is not a PNG file.")?;
+        put(&vm, ClipboardKind::Image, &png)?;
+        let (w, h) = (picture.width, picture.height);
+        return Ok(Reply::text(format!("The picture of {w} x {h} pixels is in the clipboard of the guest.")));
+    }
+    if !input.files.is_empty() {
+        let count = input.files.len();
+        vm.ask(false, Ask::CopyFiles { paths: input.files }, &[], PATIENCE)?;
+        let what = if count == 1 { "It is".into() } else { format!("{count} files and folders are") };
+        return Ok(Reply::text(format!("{what} in the clipboard of the guest. Paste with ctrl+v in a folder.")));
+    }
+    let target = input.save_to.map(|path| call.local(&path, true)).transpose()?;
+    let (kind, content) = read_clipboard(&vm, true)?;
+    let save = |content: &[u8]| match &target {
+        Some(path) => std::fs::write(path, content)
+            .with_context(|| format!("writing {}", path.display()))
+            .map(|_| format!(" Saved to {}.", path.display())),
+        None => Ok(String::new()),
+    };
+    match kind {
+        Some(ClipboardKind::Text) => {
+            let text = String::from_utf8_lossy(&content);
+            let saved = save(&content)?;
+            let reply = Reply::text(shortened(&text, 60_000));
+            Ok(if saved.is_empty() { reply } else { reply.and_text(format!("[{}]", saved.trim())) })
+        }
+        Some(ClipboardKind::Image) => {
             let picture = Picture::from_png(&content).context("The guest sent a damaged picture.")?;
             let (w, h) = image::fit(picture.width, picture.height);
-            let text = format!("A picture of {} x {} pixels.", picture.width, picture.height);
+            let text = format!("A picture of {} x {} pixels.{}", picture.width, picture.height, save(&content)?);
             Ok(Reply::text(text).and_image("image/png", &picture.shrunk_to(w, h).png()?))
         }
-        Answer::Clipboard { kind: None } => Ok(Reply::text("There is neither text nor a picture in the clipboard.")),
+        Some(ClipboardKind::Files) => {
+            ensure!(target.is_none(), "Files were copied, not a text or a picture. Fetch them with copy_files.");
+            let list = CopiedFiles::parse(&content).context("The guest sent a damaged list of files.")?;
+            Ok(Reply::text(copied_files(&list)))
+        }
+        None => Ok(Reply::text("There is no text, no picture and no file in the clipboard.")),
+    }
+}
+
+/// Asks for it back, because another program can hold the clipboard, and the guest says nothing about that.
+fn put(vm: &Vm, kind: ClipboardKind, content: &[u8]) -> Result<()> {
+    vm.send_tools(&HostMessage::Clipboard { kind }, content)?;
+    let (now, there) = read_clipboard(vm, false)?;
+    // Windows only keeps text up to the first zero, and line endings change on the way.
+    let without = |text: &[u8]| text.iter().copied().filter(|b| *b != b'\r').collect::<Vec<u8>>();
+    let same = match kind {
+        ClipboardKind::Text => without(&there) == without(content) || content.is_empty() || content.contains(&0),
+        _ => true,
+    };
+    ensure!(same && (now == Some(kind) || content.is_empty()), "The guest did not take it. Try again in a moment.");
+    Ok(())
+}
+
+fn read_clipboard(vm: &Vm, files: bool) -> Result<(Option<ClipboardKind>, Vec<u8>)> {
+    match vm.ask(false, Ask::Clipboard { files }, &[], PATIENCE)? {
+        (Answer::Clipboard { kind }, content) => Ok((kind, content)),
         _ => bail!("EmuPilot Tools gave an unexpected answer. Update it in the guest."),
     }
+}
+
+fn copied_files(list: &CopiedFiles) -> String {
+    let mut text = String::from("These files were copied. Get them with copy_files, from_guest:");
+    for (n, top) in list.top().enumerate() {
+        if n == MOST_COPIED {
+            let _ = write!(text, "\n[and {} more]", list.top().count() - n);
+            break;
+        }
+        let path = if top.path.is_empty() { &top.name } else { &top.path };
+        if !top.folder {
+            let _ = write!(text, "\n{path}  {}", size(top.size));
+            continue;
+        }
+        let inside = format!("{}/", top.name);
+        let files = list.files.iter().filter(|f| !f.folder && f.name.starts_with(&inside));
+        let (count, bytes) = files.fold((0, 0), |(n, bytes), f| (n + 1, bytes + f.size));
+        let _ = write!(text, "\n{path}  folder with {count} files, {}", size(bytes));
+    }
+    text
 }
 
 #[cfg(test)]

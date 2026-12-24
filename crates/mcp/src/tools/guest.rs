@@ -2,14 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use emupilot_core::agents::Right;
 use emupilot_core::base64;
 use emupilot_core::catalog::{self, Family};
-use emupilot_core::remote::{Command, Copied, Reach, Run, RunStatus, join_guest};
+use emupilot_core::remote::{Command, Reach, Run, RunStatus, join_guest};
+use emupilot_core::transfer::Copied;
 use emupilot_core::vm::Vm;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -75,7 +76,8 @@ pub fn tools() -> Vec<Tool> {
             "copy_files",
             "Copy files between this computer and the guest",
             "Copies a file, or a folder with everything in it, from this computer into the guest or the other way \
-             round. Existing files are replaced. The user is asked about folders of this computer that were not \
+             round. Existing files are replaced, and folders are merged. Files keep their time, and one that could not \
+             be copied completely is not left behind. The user is asked about folders of this computer that were not \
              allowed before.",
             Effect::Destroys,
             copy_files,
@@ -621,9 +623,18 @@ fn copy_files(call: &Call, input: CopyFiles) -> Result<Reply> {
     let vm = call.enter(input.vm.as_deref())?;
     let in_guest = guest_path(&vm, &input.guest_path)?;
     ensure!(!in_guest.is_empty(), "`guest_path` is empty.");
-    let mut copied = Copied::default();
+    let told = Mutex::new(Instant::now());
+    let watch = |copied: &Copied| {
+        call.is_wanted()?;
+        let mut told = told.lock().unwrap();
+        if told.elapsed() > Duration::from_secs(2) {
+            *told = Instant::now();
+            call.tell(&progress(copied));
+        }
+        Ok(())
+    };
     let is_place = |path: &str| path.ends_with(['/', '\\']);
-    let to = match input.direction {
+    let (copied, to) = match input.direction {
         Way::ToGuest => {
             let from = call.local(&input.host_path, false)?;
             ensure!(from.exists(), "'{}' does not exist on this computer.", from.display());
@@ -631,8 +642,7 @@ fn copy_files(call: &Call, input: CopyFiles) -> Result<Reply> {
             let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let inside = is_place(&in_guest) || vm.look_at_file(input.system, &in_guest).is_ok_and(|e| e.folder);
             let to = if inside && !name.is_empty() { join_guest(&in_guest, &name) } else { in_guest };
-            vm.copy_into_guest(input.system, &from, &to, &mut copied)?;
-            to
+            (vm.copy_into_guest(input.system, &from, &to, &watch)?, to)
         }
         Way::FromGuest => {
             let source = in_guest.trim_end_matches(['/', '\\']);
@@ -643,17 +653,37 @@ fn copy_files(call: &Call, input: CopyFiles) -> Result<Reply> {
                 ensure!(emupilot_core::shares::is_plain_name(name), "Name the file on this computer in `host_path`.");
                 to.push(name);
             }
-            vm.copy_from_guest(input.system, &in_guest, &to, &mut copied)?;
-            to.display().to_string()
+            (vm.copy_from_guest(input.system, &in_guest, &to, &watch)?, to.display().to_string())
         }
     };
     let what = if copied.files == 1 { "1 file".into() } else { format!("{} files", copied.files) };
     Ok(Reply::text(format!("{what} with {} copied to {to}.", size(copied.bytes))))
 }
 
+fn progress(copied: &Copied) -> String {
+    match copied.total_files {
+        0 => "Looking at what there is to copy".into(),
+        total => format!(
+            "{:.0}%, {} of {}, file {} of {total}: {}",
+            copied.percent(),
+            size(copied.bytes),
+            size(copied.total_bytes),
+            (copied.files + 1).min(total),
+            copied.name
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_copy_says_how_far_it_is() {
+        assert_eq!(progress(&Copied::default()), "Looking at what there is to copy");
+        let copied = Copied { files: 1, bytes: 512 << 10, total_files: 3, total_bytes: 2 << 20, name: "b.iso".into() };
+        assert_eq!(progress(&copied), "25%, 512 KB of 2.0 MB, file 2 of 3: b.iso");
+    }
 
     #[test]
     fn text_files_keep_their_encoding() {

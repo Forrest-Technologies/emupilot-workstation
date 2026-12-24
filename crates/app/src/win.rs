@@ -367,6 +367,26 @@ fn pick_inner(owner: HWND, title: &str, kind: Pick, start: Option<&Path>) -> Res
     }
 }
 
+/// Any number of files that exist.
+pub fn pick_files(owner: HWND, title: &str) -> Vec<PathBuf> {
+    let pick = || unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(&HSTRING::from(title))?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT)?;
+        dialog.Show(Some(owner))?;
+        let chosen = dialog.GetResults()?;
+        (0..chosen.GetCount()?)
+            .map(|i| {
+                let name = chosen.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let path = PathBuf::from(name.to_string().unwrap_or_default());
+                CoTaskMemFree(Some(name.0 as *const c_void));
+                Ok(path)
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    pick().unwrap_or_default()
+}
+
 /// Opens a file, folder or address with whatever handles it.
 pub fn shell_open(owner: HWND, target: &str) {
     unsafe { ShellExecuteW(Some(owner), w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };

@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::*;
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
@@ -822,18 +822,9 @@ impl Console {
 }
 
 pub fn dropped_files(drop: HDROP) -> Vec<std::path::PathBuf> {
-    unsafe {
-        let count = DragQueryFileW(drop, u32::MAX, None);
-        let files = (0..count)
-            .map(|i| {
-                let mut name = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
-                let n = DragQueryFileW(drop, i, Some(&mut name)) as usize;
-                String::from_utf16_lossy(&name[..n]).into()
-            })
-            .collect();
-        DragFinish(drop);
-        files
-    }
+    let files = emupilot_winkit::clipboard::dropped_files(drop);
+    unsafe { DragFinish(drop) };
+    files
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {

@@ -101,6 +101,8 @@ icons! {
         fill("M17 11H20V15H24V18H20V22H17V18H13V15H17Z", GREEN),
     ],
     Open: [fill("M2 5H9L11 7.5H20V10H6L2 19Z", 0xC9912B), fill("M6.5 10.5H23L19 20H2.5Z", 0xF0C05A)],
+    Folder: [fill("M2 4H9L11 6.5H22V19H2Z", 0xC9912B), fill("M2 9H22V19H2Z", 0xF0C05A)],
+    File: [fill("M5 2H14L19 7V22H5Z", INK), fill("M14 2L19 7H14Z", SKY), line("M8 12H16 M8 15.5H16", SKY, 1.4)],
     SharedFolder: [
         fill("M2 4H9L11 6.5H22V19H2Z", 0xC9912B), fill("M2 9H22V19H2Z", 0xF0C05A),
         line("M8.5 16L15.5 12.5 M8.5 16L15.5 19.5", BLUE, 1.6),

@@ -3,11 +3,14 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufReader, Write};
 use std::os::windows::io::FromRawHandle;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 
+use emupilot_tools_proto::copied::{self, CopiedFiles};
 use emupilot_tools_proto::{
     Answer, Ask, ClipboardKind, GuestMessage, HostMessage, MAX_PAYLOAD, read_frame, write_frame,
 };
@@ -22,7 +25,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
-use crate::files::Transfers;
+use crate::files::{self, Transfers};
+use crate::paste::{self, Fetches};
 use crate::remote::{self, Remote};
 use crate::tracker::{self, Tracker};
 use crate::{apps, controls, display, drive};
@@ -90,8 +94,12 @@ impl Outbox {
 enum Clip {
     Changed,
     Set(Content),
-    /// Somebody outside asked for it.
-    Get(u64),
+    /// Files that were copied on the host.
+    Offer(CopiedFiles),
+    /// Somebody outside asked for it. The flag says whether they understand files.
+    Get(u64, bool),
+    /// Somebody outside wants these files of the guest in it.
+    Copy(u64, Vec<PathBuf>),
 }
 
 struct Session {
@@ -143,9 +151,11 @@ pub fn run() -> Result<()> {
 
     let target = hwnd.0 as isize;
     let clipboard_outbox = outbox.clone();
-    std::thread::spawn(move || share_clipboard(target, &requests, &clipboard_outbox, &clipboard_remote));
+    let fetches = Arc::new(Fetches::default());
+    let answers = fetches.clone();
+    std::thread::spawn(move || share_clipboard(target, &requests, &clipboard_outbox, &clipboard_remote, &fetches));
     let reader_outbox = outbox.clone();
-    std::thread::spawn(move || read_requests(input, target, &reader_outbox));
+    std::thread::spawn(move || read_requests(input, target, &reader_outbox, &answers));
     std::thread::spawn(move || {
         loop {
             let (message, payload) = outbox.next();
@@ -191,7 +201,7 @@ fn create_window() -> Result<HWND> {
 }
 
 /// Files are written here as well, so that a slow disk slows down the sender and nothing else.
-fn read_requests(input: File, target: isize, outbox: &Arc<Outbox>) {
+fn read_requests(input: File, target: isize, outbox: &Arc<Outbox>, fetches: &Fetches) {
     let target = HWND(target as *mut _);
     let mut input = BufReader::with_capacity(64 << 10, input);
     let mut transfers = Transfers::default();
@@ -201,6 +211,14 @@ fn read_requests(input: File, target: isize, outbox: &Arc<Outbox>) {
                 outbox.send(reply, Vec::new());
             }
             continue;
+        }
+        match message {
+            HostMessage::ClipboardFile { request, result } => {
+                fetches.finish(request, result.map(|_| payload));
+                continue;
+            }
+            HostMessage::Hello { .. } => fetches.abandon(),
+            _ => {}
         }
         let request = Box::into_raw(Box::new((message, payload)));
         if unsafe { PostMessageW(Some(target), WM_REQUEST, WPARAM(0), LPARAM(request as isize)) }.is_err() {
@@ -212,7 +230,13 @@ fn read_requests(input: File, target: isize, outbox: &Arc<Outbox>) {
 }
 
 /// Programs can take a while to hand over what was copied, so all of this happens on a thread of its own.
-fn share_clipboard(owner: isize, requests: &Receiver<Clip>, outbox: &Outbox, remote: &Remote) {
+fn share_clipboard(
+    owner: isize,
+    requests: &Receiver<Clip>,
+    outbox: &Arc<Outbox>,
+    remote: &Remote,
+    fetches: &Arc<Fetches>,
+) {
     let owner = HWND(owner as *mut _);
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let mut known = 0;
@@ -222,28 +246,57 @@ fn share_clipboard(owner: isize, requests: &Receiver<Clip>, outbox: &Outbox, rem
                 known = content.fingerprint();
                 let _ = clipboard::write(owner, &content);
             }
+            // Reading it back yields nothing, so it needs no mark. What was known before can be copied again.
+            Clip::Offer(list) => {
+                known = 0;
+                paste::offer(list, fetches, outbox);
+            }
             Clip::Changed => {
                 let Some(content) = clipboard::read(owner) else { continue };
                 let mark = content.fingerprint();
+                let Ok((kind, payload)) = as_payload(content) else { continue };
+                // Files that were changed and copied again are news, even if their names are not.
+                let mark = if kind == ClipboardKind::Files { hash(&payload) } else { mark };
                 if std::mem::replace(&mut known, mark) != mark {
-                    let (kind, payload) = as_payload(content);
                     outbox.send(GuestMessage::Clipboard { kind }, payload);
                 }
             }
-            Clip::Get(request) => {
-                let content = clipboard::read(owner).map(as_payload);
-                let (kind, payload) = content.map_or((None, Vec::new()), |(kind, payload)| (Some(kind), payload));
-                remote.answer(request, Ok((Answer::Clipboard { kind }, payload)));
+            Clip::Get(request, files) => {
+                let content = clipboard::read(owner).filter(|c| files || !matches!(c, Content::Files(_)));
+                let outcome = content.map(as_payload).transpose().map(|content| {
+                    let (kind, payload) = content.map_or((None, Vec::new()), |(kind, payload)| (Some(kind), payload));
+                    (Answer::Clipboard { kind }, payload)
+                });
+                remote.answer(request, outcome);
+            }
+            Clip::Copy(request, paths) => {
+                let outcome = as_payload(Content::Files(paths.clone())).and_then(|(_, payload)| {
+                    known = hash(&payload);
+                    let done = clipboard::write(owner, &Content::Files(paths));
+                    done.map(|_| (Answer::Done, Vec::new())).map_err(|e| e.message())
+                });
+                remote.answer(request, outcome);
             }
         }
     }
 }
 
-fn as_payload(content: Content) -> (ClipboardKind, Vec<u8>) {
-    match content {
+fn as_payload(content: Content) -> std::result::Result<(ClipboardKind, Vec<u8>), String> {
+    Ok(match content {
         Content::Text(text) => (ClipboardKind::Text, text.into_bytes()),
         Content::Picture(png) => (ClipboardKind::Image, png),
-    }
+        Content::Files(paths) => {
+            let files = copied::gather(&paths).map_err(|e| e.to_string())?;
+            let list = serde_json::to_vec(&CopiedFiles { offer: 0, files }).map_err(|e| e.to_string())?;
+            (ClipboardKind::Files, list)
+        }
+    })
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Work that asks other programs or the shell for something, and may have to wait for them.
@@ -265,11 +318,15 @@ impl Session {
     fn on_request(&self, message: HostMessage, payload: Vec<u8>) {
         match message {
             HostMessage::Clipboard { kind } => {
-                let content = match kind {
-                    ClipboardKind::Text => Content::Text(String::from_utf8_lossy(&payload).into_owned()),
-                    ClipboardKind::Image => Content::Picture(payload),
+                let clip = match kind {
+                    ClipboardKind::Text => Clip::Set(Content::Text(String::from_utf8_lossy(&payload).into_owned())),
+                    ClipboardKind::Image => Clip::Set(Content::Picture(payload)),
+                    ClipboardKind::Files => match CopiedFiles::parse(&payload) {
+                        Some(list) => Clip::Offer(list),
+                        None => return,
+                    },
                 };
-                let _ = self.clips.send(Clip::Set(content));
+                let _ = self.clips.send(clip);
             }
             HostMessage::SetResolution { width, height } => display::request_resolution(width, height),
             HostMessage::SetScale { percent } => display::set_host_scale(percent),
@@ -314,7 +371,15 @@ impl Session {
                     self.remote.answer(request, Ok((Answer::Windows { screen, active, windows }, Vec::new())));
                 }
             }
-            Some(Ask::Clipboard) => _ = self.clips.send(Clip::Get(request)),
+            Some(Ask::Clipboard { files }) => _ = self.clips.send(Clip::Get(request, files)),
+            Some(Ask::CopyFiles { paths }) => {
+                let paths = paths.iter().map(|p| remote::resolve(p)).collect();
+                let _ = self.clips.send(Clip::Copy(request, paths));
+            }
+            Some(Ask::Desktop) => {
+                let folder = files::desktop().map(|f| Answer::Folder { path: f.to_string_lossy().into_owned() });
+                self.remote.answer(request, folder.map(|a| (a, Vec::new())).map_err(|e| e.to_string()));
+            }
             Some(other) => _ = self.controls.send((request, other)),
         }
     }

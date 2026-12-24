@@ -1,12 +1,15 @@
-//! Text and pictures on the Windows clipboard.
+//! Text, pictures and files on the Windows clipboard.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
+use windows::Win32::UI::Shell::{CFSTR_PREFERREDDROPEFFECT, DROPFILES, DragQueryFileW, HDROP};
 use windows::core::*;
 
 use crate::image::{self, Image};
@@ -20,6 +23,8 @@ pub enum Content {
     Text(String),
     /// A PNG file.
     Picture(Vec<u8>),
+    /// Files and folders on this computer.
+    Files(Vec<PathBuf>),
 }
 
 impl Content {
@@ -30,6 +35,7 @@ impl Content {
         match self {
             Content::Text(text) => (0, text.as_bytes()).hash(&mut hasher),
             Content::Picture(png) => (1, png.as_slice()).hash(&mut hasher),
+            Content::Files(paths) => (2, paths).hash(&mut hasher),
         }
         hasher.finish()
     }
@@ -96,8 +102,25 @@ pub fn read(owner: HWND) -> Option<Content> {
     if let Some(bytes) = bytes_of(png_format()) {
         return Some(Content::Picture(bytes));
     }
-    let bitmap = HBITMAP(unsafe { GetClipboardData(CF_BITMAP.0 as u32) }.ok()?.0);
-    image::encode_png(&image::from_bitmap(bitmap, false).ok()?).ok().map(Content::Picture)
+    if let Ok(bitmap) = unsafe { GetClipboardData(CF_BITMAP.0 as u32) } {
+        return image::encode_png(&image::from_bitmap(HBITMAP(bitmap.0), false).ok()?).ok().map(Content::Picture);
+    }
+    // Last, because programs that copy a text or a picture sometimes add a file with it.
+    let files = HDROP(unsafe { GetClipboardData(CF_HDROP.0 as u32) }.ok()?.0);
+    let paths = dropped_files(files);
+    (!paths.is_empty()).then_some(Content::Files(paths))
+}
+
+/// The files somebody has dropped or copied. The list stays valid.
+pub fn dropped_files(list: HDROP) -> Vec<PathBuf> {
+    let count = unsafe { DragQueryFileW(list, u32::MAX, None) };
+    (0..count)
+        .map(|i| {
+            let mut name = vec![0u16; unsafe { DragQueryFileW(list, i, None) } as usize + 1];
+            let n = unsafe { DragQueryFileW(list, i, Some(&mut name)) } as usize;
+            PathBuf::from(std::ffi::OsString::from_wide(&name[..n]))
+        })
+        .collect()
 }
 
 fn put(format: u32, bytes: &[u8]) -> Result<()> {
@@ -119,7 +142,7 @@ pub fn write(owner: HWND, content: &Content) -> Result<()> {
     // Decoding happens first, so a damaged picture does not empty the clipboard.
     let picture = match content {
         Content::Picture(png) => Some(image::decode(png)?),
-        Content::Text(_) => None,
+        Content::Text(_) | Content::Files(_) => None,
     };
     let _open = Open::new(owner)?;
     unsafe { EmptyClipboard()? };
@@ -133,7 +156,24 @@ pub fn write(owner: HWND, content: &Content) -> Result<()> {
             put(png_format(), png)?;
             put(CF_DIB.0 as u32, &device_independent(&picture.unwrap()))
         }
+        Content::Files(paths) => {
+            put(CF_HDROP.0 as u32, &drop_list(paths))?;
+            // Without this some programs move them.
+            let effect = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
+            put(effect, &DROPEFFECT_COPY.0.to_le_bytes())
+        }
     }
+}
+
+/// Names, each with a zero at its end, and one more zero after the last.
+fn drop_list(paths: &[PathBuf]) -> Vec<u8> {
+    let start = size_of::<DROPFILES>() as u32;
+    let mut bytes: Vec<u8> = [start, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+    for path in paths {
+        bytes.extend(path.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    bytes.extend([0, 0]);
+    bytes
 }
 
 /// The format every program understands: a header followed by rows from the bottom up.
@@ -155,5 +195,12 @@ mod tests {
         let text = Content::Text("abc".into());
         assert_eq!(text.fingerprint(), text.clone().fingerprint());
         assert_ne!(text.fingerprint(), Content::Picture(b"abc".to_vec()).fingerprint());
+    }
+
+    #[test]
+    fn a_list_of_files_is_read_the_way_windows_does() {
+        let paths = vec![PathBuf::from(r"C:\Grüße.txt"), PathBuf::from(format!(r"C:\{}", "long".repeat(200)))];
+        let bytes = drop_list(&paths);
+        assert_eq!(dropped_files(HDROP(bytes.as_ptr() as *mut _)), paths);
     }
 }

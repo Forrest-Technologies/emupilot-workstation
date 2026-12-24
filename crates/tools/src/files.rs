@@ -24,7 +24,7 @@ pub struct Transfers {
     folder: Option<PathBuf>,
 }
 
-fn desktop() -> io::Result<PathBuf> {
+pub fn desktop() -> io::Result<PathBuf> {
     unsafe {
         let text = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
         let path = PathBuf::from(text.to_string().unwrap_or_default());

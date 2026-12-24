@@ -17,7 +17,8 @@ It is version 0.1 and there are no releases yet, only CI builds. There is also a
 - Takes snapshots, and makes full or linked clones.
 - Connects VMs over private networks.
 - Runs guests that match the host CPU at hardware speed through Windows Hypervisor Platform. Other guests are emulated, which is much slower.
-- Shares folders with Windows guests that have EmuPilot Tools installed.
+- Copies files to and from guests, by drag and drop, copy and paste, or a file window.
+- Shares the clipboard and folders with Windows guests that have EmuPilot Tools installed.
 - Shows and changes the registers, memory and devices of a running guest.
 
 ## Install on Windows
@@ -60,11 +61,28 @@ For clients that use an `mcpServers` block:
 }
 ~~~
 
-An agent can create VMs, see the screen, use the keyboard and mouse, and manage snapshots. Running commands and copying files requires a guest agent inside the VM. There are also low-level tools for guest memory, CPU registers, devices and firmware.
+An agent can create VMs, see the screen, use the keyboard and mouse, and manage snapshots. Running commands and copying files requires a guest agent inside the VM. With EmuPilot Tools an agent can also read and set the guest's clipboard: text, pictures and files. There are also low-level tools for guest memory, CPU registers, devices and firmware.
 
 By default, the app asks you before an agent first uses a VM, creates or deletes one, reaches its hardware, or touches files on your computer. It can use a VM it created without asking again. You can change the defaults in Preferences and override them for each VM. While an agent is working, a bar over the VM's screen shows what it is doing. **Take Control** on that bar stops it from changing anything until you hand the VM back. Each VM's folder has an `agents.log` of what agents did.
 
 Read the [security notes](SECURITY.md) before you give an agent access.
+
+## Copy files and the clipboard
+
+| | Windows guest with EmuPilot Tools | Linux guest with the QEMU guest agent |
+| --- | --- | --- |
+| **VM > Transfer Files** | Both ways | Both ways |
+| Drop files and folders on the guest's screen | To its desktop | To the desktop, or the home folder without one |
+| Copy and paste files and folders | Both ways | No |
+| Copy and paste text and pictures | Both ways | No |
+| `copy_files` for agents | Both ways | Both ways |
+| `clipboard` for agents | Yes | No |
+
+The contents of files you copy are only sent when somebody pastes them. Dropped files never replace what is on the desktop. To keep the clipboards apart, turn off **Share the clipboard with the guest** in the settings of the machine.
+
+You can't drag files out of the guest's window. Copy and paste them, or use **Transfer Files**. To get files from one guest to another, copy them to your computer first.
+
+Update EmuPilot Tools in guests that have an older version. Text, pictures and dropped files work without that, but copying and pasting files does not.
 
 ## Snapshots
 
