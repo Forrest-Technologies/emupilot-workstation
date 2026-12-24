@@ -661,8 +661,21 @@ pub fn file_stem_for(name: &str) -> String {
     if cfg!(windows) { ascii_only(name) } else { name.to_owned() }
 }
 
-fn ascii_only(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii() { c.to_string() } else { format!("_{:x}", c as u32) }).collect()
+/// The same name in ASCII. It stays short enough for a file, whatever is added to it.
+pub fn ascii_only(name: &str) -> String {
+    const LONGEST: usize = 80;
+    if name.is_ascii() {
+        return name.to_owned();
+    }
+    let mut short: String =
+        name.chars().map(|c| if c.is_ascii() { c.to_string() } else { format!("_{:x}", c as u32) }).collect();
+    if short.len() > LONGEST {
+        // FNV-1a tells apart what begins the same.
+        let hash = name.bytes().fold(0x811c_9dc5u32, |hash, b| (hash ^ b as u32).wrapping_mul(0x0100_0193));
+        short.truncate(LONGEST - 9);
+        short += &format!("_{hash:08x}");
+    }
+    short
 }
 
 /// Accepts names that are safe as a folder and file name on Windows.
@@ -766,6 +779,8 @@ mod tests {
     fn file_names_for_qemu_are_ascii() {
         assert_eq!(ascii_only("Büro 2, größer"), "B_fcro 2, gr_f6_dfer");
         assert_eq!(ascii_only("Plain-000001"), "Plain-000001");
+        let long = ["日", "本"].map(|last| ascii_only(&("日".repeat(79) + last)));
+        assert!(long[0] != long[1] && long.iter().all(|name| name.len() == 80 && ascii_only(name) == *name));
     }
 
     #[test]

@@ -30,7 +30,6 @@ const IMAGES: [&str; 7] = ["qcow2", "qcow", "qed", "vmdk", "vhdx", "vpc", "vdi"]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ImageInfo {
-    filename: String,
     pub virtual_size: u64,
     #[serde(default)]
     pub actual_size: u64,
@@ -41,29 +40,6 @@ pub struct ImageInfo {
     full_backing_filename: Option<String>,
     #[serde(default)]
     backing_filename_format: Option<String>,
-    #[serde(default)]
-    format_specific: serde_json::Value,
-}
-
-impl ImageInfo {
-    /// A file in another folder that holds a part of this image, apart from its backing file.
-    fn part_elsewhere(&self, folder: &Path) -> Option<String> {
-        let data = &self.format_specific["data"];
-        let beside = folder.join(&self.filename);
-        let beside = beside.parent().unwrap_or(folder);
-        let extents = data["extents"].as_array().into_iter().flatten().map(|e| &e["filename"]);
-        let parts = extents.chain([&data["data-file"]]).filter_map(|name| name.as_str());
-        let mut parts = parts.filter(|name| *name != self.filename);
-        // Relative names begin where QEMU runs, or where the image is. What is not a file here is something else.
-        let inside = |name: &str| {
-            if !is_path(name) || is_remote(Path::new(name), beside) {
-                return false;
-            }
-            let found: Vec<_> = [folder, beside].iter().map(|f| f.join(name)).filter(|p| p.exists()).collect();
-            !found.is_empty() && found.iter().all(|part| is_beside(part, &folder.join(&self.filename)))
-        };
-        parts.find(|name| !recognize(folder, beside, name).is_some_and(|name| inside(&name))).map(str::to_owned)
-    }
 }
 
 const SEPARATORS: [char; 2] = ['/', '\\'];
@@ -97,9 +73,9 @@ fn recognize(folder: &Path, home: &Path, printed: &str) -> Option<String> {
     Some(found)
 }
 
-/// Names of other files inside an image, or what could be one, that QEMU opens before it tells anything about the
-/// image. `None` stands for a name that cannot be read. QEMU takes any text for the description of a VMware disk if it
-/// was told the format, and looks at the beginning otherwise.
+/// Names of other files that hold a part of an image, apart from its backing file. QEMU opens them before it tells
+/// anything about the image. `None` stands for a name that cannot be read. A file that QEMU takes for a VMware disk
+/// because it was told so can begin with anything.
 fn parts_inside(path: &Path, format: Option<&str>) -> std::io::Result<Vec<Option<String>>> {
     const MOST: u64 = 2 << 20;
     let mut file = std::fs::File::open(path)?;
@@ -107,7 +83,9 @@ fn parts_inside(path: &Path, format: Option<&str>) -> std::io::Result<Vec<Option
     (&mut file).take(MOST).read_to_end(&mut start)?;
     let big = |at: usize| start.get(at..at + 4).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()));
     let little = |at: usize| start.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
-    if start.starts_with(b"QFI\xfb") {
+    // For QEMU, a name ends at the first zero.
+    let name = |bytes: &[u8]| name_of(bytes.split(|b| *b == 0).next().unwrap_or_default());
+    if start.starts_with(b"QFI\xfb") && format != Some("vmdk") {
         const HAS_DATA_FILE: u32 = 4;
         const DATA_FILE: u32 = 0x4441_5441;
         let mut names = Vec::new();
@@ -116,7 +94,7 @@ fn parts_inside(path: &Path, format: Option<&str>) -> std::io::Result<Vec<Option
             while let Some(content) = start.get(at + 8..).filter(|_| big(at) != 0) {
                 let length = big(at + 4) as usize;
                 if big(at) == DATA_FILE {
-                    names.push(content.get(..length).and_then(name_of));
+                    names.push(content.get(..length).and_then(name));
                 }
                 at += 8 + length.next_multiple_of(8);
             }
@@ -126,42 +104,62 @@ fn parts_inside(path: &Path, format: Option<&str>) -> std::io::Result<Vec<Option
     let (size, description) = (little(12), little(28));
     let mut text = start;
     if text.starts_with(b"KDMV") {
-        // An image without a size of its own only holds a description of others.
+        // An image without a size of its own only holds a description of others. QEMU ignores the overflow.
         if size != 0 {
             return Ok(Vec::new());
         }
-        file.seek(SeekFrom::Start(description.saturating_mul(512).min(i64::MAX as u64)))?;
+        file.seek(SeekFrom::Start(description.wrapping_mul(512)))?;
         text.clear();
         file.take(MOST).read_to_end(&mut text)?;
     } else if format != Some("vmdk") && !text.windows(8).take(2048).any(|w| w == b"version=") {
         return Ok(Vec::new());
     }
-    // Quotes that do not belong together only add harmless names.
-    let quoted = text.split(|b| *b == b'"').skip(1);
-    let names = quoted.map(|name| name.split(|b| b"\r\n\0".contains(b)).next().unwrap_or_default());
-    Ok(names.filter(|name| !name.is_empty()).map(name_of).collect())
+    Ok(extents(&text).into_iter().map(name).collect())
 }
 
-/// Fails if QEMU would connect to something as soon as it opens an image, whatever else it finds there.
-fn stays_local(image: &Path, format: Option<&str>) -> Result<()> {
-    let home = image.parent().unwrap_or(image);
-    let mut waiting = vec![(image.to_owned(), format)];
+/// What the description of a VMware disk has in quotes after the kind of an extent. QEMU accepts any space between
+/// them, also a new line, and cuts off long names.
+fn extents(text: &[u8]) -> Vec<&[u8]> {
+    const KINDS: [&[u8]; 5] = [b"FLAT", b"SPARSE", b"ZERO", b"VMFS", b"SESPARSE"];
+    let quotes = text.iter().enumerate().filter(|(_, b)| **b == b'"').map(|(at, _)| at);
+    let names = quotes.filter_map(|at| {
+        let space = |b: &u8| b" \t\n\x0b\x0c\r".contains(b);
+        let before = &text[..at];
+        let before = &before[..before.iter().rposition(|b| !space(b))? + 1];
+        let name = text[at + 1..].split(|b| b"\r\n\"".contains(b)).next()?;
+        (KINDS.iter().any(|kind| before.ends_with(kind)) && !name.is_empty()).then(|| &name[..name.len().min(511)])
+    });
+    names.collect()
+}
+
+/// Whether a part of an image in the folder `home` may be looked for on this computer. Windows has names without a
+/// drive that lead anywhere, such as `\??\UNC\server\share`.
+fn is_local(name: &str, home: &Path) -> bool {
+    let path = Path::new(name);
+    is_path(name) && (path.is_absolute() || !name.starts_with(SEPARATORS)) && !is_remote(&home.join(path), home)
+}
+
+/// Fails if an image has a part, apart from its backing file, that is not next to it. QEMU must not open one before
+/// this: it would connect to another computer at once.
+fn require_parts_beside(folder: &Path, file: &str, format: Option<&str>) -> Result<()> {
+    let image = folder.join(file);
+    let home = image.parent().unwrap_or(folder);
+    let mut waiting = vec![(image.clone(), format)];
     let mut seen = std::collections::HashSet::new();
     while let Some((path, format)) = waiting.pop() {
         if !path.is_file() || !seen.insert(path.clone()) {
             continue;
         }
-        let beside = path.parent().unwrap_or(home);
         for name in parts_inside(&path, format).with_context(|| format!("reading '{}'", path.display()))? {
-            let shown = name.as_deref().unwrap_or("?");
-            let part = beside.join(shown);
-            if name.is_none() || !is_path(shown) || is_remote(&part, home) {
-                bail!(
-                    "A part of '{}' is in another folder: '{shown}'. Move it next to the image first.",
-                    path.display()
-                );
+            // Relative names begin where QEMU runs, or where the whole image is, also inside of a part.
+            let local = name.as_deref().filter(|name| is_local(name, home));
+            let places = local.into_iter().flat_map(|name| [folder, home].map(|f| f.join(name)));
+            let found: Vec<_> = places.filter(|p| p.exists()).collect();
+            if found.is_empty() || !found.iter().all(|part| is_beside(part, &image)) {
+                let name = name.as_deref().unwrap_or("?");
+                bail!("A part of '{file}' is in another folder: '{name}'. Move it next to the image first.");
             }
-            waiting.push((part, None));
+            waiting.extend(found.into_iter().map(|part| (part, None)));
         }
     }
     Ok(())
@@ -259,7 +257,7 @@ impl Images<'_> {
         if packed::is_packed(&self.folder.join(file)) {
             return self.info(file);
         }
-        stays_local(&self.folder.join(file), None)?;
+        require_parts_beside(self.folder, file, None)?;
         let first = self.info_as(file, None)?;
         if let (Some("raw"), Some(other)) = (known_format(file), &first.backing_filename) {
             bail!("'{file}' only holds the differences to another image, '{other}'.");
@@ -269,9 +267,6 @@ impl Images<'_> {
         let home = image.parent().unwrap_or(self.folder);
         let mut info = first.clone();
         for _ in 0..DEEPEST {
-            if let Some(other) = info.part_elsewhere(self.folder) {
-                bail!("A part of '{file}' is in another folder: '{other}'. Move it next to the image first.");
-            }
             let Some(below) = info.full_backing_filename.or(info.backing_filename) else { return Ok(first) };
             if server::is_address(&below) {
                 ensure!(server::resolve(self.folder, &below).is_some(), "{}", without_base(file));
@@ -282,7 +277,7 @@ impl Images<'_> {
                 is_path(&below) && !is_remote(&path, home) && path.is_file(),
                 "'{file}' depends on '{below}', which is not a file on this computer."
             );
-            stays_local(&path, info.backing_filename_format.as_deref())?;
+            require_parts_beside(self.folder, &below, info.backing_filename_format.as_deref())?;
             info = self.info_as(&below, info.backing_filename_format.as_deref())?;
             // Any file can pass for a raw disk.
             if !IMAGES.contains(&&*info.format) && !is_beside(&path, &image) {
@@ -311,14 +306,12 @@ impl Images<'_> {
             let (virtual_size, actual_size) = (Image::open(&path)?.size(), std::fs::metadata(&path)?.len());
             let format = packed::FORMAT.to_owned();
             return Ok(ImageInfo {
-                filename: file.to_owned(),
                 virtual_size,
                 actual_size,
                 format,
                 backing_filename: None,
                 full_backing_filename: None,
                 backing_filename_format: None,
-                format_specific: serde_json::Value::Null,
             });
         }
         let mut args = vec!["info", "-U", "--output=json"];
@@ -329,7 +322,6 @@ impl Images<'_> {
         let json = self.run(&args)?;
         let mut info: ImageInfo =
             serde_json::from_str(&json).with_context(|| format!("reading information about {file}"))?;
-        info.filename = file.to_owned();
         self.recognize_backing(file, &mut info)?;
         Ok(info)
     }
@@ -878,18 +870,22 @@ mod tests {
         }
         assert!(!remote(r"\\NAS\vms\base.qcow2", r"\\nas\vms\A"));
         assert!(!remote(r"D:\base.qcow2", r"C:\VMs") && !remote(r"\\?\D:\base.qcow2", r"\\nas\vms"));
-        // An image must not get this far with the name of a data file.
-        let info = |name: &str| ImageInfo {
-            filename: r"C:\VMs\a.qcow2".into(),
-            virtual_size: 0,
-            actual_size: 0,
-            format: "qcow2".into(),
-            backing_filename: None,
-            full_backing_filename: None,
-            backing_filename_format: None,
-            format_specific: serde_json::json!({ "data": { "data-file": name } }),
-        };
-        assert!(info(r"\\evil\share\x").part_elsewhere(Path::new(r"C:\VMs")).is_some());
+        let home = Path::new(r"C:\VMs\A");
+        for name in [r"\\evil\share\x", r"\??\UNC\evil\share\x", r"\x", "nbd://evil/x", "C:x"] {
+            assert!(!is_local(name, home), "{name}");
+        }
+        assert!(is_local("x.vmdk", home) && is_local(r"D:\x.vmdk", home));
+    }
+
+    #[test]
+    fn finds_the_extents_of_vmware_disks() {
+        let long = "x".repeat(600);
+        let text = format!(
+            "version=1\nparentFileNameHint=\"C:\\Other\\base.vmdk\"\nRW 1 FLAT \"a.vmdk\" 0\nRW 1 SPARSE\n\t\"b.vmdk\"\n\
+             RW 1 VMFSSPARSE\"c.vmdk\nRW 1 ZERO\nRW 1 FLAT \"{long}\" 0\nddb.uuid = \"60 00\"\n"
+        );
+        let found: Vec<_> = extents(text.as_bytes()).into_iter().map(|n| String::from_utf8_lossy(n)).collect();
+        assert_eq!(found, ["a.vmdk", "b.vmdk", "c.vmdk", &long[..511]]);
     }
 
     #[test]

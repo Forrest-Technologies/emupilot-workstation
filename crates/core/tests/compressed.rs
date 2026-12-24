@@ -738,6 +738,10 @@ fn images_cannot_take_in_files_of_other_folders() {
     images.convert("a.raw", "split.vmdk", "vmdk", "subformat=twoGbMaxExtentSparse", &|_| {}).unwrap();
     accepted("flat.vmdk");
     accepted("split.vmdk");
+    // Another name that looks the same where such letters are lost does not matter.
+    images.convert("a.raw", "Tür.vmdk", "vmdk", "", &|_| {}).unwrap();
+    images.convert("a.raw", "Tör.vmdk", "vmdk", "", &|_| {}).unwrap();
+    accepted("Tür.vmdk");
     let text = std::fs::read_to_string(folder.join("flat.vmdk")).unwrap();
     std::fs::write(folder.join("flat.vmdk"), text.replace("flat-flat.vmdk", "../secret")).unwrap();
     refused("flat.vmdk");
@@ -800,6 +804,19 @@ fn images_cannot_take_in_files_of_other_folders() {
         .replace("\" 0\n", "\"\n");
     std::fs::write(folder.join("outer.vmdk"), outer).unwrap();
     refused("outer.vmdk");
+    // QEMU lets the place of the description overflow.
+    packed[28..36].copy_from_slice(&(1u64 << 55 | 1).to_le_bytes());
+    std::fs::write(folder.join("overflow.vmdk"), [&packed[..], description.as_bytes()].concat()).unwrap();
+    refused("overflow.vmdk");
+    // Names in a part begin at the folder of the whole image.
+    std::fs::create_dir(folder.join("sub")).unwrap();
+    let naming = |extent: &str| {
+        description.replace("FLAT", "SPARSE").replace(&format!("nbd://127.0.0.1:{port}/x\" 0"), &format!("{extent}\""))
+    };
+    packed[28..36].copy_from_slice(&1u64.to_le_bytes());
+    std::fs::write(folder.join("nested.vmdk"), naming("sub/part.vmdk")).unwrap();
+    std::fs::write(folder.join("sub/part.vmdk"), [&packed[..], naming("inner.vmdk").as_bytes()].concat()).unwrap();
+    refused("nested.vmdk");
     std::fs::write(folder.join("text"), format!("createType=\"monolithicFlat\"\n{extent}")).unwrap();
     overlay("forced.qcow2", "text", "vmdk");
     refused("forced.qcow2");
@@ -874,6 +891,24 @@ fn names_can_have_letters_outside_of_ascii() {
     let path = lab.dir.join("Tär.qcow2").to_string_lossy().into_owned();
     images.compress(&path, None, "Packed.qcow2", "Packed.brimg", &|_| {}).unwrap();
     assert_eq!(*lab.problems.lock().unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn firmware_settings_are_found_under_either_name() {
+    let Some(lab) = Lab::new() else { return };
+    for name in ["Büro.nvram", "B_fcro.nvram"] {
+        let vm = lab.create("Büro", false);
+        std::fs::write(vm.folder().join(name), name).unwrap();
+        assert_eq!(vm.nvram_file(), name);
+        vm.take_snapshot("one", "", false).unwrap();
+        let kept = vm.status().config.snapshots.items[0].nvram.clone().unwrap();
+        assert_eq!(std::fs::read(vm.folder().join(kept)).unwrap(), name.as_bytes());
+        vm.delete_from_disk().unwrap();
+        assert!(!vm.folder().exists());
+    }
+    let vm = lab.create(&"日本".repeat(40), false);
+    lab.io(&vm, &["write -P 1 0 1M"]);
+    vm.take_snapshot("one", "", false).unwrap();
 }
 
 #[test]

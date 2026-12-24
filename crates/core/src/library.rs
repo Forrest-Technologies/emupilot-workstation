@@ -351,7 +351,7 @@ impl Vm {
         files.extend(config.saved_state.iter().map(|s| s.file.clone()));
         files.extend(config.setup_volume.clone());
         files.extend(config.options.board.files().cloned());
-        files.push(self.nvram_file());
+        files.extend(self.nvram_names());
         files
             .extend(["emupilot-workstation.log", "emupilot-workstation-previous.log", LOG, OLD_LOG].map(str::to_owned));
         files.sort();
