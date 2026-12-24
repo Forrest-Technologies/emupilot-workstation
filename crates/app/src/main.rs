@@ -27,18 +27,25 @@ mod tray;
 #[cfg(test)]
 mod ui_tests;
 mod unity;
+mod updates;
 mod win;
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use emupilot_core::vm::Power;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Threading::{CreateMutexW, GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
+use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetStartupInfoW, OpenMutexW, STARTF_USESHOWWINDOW, STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
@@ -68,6 +75,9 @@ fn data_dir() -> PathBuf {
 }
 
 fn main() {
+    // Starting a program that cannot run must fail, and not wait until someone closes a message from Windows. The
+    // programs that are started from here take this over.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let [switch, socket] = arguments.as_slice()
         && switch == "--lan-switch"
@@ -103,11 +113,39 @@ fn main() {
     let mut hasher = DefaultHasher::new();
     data_dir.to_string_lossy().to_lowercase().hash(&mut hasher);
     let mark = HSTRING::from(format!("EmuPilotWorkstation-{:016x}", hasher.finish()));
-    let _mutex = unsafe { CreateMutexW(None, false, &mark) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    let mutex = Cell::new(None);
+    let is_first = || {
+        let handle = unsafe { CreateMutexW(None, false, &mark) }.ok();
+        let is_first = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
+        if is_first {
+            mutex.set(handle);
+            return true;
+        }
+        // While this one waits, a new version that takes over must not believe that the app runs already.
+        let _ = handle.map(|handle| unsafe { CloseHandle(handle) });
         if !in_background {
             hand_over(&mark, file.as_deref());
         }
+        false
+    };
+    if !is_first() {
+        return;
+    }
+
+    // Another process of the app may only start once this one no longer counts as running.
+    let let_go = || drop(mutex.take().map(|mutex| unsafe { CloseHandle(mutex) }));
+    let is_running = || {
+        let mutex = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &mark) };
+        mutex.map(|mutex| unsafe { CloseHandle(mutex) }).is_ok()
+    };
+    let installed = updates::install(&data_dir, |app| {
+        let_go();
+        updates::start(app, &arguments, in_background, is_running)
+    });
+    if matches!(installed, Ok(true)) {
+        return;
+    }
+    if mutex.get().is_none() && !is_first() {
         return;
     }
 
@@ -129,6 +167,11 @@ fn main() {
             app.run(Cmd::PowerOn, vm);
         }
     }
+    if let Err(e) = installed
+        && !in_background
+    {
+        show_error(app.hwnd.get(), "The update could not be installed", &format!("{e:#}"));
+    }
     drop(app);
 
     let mut message = MSG::default();
@@ -139,6 +182,11 @@ fn main() {
                 DispatchMessageW(&message);
             }
         }
+    }
+    updates::confirm();
+    if updates::RESTART.load(Ordering::SeqCst) {
+        let_go();
+        let _ = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
     }
     // Threads that watch detached VMs must not keep the process alive.
     std::process::exit(0);
@@ -154,8 +202,18 @@ fn show_command() -> SHOW_WINDOW_CMD {
     }
 }
 
-/// Brings the running instance to the front and passes the file on.
+/// Brings the running instance to the front and passes the file on. It may still be about to open its window, for example
+/// while it installs an update.
 fn hand_over(mark: &HSTRING, file: Option<&Path>) {
+    for _ in 0..150 {
+        if reveal(mark, file) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn reveal(mark: &HSTRING, file: Option<&Path>) -> bool {
     let mut window = HWND::default();
     unsafe {
         while let Ok(next) = FindWindowExW(None, Some(window), shell::CLASS, None) {
@@ -177,9 +235,10 @@ fn hand_over(mark: &HSTRING, file: Option<&Path>) {
                 };
                 send(window, WM_COPYDATA, 0, &data as *const _ as isize);
             }
-            return;
+            return true;
         }
     }
+    false
 }
 
 pub fn forwarded_path(data: &COPYDATASTRUCT) -> Option<PathBuf> {

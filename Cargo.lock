@@ -285,6 +285,7 @@ dependencies = [
  "libc",
  "memchr",
  "roxmltree",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

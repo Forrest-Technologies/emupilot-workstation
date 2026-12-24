@@ -28,6 +28,7 @@ use crate::inspector::Inspector;
 use crate::shell::Shell;
 use crate::tray::Tray;
 use crate::unity::Seamless;
+use crate::updates::Updates;
 use crate::win::*;
 use crate::{APP_NAME, inspector, pace, seamless, shell};
 
@@ -99,15 +100,22 @@ pub enum Cmd {
     PreviousTab,
     Shortcuts,
     About,
+    CheckForUpdates,
+    /// Starts the app again, which puts the update in place.
+    InstallUpdate,
     /// Text for menu entries that only inform.
     Nothing,
 }
+
+/// The file of the preferences in the data folder.
+pub const PREFERENCES: &str = "preferences.json";
 
 pub struct App {
     pub hwnd: Cell<HWND>,
     pub env: Arc<Env>,
     pub agents: Arc<Agents>,
-    data_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub updates: Updates,
     pub vms: RefCell<Vec<Arc<Vm>>>,
     /// Open tabs; `None` is the home page.
     pub tabs: RefCell<Vec<Option<Uuid>>>,
@@ -198,7 +206,7 @@ impl App {
     pub fn start(data_dir: PathBuf) -> Rc<App> {
         // A failure shows up as soon as something is saved there.
         let _ = std::fs::create_dir_all(&data_dir);
-        let prefs = Prefs::load(&data_dir.join("preferences.json"));
+        let prefs = Prefs::load(&data_dir.join(PREFERENCES));
         let env = Arc::new(Env {
             host: Host::probe(),
             run_dir: data_dir.join("run"),
@@ -211,6 +219,7 @@ impl App {
             agents: Agents::new(env.clone()),
             env,
             data_dir,
+            updates: Updates::default(),
             vms: RefCell::default(),
             tabs: RefCell::new(vec![None]),
             active: Cell::new(0),
@@ -482,12 +491,12 @@ impl App {
         }
     }
 
-    fn running(&self) -> Vec<Arc<Vm>> {
+    pub fn running(&self) -> Vec<Arc<Vm>> {
         self.vms.borrow().iter().filter(|v| v.power().is_live()).cloned().collect()
     }
 
     /// Whether something would be cut off if the app ended now.
-    fn is_working(&self) -> bool {
+    pub fn is_working(&self) -> bool {
         self.agents.is_working() || self.vms.borrow().iter().any(|vm| vm.status().activity.is_some())
     }
 
@@ -511,11 +520,16 @@ impl App {
         }
     }
 
-    /// Continues without a window.
-    pub fn hide(&self) {
+    /// Closes what belongs to guests besides the main window. Guests in Seamless mode get their desktop back.
+    pub fn close_guest_windows(&self) {
         let in_unity: Vec<Uuid> = self.unity.borrow().keys().copied().collect();
         in_unity.into_iter().for_each(|id| seamless::leave(self, id));
         inspector::close_all(self);
+    }
+
+    /// Continues without a window.
+    pub fn hide(&self) {
+        self.close_guest_windows();
         self.hidden.set(Some(Instant::now()));
         self.refresh();
         show(self.hwnd.get(), false);
@@ -796,6 +810,8 @@ impl App {
             Cmd::Quit => self.quit(),
             Cmd::Shortcuts => dialogs::about::shortcuts(owner),
             Cmd::About => dialogs::about::show(self),
+            Cmd::CheckForUpdates => self.check_for_updates(),
+            Cmd::InstallUpdate => self.restart_for_update(),
             _ => {
                 if let Some(vm) = vm {
                     self.run_for(cmd, vm);
