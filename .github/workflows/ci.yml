@@ -39,6 +39,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Operate the dialogs
         if: ${{ !cancelled() }}
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $env:EMUPILOT_UI_SHOTS = Join-Path $env:RUNNER_TEMP 'shots'
