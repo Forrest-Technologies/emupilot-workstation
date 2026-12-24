@@ -409,7 +409,8 @@ fn hardware_from_the_outside() {
 }
 
 /// Makes a machine from a cloud image and works in it. `EMUPILOT_MCP_IMAGE` names the image and
-/// `EMUPILOT_MCP_GUEST` the guest, such as `debian-arm64`. The machine downloads the guest agent.
+/// `EMUPILOT_MCP_GUEST` the guest, such as `debian-arm64`. The machine downloads the guest agent. With
+/// `EMUPILOT_MCP_EMULATE` it does without the hypervisor of this computer, which takes several times as long.
 #[test]
 #[ignore = "needs an image and the internet"]
 fn a_cloud_image_becomes_a_machine() {
@@ -425,12 +426,13 @@ fn a_cloud_image_becomes_a_machine() {
         "create_vm",
         json!({
             "name": "Cloud", "guest": guest, "disk_image": image, "disk_gb": 6,
+            "emulate": std::env::var_os("EMUPILOT_MCP_EMULATE").is_some(),
             "user": { "name": "tester", "password": "secret-123" },
         }),
     );
     println!("created after {:?}", start.elapsed());
     let mut state = Value::Null;
-    for _ in 0..4 {
+    for _ in 0..8 {
         state = agent.data("set_power", json!({ "action": "wait", "wait_seconds": 150 }));
         if state.get("note").is_none() {
             break;
@@ -468,6 +470,60 @@ fn a_cloud_image_becomes_a_machine() {
     let copy = json!({ "direction": "to_guest", "guest_path": "/srv/", "host_path": to.join("a") });
     agent.tool("copy_files", copy);
     assert!(agent.tool("run_command", json!({ "command": "cat /srv/a/b.txt" })).text.starts_with("one\n2\n"));
+
+    let then = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_728_000_000);
+    let big = to.join("big file's $name.bin");
+    let bytes: Vec<u8> = (0..6u32 << 20).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    std::fs::write(&big, &bytes).unwrap();
+    std::fs::File::options().write(true).open(&big).unwrap().set_modified(then).unwrap();
+    let begun = Instant::now();
+    agent.tool("copy_files", json!({ "direction": "to_guest", "guest_path": "/srv/big", "host_path": big }));
+    println!("6 MB to the guest: {:?}", begun.elapsed());
+    let about = agent.tool("run_command", json!({ "command": "stat -c '%s %Y' /srv/big" })).text;
+    assert!(about.starts_with(&format!("{} 1728000000\n", bytes.len())), "{about}");
+    let (back, begun) = (to.join("back.bin"), Instant::now());
+    agent.tool("copy_files", json!({ "direction": "from_guest", "guest_path": "/srv/big", "host_path": back }));
+    println!("6 MB back: {:?}, last heard {:?}", begun.elapsed(), agent.progress.last());
+    assert!(std::fs::read(&back).unwrap() == bytes);
+    assert_eq!(std::fs::metadata(&back).unwrap().modified().unwrap(), then);
+
+    // Somebody changes their mind.
+    let copy = json!({ "direction": "to_guest", "guest_path": "/srv/half", "host_path": big });
+    let id = agent.send("tools/call", json!({ "name": "copy_files", "arguments": copy }));
+    std::thread::sleep(Duration::from_millis(300));
+    let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } });
+    agent.write(&cancel.to_string());
+    std::thread::sleep(Duration::from_secs(3));
+    let left = agent.tool("run_command", json!({ "command": "ls /srv" })).text;
+    assert!(left.contains("big") && !left.contains("half"), "{left}");
+
+    // What people drop on the screen. It belongs to them, not to the agent that wrote it.
+    let vm = site.vms().remove(0);
+    vm.send_files(&[big.clone(), to.join("a")]).unwrap();
+    agent.tool("run_command", json!({ "command": "su tester -c 'mkdir ~/Desktop'" }));
+    vm.send_files(&[to.join("a")]).unwrap();
+    vm.send_files(&[to.join("a"), big.clone()]).unwrap();
+    let find = r"cd /home/tester && find . -name '[aDb]*' -printf '%p %u:%g\n'";
+    let found = agent.tool("run_command", json!({ "command": find })).text;
+    let names = found.lines().filter(|l| l.starts_with("./"));
+    let mut names: Vec<&str> = names.map(|l| l.strip_suffix(" tester:tester").expect(l)).collect();
+    names.sort();
+    let expected = [
+        "./Desktop",
+        "./Desktop/a",
+        "./Desktop/a (2)",
+        "./Desktop/a (2)/b.txt",
+        "./Desktop/a/b.txt",
+        "./Desktop/big file's $name.bin",
+        "./a",
+        "./a/b.txt",
+        "./big file's $name.bin",
+    ];
+    assert_eq!(names, expected, "{found}");
+    let refused = agent.refusal("clipboard", json!({}));
+    assert!(refused.contains("EmuPilot Tools"), "{refused}");
+    let refused = agent.refusal("clipboard", json!({ "text": "a", "files": ["/b"] }));
+    assert!(refused.contains("one thing"), "{refused}");
 
     let _ = std::fs::remove_dir_all(&to);
     let who = agent.tool("run_command", json!({ "command": "su tester -c 'sudo -n id -un'" })).text;
