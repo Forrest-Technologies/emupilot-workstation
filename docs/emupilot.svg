@@ -18,7 +18,7 @@
   </g>
   <g font-family="Segoe UI,Helvetica,Arial,sans-serif" fill="#f2f7ff">
     <text x="177" y="113" font-size="49" font-weight="700">EmuPilot <tspan font-weight="400">Workstation</tspan></text>
-    <text x="180" y="153" font-size="18" fill="#adbed3" letter-spacing=".7">Virtual machines for people and AI agents</text>
+    <text x="180" y="153" font-size="18" fill="#adbed3" letter-spacing=".7">QEMU virtual machines with a built-in MCP server</text>
   </g>
   <g transform="translate(790 72)" stroke-linejoin="round" stroke-width="2">
     <use href="#plane" y="82" fill="#202e4a" stroke="#7d88ca"/>
