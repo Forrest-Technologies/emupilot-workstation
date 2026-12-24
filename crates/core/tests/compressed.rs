@@ -43,7 +43,7 @@ impl Lab {
             let _ = server::PROGRAM.set(program.into());
         }
         let number = NUMBER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("epc-{}-{number}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("epc-ü-{}-{number}", std::process::id()));
         std::fs::create_dir_all(dir.join("run")).unwrap();
         let problems = Arc::new(Mutex::new(Vec::new()));
         let seen = problems.clone();
