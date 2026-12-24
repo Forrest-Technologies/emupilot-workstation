@@ -1,14 +1,25 @@
 //! Disk images, through `qemu-img`.
 
-use std::io::Read;
-
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use crate::host::Qemu;
+use crate::model::{CONFIG_EXTENSION, VmConfig, is_own_file};
+use crate::packed::server::{self, Cached, Private};
+use crate::packed::sink::{Below, Sink};
+use crate::packed::writer::{Writer, tidy};
+use crate::packed::{self, Image};
+
+/// Once this much of a compressed disk is left over from earlier contents, and it is a quarter of the file, the
+/// file is written anew.
+const TIDY: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -53,14 +64,33 @@ impl Images<'_> {
     }
 
     pub fn create_overlay(&self, file: &str, backing: &str) -> Result<()> {
-        let format = self.info(backing)?.format;
-        self.run(&["create", "-q", "-f", "qcow2", "-b", backing, "-F", &format, file])?;
+        let info = self.info(backing)?;
+        // The disks further down need not be available for this.
+        let size = info.virtual_size.to_string();
+        self.run(&["create", "-q", "-u", "-f", "qcow2", "-b", backing, "-F", &info.format, file, &size])?;
         Ok(())
     }
 
     /// `-U` lets a running VM's disks be inspected.
     pub fn info(&self, file: &str) -> Result<ImageInfo> {
-        let json = self.run(&["info", "-U", "--output=json", file])?;
+        self.info_as(file, None)
+    }
+
+    /// The same for an image of a known format. What a raw disk holds may look like another one.
+    pub fn info_as(&self, file: &str, format: Option<&str>) -> Result<ImageInfo> {
+        let path = self.folder.join(file);
+        if packed::is_packed(&path) {
+            // What a guest sees is always raw, even if it looks like an image that refers to other files.
+            let (virtual_size, actual_size) = (Image::open(&path)?.size(), std::fs::metadata(&path)?.len());
+            let format = packed::FORMAT.to_owned();
+            return Ok(ImageInfo { virtual_size, actual_size, format, backing_filename: None });
+        }
+        let mut args = vec!["info", "-U", "--output=json"];
+        if let Some(format) = format {
+            args.extend(["-f", format]);
+        }
+        args.push(file);
+        let json = self.run(&args)?;
         serde_json::from_str(&json).with_context(|| format!("reading information about {file}"))
     }
 
@@ -70,20 +100,51 @@ impl Images<'_> {
         if !options.is_empty() {
             args.extend(["-o", options]);
         }
-        args.extend([from, to]);
+        let source = self.source(from)?;
+        if source._export.is_some() {
+            args.extend(["-f", "raw"]);
+        }
+        args.extend([source.name.as_str(), to]);
         self.run_with_progress(&args, progress)
+    }
+
+    /// Starts the server, if one of these files depends on a compressed disk.
+    fn serve(&self, files: &[&str]) -> Result<()> {
+        if files.iter().any(|f| server::is_address(f) || compressed_base(self.folder, f).is_some()) {
+            server::ensure(self.folder)?;
+        }
+        Ok(())
+    }
+
+    /// Makes `file` readable for QEMU, if it is or depends on a compressed disk.
+    fn source(&self, file: &str) -> Result<Source> {
+        let path = self.folder.join(file);
+        if !packed::is_packed(&path) {
+            if compressed_base(self.folder, file) == Some(None) {
+                bail!(
+                    "'{file}' only holds the changes to a compressed disk, which could not be found, or of which there \
+                     is more than one copy. Clone or export the virtual machine it belongs to."
+                );
+            }
+            self.serve(&[file])?;
+            return Ok(Source { name: file.to_owned(), _export: None });
+        }
+        let export = Private::new(Arc::new(Cached::new(Image::open(&path)?)))?;
+        Ok(Source { name: export.address(), _export: Some(export) })
     }
 
     /// Merges `file` into its backing file and leaves `file` itself unchanged.
     pub fn commit(&self, file: &str, progress: &dyn Fn(f32)) -> Result<()> {
+        self.serve(&[file])?;
         self.run_with_progress(&["commit", "-p", "-d", file], progress)
     }
 
     /// Moves `file` onto another backing file, copying whatever differs so its contents stay the same.
     pub fn rebase(&self, file: &str, backing: Option<&str>, progress: &dyn Fn(f32)) -> Result<()> {
+        self.serve(&[file, backing.unwrap_or(file)])?;
         match backing {
             Some(backing) => {
-                let format = self.info(backing)?.format;
+                let format = if server::is_address(backing) { "raw".to_owned() } else { self.info(backing)?.format };
                 self.run_with_progress(&["rebase", "-p", "-b", backing, "-F", &format, file], progress)
             }
             None => self.run_with_progress(&["rebase", "-p", "-b", "", file], progress),
@@ -98,8 +159,172 @@ impl Images<'_> {
     }
 
     pub fn resize(&self, file: &str, bytes: u64) -> Result<()> {
+        self.serve(&[file])?;
         self.run(&["resize", "-q", file, &bytes.to_string()])?;
         Ok(())
+    }
+
+    /// Compresses any supported image, flattening its backing chain. Nothing is stored but the result.
+    /// `format` is that of the source, unless it has to be found out.
+    fn pack(&self, from: &str, format: Option<&str>, to: &Path, progress: &dyn Fn(f32)) -> Result<()> {
+        let size = self.info_as(from, format)?.virtual_size;
+        let source = self.source(from)?;
+        let format = if source._export.is_some() { Some("raw") } else { format };
+        let writer = Writer::create(to, size)?;
+        let result = self.fill(&source.name, format, Sink::new(writer, None, Arc::default()), progress);
+        if result.is_err() {
+            let _ = std::fs::remove_file(to);
+        }
+        result
+    }
+
+    /// Compresses the image `from` as `packed`, with an overlay called `file` that machines use. `file` can be the
+    /// image itself, which is then replaced as the last step.
+    pub fn compress(
+        &self,
+        from: &str,
+        format: Option<&str>,
+        file: &str,
+        packed: &str,
+        progress: &dyn Fn(f32),
+    ) -> Result<()> {
+        self.compress_into(self, from, format, file, packed, progress)
+    }
+
+    /// Compresses the image `from` for the machine in the folder of `other`.
+    pub fn compress_to(
+        &self,
+        from: &str,
+        other: &Images,
+        file: &str,
+        packed: &str,
+        progress: &dyn Fn(f32),
+    ) -> Result<()> {
+        self.compress_into(other, from, None, file, packed, progress)
+    }
+
+    fn compress_into(
+        &self,
+        other: &Images,
+        from: &str,
+        format: Option<&str>,
+        file: &str,
+        packed: &str,
+        progress: &dyn Fn(f32),
+    ) -> Result<()> {
+        let (target, partial) = (other.folder.join(packed), other.folder.join(format!("{packed}.partial")));
+        let _ = std::fs::remove_file(&partial);
+        self.pack(from, format, &partial, progress)?;
+        std::fs::rename(&partial, &target)?;
+        let result = other.cover(file, &target);
+        if result.is_err() {
+            let _ = std::fs::remove_file(target);
+        }
+        result
+    }
+
+    /// Creates an empty compressed disk with an overlay called `file`.
+    pub fn create_compressed(&self, file: &str, packed: &str, bytes: u64) -> Result<()> {
+        let target = self.folder.join(packed);
+        Writer::create(&target, bytes)?.commit()?;
+        let result = self.cover(file, &target);
+        if result.is_err() {
+            let _ = std::fs::remove_file(target);
+        }
+        result
+    }
+
+    /// Puts a new, empty overlay for the compressed disk `packed` in the place of `file`, in one step.
+    fn cover(&self, file: &str, packed: &Path) -> Result<()> {
+        ensure!(is_own_file(file), "'{file}' is not in the folder of the virtual machine.");
+        let image = Image::open(packed)?;
+        let (address, size) = (server::address(image.id()), image.size().to_string());
+        let temporary = format!("{file}.new");
+        let target = self.folder.join(&temporary);
+        // QEMU would follow a link.
+        let _ = std::fs::remove_file(&target);
+        self.run(&["create", "-q", "-u", "-f", "qcow2", "-b", &address, "-F", "raw", &temporary, &size])?;
+        // What `file` held is gone afterwards, so QEMU has to be able to open everything first.
+        let checked = server::ensure(self.folder)
+            .and_then(|()| self.run(&["info", "-U", "--backing-chain", &temporary]).map(drop));
+        if let Err(e) = checked {
+            let _ = std::fs::remove_file(&target);
+            return Err(e);
+        }
+        let result = std::fs::File::options()
+            .write(true)
+            .open(&target)
+            .and_then(|f| f.sync_all())
+            .and_then(|()| std::fs::rename(&target, self.folder.join(file)));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&target);
+        }
+        result.with_context(|| format!("replacing '{file}'"))
+    }
+
+    /// Moves what an overlay holds into the compressed disk `packed` below it, and empties the overlay. Only
+    /// blocks that changed are compressed. Setting `cancelled` stops this early, with nothing changed.
+    pub fn fold(&self, file: &str, packed: &str, cancelled: &Arc<AtomicBool>, progress: &dyn Fn(f32)) -> Result<()> {
+        let info = self.info(file)?;
+        let path = self.folder.join(packed);
+        let image = Image::open(&path)?;
+        ensure!(
+            info.backing_filename.as_deref() == Some(server::address(image.id()).as_str()),
+            "'{file}' does not belong to the compressed disk '{packed}'."
+        );
+        let address = server::address(image.id());
+        let others = dependents(self.folder, &|b| b == address, Some(file))?;
+        if let Some(other) = others.first() {
+            bail!("'{other}' depends on '{packed}' as well, and would be damaged. Move it to another folder first.");
+        }
+        // Without its backing file, the overlay shows only what it holds itself.
+        let alone = serde_json::json!({
+            "driver": "qcow2", "backing": null, "file": { "driver": "file", "filename": file }
+        });
+        let alone = format!("json:{alone}");
+        let map = self.run(&["map", "--output=json", &alone])?;
+        let replaced = replaced(&serde_json::from_str::<Vec<Extent>>(&map).context("reading the disk's map")?);
+        if replaced.is_empty() && info.virtual_size == image.size() {
+            return Ok(());
+        }
+        let writer = Writer::append(&path, info.virtual_size)?;
+        let sink = Sink::new(writer, Some(Below { image, replaced }), cancelled.clone());
+        self.fill(&alone, None, sink, progress)?;
+        // From here on both hold the same, so it does no harm when this is interrupted.
+        self.cover(file, &path)
+    }
+
+    /// Frees what earlier contents of a compressed disk still occupy, if it is worth the time or `always`.
+    pub fn tidy(&self, packed: &str, always: bool, cancelled: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
+        let path = self.folder.join(packed);
+        let (length, live) = (std::fs::metadata(&path)?.len(), Image::open(&path)?.live_bytes());
+        let excess = length.saturating_sub(live);
+        if excess > 0 && (always || (excess >= TIDY && excess >= length / 4)) {
+            tidy(&path, cancelled, progress)?;
+        }
+        Ok(())
+    }
+
+    fn fill(&self, from: &str, format: Option<&str>, sink: Sink, progress: &dyn Fn(f32)) -> Result<()> {
+        let sink = Arc::new(sink);
+        let export = Private::new(sink.clone())?;
+        let to = export.address();
+        // The target starts out empty. QEMU writes in order, which the sink relies on.
+        let mut args = vec!["convert", "-p", "-n", "--target-is-zero", "-m", "16", "-O", "raw"];
+        if let Some(format) = format {
+            args.extend(["-f", format]);
+        }
+        args.extend([from, &to]);
+        let copied = self.run_with_progress(&args, progress).map_err(|e| match sink.problem() {
+            Some(problem) => e.context(problem),
+            None => e,
+        });
+        let result = copied.and_then(|()| sink.finish());
+        if result.is_err() {
+            // The connection may outlive this, and the next attempt writes to the same place.
+            sink.abandon();
+        }
+        result
     }
 
     fn run_with_progress(&self, args: &[&str], progress: &dyn Fn(f32)) -> Result<()> {
@@ -130,6 +355,155 @@ impl Images<'_> {
         }
         Ok(())
     }
+}
+
+/// Overlays that a machine in `folder` could use, and that refer to a compressed disk by an address that is
+/// `wanted`. Fails if one cannot be read, because it might be one of them.
+fn dependents(folder: &Path, wanted: &dyn Fn(&str) -> bool, except: Option<&str>) -> Result<Vec<String>> {
+    let except = except.and_then(|file| std::fs::canonicalize(folder.join(file)).ok());
+    let mut found = Vec::new();
+    let entries = std::fs::read_dir(folder)?.map(|e| Ok(e?.path())).collect::<Result<Vec<_>>>()?;
+    let attached = configurations(folder)
+        .flat_map(|(_, config)| files_of(&config))
+        .filter(|f| Path::new(f).is_absolute())
+        .map(PathBuf::from);
+    // Opening a socket or a pipe could take forever.
+    for path in entries.into_iter().chain(attached).filter(|p| p.is_file()) {
+        let own = |except: &PathBuf| std::fs::canonicalize(&path).is_ok_and(|p| p == *except);
+        // This is what an interrupted attempt to replace an overlay leaves.
+        if path.extension().is_some_and(|e| e == "new") || except.as_ref().is_some_and(own) {
+            continue;
+        }
+        let depends = match read_backing_name(&path) {
+            Ok(backing) => backing.is_some_and(|b| wanted(&b)),
+            Err(e) if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("qcow2")) => {
+                return Err(e).with_context(|| format!("reading '{}'", path.display()));
+            }
+            Err(_) => false,
+        };
+        if depends {
+            found.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        }
+    }
+    Ok(found)
+}
+
+/// The machines whose configuration is in `folder`.
+fn configurations(folder: &Path) -> impl Iterator<Item = (PathBuf, VmConfig)> {
+    let paths = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+    let paths = paths.filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(CONFIG_EXTENSION)));
+    paths.filter_map(|p| VmConfig::load(&p).ok().map(|config| (p, config)))
+}
+
+fn files_of(config: &VmConfig) -> Vec<String> {
+    let snapshots = config.snapshots.items.iter();
+    let frozen = snapshots.flat_map(|s| s.disks.values().chain(s.config.disks.iter().map(|d| &d.file)));
+    config.disks.iter().map(|d| &d.file).chain(frozen).cloned().collect()
+}
+
+/// Whether something in `folder` other than the machine `own` needs one of its files.
+pub fn is_used_by_others(folder: &Path, file: &str, own: &Path) -> bool {
+    let same = |other: &str| is_own_file(other) && other.eq_ignore_ascii_case(file);
+    let by_machine =
+        configurations(folder).any(|(p, c)| p.file_name() != own.file_name() && files_of(&c).iter().any(|f| same(f)));
+    let by_overlay = || dependents(folder, &same, None).map_or(true, |found| !found.is_empty());
+    by_machine || by_overlay()
+}
+
+/// Deletes a file of a virtual machine. A compressed disk stays while an overlay depends on it.
+pub fn delete_file(path: &Path) -> Result<()> {
+    if packed::is_packed(path)
+        && let Some(folder) = path.parent()
+    {
+        // Without its identity, any overlay could be one that needs it.
+        let address = Image::open(path).ok().map(|image| server::address(image.id()));
+        let wanted = |b: &str| address.as_ref().map_or_else(|| server::is_address(b), |a| a == b);
+        if !dependents(folder, &wanted, None)?.is_empty() {
+            return Ok(());
+        }
+    }
+    Ok(std::fs::remove_file(path)?)
+}
+
+/// Whether an overlay is the only one that depends on a compressed disk.
+pub fn is_only_dependent(folder: &Path, file: &str, packed: &Path) -> bool {
+    let others = |image: Image| dependents(folder, &|b| b == server::address(image.id()), Some(file));
+    Image::open(packed).and_then(others).is_ok_and(|others| others.is_empty())
+}
+
+/// Whether a file only holds changes to a compressed disk that it cannot have for itself, because another overlay
+/// uses it or it is somewhere else.
+pub fn is_copy(path: &Path) -> bool {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return false };
+    let name = name.to_string_lossy();
+    match compressed_base(folder, &name) {
+        None => false,
+        Some(None) => true,
+        Some(Some(packed)) => !is_only_dependent(folder, &name, &packed),
+    }
+}
+
+/// The compressed disk at the end of the chain that `file` begins. The inner `None` says that there is one, but
+/// it cannot be found from `folder`.
+pub fn compressed_base(folder: &Path, file: &str) -> Option<Option<PathBuf>> {
+    let mut path = folder.join(file);
+    // Longer chains than this are not made by the app, and could go in circles.
+    for _ in 0..256 {
+        let backing = backing_name(&path)?;
+        if server::is_address(&backing) {
+            return Some(server::resolve(folder, &backing));
+        }
+        path = path.parent().unwrap_or(folder).join(backing);
+    }
+    None
+}
+
+/// The backing file that a qcow2 image names, without the help of QEMU.
+pub fn backing_name(path: &Path) -> Option<String> {
+    read_backing_name(path).ok().flatten()
+}
+
+fn read_backing_name(path: &Path) -> std::io::Result<Option<String>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut header = Vec::new();
+    file.by_ref().take(20).read_to_end(&mut header)?;
+    if header.len() < 20 || &header[..4] != b"QFI\xfb" {
+        return Ok(None);
+    }
+    let offset = u64::from_be_bytes(header[8..16].try_into().unwrap());
+    let length = u32::from_be_bytes(header[16..].try_into().unwrap());
+    if offset == 0 || length > 1023 {
+        return Ok(None);
+    }
+    let mut name = vec![0; length as usize];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut name)?;
+    Ok(String::from_utf8(name).ok())
+}
+
+/// An image under the name that QEMU can open it by.
+struct Source {
+    name: String,
+    _export: Option<Private>,
+}
+
+/// A stretch of a disk, from `qemu-img map`.
+#[derive(Deserialize)]
+struct Extent {
+    start: u64,
+    length: u64,
+    present: bool,
+}
+
+fn replaced(extents: &[Extent]) -> Vec<Range<u64>> {
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    for e in extents.iter().filter(|e| e.present) {
+        match ranges.last_mut() {
+            Some(last) if last.end == e.start => last.end += e.length,
+            _ => ranges.push(e.start..e.start + e.length),
+        }
+    }
+    ranges
 }
 
 fn last_percent(text: &str) -> Option<f32> {

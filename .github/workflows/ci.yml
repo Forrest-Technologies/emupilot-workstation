@@ -69,6 +69,8 @@ jobs:
           export EMUPILOT_X64_ISO="$RUNNER_TEMP/alpine.iso"
           curl -fsSL --retry 3 https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-virt-3.25.1-x86_64.iso -o "$EMUPILOT_X64_ISO"
           echo "898a1dbca84095f8d154feb34c190d2e7d0c158057bf4013b41b666212d57352  $EMUPILOT_X64_ISO" | sha256sum -c -
+          cargo test --locked -p emupilot-core --test compressed -- --test-threads=1
+          EMUPILOT_DISK_SERVER="$PWD/target/release/examples/emupilot-console" cargo test --locked -p emupilot-core --test compressed -- --test-threads=1
           EMUPILOT_BIOS=1 cargo test --locked -p emupilot-core --test local_host x64_iso -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:

@@ -391,7 +391,7 @@ impl Snapshots<'_> {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|n| n.get("drv").and_then(Value::as_str) != Some("file"))
+            .filter(|n| !matches!(n.get("drv").and_then(Value::as_str), Some("file" | "nbd")))
             .filter_map(|n| Some((text(n, "node-name")?, text(n, "file")?)))
             .collect())
     }

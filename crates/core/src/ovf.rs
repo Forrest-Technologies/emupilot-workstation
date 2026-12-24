@@ -12,12 +12,13 @@ use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
 use crate::catalog::{self, Family, GUESTS, Guest};
+use crate::compress::packed_name;
 use crate::host::Qemu;
 use crate::image::Images;
 use crate::library::{NewDisk, NewVm, free_name};
 use crate::model::{Arch, Cpu, Disk, DiskBus, Firmware, Media, Network, Nic, NicModel, VmConfig, random_mac};
 
-pub const DISK_EXTENSIONS: [&str; 7] = ["vmdk", "vhdx", "vhd", "vdi", "qcow2", "raw", "img"];
+pub const DISK_EXTENSIONS: [&str; 8] = ["vmdk", "vhdx", "vhd", "vdi", "qcow2", "raw", "img", "brimg"];
 
 /// What could be learned about a machine before copying anything.
 #[derive(Debug, Clone)]
@@ -94,8 +95,8 @@ impl Import {
         }
     }
 
-    /// Copies the disks and creates the VM below `parent`.
-    pub fn create(&self, qemu: &Qemu, parent: &Path, progress: &dyn Fn(f32)) -> Result<PathBuf> {
+    /// Copies the disks and creates the VM below `parent`. `compress` keeps them compressed from the start.
+    pub fn create(&self, qemu: &Qemu, parent: &Path, compress: bool, progress: &dyn Fn(f32)) -> Result<PathBuf> {
         let name = free_name(parent, &safe_name(&self.name));
         let folder = parent.join(&name);
         let spec = NewVm {
@@ -115,12 +116,23 @@ impl Import {
                 let file = if index == 0 { format!("{name}.qcow2") } else { format!("{name}-disk{index}.qcow2") };
                 let (from, temporary) = disk.source.materialize(&folder)?;
                 let step = |p: f32| progress((index as f32 * 100.0 + p) / self.disks.len() as f32);
-                let converted = images.convert(&from.to_string_lossy(), &file, "qcow2", "", &step);
+                let source = from.to_string_lossy();
+                let compressed = compress.then(|| packed_name(&folder, &file));
+                let converted = match &compressed {
+                    Some(packed) => images.compress(&source, None, &file, packed, &step),
+                    None => images.convert(&source, &file, "qcow2", "", &step),
+                };
                 if temporary {
                     let _ = std::fs::remove_file(&from);
                 }
                 converted.with_context(|| format!("converting '{}'", from.display()))?;
-                config.disks.push(Disk { id: format!("disk{index}"), file, bus: disk.bus, independent: false });
+                config.disks.push(Disk {
+                    id: format!("disk{index}"),
+                    file,
+                    bus: disk.bus,
+                    independent: false,
+                    compressed,
+                });
             }
             for (index, network) in self.networks.iter().enumerate() {
                 config.nics.push(Nic {

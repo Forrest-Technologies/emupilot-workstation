@@ -13,6 +13,7 @@ It is version 0.1 and there are no releases yet, only CI builds. There is also a
 
 - Creates ARM64 and x86_64 guests from an ISO.
 - Imports VMX, OVF and OVA machines, and VMDK, VHD, VHDX, VDI, qcow2 and raw disks.
+- Keeps disks compressed with Brotli and runs guests straight from them.
 - Takes snapshots, and makes full or linked clones.
 - Connects VMs over private networks.
 - Runs guests that match the host CPU at hardware speed through Windows Hypervisor Platform. Other guests are emulated, which is much slower.
@@ -77,6 +78,18 @@ Snapshots live with the VM and are not backups.
 
 <br clear="right">
 
+## Compressed disks
+
+A compressed disk stays compressed. QEMU reads it through a small server in EmuPilot that decompresses only the blocks a guest asks for, so the disk is never unpacked to a file.
+
+- **New machine**: choose **Keep the disk compressed** in the wizard.
+- **Import**: choose the same when you import a machine or a disk. Every format that can be imported works, and it is compressed as it is read, without a temporary copy.
+- **Existing machine**: power it off, then choose **Compress** for the disk in the settings. **Decompress** goes back to an ordinary disk.
+
+What a guest writes goes to an ordinary qcow2 file first. When you power the machine off, EmuPilot moves those changes into the compressed disk. You can start the machine again at any time, and the rest moves after the next power off. While a machine has snapshots, new changes stay in ordinary files.
+
+The compressed part is a `.brimg` file next to the machine. Only EmuPilot can read it, so export the machine or decompress the disk to use it elsewhere. To back a machine up, power it off and copy its whole folder. The `.qcow2` file is of no use without the `.brimg` file.
+
 ## Inspect the hardware
 
 **VM > Inspect Hardware** (Ctrl+I) opens a window with the same low-level access that agents have:
@@ -109,6 +122,14 @@ tar -xzf emupilot-console.tar.gz
 ~~~
 
 This creates the VM in a new `lab` folder with networking off. Input is sent a line at a time. These commands control the VM: `~pause`, `~resume`, `~snapshot NAME`, `~suspend`, `~shutdown` and `~off`, which forces it off.
+
+The console can also import a machine or disk, and compress the disks of a machine that is off:
+
+~~~sh
+./emupilot-console import disk.vmdk machines --compress
+./emupilot-console compress lab/Linux.ftvm
+./emupilot-console decompress lab/Linux.ftvm
+~~~
 
 Your input is echoed, including passwords, and guest output goes straight to your terminal. Only run guests you trust.
 

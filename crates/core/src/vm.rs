@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -30,9 +30,10 @@ use crate::hardware::Bench;
 #[cfg(windows)]
 use crate::host::CREATE_NO_WINDOW;
 use crate::host::{Accel, Host, Qemu};
-use crate::image::{ImageInfo, Images};
-use crate::model::{Adapter, DriveKind, Media, Network, Nic, SavedState, VmConfig, write_atomic};
+use crate::image::{ImageInfo, Images, compressed_base};
+use crate::model::{Adapter, Disk, DriveKind, Media, Network, Nic, SavedState, VmConfig, write_atomic};
 use crate::net::{Listener, Stream};
+use crate::packed;
 use crate::plan::{self, PlanInput, Sockets};
 use crate::prefs::Prefs;
 use crate::process::Process;
@@ -148,6 +149,8 @@ impl Env {
 pub struct Activity {
     pub label: String,
     pub percent: Option<f32>,
+    /// Whatever else the user wants to do ends this and goes first.
+    pub gives_way: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -173,6 +176,13 @@ pub struct Status {
     /// Why this session cannot be suspended or have its memory saved in a snapshot.
     pub state_blocker: Option<String>,
     pub game_mouse: bool,
+}
+
+impl Status {
+    /// Something is going on that others have to wait for.
+    pub fn is_busy(&self) -> bool {
+        self.activity.as_ref().is_some_and(|a| !a.gives_way)
+    }
 }
 
 pub struct Session {
@@ -229,6 +239,10 @@ pub struct Vm {
     pub(crate) env: Arc<Env>,
     state: Mutex<State>,
     operation: Mutex<()>,
+    /// Tells an operation that gives way to end.
+    pub(crate) interrupted: Arc<AtomicBool>,
+    /// How many operations wait for one that gives way.
+    waiting: AtomicUsize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -256,6 +270,8 @@ impl Vm {
                 stop_restarting: false,
             }),
             operation: Mutex::new(()),
+            interrupted: Arc::default(),
+            waiting: AtomicUsize::new(0),
         }))
     }
 
@@ -335,13 +351,47 @@ impl Vm {
 
     /// Takes the operation lock, failing rather than queueing behind something slow.
     pub(crate) fn begin(&self, label: &str) -> Result<Operation<'_>> {
-        let Ok(guard) = self.operation.try_lock() else {
-            let current = self.lock().activity.as_ref().map(|a| a.label.clone());
-            bail!("Another operation is in progress{}.", current.map(|c| format!(": {c}")).unwrap_or_default());
-        };
-        self.lock().activity = Some(Activity { label: label.to_owned(), percent: None });
+        self.begin_as(label, false)
+    }
+
+    /// The same for something that `gives_way` to the next operation, which sets [`Vm::interrupted`]. In return,
+    /// it waits for its turn.
+    pub(crate) fn begin_as(&self, label: &str, gives_way: bool) -> Result<Operation<'_>> {
+        let guard = if gives_way { self.operation.lock().unwrap() } else { self.take_turn()? };
+        self.interrupted.store(false, Ordering::SeqCst);
+        // Somebody else may have been waiting for longer.
+        if gives_way && self.waiting.load(Ordering::SeqCst) > 0 {
+            self.interrupted.store(true, Ordering::SeqCst);
+        }
+        self.lock().activity = Some(Activity { label: label.to_owned(), percent: None, gives_way });
         self.changed();
         Ok(Operation { vm: self, _guard: guard })
+    }
+
+    fn take_turn(&self) -> Result<MutexGuard<'_, ()>> {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if let Ok(guard) = self.operation.try_lock() {
+                return Ok(guard);
+            }
+            // Whoever has its turn needs this lock to end.
+            let current = self.lock().activity.clone();
+            match current {
+                Some(current) if !current.gives_way => {
+                    bail!("Another operation is in progress: {}.", current.label)
+                }
+                Some(_) => {
+                    self.waiting.fetch_add(1, Ordering::SeqCst);
+                    self.interrupted.store(true, Ordering::SeqCst);
+                    let guard = self.operation.lock().unwrap();
+                    self.waiting.fetch_sub(1, Ordering::SeqCst);
+                    return Ok(guard);
+                }
+                // It is just beginning or ending.
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                None => bail!("Another operation is in progress."),
+            }
+        }
     }
 
     pub(crate) fn report_progress(&self, percent: f32) {
@@ -378,7 +428,9 @@ impl Vm {
 
     pub fn disk_info(&self, file: &str) -> Result<ImageInfo> {
         let qemu = self.env.qemu()?;
-        Images { qemu: &qemu, folder: self.folder() }.info(file)
+        let mut info = Images { qemu: &qemu, folder: self.folder() }.info(file)?;
+        info.actual_size += self.compressed_size(info.backing_filename.as_deref());
+        Ok(info)
     }
 
     pub fn expand_disk(&self, disk: &str, bytes: u64) -> Result<()> {
@@ -406,6 +458,9 @@ impl Vm {
         if !self.power().is_editable() || !config.snapshots.is_empty() {
             bail!("The virtual machine must be powered off and have no snapshots to compact a disk.");
         }
+        if self.compact_compressed(disk)? {
+            return Ok(());
+        }
         let disk = config.disks.iter().find(|d| d.id == disk).context("The disk no longer exists.")?;
         let qemu = self.env.qemu()?;
         let images = Images { qemu: &qemu, folder: self.folder() };
@@ -427,11 +482,14 @@ impl Vm {
 
     /// Starts the VM, or resumes it when it is suspended.
     pub fn power_on(self: &Arc<Self>, enter_firmware: bool) -> Result<()> {
-        let previous = self.power();
-        if !matches!(previous, Power::Off | Power::Suspended) {
-            bail!("The virtual machine is already powered on.");
-        }
-        let _operation = self.begin(if previous == Power::Suspended { "Resuming" } else { "Powering on" })?;
+        let startable = || match self.power() {
+            power @ (Power::Off | Power::Suspended) => Ok(power),
+            _ => bail!("The virtual machine is already powered on."),
+        };
+        let _operation = self.begin(if startable()? == Power::Suspended { "Resuming" } else { "Powering on" })?;
+        // Somebody else may have started it while this waited for its turn.
+        let previous = startable()?;
+        self.correct()?;
         self.set_power(Power::Starting);
         let result = self.launch(enter_firmware);
         if result.is_err() {
@@ -465,6 +523,9 @@ impl Vm {
             bail!("This QEMU installation cannot run {} guests. {} is missing.", config.arch.label(), binary.display());
         }
         self.check_files(&config)?;
+        if config.disks.iter().any(|d| self.compressed_base(d).is_some()) {
+            packed::server::ensure(self.folder())?;
+        }
         #[cfg(unix)]
         let persistent_config = config.clone();
         #[cfg(unix)]
@@ -590,10 +651,23 @@ impl Vm {
         });
     }
 
+    /// What a raw disk holds may look like an overlay, but is up to the guest.
+    fn compressed_base(&self, disk: &Disk) -> Option<Option<PathBuf>> {
+        if plan::image_format(disk) == "qcow2" { compressed_base(self.folder(), &disk.file) } else { None }
+    }
+
     fn check_files(&self, config: &VmConfig) -> Result<()> {
         for disk in &config.disks {
             if !self.folder().join(&disk.file).is_file() {
                 bail!("The virtual disk '{}' could not be found.", self.folder().join(&disk.file).display());
+            }
+            let missing = disk.compressed.as_ref().is_some_and(|c| !self.folder().join(c).is_file());
+            if missing || self.compressed_base(disk) == Some(None) {
+                bail!(
+                    "The compressed disk that '{}' belongs to could not be found, or there is more than one copy of it \
+                     in the folder.",
+                    disk.file
+                );
             }
         }
         for file in config.options.board.files() {
@@ -824,6 +898,7 @@ impl Vm {
                         detail: format!("{e:#}"),
                     });
                 }
+                self.store_changes_quietly();
             }
         }
     }
@@ -862,6 +937,9 @@ impl Vm {
                 detail: self.log_errors().unwrap_or_else(|| format!("QEMU exited with code {code:#x}.")),
             });
         }
+        if !suspended {
+            self.store_changes_quietly();
+        }
     }
 
     fn record_file(&self) -> PathBuf {
@@ -875,7 +953,7 @@ impl Vm {
     }
 
     /// The process of an earlier run that is still alive.
-    fn running_process(&self) -> Option<(Process, Accel)> {
+    pub(crate) fn running_process(&self) -> Option<(Process, Accel)> {
         let record: RunRecord = serde_json::from_slice(&std::fs::read(self.record_file()).ok()?).ok()?;
         let accel = if record.whpx { Accel::Whpx } else { Accel::Tcg };
         Some((Process::reopen(record.pid, record.created)?, accel))
@@ -893,7 +971,13 @@ impl Vm {
     /// Picks up a VM that kept running while the app was closed.
     pub fn reattach(self: &Arc<Self>) {
         let sockets = Sockets::new(&self.env.run_dir, self.id);
-        let Some((process, accel)) = self.running_process() else { return self.forget_run(&sockets) };
+        let Some((process, accel)) = self.running_process() else {
+            self.forget_run(&sockets);
+            // The app may have been closed before it got to this.
+            let vm = self.clone();
+            std::thread::spawn(move || vm.store_changes_quietly());
+            return;
+        };
         match self.attach(process, accel, &sockets) {
             Ok(session) => {
                 let ports = [("tools-port", true), ("qga-port", false)];
@@ -1150,6 +1234,7 @@ impl Vm {
     /// Takes a snapshot of a VM in any state. A running VM is held still while its disks are switched over.
     pub fn take_snapshot(&self, name: &str, description: &str, auto: bool) -> Result<()> {
         let _operation = self.begin("Taking snapshot")?;
+        self.correct()?;
         if self.power() == Power::Suspended {
             bail!("Resume or power off the virtual machine before taking a snapshot.");
         }
@@ -1214,9 +1299,14 @@ impl Vm {
         if restored_running { self.power_on(false) } else { Ok(()) }
     }
 
-    pub fn delete_snapshot(&self, id: Uuid) -> Result<()> {
-        let _operation = self.begin("Deleting snapshot")?;
-        self.with_snapshots(|s, c| s.delete(c, id))
+    pub fn delete_snapshot(self: &Arc<Self>, id: Uuid) -> Result<()> {
+        let operation = self.begin("Deleting snapshot")?;
+        self.with_snapshots(|s, c| s.delete(c, id))?;
+        drop(operation);
+        // This may have been the last one that kept changes from being compressed. Nobody has to wait for that.
+        let vm = self.clone();
+        std::thread::spawn(move || vm.store_changes_quietly());
+        Ok(())
     }
 
     pub fn rename_snapshot(&self, id: Uuid, name: &str, description: &str) -> Result<()> {
@@ -1232,7 +1322,7 @@ impl Vm {
     }
 
     /// Takes the scheduled snapshot when one is due and drops the oldest beyond the limit.
-    pub fn auto_protect(&self) -> Result<()> {
+    pub fn auto_protect(self: &Arc<Self>) -> Result<()> {
         let config = self.lock().config.clone();
         let policy = &config.options.auto_protect;
         if !policy.enabled || self.power() != Power::Running {

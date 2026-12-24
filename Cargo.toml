@@ -25,9 +25,18 @@ sha2 = "0.11"
 fatfs = "0.3"
 roxmltree = "0.21"
 memchr = "2"
+brotli = "9"
+crc32fast = "1"
 
 [profile.dev]
 opt-level = 1
+
+# Compressing is many times slower without this, and tests wait for it.
+[profile.dev.package.brotli]
+opt-level = 3
+
+[profile.dev.package.brotli-decompressor]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

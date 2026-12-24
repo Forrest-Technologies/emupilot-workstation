@@ -14,6 +14,7 @@ pub mod keys;
 pub mod lan;
 pub mod model;
 pub mod net;
+pub mod packed;
 pub mod plan;
 pub mod prefs;
 pub mod qmp;

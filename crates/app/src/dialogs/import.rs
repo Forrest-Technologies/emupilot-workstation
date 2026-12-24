@@ -18,13 +18,14 @@ const BROWSE: Id = 12;
 const GUEST: Id = 13;
 const SUMMARY: Id = 14;
 const FIRMWARE: Id = 15;
+const COMPRESS: Id = 16;
 
 pub fn choose(app: &App) {
     let filters = [
-        ("Virtual machines and disks", "*.vmx;*.ovf;*.ova;*.vmdk;*.vhdx;*.vhd;*.vdi;*.qcow2;*.raw;*.img"),
+        ("Virtual machines and disks", "*.vmx;*.ovf;*.ova;*.vmdk;*.vhdx;*.vhd;*.vdi;*.qcow2;*.raw;*.img;*.brimg"),
         ("VMware virtual machines", "*.vmx"),
         ("OVF packages", "*.ovf;*.ova"),
-        ("Virtual disks", "*.vmdk;*.vhdx;*.vhd;*.vdi;*.qcow2;*.raw;*.img"),
+        ("Virtual disks", "*.vmdk;*.vhdx;*.vhd;*.vdi;*.qcow2;*.raw;*.img;*.brimg"),
     ];
     if let Some(path) = pick_one(app.hwnd.get(), "Import a Virtual Machine", Pick::Open(&filters), None) {
         show(app, &path);
@@ -51,10 +52,12 @@ pub fn show(app: &App, path: &Path) {
         .label("&Firmware:", 196, 64, 80, 9)
         .combo(FIRMWARE, 196, 74, 96)
         .label("Details:", 8, 94, 80, 9)
-        .memo(SUMMARY, 8, 104, 284, 94)
+        .memo(SUMMARY, 8, 104, 284, 78)
+        .check(COMPRESS, "&Keep the disks compressed to save space", 8, 187, 284)
         .ok_cancel("Import");
 
     let mut folder = None;
+    let mut compress = false;
     let code = run(owner, &form, &mut |d, e| {
         let fill_firmware = |import: &Import| {
             let choices = super::firmware_choices(import.guest.arch);
@@ -103,6 +106,7 @@ pub fn show(app: &App, path: &Path) {
                 }
             }
             Event::Click(OK) => {
+                compress = d.checked(COMPRESS);
                 import.name = d.text(NAME).trim().to_owned();
                 if let Err(e) = validate_name(&import.name) {
                     d.complain(NAME, &e.to_string());
@@ -127,7 +131,7 @@ pub fn show(app: &App, path: &Path) {
         Err(e) => return show_error(owner, "The virtual machine could not be imported", &format!("{e:#}")),
     };
     let title = format!("Importing {}", import.name);
-    let result = with_progress(owner, &title, false, move |p| import.create(&qemu, &folder, &|v| p.set(v)));
+    let result = with_progress(owner, &title, false, move |p| import.create(&qemu, &folder, compress, &|v| p.set(v)));
     match result {
         Some(Ok(file)) => app.open_new(&file),
         Some(Err(e)) => show_error(owner, "The virtual machine could not be imported", &format!("{e:#}")),

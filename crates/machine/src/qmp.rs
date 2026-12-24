@@ -35,6 +35,10 @@ impl Qmp {
     /// client; `None` is delivered once when the connection ends.
     pub fn connect(path: &Path, on_event: impl Fn(Option<QmpEvent>) + Send + 'static) -> Result<Arc<Self>> {
         let stream = Stream::connect(path).with_context(|| format!("connecting to {}", path.display()))?;
+        Self::greet(stream, on_event)
+    }
+
+    fn greet(stream: Stream, on_event: impl Fn(Option<QmpEvent>) + Send + 'static) -> Result<Arc<Self>> {
         let mut reader = BufReader::new(stream.clone());
 
         // The greeting is read under a deadline: a socket that accepts but never speaks belongs to a
@@ -95,10 +99,8 @@ impl Qmp {
         loop {
             if path.exists() {
                 match Stream::connect(path) {
-                    Ok(probe) => {
-                        drop(probe);
-                        return Self::connect(path, on_event);
-                    }
+                    // QEMU takes one client at a time, and macOS refuses a second one instead of letting it wait.
+                    Ok(stream) => return Self::greet(stream, on_event),
                     Err(_) if Instant::now() < deadline => {}
                     Err(e) => return Err(e).context("connecting to the QEMU monitor"),
                 }
