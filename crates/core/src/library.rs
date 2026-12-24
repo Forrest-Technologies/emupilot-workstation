@@ -16,7 +16,7 @@ use crate::host::Qemu;
 use crate::image::{Images, compressed_base, delete_file, is_bound_elsewhere};
 use crate::model::{
     AccelChoice, CONFIG_EXTENSION, Cpu, Disk, DiskBus, Display, FORMAT, Firmware, Media, MediaDrive, Network, Nic,
-    NicModel, Options, VmConfig, random_mac, validate_name,
+    NicModel, Options, VmConfig, file_stem_for, random_mac, validate_name,
 };
 use crate::packed::{self, server::dismiss};
 use crate::plan;
@@ -126,7 +126,8 @@ impl NewVm {
                 forwards: Vec::new(),
             });
         }
-        let disk_file = format!("{}.qcow2", self.name);
+        let stem = file_stem_for(&self.name);
+        let disk_file = format!("{stem}.qcow2");
         let file = match &self.disk {
             NewDisk::None => None,
             NewDisk::Create { .. } | NewDisk::Copy { .. } => Some(disk_file.clone()),
@@ -143,7 +144,7 @@ impl NewVm {
             compressed: compressed.clone(),
         }));
         if self.setup_volume.is_some() {
-            config.setup_volume = Some(format!("{}-setup.img", self.name));
+            config.setup_volume = Some(format!("{stem}-setup.img"));
         }
         let problems = config.problems();
         if !problems.is_empty() {
@@ -269,6 +270,7 @@ impl Vm {
             None => Some(self.nvram_file()),
         };
         let path = folder.join(format!("{name}.{CONFIG_EXTENSION}"));
+        let stem = file_stem_for(name);
         create_folder(&folder).with_context(|| format!("creating the folder {}", folder.display()))?;
         let result = (|| -> Result<()> {
             let qemu = self.env.qemu()?;
@@ -279,7 +281,7 @@ impl Vm {
                 let absolute = |file: &str| -> Result<String> {
                     Ok(std::path::absolute(self.folder().join(file))?.to_string_lossy().into_owned())
                 };
-                let file = if index == 0 { format!("{name}.qcow2") } else { format!("{name}-{}.qcow2", disk.id) };
+                let file = if index == 0 { format!("{stem}.qcow2") } else { format!("{stem}-{}.qcow2", disk.id) };
                 if linked && !disk.independent {
                     images.create_overlay(&file, &absolute(frozen)?)?;
                     // The clone reads from the same compressed disk.
@@ -300,7 +302,7 @@ impl Vm {
                 disk.file = file;
             }
             if let Some(nvram) = nvram.filter(|f| self.folder().join(f).exists()) {
-                std::fs::copy(self.folder().join(nvram), folder.join(format!("{name}.nvram")))?;
+                std::fs::copy(self.folder().join(nvram), folder.join(format!("{stem}.nvram")))?;
             }
             for file in config.options.board.files().filter(|f| self.folder().join(f).is_file()) {
                 std::fs::copy(self.folder().join(file), folder.join(file))?;
@@ -349,7 +351,7 @@ impl Vm {
         files.extend(config.saved_state.iter().map(|s| s.file.clone()));
         files.extend(config.setup_volume.clone());
         files.extend(config.options.board.files().cloned());
-        files.push(self.nvram_file());
+        files.extend(self.nvram_names());
         files
             .extend(["emupilot-workstation.log", "emupilot-workstation-previous.log", LOG, OLD_LOG].map(str::to_owned));
         files.sort();
@@ -415,8 +417,8 @@ impl Vm {
     /// VM once a [`Disk`] refers to it.
     pub fn create_disk(&self, gib: u64, preallocate: bool) -> Result<String> {
         let _operation = self.begin("Creating disk")?;
-        let name = self.status().config.name;
-        let file = (1..).map(|n| format!("{name}-disk{n}.qcow2")).find(|f| !self.folder().join(f).exists()).unwrap();
+        let stem = file_stem_for(&self.status().config.name);
+        let file = (1..).map(|n| format!("{stem}-disk{n}.qcow2")).find(|f| !self.folder().join(f).exists()).unwrap();
         let qemu = self.env.qemu()?;
         Images { qemu: &qemu, folder: self.folder() }.create(&file, gib << 30, preallocate)?;
         Ok(file)
