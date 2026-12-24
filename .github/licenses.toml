@@ -1,0 +1,11 @@
+# For cargo-about, which release.yml uses to collect the license texts that go with the downloads.
+# It fails when a library has none of these.
+accepted = ["Apache-2.0", "MIT", "Zlib", "BSD-3-Clause", "Unicode-3.0"]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]

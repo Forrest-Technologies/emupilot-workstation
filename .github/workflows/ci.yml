@@ -1,5 +1,11 @@
 name: Rust
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+  # release.yml publishes what this builds.
+  workflow_call:
 permissions:
   contents: read
 jobs:

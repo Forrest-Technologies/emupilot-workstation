@@ -21,4 +21,4 @@ Cargo.lock pins the dependency graph. Run the following from PowerShell to inspe
     Sort-Object name,version | Select-Object name,version,license,license_file,repository
 ~~~
 
-The initial graph has 101 external package versions. Each declares a permissive license or an available permissive option. Keep the applicable notices, including Unicode terms, when distributing binaries. Review the exact target graph and include the selected license texts before publishing binary packages. The project license does not replace dependency licenses.
+The initial graph has 101 external package versions. Each declares a permissive license or an available permissive option. Keep the applicable notices, including Unicode terms, when distributing binaries. Review the exact target graph and include the selected license texts before publishing binary packages. The project license does not replace dependency licenses. The downloads of a release contain these texts as LICENSES.txt, which [cargo-about](https://github.com/EmbarkStudios/cargo-about) collects with the settings in [.github/licenses.toml](.github/licenses.toml).
