@@ -15,6 +15,41 @@ jobs:
       - run: cargo +stable build --locked --workspace
       - run: cargo +stable test --locked --workspace -- --test-threads=1
       - run: cargo +stable check --locked --workspace --target aarch64-pc-windows-msvc
+  windows-qemu:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      EMUPILOT_REQUIRE_QEMU: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - name: Install QEMU
+        run: choco install qemu --version 2026.12.18 --yes --no-progress
+      - run: cargo +stable build --locked -p emupilot-workstation
+      - name: Work with compressed disks
+        run: cargo +stable test --locked -p emupilot-core --test compressed -- --test-threads=1
+      - name: The same with the disk server of the app
+        shell: pwsh
+        run: |
+          $env:EMUPILOT_DISK_SERVER = Join-Path $PWD 'target\debug\emupilot-workstation.exe'
+          cargo +stable test --locked -p emupilot-core --test compressed -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Operate the dialogs
+        shell: pwsh
+        run: |
+          $env:EMUPILOT_UI_SHOTS = Join-Path $env:RUNNER_TEMP 'shots'
+          foreach ($name in 'ui_dialogs', 'ui_new_vm_wizard', 'ui_compressed_disks') {
+            cargo +stable test --locked -p emupilot-workstation "ui_tests::$name" -- --ignored
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dialogs
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
   windows-packages:
     runs-on: windows-latest
     steps:
@@ -66,9 +101,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y qemu-system-x86 qemu-utils
+          export EMUPILOT_REQUIRE_QEMU=1
           export EMUPILOT_X64_ISO="$RUNNER_TEMP/alpine.iso"
           curl -fsSL --retry 3 https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-virt-3.25.1-x86_64.iso -o "$EMUPILOT_X64_ISO"
           echo "898a1dbca84095f8d154feb34c190d2e7d0c158057bf4013b41b666212d57352  $EMUPILOT_X64_ISO" | sha256sum -c -
+          cargo test --locked -p emupilot-core --test compressed -- --test-threads=1
+          EMUPILOT_DISK_SERVER="$PWD/target/release/examples/emupilot-console" cargo test --locked -p emupilot-core --test compressed -- --test-threads=1
           EMUPILOT_BIOS=1 cargo test --locked -p emupilot-core --test local_host x64_iso -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:

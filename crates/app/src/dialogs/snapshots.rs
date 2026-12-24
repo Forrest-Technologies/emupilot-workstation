@@ -154,7 +154,7 @@ pub fn manage(app: &App, vm: &Arc<Vm>) {
             d.set_text(S_DESCRIPTION, snapshot.map_or("", |s| &s.description));
             d.set_text(CREATED, &snapshot.map(details).unwrap_or_default());
             let status = vm.status();
-            let idle = status.activity.is_none();
+            let idle = !status.is_busy();
             let usable = idle && snapshot.is_some_and(|s| !s.deleting);
             d.enable(S_NAME, snapshot.is_some());
             d.enable(S_DESCRIPTION, snapshot.is_some());

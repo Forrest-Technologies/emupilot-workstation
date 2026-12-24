@@ -76,6 +76,16 @@ fn main() {
         let _ = emupilot_core::lan::serve(Path::new(socket));
         return;
     }
+    if let [server, folder] = arguments.as_slice()
+        && server == emupilot_core::packed::server::ARGUMENT
+    {
+        // This one reads the compressed disks of the machine in a folder for QEMU.
+        let result = emupilot_core::packed::server::run(Path::new(folder));
+        std::process::exit(result.is_err() as i32);
+    }
+    if let Ok(program) = std::env::current_exe() {
+        let _ = emupilot_core::packed::server::PROGRAM.set(program);
+    }
     if arguments.first().is_some_and(|a| a == "mcp") {
         // Passes messages on between an agent and the app, and has no window either.
         let result = agents::serve_standard_streams(&data_dir());

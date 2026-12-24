@@ -7,6 +7,7 @@ use std::sync::Arc;
 use emupilot_core::agents::{Grant, Permission};
 use emupilot_core::catalog::{self, Guest, Usb};
 use emupilot_core::host::{Accel, tap_adapters};
+use emupilot_core::image::delete_file;
 use emupilot_core::library::{inspect_disk, relative_to, same_path};
 use emupilot_core::model::*;
 use emupilot_core::shares::is_plain_name;
@@ -45,6 +46,7 @@ const D_INDEPENDENT: Id = 43;
 const D_EXPAND: Id = 44;
 const D_COMPACT: Id = 45;
 const D_HINT: Id = 46;
+const D_COMPRESS: Id = 47;
 
 const O_CONNECT: Id = 50;
 const O_EMPTY: Id = 51;
@@ -205,7 +207,7 @@ pub fn show(app: &App, vm: &Arc<Vm>, device: Option<String>) {
     let mut editor = Editor {
         app,
         vm,
-        editable: status.power.is_editable() && status.activity.is_none(),
+        editable: status.power.is_editable() && !status.is_busy(),
         config: status.config,
         hardware: Vec::new(),
         current: Page::Memory,
@@ -279,6 +281,7 @@ fn form(editable: bool) -> Form {
         .text(D_SIZE, "", X + 8, 72, W - 16, 20)
         .button(D_EXPAND, "&Expand...", X + 8, 98, 60)
         .button(D_COMPACT, "&Compact", X + 72, 98, 60)
+        .button(D_COMPRESS, "C&ompress", X + 136, 98, 56)
         .group("Advanced", X, 124, W, 92)
         .label("Virtual device &type:", X + 8, 137, 76, 9)
         .combo(D_BUS, X + 88, 135, 104)
@@ -651,7 +654,10 @@ impl Editor<'_> {
                 d.enable(D_INDEPENDENT, self.editable && !snapshots);
                 d.enable(D_EXPAND, self.editable && saved && !snapshots);
                 d.enable(D_COMPACT, self.editable && saved && !snapshots);
-                d.set_text(D_FILE, &disk.file);
+                let shared = disk.compressed.is_some() && disk.own_compressed().is_none();
+                d.enable(D_COMPRESS, self.editable && saved && !snapshots && !shared);
+                d.set_text(D_COMPRESS, if disk.compressed.is_some() { "Dec&ompress" } else { "C&ompress" });
+                d.set_text(D_FILE, disk.compressed.as_deref().unwrap_or(&disk.file));
                 let size = self.size_of(&disk.file);
                 let size = size.map_or("The disk file could not be read.".into(), |(maximum, current)| {
                     format!("Maximum size: {}\nCurrent size: {}", size_text(maximum), size_text(current))
@@ -661,7 +667,10 @@ impl Editor<'_> {
                 d.fill_combo(D_BUS, buses.iter().map(|b| b.label()), buses.iter().position(|b| *b == disk.bus));
                 d.set_checked(D_INDEPENDENT, disk.independent);
                 let hint = if snapshots {
-                    "The disk is part of a snapshot. Delete the snapshots to expand or compact it."
+                    "The disk is part of a snapshot. Delete the snapshots to expand, compact or compress it."
+                } else if disk.compressed.is_some() {
+                    "The disk stays compressed while the virtual machine runs. Changes are compressed when it is \
+                     powered off."
                 } else {
                     "Guests can only start from a device type they have a driver for. Windows has none for VirtIO and SCSI \
                      until EmuPilot Tools is installed."
@@ -1200,6 +1209,7 @@ impl Editor<'_> {
             }
             Event::Click(D_EXPAND) => self.expand(d),
             Event::Click(D_COMPACT) => self.compact(d),
+            Event::Click(D_COMPRESS) => self.compress(d),
             Event::Click(ADD) => self.add(d),
             Event::Click(REMOVE) => self.remove(d),
             Event::Click(OK) => {
@@ -1274,6 +1284,40 @@ impl Editor<'_> {
             }
             Err(e) => show_error(d.hwnd, "The disk could not be compacted", &format!("{e:#}")),
         }
+        self.load(d);
+    }
+
+    fn compress(&mut self, d: &Dlg) {
+        let Page::Disk(id) = self.current.clone() else { return };
+        let Some(disk) = self.config.disks.iter().find(|x| x.id == id).cloned() else { return };
+        let before = self.size_of(&disk.file).map_or(0, |s| s.1);
+        let back = disk.compressed.is_some();
+        let (title, failure) = match back {
+            true => ("Decompressing disk", "The disk could not be decompressed"),
+            false => ("Compressing disk", "The disk could not be compressed"),
+        };
+        let work = move |vm: &Arc<Vm>| if back { vm.decompress_disk(&id) } else { vm.compress_disk(&id) };
+        let result = with_vm(d.hwnd, self.vm, title, work);
+        // The disk is in other files now, also for the settings that are saved with OK.
+        if let Some(new) = self.vm.status().config.disks.into_iter().find(|x| x.id == disk.id)
+            && let Some(old) = self.config.disks.iter_mut().find(|x| x.id == disk.id)
+        {
+            (old.file, old.compressed) = (new.file, new.compressed);
+        }
+        self.sizes.clear();
+        match result {
+            Ok(()) if !back => {
+                let file = self.config.disks.iter().find(|x| x.id == disk.id).map(|x| x.file.clone());
+                let after = file.and_then(|f| self.size_of(&f)).map_or(0, |s| s.1);
+                let title = format!("The disk takes {} instead of {}", size_text(after), size_text(before));
+                let kept = "The original file is outside of the virtual machine's folder and was not deleted.";
+                let detail = if Path::new(&disk.file).is_absolute() { kept } else { "" };
+                ask(d.hwnd, &title, detail, Tone::Info, &["OK"], 0);
+            }
+            Ok(()) => {}
+            Err(e) => show_error(d.hwnd, failure, &format!("{e:#}")),
+        }
+        self.update_row(d);
         self.load(d);
     }
 
@@ -1357,7 +1401,10 @@ impl Editor<'_> {
                     let buttons = ["Keep the File", "Delete the File", "Cancel"];
                     match ask(d.hwnd, "Keep the file of this virtual disk?", &detail, Tone::Warning, &buttons, 0) {
                         Some(0) => {}
-                        Some(1) => self.doomed.push(disk.file.clone()),
+                        Some(1) => {
+                            self.doomed.push(disk.file.clone());
+                            self.doomed.extend(disk.own_compressed().map(str::to_owned));
+                        }
                         _ => return,
                     }
                 }
@@ -1442,7 +1489,7 @@ impl Editor<'_> {
                         }
                     } else {
                         let checked = path_from(&n.text(PATH)).and_then(|path| {
-                            inspect_disk(&self.app.env.qemu()?, &path)?;
+                            inspect_disk(&self.app.env.qemu()?, &path, self.vm.folder())?;
                             Ok(path)
                         });
                         let path = match checked {
@@ -1460,7 +1507,7 @@ impl Editor<'_> {
                         relative_to(folder, &path)
                     };
                     let id = self.config.free_id("disk");
-                    self.config.disks.push(Disk { id: id.clone(), file, bus, independent: false });
+                    self.config.disks.push(Disk { id: id.clone(), file, bus, independent: false, compressed: None });
                     added = Some(id);
                     return false;
                 }
@@ -1502,7 +1549,9 @@ impl Editor<'_> {
             });
             self.app.agents.start_over();
         }
-        let (new, editable, created, doomed) = (self.config, self.editable, self.created, self.doomed);
+        let (new, editable, created, mut doomed) = (self.config, self.editable, self.created, self.doomed);
+        // A disk can be removed and then added again.
+        doomed.retain(|f| !new.disks.iter().any(|d| same_path(&folder.join(&d.file), &folder.join(f))));
         self.app.task(self.vm, "The settings could not be saved", move |vm| {
             if editable {
                 let result = vm.edit(true, |c| {
@@ -1523,7 +1572,7 @@ impl Editor<'_> {
                     c.options = new.options;
                 });
                 let unwanted = if result.is_ok() { &doomed } else { &created };
-                unwanted.iter().for_each(|f| drop(std::fs::remove_file(folder.join(f))));
+                unwanted.iter().for_each(|f| drop(delete_file(&folder.join(f))));
                 return result;
             }
             let old = vm.status().config;

@@ -12,12 +12,13 @@ use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
 use crate::catalog::{self, Family, GUESTS, Guest};
+use crate::compress::packed_name;
 use crate::host::Qemu;
 use crate::image::Images;
 use crate::library::{NewDisk, NewVm, free_name};
 use crate::model::{Arch, Cpu, Disk, DiskBus, Firmware, Media, Network, Nic, NicModel, VmConfig, random_mac};
 
-pub const DISK_EXTENSIONS: [&str; 7] = ["vmdk", "vhdx", "vhd", "vdi", "qcow2", "raw", "img"];
+pub const DISK_EXTENSIONS: [&str; 8] = ["vmdk", "vhdx", "vhd", "vdi", "qcow2", "raw", "img", "brimg"];
 
 /// What could be learned about a machine before copying anything.
 #[derive(Debug, Clone)]
@@ -36,6 +37,8 @@ pub struct Import {
 #[derive(Debug, Clone)]
 pub struct ImportDisk {
     source: DiskSource,
+    /// It came with a package, which holds everything that belongs to it.
+    packaged: bool,
     pub bus: DiskBus,
 }
 
@@ -85,7 +88,11 @@ impl Import {
                     firmware: guest.firmware,
                     cpu: Cpu { sockets: 1, cores: 2 },
                     memory_mib: 2048,
-                    disks: vec![ImportDisk { source: DiskSource::File(path.to_owned()), bus: guest.disk_bus }],
+                    disks: vec![ImportDisk {
+                        source: DiskSource::File(path.to_owned()),
+                        packaged: false,
+                        bus: guest.disk_bus,
+                    }],
                     networks: vec![Network::Nat],
                     notes: vec!["Check the guest operating system and firmware type before powering on.".into()],
                 })
@@ -94,10 +101,11 @@ impl Import {
         }
     }
 
-    /// Copies the disks and creates the VM below `parent`.
-    pub fn create(&self, qemu: &Qemu, parent: &Path, progress: &dyn Fn(f32)) -> Result<PathBuf> {
+    /// Copies the disks and creates the VM below `parent`. `compress` keeps them compressed from the start.
+    pub fn create(&self, qemu: &Qemu, parent: &Path, compress: bool, progress: &dyn Fn(f32)) -> Result<PathBuf> {
         let name = free_name(parent, &safe_name(&self.name));
-        let folder = parent.join(&name);
+        // `qemu-img` runs in this folder, where other relative paths mean something else.
+        let folder = std::path::absolute(parent.join(&name))?;
         let spec = NewVm {
             firmware: self.firmware,
             cpu: self.cpu.clone(),
@@ -115,12 +123,27 @@ impl Import {
                 let file = if index == 0 { format!("{name}.qcow2") } else { format!("{name}-disk{index}.qcow2") };
                 let (from, temporary) = disk.source.materialize(&folder)?;
                 let step = |p: f32| progress((index as f32 * 100.0 + p) / self.disks.len() as f32);
-                let converted = images.convert(&from.to_string_lossy(), &file, "qcow2", "", &step);
+                let source = from.to_string_lossy();
+                let compressed = compress.then(|| packed_name(&folder, &file));
+                let foreign = || match images.inspect(&source)?.backing_filename.filter(|_| disk.packaged) {
+                    Some(other) => bail!("It only holds the differences to another image, '{other}'."),
+                    None => Ok(()),
+                };
+                let converted = foreign().and_then(|()| match &compressed {
+                    Some(packed) => images.compress(&source, None, &file, packed, &step),
+                    None => images.import(&source, &file, &step),
+                });
                 if temporary {
                     let _ = std::fs::remove_file(&from);
                 }
                 converted.with_context(|| format!("converting '{}'", from.display()))?;
-                config.disks.push(Disk { id: format!("disk{index}"), file, bus: disk.bus, independent: false });
+                config.disks.push(Disk {
+                    id: format!("disk{index}"),
+                    file,
+                    bus: disk.bus,
+                    independent: false,
+                    compressed,
+                });
             }
             for (index, network) in self.networks.iter().enumerate() {
                 config.nics.push(Nic {
@@ -284,7 +307,7 @@ fn read_vmx(path: &Path) -> Result<Import> {
             }
             let chosen = boot_bus(guest, firmware, bus);
             notes.extend(moved(bus, chosen));
-            disks.push(ImportDisk { source: DiskSource::File(folder.join(file)), bus: chosen });
+            disks.push(ImportDisk { source: DiskSource::File(folder.join(file)), packaged: false, bus: chosen });
         }
     }
     let mut networks = Vec::new();
@@ -388,7 +411,7 @@ fn read_ovf(text: &str, locate: &dyn Fn(&str) -> Option<DiskSource>, fallback_na
         let original = controllers.get(&parent).copied().unwrap_or(guest.disk_bus);
         let bus = boot_bus(guest, firmware, original);
         notes.extend(moved(original, bus));
-        disks.push(ImportDisk { source, bus });
+        disks.push(ImportDisk { source, packaged: true, bus });
     }
     notes.dedup();
     Ok(Import {

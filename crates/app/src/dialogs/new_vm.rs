@@ -81,6 +81,7 @@ const DISK_BROWSE: Id = 86;
 const DISK_NONE: Id = 87;
 const DISK_BUS_LABEL: Id = 88;
 const DISK_BUS: Id = 89;
+const DISK_COMPRESS: Id = 90;
 const DISKS: [Id; 3] = [DISK_NEW, DISK_EXISTING, DISK_NONE];
 
 const SUMMARY: Id = 95;
@@ -285,7 +286,8 @@ fn form() -> Form {
         .label("Maximum disk &size in GB:", X + 12, 60, 90, 9)
         .number(DISK_SIZE, X + 106, 58, 40)
         .text(DISK_NOTE, "", X + 12, 76, W - 12, 20)
-        .check(DISK_FULL, "&Allocate all disk space now", X + 12, 98, 200)
+        .check(DISK_FULL, "&Allocate all disk space now", X + 12, 98, 116)
+        .check(DISK_COMPRESS, "&Keep the disk compressed", X + 132, 98, 116)
         .radio(DISK_EXISTING, "Use an &existing virtual disk", false, X, 118, 200)
         .edit(DISK_PATH, X + 12, 130, 220)
         .button(DISK_BROWSE, "B&rowse...", X + 238, 129, 52)
@@ -441,6 +443,7 @@ impl Wizard<'_> {
                     NewDisk::Create { gib, preallocate } => {
                         d.set_text(DISK_SIZE, &gib.to_string());
                         d.set_checked(DISK_FULL, *preallocate);
+                        d.set_checked(DISK_COMPRESS, self.vm.compressed);
                         0
                     }
                     NewDisk::Existing(path) | NewDisk::Copy { from: path, .. } => {
@@ -542,7 +545,10 @@ impl Wizard<'_> {
 
     fn sync_disk(&self, d: &Dlg) {
         let kind = d.radio(&DISKS);
-        [DISK_SIZE, DISK_FULL].iter().for_each(|id| d.enable(*id, kind == 0));
+        d.enable(DISK_SIZE, kind == 0);
+        // One is to save space and the other to occupy it.
+        d.enable(DISK_FULL, kind == 0 && !d.checked(DISK_COMPRESS));
+        d.enable(DISK_COMPRESS, kind == 0 && !d.checked(DISK_FULL));
         [DISK_PATH, DISK_BROWSE].iter().for_each(|id| d.enable(*id, kind == 1));
         d.enable(DISK_BUS, kind != 2);
     }
@@ -552,7 +558,12 @@ impl Wizard<'_> {
         let disk = match &vm.disk {
             NewDisk::None => "None".into(),
             NewDisk::Create { gib, preallocate } => {
-                format!("{gib} GB{}", if *preallocate { ", allocated now" } else { "" })
+                let how = match (vm.compressed, *preallocate) {
+                    (true, _) => ", compressed",
+                    (_, true) => ", allocated now",
+                    _ => "",
+                };
+                format!("{gib} GB{how}")
             }
             NewDisk::Existing(path) | NewDisk::Copy { from: path, .. } => path.display().to_string(),
         };
@@ -617,7 +628,7 @@ impl Wizard<'_> {
                 }
             }
             Event::Click(NET_NAT | NET_BRIDGED | NET_HOST | NET_NONE) => self.sync_network(d),
-            Event::Click(DISK_NEW | DISK_EXISTING | DISK_NONE) => self.sync_disk(d),
+            Event::Click(DISK_NEW | DISK_EXISTING | DISK_NONE | DISK_FULL | DISK_COMPRESS) => self.sync_disk(d),
             Event::Click(DISK_BROWSE) => {
                 let filter = [("Virtual disks", "*.qcow2;*.vmdk;*.vhdx;*.vdi;*.raw;*.img")];
                 if let Some(path) = pick_one(d.hwnd, "Choose a Virtual Disk", Pick::Open(&filter), Some(&self.parent)) {
@@ -730,6 +741,7 @@ impl Wizard<'_> {
             Page::Disk => {
                 let buses = DiskBus::choices(self.vm.guest.arch);
                 self.vm.disk_bus = d.selected(DISK_BUS).map_or(self.vm.disk_bus, |i| buses[i]);
+                self.vm.compressed = d.checked(DISK_COMPRESS);
                 self.vm.disk = match d.radio(&DISKS) {
                     0 => match d.number(DISK_SIZE).filter(|g| (1..=32 * 1024).contains(g)) {
                         Some(gib) => NewDisk::Create { gib, preallocate: d.checked(DISK_FULL) },
@@ -737,7 +749,7 @@ impl Wizard<'_> {
                     },
                     1 => {
                         let checked = path_from(&d.text(DISK_PATH)).and_then(|path| {
-                            inspect_disk(&self.app.env.qemu()?, &path)?;
+                            inspect_disk(&self.app.env.qemu()?, &path, &self.vm.folder)?;
                             Ok(path)
                         });
                         match checked {

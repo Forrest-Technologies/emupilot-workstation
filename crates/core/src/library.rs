@@ -7,16 +7,18 @@ use uuid::Uuid;
 
 use crate::agents::{LOG, OLD_LOG};
 use crate::catalog::{Guest, Usb};
+use crate::compress::packed_name;
 #[cfg(windows)]
 use crate::hardware::CAPTURES;
 #[cfg(unix)]
 const CAPTURES: &str = "captures";
 use crate::host::Qemu;
-use crate::image::Images;
+use crate::image::{Images, compressed_base, delete_file, is_bound_elsewhere};
 use crate::model::{
     AccelChoice, CONFIG_EXTENSION, Cpu, Disk, DiskBus, Display, FORMAT, Firmware, Media, MediaDrive, Network, Nic,
     NicModel, Options, VmConfig, random_mac, validate_name,
 };
+use crate::packed::{self, server::dismiss};
 use crate::plan;
 use crate::vm::{Power, Vm};
 
@@ -53,6 +55,8 @@ pub struct NewVm {
     pub nic_model: NicModel,
     /// Raw disk image with unattended-setup files.
     pub setup_volume: Option<Vec<u8>>,
+    /// Keep a new or copied disk compressed, see [`crate::compress`].
+    pub compressed: bool,
 }
 
 impl NewVm {
@@ -70,6 +74,7 @@ impl NewVm {
             network: Some(Network::Nat),
             nic_model: guest.nic,
             setup_volume: None,
+            compressed: false,
         }
     }
 
@@ -128,7 +133,15 @@ impl NewVm {
             NewDisk::Existing(path) if path.is_file() => Some(relative_to(&self.folder, path)),
             NewDisk::Existing(path) => bail!("The virtual disk '{}' could not be found.", path.display()),
         };
-        config.disks.extend(file.map(|file| Disk { id: "disk0".into(), file, bus: self.disk_bus, independent: false }));
+        let new = matches!(self.disk, NewDisk::Create { .. } | NewDisk::Copy { .. });
+        let compressed = (self.compressed && new).then(|| packed_name(&self.folder, &disk_file));
+        config.disks.extend(file.map(|file| Disk {
+            id: "disk0".into(),
+            file,
+            bus: self.disk_bus,
+            independent: false,
+            compressed: compressed.clone(),
+        }));
         if self.setup_volume.is_some() {
             config.setup_volume = Some(format!("{}-setup.img", self.name));
         }
@@ -138,27 +151,33 @@ impl NewVm {
         }
 
         let created_folder = !self.folder.exists();
-        std::fs::create_dir_all(&self.folder)
-            .with_context(|| format!("creating the folder {}", self.folder.display()))?;
+        create_folder(&self.folder).with_context(|| format!("creating the folder {}", self.folder.display()))?;
         let mut written = Vec::new();
         let result = (|| {
             let images = Images { qemu, folder: &self.folder };
-            if matches!(self.disk, NewDisk::Create { .. } | NewDisk::Copy { .. }) {
+            if new {
                 if self.folder.join(&disk_file).exists() {
                     bail!("'{disk_file}' already exists in this folder.");
                 }
                 written.push(disk_file.clone());
+                written.extend(compressed.clone());
             }
             match &self.disk {
+                NewDisk::Create { gib, .. } if let Some(packed) = &compressed => {
+                    images.create_compressed(&disk_file, packed, gib << 30)?
+                }
                 NewDisk::Create { gib, preallocate } => images.create(&disk_file, gib << 30, *preallocate)?,
                 NewDisk::Copy { from, min_gib } => {
                     let source = from.to_string_lossy();
-                    let info = images.info(&source)?;
+                    let info = images.inspect(&source)?;
                     // Whoever made the image decides what this refers to.
                     if let Some(other) = info.backing_filename {
                         bail!("'{source}' only holds the differences to another image, '{other}'.");
                     }
-                    images.convert(&source, &disk_file, "qcow2", "", &|_| {})?;
+                    match &compressed {
+                        Some(packed) => images.compress(&source, None, &disk_file, packed, &|_| {})?,
+                        None => images.import(&source, &disk_file, &|_| {})?,
+                    }
                     if info.virtual_size < min_gib << 30 {
                         images.resize(&disk_file, min_gib << 30)?;
                     }
@@ -180,6 +199,14 @@ impl NewVm {
         }
         Ok(path)
     }
+}
+
+/// Creates the folder of a virtual machine, which other users of the computer have no access to.
+fn create_folder(folder: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(folder)
 }
 
 /// `name`, or `name (2)` and so on, whichever does not exist in `parent` yet.
@@ -224,7 +251,7 @@ impl Vm {
         if snapshot.is_none() && (linked || !matches!(self.power(), Power::Off)) {
             bail!("Choose a snapshot to clone, or power off the virtual machine first.");
         }
-        let folder = parent.join(name);
+        let folder = std::path::absolute(parent.join(name))?;
         if folder.exists() {
             bail!("The folder '{}' already exists. Choose another name.", folder.display());
         }
@@ -242,20 +269,33 @@ impl Vm {
             None => Some(self.nvram_file()),
         };
         let path = folder.join(format!("{name}.{CONFIG_EXTENSION}"));
-        std::fs::create_dir_all(&folder).with_context(|| format!("creating the folder {}", folder.display()))?;
+        create_folder(&folder).with_context(|| format!("creating the folder {}", folder.display()))?;
         let result = (|| -> Result<()> {
             let qemu = self.env.qemu()?;
             let images = Images { qemu: &qemu, folder: &folder };
             let count = config.disks.len();
             for (index, disk) in config.disks.iter_mut().enumerate() {
                 let frozen = snapshot.as_ref().and_then(|s| s.disks.get(&disk.id)).unwrap_or(&disk.file);
-                let from = std::path::absolute(self.folder().join(frozen))?.to_string_lossy().into_owned();
+                let absolute = |file: &str| -> Result<String> {
+                    Ok(std::path::absolute(self.folder().join(file))?.to_string_lossy().into_owned())
+                };
                 let file = if index == 0 { format!("{name}.qcow2") } else { format!("{name}-{}.qcow2", disk.id) };
                 if linked && !disk.independent {
-                    images.create_overlay(&file, &from)?;
+                    images.create_overlay(&file, &absolute(frozen)?)?;
+                    // The clone reads from the same compressed disk.
+                    let base = compressed_base(self.folder(), frozen).flatten();
+                    disk.compressed = base.map(|p| absolute(&p.to_string_lossy())).transpose()?;
                 } else {
                     let progress = |p: f32| self.report_progress((index as f32 * 100.0 + p) / count as f32);
-                    images.convert(&from, &file, "qcow2", "", &progress)?;
+                    // What the source depends on is found from its own folder.
+                    let source = Images { qemu: &qemu, folder: self.folder() };
+                    if disk.compressed.is_some() {
+                        let packed = packed_name(&folder, &file);
+                        source.compress_to(frozen, "qcow2", &images, &file, &packed, &progress)?;
+                        disk.compressed = Some(packed);
+                    } else {
+                        source.convert(frozen, &folder.join(&file).to_string_lossy(), "qcow2", "", &progress)?;
+                    }
                 }
                 disk.file = file;
             }
@@ -297,6 +337,7 @@ impl Vm {
         if let Some(clone) = self.linked_clones().first() {
             bail!("The linked clone '{}' depends on this virtual machine. Delete it first.", clone.display());
         }
+        self.correct()?;
         let config = self.status().config;
         let mut files: Vec<String> = config.disks.iter().map(|d| d.file.clone()).collect();
         for s in &config.snapshots.items {
@@ -304,6 +345,7 @@ impl Vm {
             files.extend(s.nvram.iter().chain(&s.memory).cloned());
             files.extend(s.config.disks.iter().map(|d| d.file.clone()));
         }
+        files.extend(self.compressed_files(&config, &files));
         files.extend(config.saved_state.iter().map(|s| s.file.clone()));
         files.extend(config.setup_volume.clone());
         files.extend(config.options.board.files().cloned());
@@ -312,18 +354,29 @@ impl Vm {
             .extend(["emupilot-workstation.log", "emupilot-workstation-previous.log", LOG, OLD_LOG].map(str::to_owned));
         files.sort();
         files.dedup();
+        // A compressed disk goes after the overlays that depend on it.
+        files.sort_by_key(|f| packed::is_packed(&self.folder().join(f)));
         // The configuration goes first: a partly deleted VM must not look usable.
         std::fs::remove_file(&self.file).with_context(|| format!("deleting {}", self.file.display()))?;
         let mut failed = Vec::new();
         // Disks outside the folder were attached by the user and may be shared, so they are left alone.
         for file in files.iter().filter(|f| Path::new(f).components().count() == 1) {
             let path = self.folder().join(file);
-            if path.exists() && std::fs::remove_file(&path).is_err() {
+            if path.exists() && delete_file(&path).is_err() {
                 failed.push(path.display().to_string());
             }
         }
         let _ = std::fs::remove_dir_all(self.folder().join(CAPTURES));
-        let _ = std::fs::remove_dir(self.folder());
+        let served = dismiss(self.folder());
+        // A server on Windows may occupy the folder until it notices that it is no longer needed.
+        for _ in 0..if served { 20 } else { 1 } {
+            if std::fs::remove_dir(self.folder()).is_ok()
+                || self.folder().read_dir().is_ok_and(|mut d| d.next().is_some())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         if !failed.is_empty() {
             bail!("Some files could not be deleted:\n{}", failed.join("\n"));
         }
@@ -370,12 +423,24 @@ impl Vm {
     }
 }
 
-/// Checks that a file is a disk image QEMU can use, and returns its size in bytes.
-pub fn inspect_disk(qemu: &Qemu, path: &Path) -> Result<u64> {
+/// Checks that a file is a disk image that a machine in the folder `machine` can use, and returns its size in bytes.
+pub fn inspect_disk(qemu: &Qemu, path: &Path, machine: &Path) -> Result<u64> {
     let folder = path.parent().unwrap_or(Path::new("."));
-    let info = Images { qemu, folder }.info(&path.to_string_lossy())?;
-    let probe =
-        Disk { id: String::new(), file: path.to_string_lossy().into_owned(), bus: DiskBus::Nvme, independent: false };
+    let info = Images { qemu, folder }.inspect(&path.to_string_lossy())?;
+    if is_bound_elsewhere(path, machine) {
+        bail!(
+            "'{}' only holds the changes to a compressed disk that another file or folder uses. Clone or export the \
+             virtual machine it belongs to.",
+            path.display()
+        );
+    }
+    let probe = Disk {
+        id: String::new(),
+        file: path.to_string_lossy().into_owned(),
+        bus: DiskBus::Nvme,
+        independent: false,
+        compressed: None,
+    };
     if info.format != plan::image_format(&probe) {
         bail!("'{}' contains a {} image. Import it instead.", path.display(), info.format);
     }

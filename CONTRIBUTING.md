@@ -17,6 +17,7 @@ For native UI changes, run these tests on an interactive Windows host with QEMU.
 $env:EMUPILOT_UI_SHOTS = Join-Path $env:TEMP emupilot-review
 cargo test --locked -p emupilot-workstation ui_tests::ui_dialogs -- --ignored
 cargo test --locked -p emupilot-workstation ui_tests::ui_new_vm_wizard -- --ignored
+cargo test --locked -p emupilot-workstation ui_tests::ui_compressed_disks -- --ignored
 cargo test --locked -p emupilot-workstation ui_inspector -- --ignored
 ~~~
 
@@ -27,8 +28,11 @@ For guest tests set EMUPILOT_UI_ISO to a verified Alpine Standard ARM64 ISO, the
 ~~~sh
 cargo test --locked -p emupilot-machine -p emupilot-tools-proto
 cargo test --locked -p emupilot-core --lib --test local_host
+cargo test --locked -p emupilot-core --test compressed -- --test-threads=1
 cargo run --locked -p emupilot-core --example emupilot-console -- --help
 ~~~
+
+The compressed tests require qemu-img and qemu-io, and skip without them. Set EMUPILOT_DISK_SERVER to the absolute path of the built console to run them with the disk server as a process of its own, as the app does.
 
 The local_host boot tests require QEMU and verified guest media. See the [integration instructions](crates/android/README.md) for the environment variables. CI exercises BIOS boot on Linux x86_64. Android CI builds a temporary signed package and verifies the signature, alignment, and emulator entries. Testing the touch interface still requires a device.
 

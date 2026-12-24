@@ -692,7 +692,7 @@ impl App {
     pub fn state_of(&self, cmd: &Cmd, vm: Option<&Arc<Vm>>) -> (bool, bool) {
         let status = vm.map(|v| v.status());
         let power = status.as_ref().map(|s| s.power);
-        let busy = status.as_ref().is_some_and(|s| s.activity.is_some());
+        let busy = status.as_ref().is_some_and(|s| s.is_busy());
         let live = power.is_some_and(|p| p.is_live()) && !busy;
         let off = matches!(power, Some(Power::Off)) && !busy;
         let idle = status.is_some() && !busy;
@@ -975,9 +975,9 @@ impl App {
 
     fn open_file(&self) {
         let filters = [
-            ("Virtual machines", "*.ftvm;*.vmx;*.ovf;*.ova;*.vmdk;*.vhdx;*.vhd;*.vdi;*.qcow2"),
+            ("Virtual machines", "*.ftvm;*.vmx;*.ovf;*.ova;*.vmdk;*.vhdx;*.vhd;*.vdi;*.qcow2;*.brimg"),
             ("EmuPilot Workstation configuration", "*.ftvm"),
-            ("Other formats to import", "*.vmx;*.ovf;*.ova;*.vmdk;*.vhdx;*.vhd;*.vdi;*.qcow2;*.raw;*.img"),
+            ("Other formats to import", "*.vmx;*.ovf;*.ova;*.vmdk;*.vhdx;*.vhd;*.vdi;*.qcow2;*.raw;*.img;*.brimg"),
         ];
         let start = self.prefs(|p| p.vm_folder());
         if let Some(path) = pick_one(self.hwnd.get(), "Open Virtual Machine", Pick::Open(&filters), Some(&start)) {

@@ -106,6 +106,17 @@ pub struct Disk {
     /// Independent disks are left out of snapshots.
     #[serde(default)]
     pub independent: bool,
+    /// The compressed disk below `file`, which then only holds what changed since the machine was last powered
+    /// off. Relative like `file`, or absolute in a linked clone, which shares it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressed: Option<String>,
+}
+
+impl Disk {
+    /// The compressed disk, if this machine is the one that may change it.
+    pub fn own_compressed(&self) -> Option<&str> {
+        self.compressed.as_deref().filter(|f| is_own_file(f))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -637,6 +648,13 @@ impl VmConfig {
     }
 }
 
+/// Whether this names a file in the folder of the virtual machine itself, and not one below or outside of it.
+pub fn is_own_file(name: &str) -> bool {
+    let mut parts = std::path::Path::new(name).components();
+    let single = matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None));
+    single && !name.contains(['/', '\\']) && !(cfg!(windows) && name.contains(':'))
+}
+
 /// Accepts names that are safe as a folder and file name on Windows.
 pub fn validate_name(name: &str) -> Result<()> {
     let trimmed = name.trim();
@@ -707,6 +725,7 @@ pub mod fixtures {
                 file: "Test VM.qcow2".into(),
                 bus: DiskBus::Nvme,
                 independent: false,
+                compressed: None,
             }],
             drives: vec![MediaDrive::disc("cd0", Media::None)],
             nics: vec![Nic {

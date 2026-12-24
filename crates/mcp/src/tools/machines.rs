@@ -203,6 +203,7 @@ fn details(vm: &Vm) -> Value {
         let mut disk = json!({ "id": d.id, "bus": d.bus.label(), "file": d.file });
         if let Ok(info) = vm.disk_info(&d.file) {
             disk["size_gb"] = json!(info.virtual_size >> 30);
+            disk["compressed"] = d.compressed.is_some().into();
             disk["used_gb"] = json!((info.actual_size as f64 / f64::from(1 << 30) * 10.0).round() / 10.0);
         }
         disk
@@ -260,10 +261,14 @@ struct Create {
     iso: Option<String>,
     /// Full path of a floppy image on this computer. The guest starts from it before anything else.
     floppy: Option<String>,
-    /// Full path of a disk image on this computer, such as qcow2, vmdk, vhdx or raw. It is copied.
+    /// Full path of a disk image on this computer, such as qcow2, vmdk, vhdx, brimg or raw. It is copied.
     disk_image: Option<String>,
     /// Size of the disk. With `disk_image`, at least this.
     disk_gb: Option<u64>,
+    /// Keep the disk compressed, which saves most of its space. Reading is a little slower, and what the guest
+    /// writes is compressed after it is powered off.
+    #[serde(default)]
+    compress_disk: bool,
     /// Memory in MB. The default suits the guest.
     memory_mb: Option<u64>,
     /// Number of processors.
@@ -376,6 +381,7 @@ fn create(call: &Call, input: Create) -> Result<Reply> {
         Some(from) => NewDisk::Copy { from, min_gib: gib },
         None => NewDisk::Create { gib, preallocate: false },
     };
+    vm.compressed = input.compress_disk;
     if let Some(iso) = &iso {
         vm.media = Media::Image(iso.to_string_lossy().into_owned());
     }
@@ -487,6 +493,9 @@ struct Change {
     add_disk_gb: Option<u64>,
     /// Makes the first disk this large. Impossible while there are snapshots. The guest has to extend its partition.
     grow_disk_gb: Option<u64>,
+    /// Compresses all disks, whatever their format, or turns them back into ordinary ones. They stay compressed while
+    /// the machine is used. Needs it powered off and without snapshots, and can take minutes.
+    compress_disks: Option<bool>,
     /// `nat`, `host_only`, or `lan:NAME` for a network shared with other virtual machines.
     network: Option<String>,
     /// Plugs the network cable in or out.
@@ -553,12 +562,17 @@ fn change(call: &Call, input: Change) -> Result<Reply> {
         vm.edit(true, |c| {
             let id = (0..).map(|n| format!("disk{n}")).find(|id| c.disks.iter().all(|d| d.id != *id)).unwrap();
             let bus = c.disks.first().map_or(catalog::guest(&c.guest, c.arch).disk_bus, |d| d.bus);
-            c.disks.push(Disk { id, file, bus, independent: false });
+            c.disks.push(Disk { id, file, bus, independent: false, compressed: None });
         })?;
     }
     if let Some(gib) = input.grow_disk_gb {
         let disk = vm.status().config.disks.first().map(|d| d.id.clone());
         vm.expand_disk(&disk.context("This virtual machine has no disk.")?, check_disk(gib)? << 30)?;
+    }
+    if let Some(compress) = input.compress_disks {
+        for disk in vm.status().config.disks.iter().filter(|d| d.compressed.is_some() != compress) {
+            if compress { vm.compress_disk(&disk.id)? } else { vm.decompress_disk(&disk.id)? }
+        }
     }
     if input.network.is_some() || input.connected.is_some() {
         let nic = vm.status().config.nics.first().cloned().context("This virtual machine has no network adapter.")?;

@@ -672,6 +672,75 @@ fn ui_new_vm_wizard() {
     }
 }
 
+/// Compresses a disk and turns it back, and creates and imports machines whose disks are compressed.
+#[test]
+#[ignore = "opens windows"]
+fn ui_compressed_disks() {
+    let f = Fixture::start("compressed");
+    let app = f.app.clone();
+    let vm = f.add_vm("alpine-arm64", "Packed");
+    let original = vm.status().config.disks[0].clone();
+    for (compress, name) in [(true, "compress"), (false, "decompress")] {
+        let shown = vm.clone();
+        f.with(
+            move |d| {
+                let w = d.dialog("Machine configuration");
+                d.pick_in_list(w, 11, 2);
+                d.shot(w, &format!("settings-disk-{name}"));
+                assert_eq!(d.text(w, 47), if compress { "C&ompress" } else { "Dec&ompress" });
+                d.click(w, 47);
+                if compress {
+                    let result = d.dialog("EmuPilot Workstation");
+                    d.shot(result, "settings-disk-result");
+                    d.click(result, 100);
+                }
+                let w = d.dialog("Machine configuration");
+                assert_eq!(d.text(w, 47), if compress { "Dec&ompress" } else { "C&ompress" });
+                d.click(w, OK);
+            },
+            move |a| dialogs::settings::show(a, &shown, Some("memory".into())),
+        );
+        f.settle(Duration::from_millis(500));
+        let disk = vm.status().config.disks[0].clone();
+        assert_eq!((disk.file == original.file, disk.compressed.is_some()), (true, compress));
+        assert_eq!(vm.folder().join("Packed.brimg").exists(), compress);
+    }
+
+    f.with(
+        |d| {
+            let w = d.dialog("Create machine");
+            d.click(w, 11);
+            d.click(w, OK);
+            d.click(w, 27);
+            (0..5).for_each(|_| d.click(w, OK));
+            d.click(w, 90);
+            d.shot(w, "wizard-7-disk-compressed");
+            d.click(w, OK);
+            d.click(w, 96);
+            d.shot(w, "wizard-8-finish-compressed");
+            d.click(w, OK);
+        },
+        dialogs::new_vm::show,
+    );
+    f.wait("the new machine", 20, &|| app.vms.borrow().len() == 2);
+    assert!(app.vms.borrow().last().unwrap().status().config.disks[0].compressed.is_some());
+
+    let raw = f.folder.join("Given.raw");
+    std::fs::write(&raw, vec![5; 3 << 20]).unwrap();
+    f.with(
+        |d| {
+            let w = d.dialog("Import Virtual Machine");
+            d.click(w, 16);
+            d.shot(w, "import-compressed");
+            d.click(w, OK);
+        },
+        move |a| dialogs::import::show(a, &raw),
+    );
+    f.wait("the import", 30, &|| app.vms.borrow().len() == 3);
+    let vm = app.vms.borrow().last().unwrap().clone();
+    assert!(vm.folder().join(vm.status().config.disks[0].compressed.as_ref().unwrap()).exists());
+}
+
 /// Boots a real guest from the disc in `EMUPILOT_UI_ISO` and works with it.
 #[test]
 #[ignore = "opens windows and boots a guest"]

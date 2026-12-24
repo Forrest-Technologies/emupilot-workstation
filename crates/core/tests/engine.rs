@@ -209,7 +209,10 @@ fn every_device_choice_starts() {
         let old_pc = vm.status().config.is_old_pc();
         for &bus in DiskBus::choices(arch).iter().filter(|bus| old_pc || **bus != DiskBus::Ide) {
             let file = vm.create_disk(1, false).unwrap();
-            vm.edit(true, |c| c.disks.push(Disk { id: c.free_id("disk"), file, bus, independent: false })).unwrap();
+            vm.edit(true, |c| {
+                c.disks.push(Disk { id: c.free_id("disk"), file, bus, independent: false, compressed: None })
+            })
+            .unwrap();
         }
         vm.edit(true, |c| {
             (c.sound, c.usb) = (true, true);
@@ -267,7 +270,7 @@ fn clones_and_exports() {
     let ovf = full.export_ovf(&lab.dir.join("export")).unwrap();
     let import = Import::read(&ovf).unwrap();
     assert_eq!(import.guest.arch, Arch::Aarch64);
-    let imported = import.create(&lab.qemu, &lab.dir.join("imported"), &|_| {}).unwrap();
+    let imported = import.create(&lab.qemu, &lab.dir.join("imported"), false, &|_| {}).unwrap();
     let imported = Vm::open(lab.env.clone(), &imported).unwrap();
     assert_eq!(disk(&imported).virtual_size, 1 << 30);
     imported.power_on(false).unwrap();

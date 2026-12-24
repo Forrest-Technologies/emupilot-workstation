@@ -246,6 +246,7 @@ pub fn boot(
         file: disk.into(),
         bus: if machine.x64 { DiskBus::Sata } else { DiskBus::Virtio },
         independent: false,
+        compressed: None,
     });
     config.unknown.insert("emupilotMobileBoot".into(), serde_json::json!(machine.boot));
     config.display.width = 1024;
