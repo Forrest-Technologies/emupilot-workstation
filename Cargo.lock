@@ -353,6 +353,7 @@ name = "emupilot-winkit"
 version = "0.1.0"
 dependencies = [
  "windows",
+ "windows-core 0.101.0",
 ]
 
 [[package]]

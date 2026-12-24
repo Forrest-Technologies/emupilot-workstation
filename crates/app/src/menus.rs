@@ -261,6 +261,7 @@ pub fn machine(app: &App, vm: Option<&Arc<Vm>>, context: bool) -> Vec<Entry> {
         .item("Optimize &Mouse for Games", Cmd::ToggleGameMouse)
         .separator()
         .item("Connect with SS&H...", Cmd::Ssh)
+        .icon("Transfer &Files...", Icon::Folder, Cmd::TransferFiles)
         .sub("&Snapshot", snapshots(app, vm))
         .item("&Capture Screen...", Cmd::CaptureScreen)
         .full("&Inspect Hardware...", "Ctrl+I", Some(Icon::Cpu), Cmd::InspectHardware)

@@ -4,9 +4,8 @@
 //! programs and files.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -422,58 +421,6 @@ impl Vm {
         }
     }
 
-    /// Copies a file or a whole folder from this computer into the guest. `to` is the complete new name.
-    pub fn copy_into_guest(&self, system: bool, from: &Path, to: &str, copied: &mut Copied) -> Result<()> {
-        if from.is_dir() {
-            self.guest_file(system, FileCall::MakeFolder { path: to.into() }, &[])?
-                .map_err(|e| anyhow!("{}", explain_file(e, to)))?;
-            for item in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
-                let item = item?;
-                // Links could lead anywhere.
-                if !item.file_type()?.is_symlink() {
-                    let to = join_guest(to, &item.file_name().to_string_lossy());
-                    self.copy_into_guest(system, &item.path(), &to, copied)?;
-                }
-            }
-            return Ok(());
-        }
-        let mut file = File::open(from).with_context(|| format!("opening {}", from.display()))?;
-        copied.bytes += self.write_guest_file(system, to, &mut file, false)?;
-        copied.files += 1;
-        Ok(())
-    }
-
-    /// The other way round.
-    pub fn copy_from_guest(&self, system: bool, from: &str, to: &Path, copied: &mut Copied) -> Result<()> {
-        let entry = self.look_at_file(system, from)?;
-        if entry.folder {
-            std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
-            for item in self.list_guest_folder(system, from)? {
-                if !crate::shares::is_plain_name(&item.name) {
-                    bail!("'{}' in the guest has a name that this computer cannot use.", item.name);
-                }
-                self.copy_from_guest(system, &join_guest(from, &item.name), &to.join(&item.name), copied)?;
-            }
-            return Ok(());
-        }
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut file = File::create(to).with_context(|| format!("creating {}", to.display()))?;
-        let mut offset = 0;
-        loop {
-            let part = self.read_guest_file(system, from, offset, FILE_CHUNK as u64)?;
-            if part.is_empty() {
-                break;
-            }
-            file.write_all(&part)?;
-            offset += part.len() as u64;
-        }
-        copied.bytes += offset;
-        copied.files += 1;
-        Ok(())
-    }
-
     pub fn list_guest_folder(&self, system: bool, path: &str) -> Result<Vec<FileEntry>> {
         match self.guest_file(system, FileCall::List { path: path.into() }, &[])? {
             Ok((_, list)) => serde_json::from_slice(&list).context("The guest sent a damaged list."),
@@ -537,12 +484,6 @@ impl Drop for HeldKeys {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Copied {
-    pub files: u64,
-    pub bytes: u64,
-}
-
 fn new_request() -> u64 {
     // Never used before, so that late answers to somebody else are not taken for ours.
     Uuid::new_v4().as_u128() as u64
@@ -578,7 +519,7 @@ pub fn explain_file(error: FileError, path: &str) -> String {
 // ---- QEMU's guest agent --------------------------------------------------------------------------------
 
 /// A word that a shell takes as it is.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 

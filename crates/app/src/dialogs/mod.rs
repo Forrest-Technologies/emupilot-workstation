@@ -10,6 +10,7 @@ pub mod new_vm;
 pub mod preferences;
 pub mod settings;
 pub mod snapshots;
+pub mod transfer;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

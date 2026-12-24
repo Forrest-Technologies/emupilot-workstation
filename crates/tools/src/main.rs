@@ -12,6 +12,7 @@ mod display;
 mod drive;
 mod files;
 mod machine;
+mod paste;
 mod port;
 mod remote;
 mod service;

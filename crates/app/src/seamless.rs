@@ -1,4 +1,4 @@
-//! What EmuPilot Tools adds to a running guest: a shared clipboard, file copies and Seamless.
+//! What EmuPilot Tools adds to a running guest: a shared clipboard and Seamless. And files that are dropped on it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 use emupilot_core::display::DisplayEvent;
 use emupilot_core::vm::Vm;
-use emupilot_tools_proto::{ClipboardKind, GuestMessage, HostMessage};
+use emupilot_tools_proto::copied::CopiedFiles;
+use emupilot_tools_proto::{ClipboardKind, FILE_CHUNK, FileCall, GuestMessage, HostMessage};
 use emupilot_winkit::clipboard::{self, Content};
+use emupilot_winkit::promise::{self, PromisedFile};
 use uuid::Uuid;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -68,16 +70,27 @@ pub fn input_gained(owner: HWND, vm: &Arc<Vm>) {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let Some(content) = clipboard::read(HWND(owner as *mut _)) else { return };
         let mark = content.fingerprint();
-        let same = KNOWN.lock().unwrap().as_ref().and_then(|k| k.get(&vm.id)).is_some_and(|k| k.content == mark);
+        // Files can have changed under the same names. They never come back from the guest.
+        let files = matches!(content, Content::Files(_));
+        let same =
+            !files && KNOWN.lock().unwrap().as_ref().and_then(|k| k.get(&vm.id)).is_some_and(|k| k.content == mark);
         remember(vm.id, Known { sequence, content: mark });
         if !same {
             let (kind, payload) = match &content {
                 Content::Text(text) => (ClipboardKind::Text, text.as_bytes()),
                 Content::Picture(png) => (ClipboardKind::Image, png.as_slice()),
+                Content::Files(paths) => return offer_files(&vm, paths),
             };
             let _ = vm.send_tools(&HostMessage::Clipboard { kind }, payload);
         }
     });
+}
+
+fn offer_files(vm: &Vm, paths: &[PathBuf]) {
+    if let Err(e) = vm.offer_files(paths) {
+        let problem = format!("The copied files cannot be pasted in the guest: {e:#}");
+        on_ui(move || crate::app::app().shell.say(&problem));
+    }
 }
 
 pub fn input_lost(id: Uuid) {
@@ -94,6 +107,7 @@ fn accept_clipboard(app: &App, vm: &Arc<Vm>, kind: ClipboardKind, payload: Vec<u
     let content = match kind {
         ClipboardKind::Text => Content::Text(String::from_utf8_lossy(&payload).into_owned()),
         ClipboardKind::Image => Content::Picture(payload),
+        ClipboardKind::Files => return accept_files(vm, &payload),
     };
     let (id, owner) = (vm.id, app.hwnd.get().0 as isize);
     remember(id, Known { sequence: 0, content: content.fingerprint() });
@@ -103,17 +117,41 @@ fn accept_clipboard(app: &App, vm: &Arc<Vm>, kind: ClipboardKind, payload: Vec<u
     });
 }
 
+/// Files that were copied in the guest can be pasted here. They are read from the guest when that happens.
+fn accept_files(vm: &Arc<Vm>, payload: &[u8]) {
+    let Some(list) = CopiedFiles::parse(payload) else { return };
+    let (files, paths): (Vec<_>, Vec<_>) = list
+        .files
+        .into_iter()
+        .map(|f| (PromisedFile { name: f.name, folder: f.folder, size: f.size, modified: f.modified }, f.path))
+        .unzip();
+    let vm = Arc::downgrade(vm);
+    let fetch = move |file: usize, offset: u64, length: usize| {
+        let gone = || std::io::Error::other("The virtual machine is gone.");
+        let path = paths.get(file).cloned().ok_or_else(gone)?;
+        let call = FileCall::Read { path, offset, length: length.min(FILE_CHUNK) as u32 };
+        match vm.upgrade().ok_or_else(gone)?.guest_file(false, call, &[]) {
+            Ok(Ok((_, bytes))) => Ok(bytes),
+            Ok(Err(e)) => Err(std::io::Error::other(format!("{e:?}"))),
+            Err(e) => Err(std::io::Error::other(format!("{e:#}"))),
+        }
+    };
+    std::thread::spawn(move || promise::offer(files, Arc::new(fetch)));
+}
+
 // ---- Files ---------------------------------------------------------------------------------------------
 
 pub fn send_files(app: &App, vm: &Arc<Vm>, files: Vec<PathBuf>) {
-    if vm.status().guest.tools.is_none() {
-        let detail = "Files are copied by EmuPilot Tools, which is not running in this guest. Choose VM > Install EmuPilot \
-                      Tools first.";
-        show_error(app.hwnd.get(), "The files cannot be copied to the guest", detail);
+    if let Err(e) = vm.reach() {
+        show_error(app.hwnd.get(), "The files cannot be copied to the guest", &e.to_string());
         return;
     }
     app.shell.say("Copying to the guest's desktop...");
-    app.task(vm, "The files could not be copied to the guest", move |vm| vm.send_files(&files));
+    let work = move |vm: &Arc<Vm>| vm.send_files(&files);
+    app.task_then(vm, "Not everything could be copied to the guest", work, |copied| {
+        let what = if copied.files == 1 { "The file is".into() } else { format!("{} files are", copied.files) };
+        crate::app::app().shell.say(&format!("{what} on the guest's desktop."));
+    });
 }
 
 // ---- Scaling -------------------------------------------------------------------------------------------
@@ -171,11 +209,6 @@ pub fn on_tools(app: &App, id: Uuid, message: GuestMessage, payload: Vec<u8>) {
             share_wishes(app, &vm);
             app.console.layout_changed();
         }
-        GuestMessage::FileFailed { reason, .. } => {
-            let reason: String = reason.chars().filter(|c| !c.is_control()).take(300).collect();
-            show_error(app.hwnd.get(), "The guest could not store a file", &reason);
-        }
-        GuestMessage::FileDone { .. } => app.shell.say("The file is on the guest's desktop."),
         GuestMessage::Windows { active, windows, .. } => {
             if let Some(unity) = unity {
                 unity.update(active, windows);

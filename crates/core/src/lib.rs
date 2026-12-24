@@ -13,6 +13,7 @@ pub mod process;
 pub mod remote;
 pub mod setup;
 pub mod shares;
+pub mod transfer;
 pub mod vm;
 
 // Keep the original import paths for the desktop, MCP and integration tests.

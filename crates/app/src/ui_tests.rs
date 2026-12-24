@@ -548,6 +548,22 @@ fn ui_dialogs() {
     assert_eq!(names, [("Fonts", r"C:\Windows\Fonts", true), ("System", "C:\\", true)]);
     capture(app.hwnd.get(), "main-summary");
 
+    // Files: a guest that is off has none, and says so instead of failing.
+    let shown = vm.clone();
+    assert!(!app.state_of(&Cmd::TransferFiles, Some(&vm)).0);
+    f.with(
+        |d| {
+            let w = d.dialog("Transfer files");
+            d.shot(w, "transfer");
+            assert!(d.text(w, 14).contains("not powered on"), "{}", d.text(w, 14));
+            for id in [11, 15, 16, 17] {
+                assert!(!unsafe { IsWindowEnabled(d.item(w, id)) }.as_bool(), "{id}");
+            }
+            d.click(w, CANCEL);
+        },
+        move |a| dialogs::transfer::show(a, &shown),
+    );
+
     // Port forwarding.
     let shown = vm.clone();
     f.with(
@@ -1203,8 +1219,6 @@ fn ui_tools_and_unity() {
         await close
         cat /mnt/fewer >&3
         await enabled.:false
-        await SAMPLE
-        cat /mnt/copied >&3
         sleep 600
     ";
     let addresses = GuestMessage::Addresses { ips: vec!["fe80::1".into(), "192.168.80.50".into()] };
@@ -1222,7 +1236,6 @@ fn ui_tools_and_unity() {
                 ]),
             ),
             ("fewer".into(), frames(&[report(10, vec![editor])])),
-            ("copied".into(), frames(&[(GuestMessage::FileDone { transfer: 1 }, Vec::new())])),
         ],
     )
     .unwrap();
@@ -1277,11 +1290,6 @@ fn ui_tools_and_unity() {
     app.run(Cmd::ToggleSeamless, None);
     f.wait("the end of Seamless", 10, &|| mirrors().is_empty());
     assert!(!unsafe { IsIconic(main) }.as_bool());
-    let file = f.folder.join("copied.txt");
-    std::fs::write(&file, "SAMPLE".repeat(100_000)).unwrap();
-    crate::seamless::send_files(&app, &vm, vec![file]);
-    f.settle(Duration::from_secs(2));
-    capture(main, "unity-copied");
     vm.power_off().unwrap();
     f.wait("power off", 10, &|| vm.power() == emupilot_core::vm::Power::Off);
     f.settle(Duration::from_millis(300));

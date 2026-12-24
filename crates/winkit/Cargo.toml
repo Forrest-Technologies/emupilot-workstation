@@ -9,7 +9,8 @@ description = "Clipboard and image helpers shared by the app and the guest tools
 
 [dependencies]
 windows = { version = "0.101", features = [
-  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_System_Com",
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Storage_FileSystem", "Win32_System_Com",
   "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole",
-  "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
+windows-core = "0.101"

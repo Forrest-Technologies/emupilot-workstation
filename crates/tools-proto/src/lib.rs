@@ -9,6 +9,7 @@
 //! Both ends treat the other as untrusted. A compromised guest must not be able to exhaust host memory,
 //! hence the size limits, and unknown messages are ignored so either side can be updated first.
 
+pub mod copied;
 pub mod disk;
 
 use std::io::{self, Read, Write};
@@ -62,6 +63,10 @@ pub enum ClipboardKind {
     Text,
     /// Payload is a PNG file.
     Image,
+    /// Payload is a JSON [`copied::CopiedFiles`]. Only the list travels; contents follow when somebody pastes.
+    ///
+    /// Versions that do not know this kind skip the whole message, and keep what they have.
+    Files,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,7 +226,17 @@ pub enum Ask {
         action: ElementAction,
     },
     /// What was last copied.
-    Clipboard,
+    Clipboard {
+        /// The host understands an answer about files.
+        #[serde(default)]
+        files: bool,
+    },
+    /// Puts files of the guest into its clipboard, as if they had been copied there.
+    CopyFiles {
+        paths: Vec<String>,
+    },
+    /// Where the user's desktop keeps its files.
+    Desktop,
     #[serde(other)]
     Unknown,
 }
@@ -276,6 +291,9 @@ pub enum Answer {
     /// `None` when nothing that can be passed on was copied.
     Clipboard {
         kind: Option<ClipboardKind>,
+    },
+    Folder {
+        path: String,
     },
     #[serde(other)]
     Unknown,
@@ -399,6 +417,11 @@ pub enum HostMessage {
         request: u64,
         result: Result<FileReply, FileError>,
     },
+    /// Answers [`GuestMessage::ClipboardFile`]. The payload is what was read.
+    ClipboardFile {
+        request: u64,
+        result: Result<(), FileError>,
+    },
     /// Answered with [`GuestMessage::Answer`]. `system` asks the service, which has all rights but no desktop,
     /// instead of the user.
     Ask {
@@ -471,6 +494,15 @@ pub enum GuestMessage {
     Files {
         request: u64,
         call: FileCall,
+    },
+    /// Somebody pastes a file the host has offered with [`ClipboardKind::Files`]. The guest names it by its place in
+    /// that offer and never by a path, so it can only get what the user has copied.
+    ClipboardFile {
+        request: u64,
+        offer: u64,
+        file: u32,
+        offset: u64,
+        length: u32,
     },
     Answer {
         request: u64,
@@ -554,6 +586,23 @@ pub fn safe_file_name(name: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+/// Whether Windows accepts `name` and takes it literally. It drops dots and spaces at the end, gives colons a
+/// meaning of their own, and knows devices by names like `COM1.txt`.
+pub fn is_plain_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|d| {
+            stem.strip_prefix(d).is_some_and(|n| {
+                n.chars().count() == 1 && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
+            })
+        });
+    !name.is_empty()
+        && name.encode_utf16().count() <= 255
+        && !name.ends_with(['.', ' '])
+        && !name.contains(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+        && !device
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +658,37 @@ mod tests {
         let ask = r#"{"type":"ask","request":7,"system":false,"what":{"ask":"dance","how":"fast"}}"#;
         let expected = HostMessage::Ask { request: 7, system: false, what: Ask::Unknown };
         assert_eq!(serde_json::from_str::<HostMessage>(ask).unwrap(), expected);
+    }
+
+    #[test]
+    fn questions_about_the_clipboard_from_an_older_version_still_work() {
+        let ask = |text: &str| serde_json::from_str::<Ask>(text).unwrap();
+        assert_eq!(ask(r#"{"ask":"clipboard"}"#), Ask::Clipboard { files: false });
+        assert_eq!(ask(r#"{"ask":"clipboard","files":true}"#), Ask::Clipboard { files: true });
+
+        // What an older version made of the new question: the same one as before.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "ask", rename_all = "snake_case")]
+        enum Older {
+            Clipboard,
+            #[serde(other)]
+            Unknown,
+        }
+        let older = |ask: &Ask| serde_json::from_str::<Older>(&serde_json::to_string(ask).unwrap()).unwrap();
+        assert_eq!(older(&Ask::Clipboard { files: true }), Older::Clipboard);
+        assert_eq!(older(&Ask::CopyFiles { paths: vec!["a".into()] }), Older::Unknown);
+    }
+
+    #[test]
+    fn a_kind_of_clipboard_from_a_newer_version_is_skipped() {
+        let mut wire = MARKER.to_vec();
+        let header = br#"{"type":"clipboard","kind":"smell"}"#;
+        wire.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&3u32.to_le_bytes());
+        wire.extend_from_slice(header);
+        wire.extend_from_slice(b"mud");
+        write_frame(&mut wire, &HostMessage::ListApps, &[]).unwrap();
+        assert_eq!(read_frame::<HostMessage>(&mut wire.as_slice()).unwrap().0, HostMessage::ListApps);
     }
 
     #[test]

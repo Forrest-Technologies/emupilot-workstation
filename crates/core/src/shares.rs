@@ -15,6 +15,8 @@ use emupilot_tools_proto::disk::{
 };
 use emupilot_tools_proto::{FileCall, FileEntry, FileError, FileReply, HostMessage};
 
+pub use emupilot_tools_proto::is_plain_name;
+
 use crate::guest::Outbox;
 use crate::model::SharedFolders;
 use crate::vm::Vm;
@@ -23,23 +25,6 @@ use crate::vm::Vm;
 const MAX_WAITING: usize = 64;
 /// So that one slow drive does not hold up everything else.
 const THREADS: usize = 4;
-
-/// Whether Windows accepts `name` and takes it literally. It drops dots and spaces at the end, gives colons a
-/// meaning of their own, and knows devices by names like `COM1.txt`.
-pub fn is_plain_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ["COM", "LPT"].iter().any(|d| {
-            stem.strip_prefix(d).is_some_and(|n| {
-                n.chars().count() == 1 && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
-            })
-        });
-    !name.is_empty()
-        && name.encode_utf16().count() <= 255
-        && !name.ends_with(['.', ' '])
-        && !name.contains(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c))
-        && !device
-}
 
 /// A place in a share that passed the checks.
 struct Place {
@@ -161,9 +146,22 @@ pub fn answer(shared: &SharedFolders, call: &FileCall, payload: &[u8]) -> Answer
     }
 }
 
+/// Part of a file that was copied here and is pasted in the guest.
+pub struct Pasted {
+    pub offer: u64,
+    pub file: u32,
+    pub offset: u64,
+    pub length: u32,
+}
+
+enum Wanted {
+    Shared(FileCall, Vec<u8>),
+    Pasted(Pasted),
+}
+
 /// Answers the calls of one guest until its connection ends.
 pub struct Desk {
-    calls: SyncSender<(u64, FileCall, Vec<u8>)>,
+    calls: SyncSender<(u64, Wanted)>,
 }
 
 impl Desk {
@@ -182,21 +180,38 @@ impl Desk {
     }
 
     pub fn take(&self, request: u64, call: FileCall, payload: Vec<u8>) {
-        let _ = self.calls.send((request, call, payload));
+        let _ = self.calls.send((request, Wanted::Shared(call, payload)));
+    }
+
+    pub fn paste(&self, request: u64, part: Pasted) {
+        let _ = self.calls.send((request, Wanted::Pasted(part)));
     }
 }
 
-fn serve(vm: &Weak<Vm>, outbox: &Outbox, waiting: &Mutex<Receiver<(u64, FileCall, Vec<u8>)>>) {
+fn serve(vm: &Weak<Vm>, outbox: &Outbox, waiting: &Mutex<Receiver<(u64, Wanted)>>) {
     loop {
         let next = waiting.lock().unwrap().recv();
-        let (Ok((request, call, payload)), Some(vm)) = (next, vm.upgrade()) else { return };
-        let shared = vm.status().config.options.shared_folders;
-        let (result, payload) = match answer(&shared, &call, &payload) {
-            Ok((reply, payload)) => (Ok(reply), payload),
-            Err(e) => (Err(e), Vec::new()),
+        let (Ok((request, wanted)), Some(vm)) = (next, vm.upgrade()) else { return };
+        let options = vm.status().config.options;
+        let (message, payload) = match wanted {
+            Wanted::Shared(call, payload) => {
+                let (result, payload) = match answer(&options.shared_folders, &call, &payload) {
+                    Ok((reply, payload)) => (Ok(reply), payload),
+                    Err(e) => (Err(e), Vec::new()),
+                };
+                (HostMessage::FilesResult { request, result }, payload)
+            }
+            Wanted::Pasted(Pasted { offer, file, offset, length }) => {
+                let bytes = match vm.session().filter(|_| options.copy_paste) {
+                    Some(session) => session.offers.read(offer, file, offset, length),
+                    None => Err(FileError::Denied),
+                };
+                let (result, payload) = bytes.map_or_else(|e| (Err(e), Vec::new()), |bytes| (Ok(()), bytes));
+                (HostMessage::ClipboardFile { request, result }, payload)
+            }
         };
         // Behind clicks and window moves, like every other large thing.
-        if outbox.send_bulk(&HostMessage::FilesResult { request, result }, &payload).is_err() {
+        if outbox.send_bulk(&message, &payload).is_err() {
             return;
         }
     }

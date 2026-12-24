@@ -160,6 +160,12 @@ impl Form {
         self.add(id, "SysListView32", "", style, 0, [x, y, w, h])
     }
 
+    /// A list that lets the user choose several rows.
+    pub fn files(&mut self, id: Id, x: i16, y: i16, w: i16, h: i16) -> &mut Self {
+        let style = LVS_REPORT | LVS_SHOWSELALWAYS | WS_TABSTOP.0;
+        self.add(id, "SysListView32", "", style, 0, [x, y, w, h])
+    }
+
     /// A list of names without a title.
     pub fn names(&mut self, id: Id, x: i16, y: i16, w: i16, h: i16) -> &mut Self {
         let style = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | WS_TABSTOP.0;
@@ -508,6 +514,18 @@ impl Dlg {
             _ => self.message(id, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize),
         };
         usize::try_from(index).ok()
+    }
+
+    /// Every chosen row of a list.
+    pub fn all_selected(&self, id: Id) -> Vec<usize> {
+        let next = |after: usize| self.message(id, LVM_GETNEXTITEM, after, LVNI_SELECTED as isize);
+        let after = |row: &usize| usize::try_from(next(*row)).ok();
+        std::iter::successors(after(&usize::MAX), after).collect()
+    }
+
+    pub fn clear_selection(&self, id: Id) {
+        let item = LVITEMW { stateMask: LVIS_SELECTED, ..Default::default() };
+        self.message(id, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as isize);
     }
 
     pub fn select(&self, id: Id, index: usize) {
