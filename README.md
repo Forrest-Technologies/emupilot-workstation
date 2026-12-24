@@ -5,7 +5,7 @@
 
 EmuPilot Workstation is a virtual machine manager for Windows, written in Rust on top of QEMU. It has a built-in MCP server, so Claude Code, Cursor, Codex and other MCP clients can use the same VMs you do.
 
-It is version 0.1, and the releases are previews. There is also an ARM64 Android preview and a serial console for Linux and macOS.
+It is version 0.1 and still young. There is also an ARM64 Android preview and a serial console for Linux and macOS.
 
 ![The home screen, with buttons to create, open or import a machine and connect an AI agent](docs/screenshots/workspace.png)
 
@@ -23,7 +23,7 @@ It is version 0.1, and the releases are previews. There is also an ARM64 Android
 ## Install on Windows
 
 1. Install [QEMU for Windows](https://www.qemu.org/download/#windows). Hardware acceleration on ARM64 needs QEMU 11 or later. For acceleration on any host, turn on Windows Hypervisor Platform in Windows Features.
-2. Open the newest of the [releases](https://github.com/Forrest-Technologies/emupilot-workstation/releases) and download `windows-x64.zip` or `windows-arm64.zip`. The builds are not signed, so Windows may warn about them.
+2. Open the newest of the [releases, which include previews](https://github.com/Forrest-Technologies/emupilot-workstation/releases) and download `windows-x64.zip` or `windows-arm64.zip`. The builds are not signed, so Windows may warn about them.
 3. Extract the archive and run `emupilot-workstation.exe`. Leave the `emupilot-tools` files next to it.
 
 If the app can't find QEMU, set the folder in **Edit > Preferences > QEMU and Drivers**.

@@ -1,18 +1,23 @@
 # Publishes the builds of a commit on main as a release, once every check of ci.yml has passed for it.
-# Start it with "Run workflow", or with: gh workflow run release.yml
+# Start it with "Run workflow", or with: gh workflow run release.yml -f kind=preview
 name: Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: Version, such as 0.1.0. Leave this empty for the next preview.
-        required: false
+      kind:
+        description: A preview gets the next number. Production publishes the version in Cargo.toml.
+        type: choice
+        options: [preview, production]
+        default: preview
   # Shows that a change to the release itself works, without publishing anything.
   pull_request:
     paths:
       - .github/workflows/release.yml
       - .github/package-release.sh
       - .github/licenses.*
+      - .github/workflows/ci.yml
+      - build.ps1
+      - Cargo.lock
 permissions:
   contents: read
 concurrency:
@@ -31,13 +36,13 @@ jobs:
       - name: Choose the version
         id: version
         env:
-          WANTED: ${{ inputs.version }}
+          KIND: ${{ inputs.kind || 'preview' }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
               echo "::error::Releases are made from main."
               exit 1
           fi
-          version=$(bash .github/package-release.sh version "$WANTED")
+          version=$(bash .github/package-release.sh version "$KIND")
           echo "$version" | tee -a "$GITHUB_OUTPUT"
   build:
     needs: version

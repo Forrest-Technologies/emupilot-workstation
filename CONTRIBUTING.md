@@ -38,7 +38,12 @@ The local_host boot tests require QEMU and verified guest media. See the [integr
 
 ## Releases
 
-Run the [Release workflow](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/release.yml) on main, or use `gh workflow run release.yml`. It runs all of CI, and publishes the Windows app and the consoles for Linux and macOS only if everything passed. Without a version it makes the next preview, such as v0.1.0-preview.2. A version has to match the one in Cargo.toml.
+Run the [Release workflow](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/release.yml) on main and choose what to publish:
+
+- **preview** makes the next pre-release of the version in Cargo.toml, such as v0.1.0-preview.2.
+- **production** releases that version itself, such as v0.1.0, and marks it as the latest. Raise the version in Cargo.toml afterwards, and run `cargo update --workspace` for Cargo.lock.
+
+`gh workflow run release.yml -f kind=preview` does the same from a terminal. The workflow runs all of CI, and publishes the Windows app and the consoles for Linux and macOS only if everything passed.
 
 The Android preview is not part of releases, because it contains [software with other licenses](THIRD_PARTY.md).
 

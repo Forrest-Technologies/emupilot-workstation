@@ -1,34 +1,32 @@
 #!/usr/bin/env bash
 # The parts of release.yml that also work outside of GitHub Actions.
-#   package-release.sh version [VERSION]                       checks VERSION, or finds the next preview
+#   package-release.sh version preview|production              says which version comes next
 #   package-release.sh package VERSION BUILDS LICENSES OUTPUT  makes the downloads from the artifacts of ci.yml
 set -euo pipefail
 
 version() {
-    local wanted=${1#v} current number tag
+    local current number=0 tag
     current=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-    test -n "$current"
-    if [[ -z "$wanted" ]]; then
-        number=0
-        while read -r tag; do
-            tag=${tag#"v$current-preview."}
-            if [[ "$tag" =~ ^[0-9]+$ ]] && ((10#$tag > number)); then number=$((10#$tag)); fi
-        done < <(git tag --list "v$current-preview.*")
-        wanted="$current-preview.$((number + 1))"
-    fi
-    if [[ ! "$wanted" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-        echo "'$wanted' is not a version." >&2
+    if [[ ! "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "The version '$current' in Cargo.toml is not of the form 1.2.3." >&2
         exit 1
     fi
-    if [[ "${wanted%%-*}" != "$current" ]]; then
-        echo "Cargo.toml says $current, so $wanted would report the wrong version. Change it there first." >&2
+    # A preview of a version comes before the version itself.
+    if git rev-parse -q --verify "refs/tags/v$current" >/dev/null; then
+        echo "$current has been released already. Raise the version in Cargo.toml first." >&2
         exit 1
     fi
-    if git rev-parse -q --verify "refs/tags/v$wanted" >/dev/null; then
-        echo "v$wanted has been released already." >&2
-        exit 1
-    fi
-    echo "version=$wanted"
+    case "$1" in
+        production) echo "version=$current" ;;
+        preview)
+            while read -r tag; do
+                tag=${tag#"v$current-preview."}
+                if [[ "$tag" =~ ^[0-9]+$ ]] && ((10#$tag > number)); then number=$((10#$tag)); fi
+            done < <(git tag --list "v$current-preview.*")
+            echo "version=$current-preview.$((number + 1))"
+            ;;
+        *) echo "Choose preview or production." >&2; exit 1 ;;
+    esac
 }
 
 package() {
@@ -69,7 +67,7 @@ package() {
 | Linux, serial console only | \`emupilot-console-$version-linux-x64.tar.gz\` or \`linux-arm64\` |
 | macOS, serial console only | \`emupilot-console-$version-macos-arm64.tar.gz\` (Apple silicon) or \`macos-x64\` (Intel) |
 
-QEMU is a separate download. The [README](https://github.com/Forrest-Technologies/emupilot-workstation/blob/v$version/README.md) has the installation steps.
+QEMU is a separate download. The Linux builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. The [README](https://github.com/Forrest-Technologies/emupilot-workstation/blob/v$version/README.md) has the installation steps.
 
 These builds are not signed, so Windows and macOS may warn about them. \`SHA256SUMS\` has the checksums.
 
