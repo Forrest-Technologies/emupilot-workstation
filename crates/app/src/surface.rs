@@ -12,6 +12,7 @@ use windows::core::*;
 use crate::app::{App, Cmd};
 use crate::gfx::{Align, Canvas, Font, Rect};
 use crate::icons::Icon;
+use crate::inspector::Spot;
 use crate::win::*;
 
 pub mod color {
@@ -55,6 +56,8 @@ pub enum Target {
     TakeControl,
     /// The program menu of the Seamless launcher.
     GuestApps,
+    /// Something in the Hardware Inspector.
+    Inspect(Spot),
     Link(&'static str),
 }
 

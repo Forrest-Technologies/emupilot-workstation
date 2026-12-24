@@ -688,6 +688,13 @@ pub fn dark_frame(hwnd: HWND) {
     }
 }
 
+/// Gives the title bar the color of what is below it, whatever the user has chosen for windows.
+pub fn color_caption(hwnd: HWND, rgb: u32) {
+    use windows::Win32::Graphics::Dwm::*;
+    let color = bgr(rgb);
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&color as *const u32).cast(), 4) };
+}
+
 // COLORREF stores the red channel in the low byte.
 pub(crate) fn bgr(rgb: u32) -> u32 {
     rgb.swap_bytes() >> 8

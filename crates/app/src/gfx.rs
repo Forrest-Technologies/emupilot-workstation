@@ -73,6 +73,8 @@ pub enum Font {
     Title,
     Banner,
     Small,
+    /// For numbers and code, with characters of the same width.
+    Mono,
 }
 
 impl Font {
@@ -85,6 +87,7 @@ impl Font {
             Font::Heading => (UI, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
             Font::Title => (UI, 24.0, DWRITE_FONT_WEIGHT_NORMAL),
             Font::Banner => (UI, 36.0, DWRITE_FONT_WEIGHT_LIGHT),
+            Font::Mono => (w!("Consolas"), 12.5, DWRITE_FONT_WEIGHT_NORMAL),
         }
     }
 }
@@ -154,7 +157,7 @@ impl Factory {
                         size * k,
                         w!(""),
                     )
-                    .expect("Segoe UI is part of Windows");
+                    .expect("Windows makes do with another font when one is missing");
                 if let Ok(sign) = self.write.CreateEllipsisTrimmingSign(&format) {
                     let trimming =
                         DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };

@@ -49,6 +49,17 @@ pub enum Space {
     },
 }
 
+/// What is at an address, seen without disturbing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Glance {
+    /// Where the first byte is in the machine's memory.
+    pub physical: u64,
+    pub kind: Kind,
+    pub name: String,
+    /// Fewer than asked for if something else follows, and none of a device.
+    pub bytes: Vec<u8>,
+}
+
 /// What the machine's memory looks like at one moment.
 pub struct View<'a> {
     hardware: &'a Hardware,
@@ -199,6 +210,33 @@ impl Hardware {
             })
         })?;
         Ok(bytes)
+    }
+
+    /// Reads for somebody who only watches. Devices are named but not read, because that alone can change them: a
+    /// serial port forgets a character once it was read.
+    pub fn glance(&self, space: Space, address: u64, length: usize) -> Result<Glance> {
+        ensure!(length > 0 && length <= MAX_READ, "Read between 1 byte and {} MB at a time.", MAX_READ >> 20);
+        let length = length.min(usize::try_from(u64::MAX - address).unwrap_or(usize::MAX));
+        let view = self.view()?;
+        let mut seen: Option<Glance> = None;
+        let result = self.pieces(&view, space, address, length, |region, physical, part| {
+            let glance = seen.get_or_insert_with(|| Glance {
+                physical,
+                kind: region.kind,
+                name: region.name.clone(),
+                bytes: Vec::new(),
+            });
+            ensure!(region.kind != Kind::Device, "{} is a device.", region.name);
+            let mut bytes = vec![0; part.len()];
+            view.read_content(region, physical, &mut bytes)?;
+            glance.bytes.extend(bytes);
+            Ok(())
+        });
+        match (seen, result) {
+            (Some(glance), _) if glance.kind == Kind::Device || !glance.bytes.is_empty() => Ok(glance),
+            (_, Err(e)) => Err(e),
+            _ => bail!("Nothing is at {address:#x}."),
+        }
     }
 
     /// Writes memory, device registers, or the content of the firmware chips. The last is gone when the machine

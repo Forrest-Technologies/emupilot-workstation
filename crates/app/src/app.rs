@@ -24,11 +24,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::agents::Agents;
 use crate::console::Console;
 use crate::dialogs;
+use crate::inspector::Inspector;
 use crate::shell::Shell;
 use crate::tray::Tray;
 use crate::unity::Seamless;
 use crate::win::*;
-use crate::{APP_NAME, pace, seamless, shell};
+use crate::{APP_NAME, inspector, pace, seamless, shell};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
@@ -70,6 +71,7 @@ pub enum Cmd {
     GoToSnapshot(Uuid),
     SnapshotManager,
     CaptureScreen,
+    InspectHardware,
     Clone,
     Delete,
     InstallTools,
@@ -116,6 +118,7 @@ pub struct App {
     pub console: Console,
     pub full_screen: Cell<Option<(WINDOWPLACEMENT, i32)>>,
     pub unity: RefCell<HashMap<Uuid, Rc<Seamless>>>,
+    pub inspectors: RefCell<Vec<Rc<Inspector>>>,
     closing: Cell<bool>,
     /// Since when the app works without a window.
     hidden: Cell<Option<Instant>>,
@@ -216,6 +219,7 @@ impl App {
             console: Console::default(),
             full_screen: Cell::new(None),
             unity: RefCell::default(),
+            inspectors: RefCell::default(),
             closing: Cell::new(false),
             hidden: Cell::new(None),
             tray: Tray::default(),
@@ -511,6 +515,7 @@ impl App {
     pub fn hide(&self) {
         let in_unity: Vec<Uuid> = self.unity.borrow().keys().copied().collect();
         in_unity.into_iter().for_each(|id| seamless::leave(self, id));
+        inspector::close_all(self);
         self.hidden.set(Some(Instant::now()));
         self.refresh();
         show(self.hwnd.get(), false);
@@ -575,6 +580,7 @@ impl App {
         }
         self.console.attach(shown);
         seamless::sync(self);
+        inspector::sync(self);
         self.shell.update(self);
         self.tray.refresh(self);
     }
@@ -713,6 +719,7 @@ impl App {
             }
             Cmd::TogglePause => (live, power == Some(Power::Paused)),
             Cmd::SendCad | Cmd::CaptureScreen => enabled(live),
+            Cmd::InspectHardware => enabled(power.is_some_and(|p| p.is_live())),
             Cmd::GrabInput => enabled(shown && power == Some(Power::Running)),
             Cmd::FullScreen => enabled(shown),
             Cmd::ToggleGameMouse => (live, status.as_ref().is_some_and(|s| s.game_mouse)),
@@ -895,6 +902,7 @@ impl App {
             Cmd::GoToSnapshot(id) => self.go_to_snapshot(&vm, id),
             Cmd::SnapshotManager => dialogs::snapshots::manage(self, &vm),
             Cmd::CaptureScreen => self.capture_screen(&vm),
+            Cmd::InspectHardware => inspector::open(self, &vm),
             Cmd::Clone => dialogs::clone::show(self, &vm, None),
             Cmd::ExportOvf => self.export(&vm),
             Cmd::Delete => {

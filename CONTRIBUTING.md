@@ -17,6 +17,7 @@ For native UI changes, run these tests on an interactive Windows host with QEMU.
 $env:EMUPILOT_UI_SHOTS = Join-Path $env:TEMP emupilot-review
 cargo test --locked -p emupilot-workstation ui_tests::ui_dialogs -- --ignored
 cargo test --locked -p emupilot-workstation ui_tests::ui_new_vm_wizard -- --ignored
+cargo test --locked -p emupilot-workstation ui_inspector -- --ignored
 ~~~
 
 For guest tests set EMUPILOT_UI_ISO to a verified Alpine Standard ARM64 ISO, then run ui_running_guest, ui_input and ui_tools_and_unity individually with the same command. Without the variable those tests return early.

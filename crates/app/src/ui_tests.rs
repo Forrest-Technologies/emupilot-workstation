@@ -28,6 +28,7 @@ use crate::dialogs;
 use crate::form::{CANCEL, Id, OK};
 use crate::win::*;
 
+mod inspect;
 mod operate;
 
 /// Includes what Direct2D draws.

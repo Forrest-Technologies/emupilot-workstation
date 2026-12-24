@@ -13,6 +13,7 @@ mod dialogs;
 mod form;
 mod gfx;
 mod icons;
+mod inspector;
 mod keyboard;
 mod launch;
 mod menus;
