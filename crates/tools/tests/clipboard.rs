@@ -2,9 +2,9 @@
 //! window station has its own.
 
 use std::fs;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, PipeWriter, Write, pipe};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -14,15 +14,17 @@ use emupilot_tools_proto::{
 };
 use emupilot_winkit::clipboard::{self, Content};
 use emupilot_winkit::promise::taking;
-use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// A clipboard of our own, which programs started from here share, and a window that can own what is in it.
+/// A clipboard of our own, and a window that can own what is in it.
 fn private_clipboard() -> HWND {
     const GENERIC_ALL: u32 = 0x1000_0000;
     unsafe {
@@ -35,25 +37,55 @@ fn private_clipboard() -> HWND {
     }
 }
 
+/// Starts the session in our window station. Left to itself, Windows takes the one of whoever is signed in.
+fn start_session(input: &impl AsRawHandle, output: &impl AsRawHandle) -> OwnedHandle {
+    let [input, output] = [input.as_raw_handle(), output.as_raw_handle()].map(HANDLE);
+    let mut name = [0u16; 256];
+    let mut line: Vec<u16> = format!("\"{}\" session\0", env!("CARGO_BIN_EXE_emupilot-tools")).encode_utf16().collect();
+    let mut process = PROCESS_INFORMATION::default();
+    unsafe {
+        let station = HANDLE(GetProcessWindowStation().unwrap().0);
+        let size = size_of_val(&name) as u32;
+        GetUserObjectInformationW(station, UOI_NAME, Some(name.as_mut_ptr().cast()), size, None).unwrap();
+        let station = PCWSTR(name.as_ptr()).to_string().unwrap();
+        let mut desktop: Vec<u16> = format!("{station}\\Default\0").encode_utf16().collect();
+        for handle in [input, output] {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT).unwrap();
+        }
+        let start = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: input,
+            hStdOutput: output,
+            hStdError: GetStdHandle(STD_ERROR_HANDLE).unwrap_or_default(),
+            ..Default::default()
+        };
+        let line = Some(PWSTR(line.as_mut_ptr()));
+        CreateProcessW(None, line, None, None, true, CREATE_NO_WINDOW, None, None, &start, &mut process).unwrap();
+        CloseHandle(process.hThread).unwrap();
+        OwnedHandle::from_raw_handle(process.hProcess.0)
+    }
+}
+
 struct Guest {
-    child: Child,
-    input: ChildStdin,
+    process: OwnedHandle,
+    input: PipeWriter,
     messages: Receiver<(GuestMessage, Vec<u8>)>,
 }
 
 impl Guest {
     fn start() -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_emupilot-tools"));
-        let mut child = command.arg("session").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let input = child.stdin.take().unwrap();
-        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let ((theirs, input), (output, answers)) = (pipe().unwrap(), pipe().unwrap());
+        let process = start_session(&theirs, &answers);
+        let mut output = BufReader::new(output);
         let (send, messages) = channel();
         std::thread::spawn(move || {
             while let Ok(frame) = read_frame::<GuestMessage>(&mut output) {
                 let _ = send.send(frame);
             }
         });
-        let mut guest = Self { child, input, messages };
+        let mut guest = Self { process, input, messages };
         // From here on it notices what is copied.
         guest.ask(Ask::Windows).unwrap();
         guest
@@ -76,7 +108,7 @@ impl Guest {
 
 impl Drop for Guest {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        let _ = unsafe { TerminateProcess(HANDLE(self.process.as_raw_handle()), 1) };
     }
 }
 
