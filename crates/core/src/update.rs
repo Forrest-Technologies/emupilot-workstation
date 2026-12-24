@@ -214,6 +214,9 @@ pub fn can_install(app: &Path) -> bool {
     possible
 }
 
+/// How often a version may end early. That can have other reasons, for example a power failure.
+const ATTEMPTS: u32 = 2;
+
 /// What an update has replaced. The file stays next to the app until the new version has run for a while. If it cannot
 /// do that, the old files come back.
 #[derive(Serialize, Deserialize)]
@@ -304,7 +307,10 @@ pub fn install(staged: &Path, app: &Path) -> Result<()> {
 /// Brings back the files from before the trial of an update. If that fails, the trial goes on, and nothing that is
 /// needed for another attempt is gone.
 pub fn undo(app: &Path) -> Result<()> {
-    let Some(trial) = Trial::read(app)? else { return Ok(()) };
+    let Some(mut trial) = Trial::read(app)? else { return Ok(()) };
+    // If this does not get to its end, the next start goes on with it.
+    trial.starts = ATTEMPTS;
+    let _ = trial.write(app);
     // The app is the last of the files, and here the first. It must not be left with older tools.
     for (name, old) in trial.files.iter().rev() {
         let path = app.with_file_name(name);
@@ -344,8 +350,6 @@ pub enum Start {
 
 /// Counts a start of the app.
 pub fn starting(app: &Path) -> Start {
-    // Shutting down the computer also ends the app early.
-    const ATTEMPTS: u32 = 2;
     let mut trial = match Trial::read(app) {
         Ok(Some(trial)) => trial,
         Ok(None) => {
@@ -598,6 +602,7 @@ mod tests {
             assert!(undo(&app).is_err() && is_on_trial(&app));
             check("three");
             drop(open);
+            assert_eq!(starting(&app), Start::Failed("1.2.2".into()));
             undo(&app).unwrap();
             check("two");
             assert!(!is_on_trial(&app));
