@@ -16,7 +16,9 @@ use crate::compress::packed_name;
 use crate::host::Qemu;
 use crate::image::Images;
 use crate::library::{NewDisk, NewVm, free_name};
-use crate::model::{Arch, Cpu, Disk, DiskBus, Firmware, Media, Network, Nic, NicModel, VmConfig, random_mac};
+use crate::model::{
+    Arch, Cpu, Disk, DiskBus, Firmware, Media, Network, Nic, NicModel, VmConfig, file_stem_for, random_mac,
+};
 
 pub const DISK_EXTENSIONS: [&str; 8] = ["vmdk", "vhdx", "vhd", "vdi", "qcow2", "raw", "img", "brimg"];
 
@@ -119,8 +121,9 @@ impl Import {
         let result = (|| -> Result<()> {
             let mut config = VmConfig::load(&path)?;
             let images = Images { qemu, folder: &folder };
+            let stem = file_stem_for(&name);
             for (index, disk) in self.disks.iter().enumerate() {
-                let file = if index == 0 { format!("{name}.qcow2") } else { format!("{name}-disk{index}.qcow2") };
+                let file = if index == 0 { format!("{stem}.qcow2") } else { format!("{stem}-disk{index}.qcow2") };
                 let (from, temporary) = disk.source.materialize(&folder)?;
                 let step = |p: f32| progress((index as f32 * 100.0 + p) / self.disks.len() as f32);
                 let source = from.to_string_lossy();

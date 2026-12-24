@@ -21,8 +21,9 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::host::as_printed;
 use crate::image::Images;
-use crate::model::{SavedState, VmConfig};
+use crate::model::{SavedState, VmConfig, file_stem_for};
 use crate::qmp::Qmp;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -119,6 +120,7 @@ impl Snapshots<'_> {
             Some((base, n)) if n.len() == 6 && n.bytes().all(|b| b.is_ascii_digit()) => base,
             _ => &stem,
         };
+        let base = file_stem_for(base);
         (1..).map(|n| format!("{base}-{n:06}.qcow2")).find(|name| !self.exists(name) && !taken.contains(name)).unwrap()
     }
 
@@ -397,7 +399,8 @@ impl Snapshots<'_> {
     }
 
     fn node_for(&self, nodes: &[(String, String)], file: &str) -> Option<String> {
-        nodes.iter().find(|(_, f)| self.same_file(f, file)).map(|(node, _)| node.clone())
+        let printed = as_printed(file);
+        nodes.iter().find(|(_, f)| self.same_file(f, &printed)).map(|(node, _)| node.clone())
     }
 
     fn run_job(&self, qmp: &Qmp, command: &str, arguments: Value) -> Result<()> {

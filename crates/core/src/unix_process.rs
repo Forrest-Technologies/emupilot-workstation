@@ -57,7 +57,10 @@ impl Process {
         true
     }
     pub fn exit_code(&self) -> u32 {
-        self.child.0.lock().unwrap().try_wait().ok().flatten().and_then(|s| s.code()).unwrap_or(1) as u32
+        use std::os::unix::process::ExitStatusExt;
+        let status = self.child.0.lock().unwrap().try_wait().ok().flatten();
+        // Like a shell, this says which signal has ended the process.
+        status.and_then(|s| s.code().or(s.signal().map(|n| 128 + n))).unwrap_or(1) as u32
     }
     pub fn kill(&self) {
         let _ = self.child.0.lock().unwrap().kill();

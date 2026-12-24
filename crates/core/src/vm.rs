@@ -31,7 +31,9 @@ use crate::hardware::Bench;
 use crate::host::CREATE_NO_WINDOW;
 use crate::host::{Accel, Host, Qemu};
 use crate::image::{ImageInfo, Images, compressed_base};
-use crate::model::{Adapter, Disk, DriveKind, Media, Network, Nic, SavedState, VmConfig, write_atomic};
+use crate::model::{
+    Adapter, Disk, DriveKind, Media, Network, Nic, SavedState, VmConfig, ascii_only, file_stem_for, write_atomic,
+};
 use crate::net::{Listener, Stream};
 use crate::packed;
 use crate::plan::{self, PlanInput, Sockets};
@@ -280,11 +282,22 @@ impl Vm {
     }
 
     fn stem(&self) -> String {
-        self.file.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+        file_stem_for(&self.file.file_stem().unwrap_or_default().to_string_lossy())
     }
 
+    /// The file of the firmware settings, which exists once the machine was started with UEFI.
     pub fn nvram_file(&self) -> String {
-        format!("{}.nvram", self.stem())
+        let names = self.nvram_names();
+        let found = names.iter().find(|name| self.folder().join(name).exists());
+        found.unwrap_or(&names[0]).clone()
+    }
+
+    /// The name for new firmware settings, and the one that they have if the machine comes from another system or an
+    /// earlier version.
+    pub(crate) fn nvram_names(&self) -> [String; 2] {
+        let name = self.file.file_stem().unwrap_or_default().to_string_lossy();
+        let other = if cfg!(windows) { name.into_owned() } else { ascii_only(&name) };
+        [self.stem(), other].map(|stem| format!("{stem}.nvram"))
     }
 
     pub fn log_file(&self) -> PathBuf {
@@ -689,7 +702,11 @@ impl Vm {
 
     fn prepare_nvram(&self, config: &VmConfig, qemu: &Qemu) -> Result<Option<String>> {
         let Some(template) = plan::nvram_template(config) else { return Ok(None) };
-        let name = self.nvram_file();
+        let (found, [name, _]) = (self.nvram_file(), self.nvram_names());
+        if found != name {
+            std::fs::rename(self.folder().join(found), self.folder().join(&name))
+                .context("renaming the firmware settings file")?;
+        }
         if !self.folder().join(&name).exists() {
             let template = qemu.share(template);
             Images { qemu, folder: self.folder() }
