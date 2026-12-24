@@ -1,27 +1,28 @@
 use android_activity::AndroidApp;
 use anyhow::{Context, Result, ensure};
-use emupilot_machine::{
-    display::{Display, Route},
-    host::{Accel, Qemu},
+use emupilot_core::{
+    host::{Host, Qemu},
     model::{Disk, DiskBus, Media, MediaDrive, VmConfig},
-    plan::{PlanInput, Sockets, command_line},
-    prefs::Networks,
-    qmp::Qmp,
+    prefs::Prefs,
+    vm::{Env, Session as DesktopSession, Vm},
 };
 use jni::{
     JavaVM,
     objects::{JObject, JString},
 };
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::CString,
     fs::{self, File},
-    io::{self, Read},
-    os::unix::{fs::symlink, process::CommandExt},
+    io::{self, Read, Write},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
+use uuid::Uuid;
 
 fn libraries(app: &AndroidApp) -> Result<PathBuf> {
     // The Activity owns the global reference for the lifetime of android_main.
@@ -48,28 +49,127 @@ fn unpack(app: &AndroidApp, dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-struct OwnedChild(Child);
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+pub struct Terminal {
+    pub parser: Mutex<vt100::Parser>,
+    pub revision: AtomicU32,
+    input: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+impl Terminal {
+    fn connect(child: &DesktopSession) -> Result<Arc<Self>> {
+        let (mut stdin, mut stdout) = child.serial()?;
+        let (input, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
+        let terminal =
+            Arc::new(Self { parser: Mutex::new(vt100::Parser::new(24, 80, 500)), revision: AtomicU32::new(0), input });
+        let weak = Arc::downgrade(&terminal);
+        std::thread::Builder::new().name("serial display".into()).spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok(n) = stdout.read(&mut bytes) {
+                if n == 0 {
+                    break;
+                }
+                let Some(t) = weak.upgrade() else { break };
+                t.parser.lock().unwrap().process(&bytes[..n]);
+                t.revision.fetch_add(1, Ordering::Release);
+            }
+        })?;
+        std::thread::Builder::new().name("serial keyboard".into()).spawn(move || {
+            for bytes in rx {
+                if stdin.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(terminal)
+    }
+    pub fn send(&self, bytes: Vec<u8>) {
+        let _ = self.input.try_send(bytes);
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Machine {
+    pub id: Uuid,
+    pub name: String,
+    pub cpus: u32,
+    pub ram: u64,
+    pub gib: u64,
+    pub network: bool,
+    pub mac: String,
+    pub media: Option<Uuid>,
+    pub boot: u8,
+}
+impl Machine {
+    pub fn new(index: usize) -> Self {
+        let original = index == 0;
+        Self {
+            id: if original { Uuid::from_u128(0xe3e990af10074a09984a4d367a205812) } else { Uuid::new_v4() },
+            name: if original { "Alpine Linux".into() } else { format!("Machine {index:02}") },
+            cpus: 2,
+            ram: 1024,
+            gib: if original { 2 } else { 16 },
+            network: false,
+            mac: emupilot_machine::model::random_mac(),
+            media: None,
+            boot: 0,
+        }
+    }
+    pub fn disk(&self) -> String {
+        if self.id == Uuid::from_u128(0xe3e990af10074a09984a4d367a205812) {
+            "alpine.qcow2".into()
+        } else {
+            format!("{}.qcow2", self.id)
+        }
+    }
+    pub fn path(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("{}.ftvm", self.id))
+    }
+    pub fn frozen(&self, dir: &Path) -> bool {
+        VmConfig::load(&self.path(dir)).is_ok_and(|c| c.saved_state.is_some())
     }
 }
 pub struct Session {
-    pub display: Display,
-    pub qmp: Arc<Qmp>,
-    _process: OwnedChild,
+    pub terminal: Arc<Terminal>,
+    pub vm: Arc<Vm>,
+    inner: Arc<DesktopSession>,
     _parent: std::sync::mpsc::Sender<()>,
+    _lock: File,
 }
-
-pub fn boot(app: &AndroidApp, keep: std::sync::mpsc::Sender<()>) -> Result<Session> {
+impl std::ops::Deref for Session {
+    type Target = DesktopSession;
+    fn deref(&self) -> &DesktopSession {
+        &self.inner
+    }
+}
+pub fn boot(
+    app: &AndroidApp,
+    machine: Machine,
+    restore: Option<Uuid>,
+    keep: std::sync::mpsc::Sender<()>,
+) -> Result<Session> {
     let lib = libraries(app)?;
     let root = app.internal_data_path().context("No private storage")?;
     fs::create_dir_all(&root)?;
     let dir = root.join("preview-1");
     fs::create_dir_all(dir.join("keymaps"))?;
-    for name in ["edk2-aarch64-code.fd", "keymaps/en-us", "efi-virtio.rom", "vgabios-virtio.bin", "alpine.iso"] {
+    let lock = File::create(dir.join("session.lock"))?;
+    lock.try_lock().context("Another local session is active")?;
+    let uefi = machine.boot != 0;
+    for name in [
+        "edk2-aarch64-code.fd",
+        "keymaps/en-us",
+        "efi-virtio.rom",
+        "vgabios-virtio.bin",
+        "vmlinuz-lts",
+        "initramfs-lts",
+    ] {
         unpack(app, &dir, name).with_context(|| format!("Copying {name}"))?;
+    }
+    if machine.media.is_none()
+        && machine.boot != 2
+        && !fs::metadata(dir.join("alpine.iso")).is_ok_and(|m| m.len() == 432574464)
+    {
+        unpack(app, &dir, "alpine.iso")
+            .context("Install the full Preview 2 APK. The previous live image is missing.")?;
     }
     let mut aliases = String::new();
     app.asset_manager().open(c"aliases").context("No library map")?.read_to_string(&mut aliases)?;
@@ -83,88 +183,78 @@ pub fn boot(app: &AndroidApp, keep: std::sync::mpsc::Sender<()>) -> Result<Sessi
         }
         symlink(lib.join(format!("{name}.so")), dest)?;
     }
-    let command = |binary: PathBuf| {
-        let mut c = Command::new(binary);
-        c.current_dir(&dir)
-            .env("HOME", &root)
-            .env("XDG_CACHE_HOME", &root)
-            .env("XDG_CONFIG_HOME", &root)
-            .env("TMPDIR", &root)
-            .env("LD_LIBRARY_PATH", std::env::join_paths([&lib, &links]).expect("private Android paths"))
-            .stdin(Stdio::null());
-        // The local emulator belongs to this app, including when Android reclaims it.
-        let parent = std::process::id();
-        unsafe {
-            c.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::getppid() as u32 != parent {
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                Ok(())
-            });
-        }
-        c
-    };
-    let qemu = Qemu { dir: lib.clone(), version: (11, 1, 4) };
-    let disk = "alpine.qcow2";
-    if !dir.join(disk).exists() {
-        let result = command(qemu.img())
-            .args(["create", "-f", "qcow2", "new.qcow2", "2G"])
-            .output()
-            .context("Starting qemu-img")?;
-        ensure!(
-            result.status.success(),
-            "Disk creation failed. {} {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr)
-        );
-        fs::rename(dir.join("new.qcow2"), dir.join(disk))?;
+    let _ = emupilot_machine::host::ANDROID_FILES.set(root.clone());
+    let qemu = Qemu::locate(Some(&lib))?;
+    let path = machine.path(&dir);
+    let disk = machine.disk();
+    let disk = disk.as_str();
+
+    if !path.exists() && !dir.join(disk).exists() {
+        let images = emupilot_machine::image::Images { qemu: &qemu, folder: &dir };
+        let tmp = format!("{}.partial", machine.id);
+        images.create(&tmp, machine.gib << 30, false)?;
+        fs::rename(dir.join(tmp), dir.join(disk))?;
     }
     let mut config: VmConfig = serde_json::from_value(serde_json::json!({
-       "format":emupilot_machine::model::FORMAT,"id":"e3e990af-1007-4a09-984a-4d367a205812","name":"Alpine Linux",
-       "arch":"aarch64","guest":"alpine-arm64","firmware":"uefi","accel":"emulated","cpu":{"sockets":1,"cores":2},"memory_mib":1024
+       "format":emupilot_machine::model::FORMAT,"id":machine.id,"name":machine.name,
+       "arch":"aarch64","guest":if machine.media.is_some(){"linux-arm64"}else{"alpine-arm64"},"firmware":"uefi","accel":"emulated","cpu":{"sockets":1,"cores":machine.cpus},"memory_mib":machine.ram
     }))?;
-    config.drives.push(MediaDrive::disc("cd0", Media::Image("alpine.iso".into())));
+    if machine.boot != 2 {
+        config.drives.push(MediaDrive::disc(
+            "cd0",
+            Media::Image(
+                dir.join(machine.media.map_or_else(|| "alpine.iso".to_owned(), |id| format!("{id}.iso")))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ));
+    }
+    if machine.network {
+        use emupilot_machine::model::{Network, Nic, NicModel};
+        config.nics.push(Nic {
+            id: "net0".into(),
+            network: Network::Nat,
+            model: NicModel::Virtio,
+            mac: machine.mac,
+            connect_at_power_on: true,
+            forwards: vec![],
+        });
+    }
     config.disks.push(Disk { id: "disk0".into(), file: disk.into(), bus: DiskBus::Virtio, independent: false });
-    config.options.board.firmware = Some("edk2-aarch64-code.fd".into());
+    config.unknown.insert("emupilotMobileBoot".into(), serde_json::json!(machine.boot));
     config.display.width = 1024;
     config.display.height = 768;
-    let sockets = Sockets::new(&root, config.id);
-    sockets.remove_all();
-    let args = command_line(&PlanInput {
-        config: &config,
-        qemu: &qemu,
-        accel: Accel::Tcg,
-        sockets: &sockets,
-        run_dir: &root,
-        networks: &Networks::default(),
-        nvram: None,
-        seed: None,
-        restore: false,
-        enter_firmware: false,
+    if uefi {
+        unpack(app, &dir, "edk2-arm-vars.fd")?;
+    }
+    if path.exists() {
+        let mut existing = VmConfig::load(&path)?;
+        if existing.saved_state.is_none() {
+            existing.unknown.insert("emupilotMobileBoot".into(), serde_json::json!(machine.boot));
+            existing.cpu = config.cpu;
+            existing.memory_mib = config.memory_mib;
+            existing.drives = config.drives;
+            existing.nics = config.nics;
+        }
+        config = existing;
+    }
+    config.save(&path)?;
+    let prefs = Prefs { qemu_dir: Some(lib), ..Prefs::default() };
+    let env = Arc::new(Env {
+        host: Host,
+        run_dir: root,
+        direct_linux: !uefi,
+        prefs: Mutex::new(prefs),
+        sink: Box::new(|_| {}),
     });
-    let log = dir.join("qemu.log");
-    let child = OwnedChild(
-        command(qemu.system_binary(config.arch))
-            .args(["-L", "."])
-            .args(args)
-            .stderr(File::create(&log)?)
-            .stdout(Stdio::null())
-            .spawn()
-            .context("Launching local QEMU")?,
-    );
-    let pid = child.0.id();
-    let child = std::cell::RefCell::new(child);
-    let qmp = Qmp::connect_retry(
-        &sockets.monitor(),
-        Duration::from_secs(30),
-        || matches!(child.borrow_mut().0.try_wait(), Ok(None)),
-        |_| {},
-    )
-    .with_context(|| fs::read_to_string(&log).unwrap_or_default())?;
-    let display =
-        Display::connect(&Route { qmp: &qmp, process: pid, vnc: &sockets.display(), shared_memory: false }, |_| {})?;
-    Ok(Session { display, qmp, _process: child.into_inner(), _parent: keep })
+    let vm = Vm::open(env, &path)?;
+    if let Some(id) = restore {
+        vm.go_to_snapshot(id)?;
+    }
+    if vm.session().is_none() {
+        vm.power_on(false)?;
+    }
+    let inner = vm.session().context("The guest exited during startup")?;
+    let terminal = Terminal::connect(&inner)?;
+    Ok(Session { vm, terminal, inner, _parent: keep, _lock: lock })
 }

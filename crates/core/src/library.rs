@@ -7,7 +7,10 @@ use uuid::Uuid;
 
 use crate::agents::{LOG, OLD_LOG};
 use crate::catalog::{Guest, Usb};
+#[cfg(windows)]
 use crate::hardware::CAPTURES;
+#[cfg(unix)]
+const CAPTURES: &str = "captures";
 use crate::host::Qemu;
 use crate::image::Images;
 use crate::model::{

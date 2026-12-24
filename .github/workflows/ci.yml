@@ -27,6 +27,7 @@ jobs:
           persist-credentials: false
       - run: cargo clippy --locked -p emupilot-machine -p emupilot-tools-proto --all-targets -- -D warnings
       - run: cargo test --locked -p emupilot-machine -p emupilot-tools-proto
+      - run: cargo check --locked -p emupilot-core --test local_host
   android-native:
     runs-on: ubuntu-latest
     steps:

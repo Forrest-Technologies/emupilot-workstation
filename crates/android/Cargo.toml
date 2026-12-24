@@ -19,3 +19,7 @@ fontdue = "0.9"
 anyhow.workspace = true
 serde_json.workspace = true
 libc = "0.2"
+vt100 = "0.16"
+serde.workspace = true
+uuid.workspace = true
+emupilot-core.workspace = true

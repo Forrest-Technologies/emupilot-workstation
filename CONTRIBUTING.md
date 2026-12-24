@@ -26,7 +26,7 @@ For guest tests set EMUPILOT_UI_ISO to a verified Alpine Standard ARM64 ISO, the
 | Crate | Responsibility |
 | --- | --- |
 | app | Desktop, console, native dialogs, approval prompts and stdio entry point |
-| core | Windows VM lifecycle, storage orchestration and hardware services |
+| core | Shared VM lifecycle, storage orchestration, host adapters and Windows hardware services |
 | machine | Shared VM model, QEMU command planning, local protocols, display, image tools and permissions |
 | android | Experimental ARM64 NativeActivity and local VM console |
 | mcp | Protocol negotiation and tools |

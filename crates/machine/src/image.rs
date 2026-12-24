@@ -30,6 +30,8 @@ pub struct Images<'a> {
 impl Images<'_> {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(self.qemu.img());
+        #[cfg(target_os = "android")]
+        crate::host::packaged(&mut command);
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut command, crate::host::CREATE_NO_WINDOW);
         command.args(args).current_dir(self.folder).stdin(Stdio::null());

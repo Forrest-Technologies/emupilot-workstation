@@ -83,6 +83,18 @@ pub struct Ui {
     pub vm: Option<Session>,
     pub message: String,
     pub start: bool,
+    pub graphics: bool,
+    pub library: crate::library::Library,
+    pub importing: bool,
+    pub ime: Option<bool>,
+    menu: bool,
+    settings: bool,
+    checkpoints: bool,
+    checkpoint: usize,
+    pub restore: Option<uuid::Uuid>,
+    fit: bool,
+    operation: Option<std::sync::mpsc::Receiver<String>>,
+    notice: String,
     pub dirty: bool,
     paused: bool,
     keyboard: bool,
@@ -143,13 +155,128 @@ impl Ui {
             self.drag = if buttons == 0 { None } else { Some((x, y)) };
         }
     }
+    pub fn hardware(&mut self, scan: u8, down: bool) {
+        if self.graphics {
+            if let Some(vm) = &self.vm {
+                vm.display.key(scan, false, down);
+            }
+            return;
+        }
+        match scan {
+            42 | 54 => self.shift = down,
+            29 => self.ctrl = down,
+            56 => self.alt = down,
+            _ if down => {
+                let key = match scan {
+                    1 => "Esc",
+                    14 => "Bksp",
+                    15 => "Tab",
+                    28 => "Enter",
+                    57 => "Space",
+                    2..=13 => &"1234567890-="[(scan - 2) as usize..(scan - 1) as usize],
+                    16..=27 => &"qwertyuiop[]"[(scan - 16) as usize..(scan - 15) as usize],
+                    30..=40 => &"asdfghjkl;'"[(scan - 30) as usize..(scan - 29) as usize],
+                    43..=53 => &"\\zxcvbnm,./"[(scan - 43) as usize..(scan - 42) as usize],
+                    _ => return,
+                };
+                let mods = (self.shift, self.ctrl, self.alt);
+                self.tap(key);
+                (self.shift, self.ctrl, self.alt) = mods;
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+    pub fn android_key(&mut self, k: u32, down: bool) -> bool {
+        let scan = match k {
+            29..=54 => {
+                [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44]
+                    [(k - 29) as usize]
+            }
+            7 => 11,
+            8..=16 => k as u8 - 6,
+            55 => 51,
+            56 => 52,
+            59 => 42,
+            60 => 54,
+            61 => 15,
+            62 => 57,
+            66 => 28,
+            67 => 14,
+            69 => 12,
+            70 => 13,
+            71 => 26,
+            72 => 27,
+            73 => 43,
+            74 => 39,
+            75 => 40,
+            76 => 53,
+            _ => return false,
+        };
+        self.hardware(scan, down);
+        true
+    }
     fn tap(&mut self, s: &str) {
+        if self.vm.is_none() {
+            match s {
+                "Import ISO" => self.importing = true,
+                "Cancel" => {
+                    self.library.incoming = None;
+                }
+                "Snapshots" | "Back" => {
+                    self.checkpoints = !self.checkpoints;
+                    self.checkpoint = 0;
+                    self.armed = None;
+                }
+                "Older" | "Newer" => {
+                    let n = self.library.checkpoints().len();
+                    if n > 0 {
+                        self.checkpoint = (self.checkpoint + if s == "Older" { n - 1 } else { 1 }) % n;
+                    }
+                    self.armed = None;
+                }
+                "Restore" => self.armed = Some(Instant::now()),
+                "Discard & restore" if self.armed.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) => {
+                    if let Some(point) = self.library.checkpoints().get(self.checkpoint) {
+                        self.restore = Some(point.id);
+                        self.start = true;
+                    }
+                }
+                "Settings" | "Done" => self.settings = !self.settings,
+                "Start VM" | "Resume VM" | "Retry" => self.start = true,
+                "Dismiss" => {
+                    self.message.clear();
+                    self.library.failure.clear();
+                }
+                _ => self.library.change(s),
+            }
+            return;
+        }
         match s {
-            "Start VM" | "Retry" => {
-                self.start = true;
+            "Video" | "Serial" => {
+                self.release();
+                self.screen = Rect::default();
+                self.graphics = !self.graphics;
+                return;
+            }
+            "Type" => {
+                self.keyboard = false;
+                self.ime = Some(true);
+                return;
+            }
+            "More" | "Close" => {
+                self.menu = !self.menu;
+                self.ime = Some(false);
+                self.keyboard = false;
+                return;
+            }
+            "Fit" | "Read" => {
+                self.fit = !self.fit;
                 return;
             }
             "Keys" | "Hide" => {
+                self.ime = Some(false);
+                self.menu = false;
                 self.keyboard = !self.keyboard;
                 return;
             }
@@ -176,22 +303,80 @@ impl Ui {
             _ => {}
         }
         let Some(vm) = &self.vm else { return };
-        let command = match s {
-            "Pause" => Some("stop"),
-            "Resume" => Some("cont"),
-            "Confirm" => Some("quit"),
-            _ => None,
-        };
-        if let Some(cmd) = command {
-            if cmd == "quit" && !self.armed.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+        if matches!(s, "Pause" | "Resume" | "Confirm" | "Snapshot" | "Restart" | "Suspend" | "Shutdown") {
+            if self.operation.is_some()
+                || (s == "Confirm" && !self.armed.is_some_and(|t| t.elapsed() < Duration::from_secs(4)))
+            {
                 return;
             }
             self.armed = None;
-            let q = vm.qmp.clone();
+            let vm = vm.vm.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.operation = Some(rx);
+            self.notice = format!("{s}...");
+            let action = s.to_owned();
             std::thread::spawn(move || {
-                let _ = q.execute_for(cmd, serde_json::Value::Null, Duration::from_secs(3));
+                let r = match action.as_str() {
+                    "Pause" => vm.pause(),
+                    "Resume" => vm.resume(),
+                    "Confirm" => vm.power_off(),
+                    "Restart" => vm.reset(),
+                    "Suspend" => vm.suspend(),
+                    "Shutdown" => vm.shut_down_guest(false),
+                    _ => vm.take_snapshot(
+                        &format!("Checkpoint {}", vm.status().config.snapshots.items.len() + 1),
+                        "",
+                        false,
+                    ),
+                };
+                let _ = tx.send(match r {
+                    Ok(()) => format!("{action} complete"),
+                    Err(e) => format!("{e:#}"),
+                });
             });
-            self.paused = cmd == "stop";
+            return;
+        }
+        if !self.graphics {
+            let mut bytes = match s {
+                "Enter" => vec![13],
+                "Tab" => vec![9],
+                "Esc" => vec![27],
+                "Bksp" => vec![127],
+                "Space" => vec![32],
+                "Left" => b"\x1b[D".to_vec(),
+                "Right" => b"\x1b[C".to_vec(),
+                "Up" => b"\x1b[A".to_vec(),
+                "Down" => b"\x1b[B".to_vec(),
+                "Del" => b"\x1b[3~".to_vec(),
+                _ if s.starts_with('F') => {
+                    let n = s[1..].parse::<usize>().unwrap_or_default();
+                    if !(1..=12).contains(&n) {
+                        return;
+                    }
+                    format!("\x1b[{}~", [11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24][n - 1]).into_bytes()
+                }
+                _ if s.len() == 1 => {
+                    let mut b = s.as_bytes()[0];
+                    if self.shift {
+                        b = b"1234567890-=[];'\\,./"
+                            .iter()
+                            .position(|c| *c == b)
+                            .map_or(b.to_ascii_uppercase(), |i| b"!@#$%^&*()_+{}:\"|<>?"[i]);
+                    }
+                    if self.ctrl {
+                        b &= 31;
+                    }
+                    vec![b]
+                }
+                _ => return,
+            };
+            if self.alt {
+                bytes.insert(0, 27);
+            }
+            vm.terminal.send(bytes);
+            self.ctrl = false;
+            self.alt = false;
+            self.shift = false;
             return;
         }
         let code = match s {
@@ -224,7 +409,27 @@ impl Ui {
             self.armed = None;
             self.dirty = true
         }
-        let updates = self.vm.as_ref().map_or(0, |s| s.display.updates());
+        if let Some(rx) = &self.operation
+            && let Ok(text) = rx.try_recv()
+        {
+            self.notice = text;
+            self.operation = None;
+            self.dirty = true;
+        }
+        if let Some(vm) = &self.vm {
+            let paused = vm.vm.power() == emupilot_core::vm::Power::Paused;
+            if paused != self.paused {
+                self.paused = paused;
+                self.dirty = true;
+            }
+        }
+        let updates = self.vm.as_ref().map_or(0, |s| {
+            if self.graphics {
+                s.display.updates()
+            } else {
+                s.terminal.revision.load(std::sync::atomic::Ordering::Acquire)
+            }
+        });
         if !self.dirty && self.frame == updates {
             return;
         }
@@ -251,40 +456,44 @@ impl Ui {
             .min(h as f32 / 270.);
         let u = |v: f32| (v * dp).round() as i32;
         let safe = app.content_rect();
-        let left = safe.left.clamp(0, w / 5) + u(10.);
+        let left = safe.left.clamp(0, w / 5) + if w > h { u(38.) } else { u(10.) };
         let right = if safe.right > left + w / 2 { safe.right.min(w) } else { w } - u(10.);
         let width = right - left;
-        let top = safe.top.clamp(u(4.), h / 5);
-        let bottom = if safe.bottom > h / 2 { safe.bottom.min(h) } else { h } - u(12.);
+        let top = safe.top.clamp(u(48.), h / 5);
+        let bottom = if safe.bottom > top + u(110.) { safe.bottom.min(h) } else { h }.min(h - u(32.)) - u(6.);
         let head = u(48.).min(h / 8);
         let running = self.vm.is_some();
         let row = u(48.).min((bottom - top - head) / if self.keyboard { 10 } else { 4 }).max(10);
         let dot = u(9.);
-        c.block(
-            Rect(left, top + (head - dot) / 2, dot, dot),
-            dot,
-            if running && !self.paused { MINT } else { 0xac9cf9 },
-        );
-        c.text("EmuPilot", Rect(left + u(16.), top, width / 2, head), u(20.).min(head / 2), WHITE, false);
-        let state = if self.paused {
+        c.block(Rect(left, top + (head - dot) / 2, dot, dot), dot, if self.paused { 0xffbc82 } else { MINT });
+        let title = if running { self.library.selected().name.as_str() } else { "EmuPilot" };
+        c.text(title, Rect(left + u(17.), top, width - u(125.), head), u(20.), WHITE, false);
+        let label = if self.paused {
             "PAUSED"
+        } else if self.graphics {
+            "DISPLAY"
         } else if running {
-            "ARM64   /   LOCAL"
+            "TERMINAL"
         } else {
-            "DEVICE PREVIEW"
+            "WORKSTATION"
         };
-        c.text(state, Rect(right - u(134.), top, u(134.), head), u(12.).min(head / 3), DIM, true);
+        c.text(label, Rect(right - u(108.), top, u(108.), head), u(11.), MINT, true);
         let mut rows: Vec<Vec<&str>> = vec![];
         if running {
-            rows.push(vec![
-                if self.paused { "Resume" } else { "Pause" },
-                if self.keyboard { "Hide" } else { "Keys" },
-                "Esc",
-                "Enter",
-                if self.armed.is_some() { "Confirm" } else { "Stop" },
-            ]);
+            if self.menu {
+                rows.push(vec![if self.paused { "Resume" } else { "Pause" }, "Restart", "Shutdown"]);
+                rows.push(vec!["Snapshot", "Suspend", if self.armed.is_some() { "Confirm" } else { "Stop" }]);
+                rows.push(vec!["Keys", if self.fit { "Read" } else { "Fit" }, "Close"]);
+            } else {
+                rows.push(vec![
+                    "Type",
+                    if self.keyboard { "Hide" } else { "Keys" },
+                    if self.graphics { "Serial" } else { "Video" },
+                    "More",
+                ]);
+            }
             if self.keyboard {
-                rows.push(vec!["Ctrl", "Alt", "Tab", "Left", "Up", "Down", "Right"]);
+                rows.push(vec!["Ctrl", "Alt", "Tab", "Esc", "Left", "Up", "Down", "Right"]);
                 if self.symbols {
                     rows.push(vec!["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]);
                     rows.push(vec!["-", "=", "[", "]", ";", "'", "\\", ",", ".", "/"]);
@@ -294,60 +503,250 @@ impl Ui {
                     rows.push(vec!["a", "s", "d", "f", "g", "h", "j", "k", "l"]);
                     rows.push(vec!["z", "x", "c", "v", "b", "n", "m", ",", ".", "/"]);
                 }
-                rows.push(vec![if self.symbols { "ABC" } else { "123" }, "Shift", "Space", "Bksp", "Del"]);
+                rows.push(vec![if self.symbols { "ABC" } else { "123" }, "Shift", "Space", "Bksp", "Del", "Enter"]);
             }
-        } else if self.message.is_empty() {
-            rows.push(vec!["Start VM"])
-        } else if !self.message.starts_with("Preparing Alpine") {
-            rows.push(vec!["Retry"])
+        } else if !self.library.machines.is_empty() && !self.importing && !self.message.starts_with("Preparing Alpine")
+        {
+            if !self.message.is_empty() || !self.library.failure.is_empty() {
+                rows.push(vec!["Dismiss"])
+            } else if self.library.incoming.is_some() {
+                rows.push(vec!["Cancel", "Import ISO"])
+            } else if self.checkpoints {
+                if !self.library.checkpoints().is_empty() {
+                    rows.push(vec!["Older", "Newer"]);
+                    rows.push(vec!["Back", if self.armed.is_some() { "Discard & restore" } else { "Restore" }]);
+                } else {
+                    rows.push(vec!["Back"]);
+                }
+            } else if self.settings {
+                rows.push(vec!["Snapshots", "Done"])
+            } else {
+                if self.library.machines.len() > 1 {
+                    rows.push(vec!["Previous", "Next"])
+                }
+                rows.push(vec![
+                    "+ New",
+                    "Settings",
+                    if self.library.selected().frozen(&self.library.dir) { "Resume VM" } else { "Start VM" },
+                ]);
+            }
         }
         let y0 = bottom - row * rows.len() as i32;
         let available = (y0 - top - head - u(10.)).max(1);
         if let Some(vm) = &self.vm {
-            vm.display.with_frame(|f| {
-                if f.width == 0 || f.height == 0 {
-                    return;
-                }
-                let scale = (width as f32 / f.width as f32).min(available as f32 / f.height as f32);
-                let dw = ((f.width as f32 * scale) as i32).max(1);
-                let dh = ((f.height as f32 * scale) as i32).max(1);
-                let ox = left + (width - dw) / 2;
-                let oy = top + head + (available - dh) / 2;
-                self.screen = Rect(ox, oy, dw, dh);
-                let data = f.read(&Area { x: 0, y: 0, w: f.width, h: f.height });
-                for y in 0..dh {
-                    let src = y as usize * f.height / dh as usize * f.width;
-                    let dst = (oy + y) as usize * stride + ox as usize;
-                    for x in 0..dw as usize {
-                        c.pixels[dst + x] = rgba(data[src + x * f.width / dw as usize]);
+            if !self.graphics {
+                let parser = vm.terminal.parser.lock().unwrap();
+                let term = parser.screen();
+                let (cy, cx) = term.cursor_position();
+                let cw = if self.fit { width / 80 } else { u(8.8).min(width / 32) }.max(1);
+                let cols = (width / cw).clamp(1, 80);
+                let rh = if self.fit { (available / 24).min(cw * 2) } else { u(19.) }.max(1);
+                let mut lines = Vec::new();
+                let mut cursor = 0;
+                for row in 0..24u16 {
+                    let mut end = (0..80u16)
+                        .rev()
+                        .find(|&col| term.cell(row, col).is_some_and(|t| t.has_contents()))
+                        .map_or(0, |n| i32::from(n) + 1);
+                    if row == cy {
+                        end = end.max(i32::from(cx) + 1);
+                        cursor = lines.len() + cx as usize / cols as usize;
+                    }
+                    if row > cy && end == 0 && !self.fit {
+                        continue;
+                    }
+                    for part in 0..((end + cols - 1) / cols).max(1) {
+                        lines.push((row, part * cols));
                     }
                 }
-            });
-        } else {
-            let pad = u(14.);
-            let y = top + head + u(8.);
-            c.block(Rect(left, y, width, available - u(10.)), u(18.), 0x151e2c);
-            let label = |a, b| Rect(left + pad, y + a, width - 2 * pad, b);
-            c.text("Alpine Linux", label(pad, u(44.)), u(28.), WHITE, false);
-            c.text("ARM64   /   2 vCPU   /   1 GiB RAM", label(pad + u(45.), u(24.)), u(13.), MINT, false);
-            let text = if self.message.is_empty() {
-                "Boot a local live session. Sign in as root with no password. Tap Keys to type. Rotate for a wider console."
+                let message = if !self.notice.is_empty() {
+                    &self.notice
+                } else if updates == 0 {
+                    "Waiting for kernel outputâ€¦"
+                } else {
+                    ""
+                };
+                let reserved = if message.is_empty() { 0 } else { u(30.) };
+                let visible = ((available - reserved) / rh).max(1) as usize;
+                let first = lines.len().saturating_sub(visible).min(cursor);
+                let x = left + (width - cw * cols) / 2;
+                let y = top + head + u(6.);
+                if !message.is_empty() {
+                    c.text(message, Rect(left, y0 - reserved, width, reserved), u(12.), MINT, false);
+                }
+                for (idx, &(row, offset)) in lines.iter().skip(first).take(visible).enumerate() {
+                    for col in 0..cols.min(80 - offset) {
+                        let r = Rect(x + col * cw, y + idx as i32 * rh, cw, rh);
+                        let at = (offset + col) as u16;
+                        if let Some(cell) = term.cell(row, at)
+                            && cell.has_contents()
+                        {
+                            c.text(
+                                cell.contents(),
+                                Rect(r.0 - cw / 4, r.1, cw * 3 / 2, r.3),
+                                (cw * 3 / 2).min(rh),
+                                if row == cy { WHITE } else { 0xb7c9dc },
+                                true,
+                            );
+                        }
+                        if (row, at) == (cy, cx) && !term.hide_cursor() {
+                            c.block(Rect(r.0, r.1 + rh - 3, cw, 3), 0, MINT);
+                        }
+                    }
+                }
             } else {
+                vm.display.with_frame(|f| {
+                    if f.width == 0 || f.height == 0 {
+                        return;
+                    }
+                    let scale = (width as f32 / f.width as f32).min(available as f32 / f.height as f32);
+                    let dw = ((f.width as f32 * scale) as i32).max(1);
+                    let dh = ((f.height as f32 * scale) as i32).max(1);
+                    let ox = left + (width - dw) / 2;
+                    let oy = top + head + (available - dh) / 2;
+                    self.screen = Rect(ox, oy, dw, dh);
+                    let data = f.read(&Area { x: 0, y: 0, w: f.width, h: f.height });
+                    for y in 0..dh {
+                        let src = y as usize * f.height / dh as usize * f.width;
+                        let dst = (oy + y) as usize * stride + ox as usize;
+                        for x in 0..dw as usize {
+                            c.pixels[dst + x] = rgba(data[src + x * f.width / dw as usize]);
+                        }
+                    }
+                });
+            }
+        } else {
+            let y = top + head + u(8.);
+            let pad = u(16.);
+            let message = if self.importing {
+                "Copying installation media into private storageâ€¦"
+            } else if !self.library.failure.is_empty() {
+                &self.library.failure
+            } else if !self.message.is_empty() {
                 &self.message
+            } else if self.library.incoming.is_some() {
+                "Create a new virtual machine from the shared ARM64 ISO? EmuPilot will copy the image into app storage."
+            } else {
+                ""
             };
-            let mut line = String::new();
-            let mut yy = pad + u(84.);
-            for word in text.split_whitespace().chain([""]) {
-                if word.is_empty() || line.len() + word.len() > ((width - 2 * pad) / u(9.)) as usize {
-                    c.text(&line, label(yy, u(22.)), u(14.), DIM, false);
-                    yy += u(22.);
-                    line.clear();
+            if !message.is_empty() {
+                let mut pos = y;
+                let size = u(15.);
+                for part in message.chars().collect::<Vec<_>>().chunks((width / u(9.)).max(1) as usize) {
+                    c.text(&part.iter().collect::<String>(), Rect(left, pos, width, u(24.)), size, DIM, false);
+                    pos += u(24.);
+                    if pos > y0 - u(24.) {
+                        break;
+                    }
                 }
-                if yy > available - u(30.) {
-                    break;
+            } else if self.checkpoints {
+                let list = self.library.checkpoints();
+                c.text("Snapshots", Rect(left, y, width, u(48.)), u(24.), WHITE, false);
+                if let Some(point) = list.get(self.checkpoint) {
+                    let label = format!("{} / {}     {}", self.checkpoint + 1, list.len(), point.name);
+                    c.text(&label, Rect(left, y + u(54.), width, u(36.)), u(16.), MINT, false);
+                    c.text(
+                        "Restoring discards current changes.",
+                        Rect(left, y + u(94.), width, u(28.)),
+                        u(14.),
+                        DIM,
+                        false,
+                    );
+                } else {
+                    c.text(
+                        "Take a snapshot from More while running.",
+                        Rect(left, y + u(60.), width, u(32.)),
+                        u(13.),
+                        DIM,
+                        false,
+                    );
                 }
-                line.push_str(word);
-                line.push(' ');
+            } else if !self.library.machines.is_empty() {
+                let m = self.library.selected();
+                let frozen = m.frozen(&self.library.dir);
+                let boot = match m.boot {
+                    0 => "Linux kernel",
+                    1 => "UEFI + ISO",
+                    _ => "Disk only",
+                };
+                let status = if frozen { "Suspended" } else { "Powered off" };
+                let heading = if self.settings {
+                    "Machine settings".to_owned()
+                } else {
+                    format!("Library    {} / {}", self.library.index + 1, self.library.machines.len())
+                };
+                let title_h = (available / 9).min(u(58.));
+                c.text(&heading, Rect(left, y, width, title_h), u(24.).min(title_h * 3 / 4), WHITE, false);
+                let y = y + title_h;
+                let height = (available - title_h).max(1);
+                let compact = height < u(330.);
+                let hero = if compact {
+                    0
+                } else if self.settings {
+                    u(74.)
+                } else {
+                    (height / 3).min(u(155.))
+                };
+                if hero > 0 {
+                    c.block(Rect(left, y, width, hero), u(18.), 0x152539);
+                    if !self.settings {
+                        for i in 0..width / 2 {
+                            let t = i as f32 / (width / 2) as f32;
+                            let h1 = ((0.85 - (t - 0.57).abs() * 1.9).max(0.) * (hero - u(12.)) as f32) as i32;
+                            let h2 = ((0.62 - (t - 0.78).abs() * 1.45).max(0.) * (hero - u(12.)) as f32) as i32;
+                            let x = right - width / 2 + i;
+                            c.block(Rect(x, y + hero - h1 - u(6.), 1, h1), 0, 0x24566a);
+                            c.block(Rect(x, y + hero - h2 - u(6.), 1, h2), 0, 0x328779);
+                        }
+                    }
+                    c.text(
+                        &m.name,
+                        Rect(left + pad, y + hero / 2 - u(26.), width - 2 * pad, u(30.)),
+                        u(20.),
+                        WHITE,
+                        false,
+                    );
+                    c.text(
+                        status,
+                        Rect(left + pad, y + hero / 2 + u(4.), width - 2 * pad, u(22.)),
+                        u(13.),
+                        MINT,
+                        false,
+                    );
+                }
+                let values = [
+                    ("CPU", format!("{} cores   /   ARM64", m.cpus)),
+                    ("Memory", format!("{} MiB", m.ram)),
+                    ("Disk", format!("{} GiB   /   qcow2", m.gib)),
+                    ("Boot", boot.into()),
+                    ("Network", if m.network { "NAT" } else { "Offline" }.into()),
+                ];
+                let line = ((height - hero) / 6).min(u(54.));
+                for (i, (key, value)) in values.iter().enumerate() {
+                    let r = Rect(left, y + hero + line * i as i32, width, line);
+                    let editable =
+                        self.settings && !frozen && (*key != "Disk" || !self.library.dir.join(m.disk()).exists());
+                    if editable {
+                        self.actions.push((r, key.to_string()));
+                        c.block(Rect(left, r.1 + 2, width, line - 4), u(9.), PANEL);
+                    }
+                    c.text(key, Rect(left + pad, r.1, width / 3, line), u(14.).min(line * 2 / 3), DIM, false);
+                    c.text(
+                        value,
+                        Rect(left + width / 3, r.1, width * 2 / 3 - pad, line),
+                        u(15.).min(line * 2 / 3),
+                        if editable { MINT } else { WHITE },
+                        false,
+                    );
+                }
+                let hint = if frozen {
+                    "Resume before editing hardware."
+                } else if self.settings {
+                    "Tap a value to change it."
+                } else {
+                    "Share an ARM64 ISO from Files to import."
+                };
+                c.text(hint, Rect(left, y + hero + 5 * line, width, line), u(12.).min(line * 2 / 3), DIM, true);
             }
         }
         for (j, items) in rows.iter().enumerate() {
@@ -356,7 +755,7 @@ impl Ui {
                 let i = i as i32;
                 let x = left + i * width / n;
                 let r = Rect(x, y0 + j as i32 * row, left + (i + 1) * width / n - x, row);
-                let active = matches!(name, "Keys" | "Start VM" | "Retry" | "Resume")
+                let active = matches!(name, "Type" | "Start VM" | "Resume VM" | "Done" | "Import ISO" | "Resume")
                     || name == "Shift" && self.shift
                     || name == "Ctrl" && self.ctrl
                     || name == "Alt" && self.alt;

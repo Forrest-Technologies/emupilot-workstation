@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,8 +25,11 @@ use uuid::Uuid;
 use crate::catalog::{self, Family};
 use crate::display::{Display, DisplayEvent, Route};
 use crate::guest::{Agent, Outbox, ToolsLink, rank_addresses};
+#[cfg(windows)]
 use crate::hardware::Bench;
-use crate::host::{Accel, CREATE_NO_WINDOW, Host, Qemu};
+#[cfg(windows)]
+use crate::host::CREATE_NO_WINDOW;
+use crate::host::{Accel, Host, Qemu};
 use crate::image::{ImageInfo, Images};
 use crate::model::{Adapter, DriveKind, Media, Network, Nic, SavedState, VmConfig, write_atomic};
 use crate::net::{Listener, Stream};
@@ -37,6 +41,7 @@ use crate::remote::Calls;
 use crate::shares::Desk;
 use crate::snapshot::{Captured, Snapshots};
 
+#[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// Names of the hot-plugged setup drive inside QEMU.
 const DRIVE: &str = "setup-drive";
@@ -100,7 +105,10 @@ pub struct Env {
     /// Sockets and run records; short, because socket paths are limited to 107 bytes.
     pub run_dir: PathBuf,
     /// Executable started with `--lan-switch <socket>` for LAN segments.
+    #[cfg(windows)]
     pub switch_exe: PathBuf,
+    #[cfg(unix)]
+    pub direct_linux: bool,
     pub prefs: Mutex<Prefs>,
     pub sink: Box<dyn Fn(Event) + Send + Sync>,
 }
@@ -112,10 +120,13 @@ impl Env {
     }
 
     fn ensure_switch(&self, segment: &str) -> Result<()> {
+        #[cfg(unix)]
+        std::fs::create_dir_all(&self.run_dir)?;
         let socket = plan::lan_socket(&self.run_dir, segment);
         if Stream::connect(&socket).is_ok() {
             return Ok(());
         }
+        #[cfg(windows)]
         Command::new(&self.switch_exe)
             .arg("--lan-switch")
             .arg(&socket)
@@ -125,6 +136,10 @@ impl Env {
             .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .with_context(|| format!("starting the switch for LAN segment '{segment}'"))?;
+        #[cfg(unix)]
+        std::thread::Builder::new().name("LAN switch".into()).spawn(move || {
+            let _ = crate::lan::serve(&socket);
+        })?;
         Ok(())
     }
 }
@@ -164,6 +179,7 @@ pub struct Session {
     pub qmp: Arc<Qmp>,
     pub display: Display,
     pub accel: Accel,
+    #[cfg(windows)]
     pub(crate) bench: Bench,
     process: Process,
     tools: Mutex<Option<(ToolsLink, Arc<Calls>)>>,
@@ -175,6 +191,11 @@ pub struct Session {
 }
 
 impl Session {
+    #[cfg(unix)]
+    pub fn serial(&self) -> Result<(std::process::ChildStdin, std::process::ChildStdout)> {
+        self.process.serial()
+    }
+    #[cfg(windows)]
     pub(crate) fn pid(&self) -> u32 {
         self.process.pid
     }
@@ -296,6 +317,7 @@ impl Vm {
     }
 
     /// Takes note of the state the processors are in after something else than this VM changed it.
+    #[cfg(windows)]
     pub(crate) fn notice_pause(&self, paused: bool) {
         let mut state = self.lock();
         let power = if paused { Power::Paused } else { Power::Running };
@@ -443,6 +465,23 @@ impl Vm {
             bail!("This QEMU installation cannot run {} guests. {} is missing.", config.arch.label(), binary.display());
         }
         self.check_files(&config)?;
+        #[cfg(unix)]
+        let persistent_config = config.clone();
+        #[cfg(unix)]
+        if self.env.direct_linux {
+            config.firmware = crate::model::Firmware::Bios;
+            config.options.extra_args.extend(
+                [
+                    "-kernel",
+                    "vmlinuz-lts",
+                    "-initrd",
+                    "initramfs-lts",
+                    "-append",
+                    "modules=loop,squashfs,sd-mod,usb-storage console=tty0 console=ttyAMA0,115200",
+                ]
+                .map(String::from),
+            );
+        }
         let nvram = self.prepare_nvram(&config, &qemu)?;
         for nic in &config.nics {
             if let Network::LanSegment(segment) = &nic.network {
@@ -467,7 +506,10 @@ impl Vm {
             enter_firmware,
         });
 
+        #[cfg(unix)]
+        let mut config = persistent_config;
         let log = self.start_log(&binary, &arguments)?;
+        #[cfg(windows)]
         let child = Command::new(&binary)
             .args(&arguments)
             .current_dir(self.folder())
@@ -477,6 +519,22 @@ impl Vm {
             .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .with_context(|| format!("starting {}", binary.display()))?;
+        #[cfg(unix)]
+        let child = {
+            let mut command = Command::new(&binary);
+            crate::host::configure(&mut command)?;
+            #[cfg(target_os = "android")]
+            command.args(["-L", "."]);
+            command
+                .args(&arguments)
+                .args(["-serial", "stdio"])
+                .current_dir(self.folder())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(log)
+                .spawn()
+                .context("Starting local QEMU")?
+        };
         let process = Process::from_child(child);
         let record = RunRecord { pid: process.pid, created: process.created(), whpx: accel == Accel::Whpx };
         write_atomic(&self.record_file(), &serde_json::to_vec(&record)?)?;
@@ -616,6 +674,7 @@ impl Vm {
             qmp,
             display,
             accel,
+            #[cfg(windows)]
             bench: Bench::default(),
             process,
             tools: Mutex::new(None),
@@ -648,6 +707,7 @@ impl Vm {
             match events.recv_timeout(Duration::from_secs(5)) {
                 Ok(Some(event)) => match event.name.as_str() {
                     // A debugger pauses and continues all the time and says how it ended.
+                    #[cfg(windows)]
                     "STOP" | "RESUME" if session.bench.is_debugging() => {}
                     "STOP" if self.power() == Power::Running => self.set_power(Power::Paused),
                     "RESUME" if self.power() == Power::Paused => {

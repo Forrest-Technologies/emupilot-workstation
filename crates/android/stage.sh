@@ -31,7 +31,7 @@ while read -r name; do
         *) echo "Unknown library name $name" >&2; exit 1 ;;
     esac
 done < "$here/libraries.txt"
-for file in edk2-aarch64-code.fd edk2-licenses.txt keymaps/en-us vgabios-virtio.bin efi-virtio.rom; do
+for file in edk2-aarch64-code.fd edk2-arm-vars.fd edk2-licenses.txt keymaps/en-us vgabios-virtio.bin efi-virtio.rom; do
     cp "$prefix/share/qemu/$file" "$assets/$file"
 done
 for file in "$prefix"/share/doc/*/copyright; do

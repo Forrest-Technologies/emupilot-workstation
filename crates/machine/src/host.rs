@@ -76,6 +76,8 @@ impl Qemu {
             );
         };
         let mut probe = Command::new(dir.join(executable("qemu-img")));
+        #[cfg(target_os = "android")]
+        packaged(&mut probe);
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut probe, CREATE_NO_WINDOW);
         let output =
@@ -100,6 +102,10 @@ impl Qemu {
     }
 
     pub fn share(&self, file: &str) -> PathBuf {
+        #[cfg(target_os = "android")]
+        if let Some(root) = ANDROID_FILES.get() {
+            return root.join("preview-1").join(file);
+        }
         let adjacent = self.dir.join("share").join(file);
         if cfg!(windows) || adjacent.is_file() {
             return adjacent;
@@ -139,5 +145,20 @@ mod tests {
         };
         assert_eq!(q.img(), Path::new("bin").join(expected));
         assert_ne!(q.system_binary(Arch::X86_64), q.system_binary(Arch::Aarch64));
+    }
+}
+
+#[cfg(target_os = "android")]
+pub static ANDROID_FILES: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn packaged(cmd: &mut Command) {
+    if let Some(root) = ANDROID_FILES.get() {
+        let lib = PathBuf::from(cmd.get_program()).parent().unwrap().to_owned();
+        cmd.env("HOME", root)
+            .env("TMPDIR", root)
+            .env("XDG_CACHE_HOME", root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("LD_LIBRARY_PATH", std::env::join_paths([lib, root.join("links")]).expect("private Android paths"));
     }
 }

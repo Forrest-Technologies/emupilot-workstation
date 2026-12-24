@@ -1,10 +1,13 @@
 //! Everything EmuPilot Workstation does that is not drawing windows.
 
 pub mod forward;
+#[cfg(windows)]
 pub mod hardware;
+#[cfg_attr(unix, path = "unix_host.rs")]
 pub mod host;
 pub mod library;
 pub mod ovf;
+#[cfg_attr(unix, path = "unix_process.rs")]
 pub mod process;
 pub mod remote;
 pub mod setup;

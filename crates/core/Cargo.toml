@@ -30,3 +30,6 @@ windows = { version = "0.101", features = [
 
 [dev-dependencies]
 emupilot-machine = { workspace = true, features = ["test-fixtures"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

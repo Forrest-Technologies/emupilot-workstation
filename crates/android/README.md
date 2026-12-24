@@ -1,16 +1,20 @@
 # Android ARM64 device preview
 
-This private test build runs a local ARM64 QEMU process under the app UID. The Rust NativeActivity connects to QMP and RFB through Unix sockets in internal app storage. The test profile uses software emulation, 2 vCPUs, 1 GiB of guest memory, a sparse 2 GiB qcow2 disk and Alpine Standard 3.25.1 ARM64 live media. It requests no Android permissions and provides no virtual network adapter. No Termux installation, root, KVM or remote server is needed by design.
-
-This is an experimental console for one machine. Full VM management, snapshots, suspend, guest integration, networking, audio, hardware tools, agent approvals and MCP still need Android integration and device testing. Background execution is subject to Android reclaiming the app. Treat the guest as disposable. Stopping the VM, closing the activity or losing the app process can interrupt a disk write. Changes in a live session normally disappear after reboot.
+This private test build runs a local ARM64 QEMU process under the app UID. The Rust NativeActivity connects to QMP and RFB through Unix sockets in internal app storage. The test profile uses software emulation, 2 vCPUs, 1 GiB of guest memory, a sparse 2 GiB qcow2 disk and Alpine Standard 3.25.1 ARM64 live media. Preview 2 uses the desktop VM engine and .ftvm configuration files. It requests INTERNET for optional guest NAT, which defaults to off. No remote VM server is involved.
 
 ## Phone and tablet test
 
-1. Use an ARM64 device with at least 2 GiB free for installation and initial extraction. The manifest sets API 28 as the minimum. Device compatibility is unverified.
-2. Open EmuPilot Preview and tap **Start VM**. Wait for the local Alpine login prompt. If launch fails, record the on-screen message.
-3. Tap **Keys**, type **root** and tap **Enter**. At the live prompt try **uname -m**. The result should be **aarch64**. Use **123** for punctuation and function keys. Shift, Ctrl and Alt apply to the next key.
-4. Try portrait, landscape, hiding the keyboard, Pause and Resume. Tap or drag over the guest for left-button input. The default Linux text console is primarily keyboard driven.
-5. Use **poweroff** from the guest when possible. **Stop** followed by **Confirm** forces power off. Report the device model, Android version and last visible screen. Exclude personal information from screenshots.
+1. Install the update APK over Preview 1 without clearing storage. It reuses the private Alpine ISO. For a fresh installation use the full APK. The manifest targets ARM64 devices starting at API 28.
+2. Select **Start VM**. Alpine uses direct kernel boot and a serial terminal. **Type** requests the system keyboard. **Keys** opens the scancode keyboard as a fallback. Sign in as **root** without a password. Check that **uname -m** prints **aarch64**.
+3. **Video** switches to the graphical console. **Serial** returns to the terminal. Under **More**, test Pause, Resume, Snapshot and Suspend. The next launch of a suspended machine should restore its state. To discard current changes and return to a snapshot, use **Settings**, **Snapshots**, select a checkpoint, tap **Restore** and confirm.
+4. Use **+ New** to create a machine. Tap values under **Settings** to change core count, memory, disk capacity before creation, boot mode and NAT. Power off the machine before editing. In Android Files, share a trusted ARM64 ISO to EmuPilot, then confirm **Import ISO**. The app copies it into private storage and creates a UEFI machine. After installation choose disk boot. A live session normally loses unsaved changes on reboot.
+5. Use guest shutdown when possible. Forced stops or Android reclaiming the app can interrupt disk writes. Use disposable data. Report the last visible screen, device model and OS version without personal information.
+
+## Desktop parity
+
+The Android UI uses the same Vm lifecycle implementation as Windows for launch, shutdown, pause, restart, snapshots and suspend. The Linux integration test covers serial login, pause, resume, suspend to disk, restore, snapshot rollback and deletion. Android execution remains an independent device gate.
+
+Only one guest runs at once. The APK includes the ARM64 system emulator. Concurrent tabs, x86 guests, the full disk and clone manager, OVF and VMX workflows, networking beyond NAT, audio, guest desktop integration, hardware debugging, MCP and approval UI remain incomplete on Android. Use of the shared engine alone does not establish feature parity. The Windows hardware debugger remains Windows-specific.
 
 ## Rebuild privately
 
@@ -25,7 +29,7 @@ rustup target add aarch64-linux-android
 ./crates/android/package.ps1 -Stage $stage -Iso $iso -Sdk $sdk -Ndk $ndk
 ~~~
 
-Pass local paths to the stage tree, ISO, SDK and NDK. The script writes the private APK to the ignored dist directory and verifies its signature and alignment. It stores a separate local testing key under the user's .android directory. Do not commit keys or payloads.
+Use -UpdateOnly only for a device that has already extracted the Preview 1 ISO. The script uses tar to extract the kernel and initramfs from the verified ISO. Pass local paths to the stage tree, ISO, SDK and NDK. The script writes the private APK to the ignored dist directory and verifies its signature and alignment. It stores a separate local testing key under the user's .android directory. Do not commit keys or payloads.
 
 ## Verification scope
 
@@ -37,3 +41,10 @@ cargo test --locked -p emupilot-machine local_arm64_machine -- --ignored --nocap
 ~~~
 
 The Linux test uses Linux QEMU binaries. APK signature checks, shared tests and cross-compilation cannot establish Android lifecycle, installation, guest execution or touch behavior. The Windows desktop and full engine remain the feature baseline. No non-Windows target has passed workstation parity checks.
+
+
+For the desktop-engine integration test, set EMUPILOT_LIVE to a directory containing alpine.iso and its extracted boot/vmlinuz-lts and boot/initramfs-lts. Run the following in a disposable Linux environment with QEMU installed.
+
+~~~sh
+cargo test --locked -p emupilot-core --test local_host -- --ignored --nocapture
+~~~

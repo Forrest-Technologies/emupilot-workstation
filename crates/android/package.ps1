@@ -1,5 +1,6 @@
 # Private device build only. The staging directory contains third-party Android binaries and media.
 param(
+    [switch]$UpdateOnly,
     [Parameter(Mandatory)][string]$Stage,
     [Parameter(Mandatory)][string]$Iso,
     [Parameter(Mandatory)][string]$Sdk,
@@ -14,7 +15,8 @@ $Iso = (Resolve-Path $Iso).Path
 if ((Get-FileHash $Iso).Hash -ne '81f50cab6bf7737a24e5fcac660d70fac1109f713d00856997177f8d3e37cd45') { throw 'Expected Alpine Standard 3.25.1 aarch64 ISO' }
 $dest = "$repo\dist"
 New-Item -ItemType Directory -Force $dest | Out-Null
-$out = "$dest\EmuPilot-ARM64-preview-1.apk"
+$suffix = if ($UpdateOnly) { '-update' } else { '' }
+$out = "$dest\EmuPilot-ARM64-preview-2$suffix.apk"
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("emupilot-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $temp | Out-Null
 $unsigned = "$temp\unsigned.apk"
@@ -39,7 +41,16 @@ try {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$f.FullName,$name,'Optimal') | Out-Null
         }
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$repo\target\aarch64-linux-android\release\libemupilot_android.so",'lib/arm64-v8a/libemupilot_android.so','Optimal') | Out-Null
-        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$Iso,'assets/alpine.iso','NoCompression') | Out-Null
+        & tar.exe -xf $Iso -C $temp boot/vmlinuz-lts boot/initramfs-lts
+        Test-ExitCode
+        foreach ($name in 'vmlinuz-lts','initramfs-lts') {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$temp\boot\$name","assets/$name",'Optimal') | Out-Null
+            Remove-Item -LiteralPath "$temp\boot\$name"
+        }
+        Remove-Item -LiteralPath "$temp\boot"
+        if (!$UpdateOnly) {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$Iso,'assets/alpine.iso','NoCompression') | Out-Null
+        }
     } finally { $zip.Dispose() }
     & "$tools\zipalign.exe" -P 16 -f 4 $unsigned $aligned
     Test-ExitCode
