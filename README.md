@@ -5,7 +5,7 @@
 
 EmuPilot Workstation is a virtual machine manager for Windows, written in Rust on top of QEMU. It has a built-in MCP server, so Claude Code, Cursor, Codex and other MCP clients can use the same VMs you do.
 
-It is version 0.1 and there are no releases yet, only CI builds. There is also an ARM64 Android preview and a serial console for Linux and macOS.
+It is version 0.1, and the releases are previews. There is also an ARM64 Android preview and a serial console for Linux and macOS.
 
 ![The home screen, with buttons to create, open or import a machine and connect an AI agent](docs/screenshots/workspace.png)
 
@@ -23,8 +23,8 @@ It is version 0.1 and there are no releases yet, only CI builds. There is also a
 ## Install on Windows
 
 1. Install [QEMU for Windows](https://www.qemu.org/download/#windows). Hardware acceleration on ARM64 needs QEMU 11 or later. For acceleration on any host, turn on Windows Hypervisor Platform in Windows Features.
-2. Open the latest successful [CI run on main](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/ci.yml?query=branch%3Amain) and download `windows-x86_64` or `windows-arm64` from its artifacts. GitHub requires you to be signed in.
-3. Extract the archive and run the `emupilot-workstation` executable in `dist`. Leave the `emupilot-tools` files next to it.
+2. Open the newest of the [releases](https://github.com/Forrest-Technologies/emupilot-workstation/releases) and download `windows-x64.zip` or `windows-arm64.zip`. The builds are not signed, so Windows may warn about them.
+3. Extract the archive and run `emupilot-workstation.exe`. Leave the `emupilot-tools` files next to it.
 
 If the app can't find QEMU, set the folder in **Edit > Preferences > QEMU and Drivers**.
 
@@ -113,10 +113,10 @@ Changing registers requires an emulated guest. Stepping and virtual addresses wo
 | Linux, x86_64 and ARM64 | Serial console only, emulated |
 | macOS, Intel and Apple Silicon | Serial console only, emulated |
 
-For the serial console, download the `console` artifact for your system from the same CI run. You need `qemu-img` and `qemu-system-x86_64` on your PATH, and an x86_64 ISO that boots from BIOS and has a serial login. Alpine Virt works:
+For the serial console, download `emupilot-console` for your system from the same release. You need `qemu-img` and `qemu-system-x86_64` on your PATH, and an x86_64 ISO that boots from BIOS and has a serial login. Alpine Virt works:
 
 ~~~sh
-tar -xzf emupilot-console.tar.gz
+tar -xzf emupilot-console-*.tar.gz --strip-components 1
 ./emupilot-console create-pc lab alpine-virt-3.25.1-x86_64.iso
 ./emupilot-console run lab/Linux.ftvm
 ~~~

@@ -1,0 +1,92 @@
+# Publishes the builds of a commit on main as a release, once every check of ci.yml has passed for it.
+# Start it with "Run workflow", or with: gh workflow run release.yml
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, such as 0.1.0. Leave this empty for the next preview.
+        required: false
+  # Shows that a change to the release itself works, without publishing anything.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/package-release.sh
+      - .github/licenses.*
+permissions:
+  contents: read
+concurrency:
+  # Two releases at the same time would take the same number.
+  group: release-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Choose the version
+        id: version
+        env:
+          WANTED: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::Releases are made from main."
+              exit 1
+          fi
+          version=$(bash .github/package-release.sh version "$WANTED")
+          echo "$version" | tee -a "$GITHUB_OUTPUT"
+  build:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+  package:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: builds
+      - name: Collect the licenses of the libraries inside
+        run: |
+          name=cargo-about-0.9.3-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$name.tar.gz" -o "$RUNNER_TEMP/about.tar.gz"
+          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  $RUNNER_TEMP/about.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/about.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/cargo-about" generate --locked --workspace --fail -c .github/licenses.toml -o LICENSES.txt .github/licenses.hbs
+      - name: Make the downloads
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: bash .github/package-release.sh package "$VERSION" builds LICENSES.txt release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [version, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mv release/NOTES.md NOTES.md
+          kind=()
+          if [[ "$VERSION" == *-* ]]; then kind=(--prerelease); fi
+          gh release create "v$VERSION" release/* --target "$GITHUB_SHA" --title "EmuPilot Workstation $VERSION" \
+              --notes-file NOTES.md --generate-notes "${kind[@]}"

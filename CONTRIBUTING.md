@@ -36,6 +36,12 @@ The compressed tests require qemu-img and qemu-io, and skip without them. Set EM
 
 The local_host boot tests require QEMU and verified guest media. See the [integration instructions](crates/android/README.md) for the environment variables. CI exercises BIOS boot on Linux x86_64. Android CI builds a temporary signed package and verifies the signature, alignment, and emulator entries. Testing the touch interface still requires a device.
 
+## Releases
+
+Run the [Release workflow](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/release.yml) on main, or use `gh workflow run release.yml`. It runs all of CI, and publishes the Windows app and the consoles for Linux and macOS only if everything passed. Without a version it makes the next preview, such as v0.1.0-preview.2. A version has to match the one in Cargo.toml.
+
+The Android preview is not part of releases, because it contains [software with other licenses](THIRD_PARTY.md).
+
 ## Workspace
 
 | Crate | Responsibility |
