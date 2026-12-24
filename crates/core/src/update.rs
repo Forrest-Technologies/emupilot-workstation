@@ -6,6 +6,7 @@
 //! The version before stays until the new one has proved itself, see [`Trial`].
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, TryLockError};
 use std::time::Duration;
@@ -229,14 +230,37 @@ impl Trial {
         app.with_added_extension("trial")
     }
 
-    fn read(app: &Path) -> Option<Self> {
-        serde_json::from_slice(&fs::read(Self::file(app)).ok()?).ok()
+    /// `None` if there is no trial.
+    fn read(app: &Path) -> Result<Option<Self>> {
+        patiently(|| match fs::read(Self::file(app)) {
+            Ok(text) => Ok(Some(serde_json::from_slice(&text)?)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        })
+        .context("reading how the last update went")
     }
 
+    /// Replaces the file at once, so that it is never half written.
     fn write(&self, app: &Path) -> Result<()> {
         let file = Self::file(app);
-        fs::write(&file, serde_json::to_vec(self)?).with_context(|| format!("writing {}", file.display()))?;
-        flush(&file)
+        let fresh = file.with_added_extension("new");
+        patiently(|| {
+            fs::write(&fresh, serde_json::to_vec(self)?)?;
+            flush(&fresh)?;
+            Ok(fs::rename(&fresh, &file)?)
+        })
+        .with_context(|| format!("writing {}", file.display()))
+    }
+}
+
+/// Tries something with a file again for a moment, because virus scanners hold on to new files.
+fn patiently<T>(work: impl Fn() -> Result<T>) -> Result<T> {
+    let mut attempts = 0..20;
+    loop {
+        match work() {
+            Err(_) if attempts.next().is_some() => std::thread::sleep(Duration::from_millis(100)),
+            result => return result,
+        }
     }
 }
 
@@ -277,29 +301,35 @@ pub fn install(staged: &Path, app: &Path) -> Result<()> {
     result
 }
 
-/// Brings back the files from before the trial of an update.
+/// Brings back the files from before the trial of an update. If that fails, the trial goes on, and nothing that is
+/// needed for another attempt is gone.
 pub fn undo(app: &Path) -> Result<()> {
-    let Some(trial) = Trial::read(app) else { return Ok(()) };
-    let mut result = Ok(());
+    let Some(trial) = Trial::read(app)? else { return Ok(()) };
+    // The app is the last of the files, and here the first. It must not be left with older tools.
     for (name, old) in trial.files.iter().rev() {
         let path = app.with_file_name(name);
         let old = old.as_ref().map(|old| path.with_file_name(old));
-        // This one was not replaced yet.
+        // This one was not replaced yet, or is back already.
         if old.as_ref().is_some_and(|old| !old.exists()) {
             continue;
         }
-        // A program that runs can only be renamed.
-        if path.exists() && fs::remove_file(&path).is_err() {
-            let _ = fs::rename(&path, free_name(&path));
+        // A program that runs can be renamed, but not deleted.
+        let aside = path.exists().then(|| free_name(&path));
+        let restore = || format!("restoring {}", path.display());
+        if let Some(aside) = &aside {
+            patiently(|| Ok(fs::rename(&path, aside)?)).with_context(restore)?;
         }
         if let Some(old) = old
-            && let Err(e) = fs::rename(&old, &path)
+            && let Err(e) = patiently(|| Ok(fs::rename(&old, &path)?))
         {
-            result = Err(e).with_context(|| format!("restoring {}", path.display()));
+            if let Some(aside) = &aside {
+                let _ = patiently(|| Ok(fs::rename(aside, &path)?));
+            }
+            return Err(e).with_context(restore);
         }
+        aside.into_iter().for_each(|aside| drop(fs::remove_file(aside)));
     }
-    let _ = fs::remove_file(Trial::file(app));
-    result
+    Ok(fs::remove_file(Trial::file(app))?)
 }
 
 /// What to do when the app starts.
@@ -316,24 +346,31 @@ pub enum Start {
 pub fn starting(app: &Path) -> Start {
     // Shutting down the computer also ends the app early.
     const ATTEMPTS: u32 = 2;
-    let Some(mut trial) = Trial::read(app) else {
-        clean_up(app);
-        return Start::Normal;
+    let mut trial = match Trial::read(app) {
+        Ok(Some(trial)) => trial,
+        Ok(None) => {
+            clean_up(app);
+            return Start::Normal;
+        }
+        // The old files stay until this version has shown that it works.
+        Err(_) => return Start::OnTrial,
     };
     if trial.starts >= ATTEMPTS {
         return Start::Failed(trial.version);
     }
     trial.starts += 1;
-    // Without the count, a version that does not run would be tried for ever.
-    if trial.write(app).is_err() {
-        confirm(app);
-    }
+    let _ = trial.write(app);
     Start::OnTrial
 }
 
 /// Whether the version on trial has at least started.
 pub fn has_started(app: &Path) -> bool {
-    Trial::read(app).is_none_or(|trial| trial.starts > 0)
+    matches!(Trial::read(app), Ok(None | Some(Trial { starts: 1.., .. })))
+}
+
+/// Whether the files from before an update are still needed.
+pub fn is_on_trial(app: &Path) -> bool {
+    Trial::file(app).exists()
 }
 
 /// Ends the trial of a version that works.
@@ -543,6 +580,28 @@ mod tests {
         check("one");
         assert_eq!(starting(&app), Start::Normal);
         assert_eq!(names(&place), clean);
+        // Nothing is deleted when it is not clear what happened.
+        install(&folder.release("1.2.1", "two"), &app).unwrap();
+        fs::write(Trial::file(&app), "").unwrap();
+        assert_eq!(starting(&app), Start::OnTrial);
+        assert!(undo(&app).is_err());
+        assert_eq!(fs::read_to_string(place.join("My EmuPilot.exe.1.old")).unwrap(), "one");
+        confirm(&app);
+        assert_eq!(names(&place), clean);
+        // A virus scanner can be in the way for longer than the attempts take.
+        #[cfg(windows)]
+        {
+            install(&folder.release("1.2.2", "three"), &app).unwrap();
+            let mut options = fs::File::options();
+            let old = place.join("My EmuPilot.exe.1.old");
+            let open = std::os::windows::fs::OpenOptionsExt::share_mode(options.read(true), 0).open(&old).unwrap();
+            assert!(undo(&app).is_err() && is_on_trial(&app));
+            check("three");
+            drop(open);
+            undo(&app).unwrap();
+            check("two");
+            assert!(!is_on_trial(&app));
+        }
         // A file that was not there before goes away again.
         fs::remove_file(place.join(FILES[0])).unwrap();
         install(&folder.release("1.3.0", "three"), &app).unwrap();

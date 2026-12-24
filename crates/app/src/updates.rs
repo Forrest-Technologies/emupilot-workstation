@@ -28,6 +28,9 @@ const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// The app starts again after it has ended.
 pub static RESTART: AtomicBool = AtomicBool::new(false);
 
+/// There is nothing to [`confirm`] any more.
+static CONFIRMED: AtomicBool = AtomicBool::new(false);
+
 #[derive(Default)]
 pub struct Updates {
     last_look: Cell<Option<Instant>>,
@@ -64,14 +67,23 @@ pub fn install(data_dir: &Path, start: impl FnOnce(&Path) -> Result<()>) -> Resu
         return Ok(false);
     }
     let app = std::env::current_exe()?;
-    match update::starting(&app) {
-        Start::Normal => {}
-        Start::OnTrial => return Ok(false),
-        Start::Failed(version) => {
-            update::has_failed(data_dir, &version);
-            update::undo(&app)?;
-            return start(&app).map(|()| true);
-        }
+    let trial = update::starting(&app);
+    if trial == Start::OnTrial {
+        return Ok(false);
+    }
+    let result = install_or_undo(data_dir, &app, trial, start);
+    // The old files could not come back. The next start needs them to try again.
+    if !matches!(result, Ok(true)) && update::is_on_trial(&app) {
+        CONFIRMED.store(true, Ordering::SeqCst);
+    }
+    result
+}
+
+fn install_or_undo(data_dir: &Path, app: &Path, trial: Start, start: impl FnOnce(&Path) -> Result<()>) -> Result<bool> {
+    if let Start::Failed(version) = trial {
+        update::has_failed(data_dir, &version);
+        update::undo(app)?;
+        return start(app).map(|()| true);
     }
     if can_be_misled() {
         return Ok(false);
@@ -79,13 +91,13 @@ pub fn install(data_dir: &Path, start: impl FnOnce(&Path) -> Result<()>) -> Resu
     let prefs = Prefs::load(&data_dir.join(PREFERENCES));
     let Some(staged) = update::staged(data_dir, wants_previews(&prefs)) else { return Ok(false) };
     let version = staged.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    if let Err(e) = update::install(&staged, &app) {
+    if let Err(e) = update::install(&staged, app) {
         update::could_not_install(data_dir, &version);
         return Err(e);
     }
-    if let Err(e) = start(&app) {
+    if let Err(e) = start(app) {
         update::has_failed(data_dir, &version);
-        return Err(update::undo(&app).err().map_or(e, |worse| worse.context("The version before did not come back")));
+        return Err(update::undo(app).err().map_or(e, |worse| worse.context("The version before did not come back")));
     }
     Ok(true)
 }
@@ -135,9 +147,8 @@ pub fn start(app: &Path, arguments: &[OsString], in_background: bool) -> Result<
 
 /// Ends the trial of this version, which has run for a while or ended as it should.
 pub fn confirm() {
-    static DONE: AtomicBool = AtomicBool::new(false);
     if update::IS_RELEASE
-        && !DONE.swap(true, Ordering::SeqCst)
+        && !CONFIRMED.swap(true, Ordering::SeqCst)
         && let Ok(app) = std::env::current_exe()
     {
         update::confirm(&app);

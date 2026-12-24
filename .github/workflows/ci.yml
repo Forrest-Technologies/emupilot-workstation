@@ -101,7 +101,9 @@ jobs:
             $failed = Get-Content (Join-Path $env:EMUPILOT_DATA 'failed-update')
             if ($failed -ne $version) { throw "'$failed' was remembered instead of $version." }
           }
-          New-Item -ItemType Directory -Force $folder | Out-Null
+          New-Item -ItemType Directory -Force $folder, $env:EMUPILOT_DATA | Out-Null
+          # Real releases must not get in the way. What waits already is installed anyway.
+          Set-Content (Join-Path $env:EMUPILOT_DATA 'preferences.json') '{ "update": false }'
           Copy-Item target\debug\emupilot-workstation.exe $app
           foreach ($arch in 'arm64', 'x64') { Set-Content (Join-Path $folder "emupilot-tools-$arch.exe") '0.0.1' }
 

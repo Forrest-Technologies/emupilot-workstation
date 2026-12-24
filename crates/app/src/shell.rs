@@ -1428,6 +1428,7 @@ impl Shell {
             WM_ENDSESSION if w.0 != 0 => {
                 self.save_notes(app);
                 self.save_window(app);
+                crate::updates::confirm();
             }
             WM_DESTROY => {
                 if app.is_hidden() {
