@@ -56,7 +56,7 @@ impl ImageInfo {
         let mut parts = parts.filter(|name| *name != self.filename);
         // Relative names begin where QEMU runs, or where the image is. What is not a file here is something else.
         let inside = |name: &str| {
-            if !is_path(name) {
+            if !is_path(name) || is_remote(Path::new(name), beside) {
                 return false;
             }
             let found: Vec<_> = [folder, beside].iter().map(|f| f.join(name)).filter(|p| p.exists()).collect();
@@ -163,6 +163,8 @@ impl Images<'_> {
             bail!("'{file}' only holds the differences to another image, '{other}'.");
         }
         // Nothing below is opened before it is known to be a harmless file.
+        let image = self.folder.join(file);
+        let home = image.parent().unwrap_or(self.folder);
         let mut info = first.clone();
         for _ in 0..DEEPEST {
             if let Some(other) = info.part_elsewhere(self.folder) {
@@ -175,12 +177,12 @@ impl Images<'_> {
             }
             let path = self.folder.join(&below);
             ensure!(
-                is_path(&below) && !is_remote(&path, self.folder) && path.is_file(),
+                is_path(&below) && !is_remote(&path, home) && path.is_file(),
                 "'{file}' depends on '{below}', which is not a file on this computer."
             );
             info = self.info_as(&below, info.backing_filename_format.as_deref())?;
             // Any file can pass for a raw disk.
-            if !IMAGES.contains(&&*info.format) && !is_beside(&path, &self.folder.join(file)) {
+            if !IMAGES.contains(&&*info.format) && !is_beside(&path, &image) {
                 bail!(
                     "A part of '{file}' is in another folder: '{below}'. Clone or export the virtual machine it \
                      belongs to, or move it next to the image."
@@ -718,6 +720,29 @@ mod tests {
     fn reads_the_latest_progress_figure() {
         assert_eq!(last_percent("    (1.00/100%)\r    (42.50/100%)\r"), Some(42.5));
         assert_eq!(last_percent("    (1.00/1"), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn paths_to_other_computers_are_recognized() {
+        let remote = |path: &str, folder: &str| is_remote(Path::new(path), Path::new(folder));
+        for path in [r"\\evil\share\x", "//evil/share/x", r"\\?\UNC\evil\share\x", r"\\.\PhysicalDrive0"] {
+            assert!(remote(path, r"C:\VMs\A") && remote(path, r"\\nas\vms\A"), "{path}");
+        }
+        assert!(!remote(r"\\NAS\vms\base.qcow2", r"\\nas\vms\A"));
+        assert!(!remote(r"D:\base.qcow2", r"C:\VMs") && !remote(r"\\?\D:\base.qcow2", r"\\nas\vms"));
+        // An image must not get this far with the name of a data file.
+        let info = |name: &str| ImageInfo {
+            filename: r"C:\VMs\a.qcow2".into(),
+            virtual_size: 0,
+            actual_size: 0,
+            format: "qcow2".into(),
+            backing_filename: None,
+            full_backing_filename: None,
+            backing_filename_format: None,
+            format_specific: serde_json::json!({ "data": { "data-file": name } }),
+        };
+        assert!(info(r"\\evil\share\x").part_elsewhere(Path::new(r"C:\VMs")).is_some());
     }
 
     #[test]
