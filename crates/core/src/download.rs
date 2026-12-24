@@ -38,14 +38,17 @@ pub fn download(url: &str, target: &Path, goes_on: &dyn Fn(u64) -> bool) -> Resu
 }
 
 fn fetch(url: &str, file: &Path, goes_on: &dyn Fn(u64) -> bool) -> Result<()> {
+    let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else { bail!("A file needs a name.") };
     let mut child = hidden(&system_program("curl"))
+        // It may not understand every letter in the path to the user's folder.
+        .current_dir(folder)
         // Without this first, a configuration file of the user applies.
         .arg("--disable")
         .args(["--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https"])
         // Gives up on a connection over which nothing arrives any more.
         .args(["--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60"])
         .args(["--user-agent", "EmuPilot-Workstation", "--output"])
-        .arg(file)
+        .arg(name)
         .args(["--", url])
         .spawn()
         .context("starting curl")?;

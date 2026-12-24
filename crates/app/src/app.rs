@@ -107,6 +107,9 @@ pub enum Cmd {
     Nothing,
 }
 
+/// The file of the preferences in the data folder.
+pub const PREFERENCES: &str = "preferences.json";
+
 pub struct App {
     pub hwnd: Cell<HWND>,
     pub env: Arc<Env>,
@@ -203,7 +206,7 @@ impl App {
     pub fn start(data_dir: PathBuf) -> Rc<App> {
         // A failure shows up as soon as something is saved there.
         let _ = std::fs::create_dir_all(&data_dir);
-        let prefs = Prefs::load(&data_dir.join("preferences.json"));
+        let prefs = Prefs::load(&data_dir.join(PREFERENCES));
         let env = Arc::new(Env {
             host: Host::probe(),
             run_dir: data_dir.join("run"),

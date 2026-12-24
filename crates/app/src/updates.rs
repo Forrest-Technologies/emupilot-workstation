@@ -9,10 +9,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use emupilot_core::download::download;
-use emupilot_core::update::{self, Update};
+use emupilot_core::prefs::Prefs;
+use emupilot_core::update::{self, Start, Update};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION_TYPE, TokenElevationType, TokenElevationTypeFull};
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
-use crate::app::{App, Cmd, app};
+use crate::app::{App, Cmd, PREFERENCES, app};
 use crate::dialogs::with_progress;
 use crate::icons::Icon;
 use crate::launch;
@@ -54,34 +57,71 @@ impl Updates {
     }
 }
 
-/// Installs the update that waits for it, if there is one, and starts it with `start`. Returns whether the new version
-/// runs. If it does not, the old one is back.
-pub fn install(data_dir: &Path, start: impl FnOnce() -> Result<()>) -> Result<bool> {
+/// Installs the update that waits for it, if there is one, and starts it with `start`. Returns whether another version
+/// runs now. If the new one does not, the old one is back.
+pub fn install(data_dir: &Path, start: impl FnOnce(&Path) -> Result<()>) -> Result<bool> {
     if !update::IS_RELEASE {
         return Ok(false);
     }
     let app = std::env::current_exe()?;
-    update::clean_up(&app);
-    let Some(staged) = update::staged(data_dir) else { return Ok(false) };
-    let result = update::install(&staged, &app).and_then(|installed| {
-        let started = start();
-        if started.is_err() {
-            installed.undo();
+    match update::starting(&app) {
+        Start::Normal => {}
+        Start::OnTrial => return Ok(false),
+        Start::Failed(version) => {
+            update::has_failed(data_dir, &version);
+            update::undo(&app)?;
+            return start(&app).map(|()| true);
         }
-        started
-    });
-    if result.is_err() {
-        update::has_failed(data_dir, &staged);
     }
-    result.map(|()| true)
+    if can_be_misled() {
+        return Ok(false);
+    }
+    let prefs = Prefs::load(&data_dir.join(PREFERENCES));
+    let Some(staged) = update::staged(data_dir, wants_previews(&prefs)) else { return Ok(false) };
+    let version = staged.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if let Err(e) = update::install(&staged, &app) {
+        update::could_not_install(data_dir, &version);
+        return Err(e);
+    }
+    if let Err(e) = start(&app) {
+        update::has_failed(data_dir, &version);
+        return Err(update::undo(&app).err().map_or(e, |worse| worse.context("The version before did not come back")));
+    }
+    Ok(true)
 }
 
-/// Starts the program that is in the place of this one now, and makes sure that it does not fail right away.
-pub fn start(arguments: &[OsString], in_background: bool) -> Result<()> {
+/// Whether this process may do more than others of the same user. They can write to the folder where updates wait, and
+/// must not get its rights that way.
+fn can_be_misled() -> bool {
+    let mut kind = TOKEN_ELEVATION_TYPE::default();
+    let mut size = 0;
+    let result = unsafe {
+        // SAFETY: The pointer and the length describe `kind`.
+        let length = size_of_val(&kind) as u32;
+        let token = HANDLE(std::ptr::without_provenance_mut(-4isize as usize));
+        GetTokenInformation(token, TokenElevationType, Some((&raw mut kind).cast()), length, &mut size)
+    };
+    result.is_err() || kind == TokenElevationTypeFull
+}
+
+/// Whether the user wants previews. Without a decision, those who use one get the next.
+fn wants_previews(prefs: &Prefs) -> bool {
+    prefs.update_to_previews.unwrap_or_else(update::is_preview)
+}
+
+/// Starts the program that is in the place of `app` now, and makes sure that it does not fail right away.
+pub fn start(app: &Path, arguments: &[OsString], in_background: bool) -> Result<()> {
     if in_background {
-        return Ok(launch::in_background()?);
+        launch::in_background()?;
+        // Nobody sees it fail. After an update, it at least has to say that it runs.
+        let start = Instant::now();
+        while !update::has_started(app) {
+            ensure!(start.elapsed() < Duration::from_secs(30), "The new version did not start.");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return Ok(());
     }
-    let mut child = Command::new(std::env::current_exe()?).args(arguments).spawn()?;
+    let mut child = Command::new(app).args(arguments).spawn()?;
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(status) = child.try_wait()? {
@@ -93,14 +133,24 @@ pub fn start(arguments: &[OsString], in_background: bool) -> Result<()> {
     Ok(())
 }
 
+/// Ends the trial of this version, which has run for a while or ended as it should.
+pub fn confirm() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if update::IS_RELEASE
+        && !DONE.swap(true, Ordering::SeqCst)
+        && let Ok(app) = std::env::current_exe()
+    {
+        update::confirm(&app);
+    }
+}
+
 fn can_install() -> bool {
-    std::env::current_exe().is_ok_and(|app| update::can_install(&app))
+    !can_be_misled() && std::env::current_exe().is_ok_and(|app| update::can_install(&app))
 }
 
 impl App {
-    /// Whether the user wants previews. Without a decision, those who use one get the next.
     pub fn wants_previews(&self) -> bool {
-        self.prefs(|p| p.update_to_previews).unwrap_or_else(update::is_preview)
+        self.prefs(wants_previews)
     }
 
     /// Gets a new version in the background once a day. This is called every minute.

@@ -2,6 +2,8 @@
 //!
 //! A new version is downloaded into the folder of the preferences, where it waits for the next start of the app. That
 //! start puts the files in place. Windows does not let anyone change a program that runs, but it can be renamed.
+//!
+//! The version before stays until the new one has proved itself, see [`Trial`].
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::download::{hidden, system_program};
@@ -108,19 +110,21 @@ pub fn prepare(data: &Path, update: &Update, fetch: Fetch, goes_on: &dyn Fn() ->
     if is_complete(&ready) {
         return Ok(());
     }
-    let partial = room.join("partial");
+    let partial = room.join(PARTIAL);
     for old in [&partial, &ready] {
         if old.exists() {
             fs::remove_dir_all(old)?;
         }
     }
     fs::create_dir_all(&partial)?;
-    let archive = room.join("download.zip");
+    let archive = room.join(ARCHIVE);
     let result = fetch(&update.address, &archive).and_then(|()| {
         let sum: String = Sha256::digest(fs::read(&archive)?).iter().map(|b| format!("{b:02x}")).collect();
         ensure!(sum == update.sha256, "The download is damaged. Its checksum is not the one that GitHub has.");
-        unpack(&archive, &partial)?;
+        unpack(&room)?;
         ensure!(is_complete(&partial), "The download does not contain everything that belongs to the app.");
+        // It may stay here for days, and must not turn out to be empty after a power failure.
+        FILES.iter().try_for_each(|name| flush(&partial.join(name)))?;
         ensure!(goes_on(), "The download was cancelled.");
         Ok(fs::rename(&partial, &ready)?)
     });
@@ -131,32 +135,43 @@ pub fn prepare(data: &Path, update: &Update, fetch: Fetch, goes_on: &dyn Fn() ->
     result
 }
 
-/// The tar of Windows also reads ZIP files.
-fn unpack(archive: &Path, folder: &Path) -> Result<()> {
+const ARCHIVE: &str = "download.zip";
+const PARTIAL: &str = "partial";
+
+/// The tar of Windows also reads ZIP files. It may not understand every letter in the path to the user's folder.
+fn unpack(room: &Path) -> Result<()> {
     let mut command = hidden(&system_program("tar"));
-    let output = command.arg("-xf").arg(archive).arg("-C").arg(folder).args(["--strip-components", "1"]).output();
-    let output = output.context("starting tar")?;
+    command.current_dir(room).args(["-xf", ARCHIVE, "-C", PARTIAL, "--strip-components", "1"]);
+    let output = command.output().context("starting tar")?;
     if !output.status.success() {
         bail!("The download could not be unpacked: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
     Ok(())
 }
 
+fn flush(file: &Path) -> Result<()> {
+    Ok(fs::File::options().write(true).open(file)?.sync_all()?)
+}
+
 fn is_complete(folder: &Path) -> bool {
     FILES.iter().all(|name| fs::metadata(folder.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0))
 }
 
-/// The folder of the newest update that waits to be installed. Those that are of no use any more are deleted.
-pub fn staged(data: &Path) -> Option<PathBuf> {
-    staged_after(data, &Version::parse(VERSION).ok()?)
+/// The folder of the newest update that waits to be installed. Those that are of no use any more are deleted, and so are
+/// `previews` that the user does not want.
+pub fn staged(data: &Path, previews: bool) -> Option<PathBuf> {
+    staged_after(data, &Version::parse(VERSION).ok()?, previews)
 }
 
-fn staged_after(data: &Path, current: &Version) -> Option<PathBuf> {
+fn staged_after(data: &Path, current: &Version, previews: bool) -> Option<PathBuf> {
     let folders = fs::read_dir(waiting_room(data)).ok()?.flatten().map(|e| e.path());
     let version = |path: &PathBuf| Version::parse(path.file_name()?.to_str()?).ok();
     let mut found: Vec<(Version, PathBuf)> = folders.filter_map(|p| Some((version(&p)?, p))).collect();
     found.sort();
-    let newest = found.pop_if(|(version, path)| *version > *current && is_complete(path));
+    let wanted = |(version, path): &(Version, PathBuf)| {
+        *version > *current && (previews || version.pre.is_empty()) && is_complete(path)
+    };
+    let newest = found.iter().rposition(wanted).map(|n| found.remove(n));
     for (_, path) in found {
         let _ = fs::remove_dir_all(path);
     }
@@ -172,12 +187,20 @@ fn failure(data: &Path) -> PathBuf {
     data.join("failed-update")
 }
 
-/// Remembers that an update did not work here, so that it is not downloaded every day.
-pub fn has_failed(data: &Path, staged: &Path) {
-    let _ = fs::write(failure(data), staged.file_name().unwrap_or_default().as_encoded_bytes());
+/// Remembers that a version does not run here, so that it is not downloaded every day.
+pub fn has_failed(data: &Path, version: &str) {
+    let _ = fs::write(failure(data), version);
 }
 
-/// Whether [`has_failed`] was called for this update.
+/// Remembers that the files of an update could not be put in place. That may work another time, but not for ever.
+pub fn could_not_install(data: &Path, version: &str) {
+    const ATTEMPTS: usize = 3;
+    let earlier = fs::read_to_string(failure(data)).unwrap_or_default();
+    let count = earlier.strip_prefix(version).and_then(|rest| rest.trim().parse().ok()).unwrap_or(0) + 1;
+    has_failed(data, &if count < ATTEMPTS { format!("{version} {count}") } else { version.to_owned() });
+}
+
+/// Whether this update is known not to work.
 pub fn failed_before(data: &Path, update: &Update) -> bool {
     fs::read_to_string(failure(data)).is_ok_and(|version| version == update.version.to_string())
 }
@@ -190,54 +213,133 @@ pub fn can_install(app: &Path) -> bool {
     possible
 }
 
-/// Replaces the app and what belongs to it with an update. The old files stay under another name for as long as they
-/// are in use, and [`clean_up`] deletes them. If anything goes wrong, everything stays as it was.
-pub fn install(staged: &Path, app: &Path) -> Result<Installed> {
+/// What an update has replaced. The file stays next to the app until the new version has run for a while. If it cannot
+/// do that, the old files come back.
+#[derive(Serialize, Deserialize)]
+struct Trial {
+    version: String,
+    /// The names of the new files, and of those that were there before.
+    files: Vec<(String, Option<String>)>,
+    /// How often the new version was started.
+    starts: u32,
+}
+
+impl Trial {
+    fn file(app: &Path) -> PathBuf {
+        app.with_added_extension("trial")
+    }
+
+    fn read(app: &Path) -> Option<Self> {
+        serde_json::from_slice(&fs::read(Self::file(app)).ok()?).ok()
+    }
+
+    fn write(&self, app: &Path) -> Result<()> {
+        let file = Self::file(app);
+        fs::write(&file, serde_json::to_vec(self)?).with_context(|| format!("writing {}", file.display()))?;
+        flush(&file)
+    }
+}
+
+/// Replaces the app and what belongs to it with an update, which begins its trial. If anything goes wrong, everything
+/// stays as it was.
+pub fn install(staged: &Path, app: &Path) -> Result<()> {
     // The user may have renamed the app.
     let target = |name: &str| if name == APP { app.to_owned() } else { app.with_file_name(name) };
     let fresh = |path: &Path| path.with_added_extension("new");
-    let result = FILES.iter().try_for_each(|name| {
-        // The update can be on another drive, and from there the copy may take a while or not fit.
-        let copy = fresh(&target(name));
-        fs::copy(staged.join(name), &copy).with_context(|| format!("writing {}", copy.display()))?;
-        Ok(fs::File::options().write(true).open(&copy)?.sync_all()?)
-    });
-    let mut installed = Installed(Vec::new());
-    let result = result.and_then(|()| {
-        FILES.iter().try_for_each(|name| {
-            let path = target(name);
-            let old = path.exists().then(|| free_name(&path));
-            if let Some(old) = &old {
-                fs::rename(&path, old).with_context(|| format!("replacing {}", path.display()))?;
+    let place = || -> Result<()> {
+        for name in FILES {
+            // The update can be on another drive, and from there the copy may take a while or not fit.
+            let copy = fresh(&target(name));
+            fs::copy(staged.join(name), &copy).with_context(|| format!("writing {}", copy.display()))?;
+            flush(&copy)?;
+        }
+        let text = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let files = FILES.map(target).map(|path| (text(&path), path.exists().then(|| text(&free_name(&path)))));
+        let version = text(staged);
+        Trial { version, files: files.to_vec(), starts: 0 }.write(app)?;
+        for (path, (_, old)) in FILES.map(target).iter().zip(files) {
+            let put =
+                |from: &Path, to: &Path| fs::rename(from, to).with_context(|| format!("replacing {}", path.display()));
+            if let Some(old) = old {
+                put(path, &path.with_file_name(old))?;
             }
-            installed.0.push((path.clone(), old));
-            fs::rename(fresh(&path), &path).with_context(|| format!("replacing {}", path.display()))
-        })
-    });
+            put(&fresh(path), path)?;
+        }
+        Ok(())
+    };
+    let result = place();
     // An update that cannot be installed would be in the way at every start.
     let _ = fs::remove_dir_all(staged);
-    if let Err(e) = result {
-        installed.undo();
+    if result.is_err() {
+        let _ = undo(app);
         FILES.iter().for_each(|name| drop(fs::remove_file(fresh(&target(name)))));
-        return Err(e);
     }
-    Ok(installed)
+    result
 }
 
-/// The files that an update has put in place, and where the ones before them are.
-#[must_use]
-pub struct Installed(Vec<(PathBuf, Option<PathBuf>)>);
-
-impl Installed {
-    /// Brings the old files back.
-    pub fn undo(self) {
-        for (path, old) in self.0.iter().rev() {
-            let _ = fs::remove_file(path);
-            if let Some(old) = old {
-                let _ = fs::rename(old, path);
-            }
+/// Brings back the files from before the trial of an update.
+pub fn undo(app: &Path) -> Result<()> {
+    let Some(trial) = Trial::read(app) else { return Ok(()) };
+    let mut result = Ok(());
+    for (name, old) in trial.files.iter().rev() {
+        let path = app.with_file_name(name);
+        let old = old.as_ref().map(|old| path.with_file_name(old));
+        // This one was not replaced yet.
+        if old.as_ref().is_some_and(|old| !old.exists()) {
+            continue;
+        }
+        // A program that runs can only be renamed.
+        if path.exists() && fs::remove_file(&path).is_err() {
+            let _ = fs::rename(&path, free_name(&path));
+        }
+        if let Some(old) = old
+            && let Err(e) = fs::rename(&old, &path)
+        {
+            result = Err(e).with_context(|| format!("restoring {}", path.display()));
         }
     }
+    let _ = fs::remove_file(Trial::file(app));
+    result
+}
+
+/// What to do when the app starts.
+#[derive(Debug, PartialEq)]
+pub enum Start {
+    Normal,
+    /// This version has to prove itself, see [`confirm`].
+    OnTrial,
+    /// This version did not get that far before. [`undo`] should bring back the one before it.
+    Failed(String),
+}
+
+/// Counts a start of the app.
+pub fn starting(app: &Path) -> Start {
+    // Shutting down the computer also ends the app early.
+    const ATTEMPTS: u32 = 2;
+    let Some(mut trial) = Trial::read(app) else {
+        clean_up(app);
+        return Start::Normal;
+    };
+    if trial.starts >= ATTEMPTS {
+        return Start::Failed(trial.version);
+    }
+    trial.starts += 1;
+    // Without the count, a version that does not run would be tried for ever.
+    if trial.write(app).is_err() {
+        confirm(app);
+    }
+    Start::OnTrial
+}
+
+/// Whether the version on trial has at least started.
+pub fn has_started(app: &Path) -> bool {
+    Trial::read(app).is_none_or(|trial| trial.starts > 0)
+}
+
+/// Ends the trial of a version that works.
+pub fn confirm(app: &Path) {
+    let _ = fs::remove_file(Trial::file(app));
+    clean_up(app);
 }
 
 fn free_name(path: &Path) -> PathBuf {
@@ -246,7 +348,7 @@ fn free_name(path: &Path) -> PathBuf {
 }
 
 /// Deletes what [`install`] has replaced, unless it still runs, for example to serve the disk of a virtual machine.
-pub fn clean_up(app: &Path) {
+fn clean_up(app: &Path) {
     let (Some(folder), Some(own)) = (app.parent(), app.file_name()) else { return };
     let own = own.to_string_lossy();
     for path in fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()) {
@@ -366,19 +468,25 @@ mod tests {
         };
         let damaged = Update { sha256: "0".repeat(64), ..update.clone() };
         assert!(prepare(&data, &damaged, &fetch, &|| true).unwrap_err().to_string().contains("damaged"));
-        assert_eq!(staged_after(&data, &version("1.0.0")), None);
+        assert_eq!(staged_after(&data, &version("1.0.0"), false), None);
         assert!(names(&data.join("update")).is_empty());
         assert!(prepare(&data, &update, &fetch, &|| false).unwrap_err().to_string().contains("cancelled"));
-        assert_eq!(staged_after(&data, &version("1.0.0")), None);
+        assert_eq!(staged_after(&data, &version("1.0.0"), false), None);
         prepare(&data, &update, &fetch, &|| true).unwrap();
-        let staged = staged_after(&data, &version("1.0.0")).unwrap();
+        let staged = staged_after(&data, &version("1.0.0"), false).unwrap();
         assert_eq!(fs::read_to_string(staged.join(APP)).unwrap(), "new");
         // It is there already.
         prepare(&data, &update, &|_, _| bail!("not again"), &|| true).unwrap();
         assert!(!failed_before(&data, &update));
-        has_failed(&data, &staged);
+        for known in [false, false, true] {
+            could_not_install(&data, "9.0.0");
+            assert_eq!(failed_before(&data, &update), known);
+        }
+        has_failed(&data, "8.0.0");
+        assert!(!failed_before(&data, &update));
+        has_failed(&data, "9.0.0");
         assert!(failed_before(&data, &update));
-        assert_eq!(staged_after(&data, &version("9.0.0")), None);
+        assert_eq!(staged_after(&data, &version("9.0.0"), false), None);
         assert!(names(&data.join("update")).is_empty());
     }
 
@@ -386,13 +494,19 @@ mod tests {
     fn only_complete_newer_updates_are_installed() {
         let folder = Folder::new();
         folder.release("update/0.9.0", "older");
-        folder.release("update/1.1.0", "new");
+        let complete = folder.release("update/1.1.0", "new");
         let broken = folder.release("update/1.2.0", "broken");
         fs::remove_file(broken.join(APP)).unwrap();
-        assert_eq!(staged_after(&folder.0, &version("1.0.0")), None);
+        assert_eq!(staged_after(&folder.0, &version("1.0.0"), false), Some(complete));
         let wanted = folder.release("update/1.10.0", "newest");
         folder.release("update/1.9.0", "new");
-        assert_eq!(staged_after(&folder.0, &version("1.0.0")), Some(wanted));
+        assert_eq!(staged_after(&folder.0, &version("1.0.0"), false), Some(wanted));
+        assert_eq!(names(&folder.0.join("update")), ["1.10.0"]);
+        // Another copy of the app may have left a preview here.
+        let preview = folder.release("update/2.0.0-preview.1", "preview");
+        assert_eq!(staged_after(&folder.0, &version("1.0.0"), true), Some(preview));
+        folder.release("update/1.10.0", "newest");
+        assert_eq!(staged_after(&folder.0, &version("1.0.0"), false).unwrap().file_name().unwrap(), "1.10.0");
         assert_eq!(names(&folder.0.join("update")), ["1.10.0"]);
     }
 
@@ -404,20 +518,36 @@ mod tests {
         fs::rename(place.join(APP), &app).unwrap();
         fs::write(place.join("notes.old"), "mine").unwrap();
         assert!(can_install(&app));
-        for text in ["one", "two"] {
-            let _ = install(&folder.release("staged", text), &app).unwrap();
+        let check = |text: &str| {
             for name in ["My EmuPilot.exe", FILES[0], FILES[1]] {
                 assert_eq!(fs::read_to_string(place.join(name)).unwrap(), text);
             }
-            assert!(!folder.0.join("staged").exists());
-        }
+        };
+        let clean = ["My EmuPilot.exe", FILES[0], FILES[1], "notes.old"];
+        install(&folder.release("1.1.0", "one"), &app).unwrap();
+        check("one");
+        assert!(!folder.0.join("1.1.0").exists() && !has_started(&app));
+        // The old files stay until the new version has run for a while.
+        assert_eq!(starting(&app), Start::OnTrial);
+        assert!(has_started(&app));
         assert_eq!(fs::read_to_string(place.join("My EmuPilot.exe.1.old")).unwrap(), "old");
-        assert!(place.join("My EmuPilot.exe.2.old").exists());
-        // The new version does not start.
-        install(&folder.release("staged", "three"), &app).unwrap().undo();
-        assert_eq!(fs::read_to_string(&app).unwrap(), "two");
-        clean_up(&app);
-        assert_eq!(names(&place), ["My EmuPilot.exe", FILES[0], FILES[1], "notes.old"]);
+        confirm(&app);
+        assert_eq!(names(&place), clean);
+        assert_eq!(starting(&app), Start::Normal);
+        // This one never gets that far.
+        install(&folder.release("1.2.0", "two"), &app).unwrap();
+        assert_eq!([starting(&app), starting(&app)], [Start::OnTrial, Start::OnTrial]);
+        assert_eq!(starting(&app), Start::Failed("1.2.0".into()));
+        check("two");
+        undo(&app).unwrap();
+        check("one");
+        assert_eq!(starting(&app), Start::Normal);
+        assert_eq!(names(&place), clean);
+        // A file that was not there before goes away again.
+        fs::remove_file(place.join(FILES[0])).unwrap();
+        install(&folder.release("1.3.0", "three"), &app).unwrap();
+        undo(&app).unwrap();
+        assert_eq!(names(&place), ["My EmuPilot.exe", FILES[1], "notes.old"]);
     }
 
     #[test]

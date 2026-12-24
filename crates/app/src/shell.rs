@@ -1249,6 +1249,7 @@ impl Shell {
                         app.task(vm, "Scheduled snapshot failed", |vm| vm.auto_protect());
                     }
                 }
+                crate::updates::confirm();
                 app.look_for_updates();
                 app.exit_when_idle();
             }

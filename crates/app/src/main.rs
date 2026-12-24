@@ -36,6 +36,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use emupilot_core::vm::Power;
 use windows::Win32::Foundation::*;
@@ -106,25 +107,30 @@ fn main() {
     let mut hasher = DefaultHasher::new();
     data_dir.to_string_lossy().to_lowercase().hash(&mut hasher);
     let mark = HSTRING::from(format!("EmuPilotWorkstation-{:016x}", hasher.finish()));
-    let mutex = Cell::new(unsafe { CreateMutexW(None, false, &mark) }.ok());
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        if !in_background {
+    let mutex = Cell::new(None);
+    let is_first = || {
+        mutex.set(unsafe { CreateMutexW(None, false, &mark) }.ok());
+        let is_first = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
+        if !is_first && !in_background {
             hand_over(&mark, file.as_deref());
         }
+        is_first
+    };
+    if !is_first() {
         return;
     }
 
     // Another process of the app may only start once this one no longer counts as running.
     let let_go = || drop(mutex.take().map(|mutex| unsafe { CloseHandle(mutex) }));
-    let installed = updates::install(&data_dir, || {
+    let installed = updates::install(&data_dir, |app| {
         let_go();
-        updates::start(&arguments, in_background)
+        updates::start(app, &arguments, in_background)
     });
     if matches!(installed, Ok(true)) {
         return;
     }
-    if mutex.get().is_none() {
-        mutex.set(unsafe { CreateMutexW(None, false, &mark) }.ok());
+    if mutex.get().is_none() && !is_first() {
+        return;
     }
 
     let app = App::start(data_dir.clone());
@@ -161,6 +167,7 @@ fn main() {
             }
         }
     }
+    updates::confirm();
     if updates::RESTART.load(Ordering::SeqCst) {
         let_go();
         let _ = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
@@ -179,8 +186,18 @@ fn show_command() -> SHOW_WINDOW_CMD {
     }
 }
 
-/// Brings the running instance to the front and passes the file on.
+/// Brings the running instance to the front and passes the file on. It may still be about to open its window, for example
+/// while it installs an update.
 fn hand_over(mark: &HSTRING, file: Option<&Path>) {
+    for _ in 0..150 {
+        if reveal(mark, file) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn reveal(mark: &HSTRING, file: Option<&Path>) -> bool {
     let mut window = HWND::default();
     unsafe {
         while let Ok(next) = FindWindowExW(None, Some(window), shell::CLASS, None) {
@@ -202,9 +219,10 @@ fn hand_over(mark: &HSTRING, file: Option<&Path>) {
                 };
                 send(window, WM_COPYDATA, 0, &data as *const _ as isize);
             }
-            return;
+            return true;
         }
     }
+    false
 }
 
 pub fn forwarded_path(data: &COPYDATASTRUCT) -> Option<PathBuf> {

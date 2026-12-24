@@ -77,41 +77,83 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $folder = Join-Path $env:RUNNER_TEMP 'Büro app'
           $env:EMUPILOT_DATA = Join-Path $env:RUNNER_TEMP 'data'
-          $update = Join-Path $env:EMUPILOT_DATA 'update\0.0.2'
-          New-Item -ItemType Directory -Force $folder, $update | Out-Null
           $app = Join-Path $folder 'emupilot-workstation.exe'
-          foreach ($place in $folder, $update) {
-            Copy-Item target\debug\emupilot-workstation.exe $place
-            foreach ($arch in 'arm64', 'x64') { Set-Content (Join-Path $place "emupilot-tools-$arch.exe") $place }
-          }
-          # The same program, but another file.
-          Add-Content (Join-Path $update 'emupilot-workstation.exe') 'new'
-          $new = (Get-FileHash (Join-Path $update 'emupilot-workstation.exe')).Hash
           function Get-App { Get-Process emupilot-workstation -ErrorAction Ignore | Where-Object Path -eq $app }
-          Start-Process $app
-          Start-Sleep 15
-          Get-ChildItem $folder | Select-Object Name, Length | Out-Host
-          if ((Get-FileHash $app).Hash -ne $new) { throw 'The app was not replaced.' }
-          if ((Get-Content (Join-Path $folder 'emupilot-tools-x64.exe')) -ne $update) { throw 'The tools were not replaced.' }
-          if (Test-Path $update) { throw 'The update is still waiting.' }
-          if (@(Get-App).Count -ne 1) { throw 'The new app does not run.' }
-          Get-App | Stop-Process -Force
-          Start-Sleep 2
-          Start-Process $app
-          Start-Sleep 5
-          Get-App | Stop-Process -Force
-          if (Get-ChildItem $folder -Filter *.old) { throw 'The old files are still there.' }
-          # An update that Windows refuses to start must not stay.
-          $broken = Join-Path $env:EMUPILOT_DATA 'update\0.0.3'
-          New-Item -ItemType Directory $broken | Out-Null
-          foreach ($name in 'workstation', 'tools-arm64', 'tools-x64') { Set-Content (Join-Path $broken "emupilot-$name.exe") 'broken' }
+          function Stop-App { Get-App | Stop-Process -Force; Start-Sleep 2 }
+          # Puts an update in the waiting room. The app is the same program, but another file.
+          function Add-Update($version, $program, $note) {
+            $update = Join-Path $env:EMUPILOT_DATA "update\$version"
+            New-Item -ItemType Directory -Force $update | Out-Null
+            Copy-Item $program (Join-Path $update 'emupilot-workstation.exe')
+            if ($note) { Add-Content (Join-Path $update 'emupilot-workstation.exe') $note }
+            foreach ($arch in 'arm64', 'x64') { Set-Content (Join-Path $update "emupilot-tools-$arch.exe") $version }
+            (Get-FileHash (Join-Path $update 'emupilot-workstation.exe')).Hash
+          }
+          function Assert-Installed($when, $hash, $tools) {
+            Get-ChildItem $folder | Select-Object Name, Length | Out-Host
+            if ((Get-FileHash $app).Hash -ne $hash) { throw "${when}: another app is installed." }
+            foreach ($arch in 'arm64', 'x64') {
+              if ((Get-Content (Join-Path $folder "emupilot-tools-$arch.exe")) -ne $tools) { throw "${when}: other tools are installed." }
+            }
+            if (@(Get-App).Count -ne 1) { throw "${when}: the app does not run." }
+          }
+          function Assert-Failed($version) {
+            $failed = Get-Content (Join-Path $env:EMUPILOT_DATA 'failed-update')
+            if ($failed -ne $version) { throw "'$failed' was remembered instead of $version." }
+          }
+          New-Item -ItemType Directory -Force $folder | Out-Null
+          Copy-Item target\debug\emupilot-workstation.exe $app
+          foreach ($arch in 'arm64', 'x64') { Set-Content (Join-Path $folder "emupilot-tools-$arch.exe") '0.0.1' }
+
+          $new = Add-Update '0.0.2' $app 'new'
           Start-Process $app
           Start-Sleep 10
-          if ((Get-FileHash $app).Hash -ne $new) { throw 'The working app did not come back.' }
-          if ((Get-Content (Join-Path $folder 'emupilot-tools-x64.exe')) -ne $update) { throw 'The working tools did not come back.' }
-          if (@(Get-App).Count -ne 1) { throw 'The working app does not run.' }
-          if ((Get-Content (Join-Path $env:EMUPILOT_DATA 'failed-update')) -ne '0.0.3') { throw 'The failure was not remembered.' }
-          Get-App | Stop-Process -Force
+          Assert-Installed 'An update' $new '0.0.2'
+          if (-not (Get-ChildItem $folder -Filter *.old)) { throw 'The old files were deleted too early.' }
+          # The new version has proved itself after a minute.
+          Start-Sleep 65
+          if (Get-ChildItem $folder -Include *.old, *.trial -Recurse) { throw 'The old files are still there.' }
+          Stop-App
+
+          # Windows refuses to start this one.
+          $text = Join-Path $env:RUNNER_TEMP 'broken.txt'
+          Set-Content $text 'broken'
+          Add-Update '0.0.3' $text | Out-Null
+          Start-Process $app
+          Start-Sleep 10
+          Assert-Installed 'A broken update' $new '0.0.2'
+          Assert-Failed '0.0.3'
+          Stop-App
+
+          # This one ends with an error at once.
+          Add-Update '0.0.4' (Join-Path $env:SystemRoot 'System32\where.exe') | Out-Null
+          Start-Process $app
+          Start-Sleep 10
+          Assert-Installed 'An update that ends' $new '0.0.2'
+          Assert-Failed '0.0.4'
+          Stop-App
+
+          # The same when nobody watches.
+          Add-Update '0.0.5' (Join-Path $env:SystemRoot 'System32\where.exe') | Out-Null
+          Start-Process $app '--background'
+          Start-Sleep 45
+          Assert-Installed 'An update in the background that ends' $new '0.0.2'
+          Assert-Failed '0.0.5'
+          Stop-App
+
+          # This one starts, but never runs for long.
+          $short = Add-Update '0.0.6' $app 'short'
+          foreach ($attempt in 1, 2) {
+            Start-Process $app
+            Start-Sleep 10
+            Assert-Installed "Attempt $attempt" $short '0.0.6'
+            Stop-App
+          }
+          Start-Process $app
+          Start-Sleep 10
+          Assert-Installed 'After two crashes' $new '0.0.2'
+          Assert-Failed '0.0.6'
+          Stop-App
   windows-packages:
     runs-on: windows-latest
     steps:
