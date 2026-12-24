@@ -19,6 +19,7 @@ pub struct Library {
     pub machines: Vec<Machine>,
     pub index: usize,
     pub incoming: Option<File>,
+    pub import_x64: bool,
     pub failure: String,
 }
 impl Library {
@@ -33,7 +34,7 @@ impl Library {
             Ok(f) => (f, String::new()),
             Err(e) => (None, format!("{e:#}")),
         };
-        Ok(Self { dir, machines, index: 0, incoming, failure })
+        Ok(Self { dir, machines, index: 0, incoming, failure, import_x64: false })
     }
     pub fn checkpoints(&self) -> Vec<emupilot_core::snapshot::Snapshot> {
         emupilot_core::model::VmConfig::load(&self.selected().path(&self.dir))
@@ -56,7 +57,8 @@ impl Library {
         if let Some(id) = media {
             m.media = Some(id);
             m.boot = 1;
-            m.name = format!("ARM64 ISO {:02}", self.machines.len());
+            m.x64 = self.import_x64;
+            m.name = format!("{} ISO {:02}", if m.x64 { "x86_64" } else { "ARM64" }, self.machines.len());
         }
         self.index = self.machines.len();
         self.machines.push(m);
@@ -100,6 +102,14 @@ impl Library {
                             _ => 2,
                         }
                     }
+                    "Boot" if m.x64 => {
+                        (m.bios, m.boot) = match (m.bios, m.boot) {
+                            (false, 1) => (false, 2),
+                            (false, 2) => (true, 1),
+                            (true, 1) => (true, 2),
+                            _ => (false, 1),
+                        };
+                    }
                     "Boot" => m.boot = if m.boot == 2 { if m.media.is_some() { 1 } else { 0 } } else { m.boot + 1 },
                     _ => return,
                 }
@@ -127,7 +137,7 @@ fn shared_file(app: &AndroidApp) -> Result<Option<File>> {
             &[JValue::Object(&key)],
         )?
         .l()?;
-    ensure!(e.is_instance_of(&uri, "android/net/Uri")? && !uri.is_null(), "Share a single ARM64 ISO");
+    ensure!(e.is_instance_of(&uri, "android/net/Uri")? && !uri.is_null(), "Share a single ISO");
     let scheme = e.call_method(&uri, "getScheme", "()Ljava/lang/String;", &[])?.l()?;
     ensure!(!scheme.is_null() && e.get_string(&scheme.into())?.to_str()? == "content", "Use a content provider");
     let resolver = e.call_method(&activity, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()?;
@@ -148,9 +158,10 @@ fn shared_file(app: &AndroidApp) -> Result<Option<File>> {
 pub fn import(mut file: File, dir: PathBuf) -> Result<Uuid> {
     let id = Uuid::new_v4();
     let partial = dir.join(format!("{id}.partial"));
-    let mut header = vec![0; 32774];
+    let mut header = vec![0; 65536];
     file.read_exact(&mut header)?;
-    ensure!(&header[32769..] == b"CD001", "Expected ISO 9660 installation media");
+    let mut descriptors = header[32768..].as_chunks::<2048>().0.iter().map(|s| &s[1..6]);
+    ensure!(descriptors.any(|id| matches!(id, b"CD001" | b"NSR02" | b"NSR03")), "Expected an ISO 9660 or UDF image");
     let copy = || -> Result<()> {
         let mut out = File::create_new(&partial)?;
         out.write_all(&header)?;

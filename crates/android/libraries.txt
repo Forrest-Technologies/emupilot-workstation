@@ -69,3 +69,4 @@ libjack.so.0
 libdb-18.1.so
 libsamplerate.so
 qemu-img
+qemu-system-x86_64

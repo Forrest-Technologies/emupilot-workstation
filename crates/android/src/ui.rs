@@ -111,11 +111,7 @@ pub struct Ui {
 }
 impl Ui {
     pub fn loading() -> Self {
-        Self {
-            message: "Preparing Alpine Linux on this device. The first boot copies the installation media.".into(),
-            dirty: true,
-            ..Default::default()
-        }
+        Self { message: "Preparing the virtual machine and its storage.".into(), dirty: true, ..Default::default() }
     }
     pub fn release(&mut self) {
         if self.drag.take().is_some()
@@ -219,7 +215,10 @@ impl Ui {
     fn tap(&mut self, s: &str) {
         if self.vm.is_none() {
             match s {
-                "Import ISO" => self.importing = true,
+                "ARM64" | "x86_64" => {
+                    self.library.import_x64 = s == "x86_64";
+                    self.importing = true;
+                }
                 "Cancel" => {
                     self.library.incoming = None;
                 }
@@ -505,12 +504,14 @@ impl Ui {
                 }
                 rows.push(vec![if self.symbols { "ABC" } else { "123" }, "Shift", "Space", "Bksp", "Del", "Enter"]);
             }
-        } else if !self.library.machines.is_empty() && !self.importing && !self.message.starts_with("Preparing Alpine")
+        } else if !self.library.machines.is_empty()
+            && !self.importing
+            && !self.message.starts_with("Preparing the virtual machine")
         {
             if !self.message.is_empty() || !self.library.failure.is_empty() {
                 rows.push(vec!["Dismiss"])
             } else if self.library.incoming.is_some() {
-                rows.push(vec!["Cancel", "Import ISO"])
+                rows.push(vec!["Cancel", "ARM64", "x86_64"])
             } else if self.checkpoints {
                 if !self.library.checkpoints().is_empty() {
                     rows.push(vec!["Older", "Newer"]);
@@ -562,7 +563,7 @@ impl Ui {
                 let message = if !self.notice.is_empty() {
                     &self.notice
                 } else if updates == 0 {
-                    "Waiting for kernel outputâ€¦"
+                    "Waiting for kernel outputÃ¢â‚¬Â¦"
                 } else {
                     ""
                 };
@@ -619,13 +620,13 @@ impl Ui {
             let y = top + head + u(8.);
             let pad = u(16.);
             let message = if self.importing {
-                "Copying installation media into private storageâ€¦"
+                "Copying installation media into private storageÃ¢â‚¬Â¦"
             } else if !self.library.failure.is_empty() {
                 &self.library.failure
             } else if !self.message.is_empty() {
                 &self.message
             } else if self.library.incoming.is_some() {
-                "Create a new virtual machine from the shared ARM64 ISO? EmuPilot will copy the image into app storage."
+                "Choose the architecture of the ISO. For a PC image labeled AMD64 or x64, choose x86_64. Software emulation is slower. The ISO will be copied to private storage."
             } else {
                 ""
             };
@@ -666,6 +667,9 @@ impl Ui {
                 let frozen = m.frozen(&self.library.dir);
                 let boot = match m.boot {
                     0 => "Linux kernel",
+                    1 if m.bios => "BIOS + ISO",
+                    2 if m.bios => "BIOS + disk",
+                    2 if m.x64 => "UEFI + disk",
                     1 => "UEFI + ISO",
                     _ => "Disk only",
                 };
@@ -715,7 +719,7 @@ impl Ui {
                     );
                 }
                 let values = [
-                    ("CPU", format!("{} cores   /   ARM64", m.cpus)),
+                    ("CPU", format!("{} cores   /   {}", m.cpus, if m.x64 { "x86_64" } else { "ARM64" })),
                     ("Memory", format!("{} MiB", m.ram)),
                     ("Disk", format!("{} GiB   /   qcow2", m.gib)),
                     ("Boot", boot.into()),
@@ -744,7 +748,7 @@ impl Ui {
                 } else if self.settings {
                     "Tap a value to change it."
                 } else {
-                    "Share an ARM64 ISO from Files to import."
+                    "Share an ISO from Files to import."
                 };
                 c.text(hint, Rect(left, y + hero + 5 * line, width, line), u(12.).min(line * 2 / 3), DIM, true);
             }
@@ -755,7 +759,7 @@ impl Ui {
                 let i = i as i32;
                 let x = left + i * width / n;
                 let r = Rect(x, y0 + j as i32 * row, left + (i + 1) * width / n - x, row);
-                let active = matches!(name, "Type" | "Start VM" | "Resume VM" | "Done" | "Import ISO" | "Resume")
+                let active = matches!(name, "Type" | "Start VM" | "Resume VM" | "Done" | "x86_64" | "ARM64" | "Resume")
                     || name == "Shift" && self.shift
                     || name == "Ctrl" && self.ctrl
                     || name == "Alt" && self.alt;

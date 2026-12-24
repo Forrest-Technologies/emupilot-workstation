@@ -116,6 +116,7 @@ fn android_main(app: AndroidApp) {
             {
                 let c = point.config;
                 machine.boot = c.unknown.get("emupilotMobileBoot").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+                machine.bios = c.firmware == emupilot_machine::model::Firmware::Bios;
                 machine.ram = c.memory_mib;
                 machine.cpus = c.cpu.total();
                 machine.network = !c.nics.is_empty();
@@ -141,6 +142,7 @@ fn android_main(app: AndroidApp) {
                 Ok(session) => {
                     let config = session.vm.status().config;
                     let m = &mut ui.library.machines[ui.library.index];
+                    m.bios = config.firmware == emupilot_machine::model::Firmware::Bios;
                     m.cpus = config.cpu.total();
                     m.ram = config.memory_mib;
                     m.network = !config.nics.is_empty();

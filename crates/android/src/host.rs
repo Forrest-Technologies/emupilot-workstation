@@ -97,6 +97,10 @@ pub struct Machine {
     pub mac: String,
     pub media: Option<Uuid>,
     pub boot: u8,
+    #[serde(default)]
+    pub x64: bool,
+    #[serde(default)]
+    pub bios: bool,
 }
 impl Machine {
     pub fn new(index: usize) -> Self {
@@ -111,6 +115,8 @@ impl Machine {
             mac: emupilot_machine::model::random_mac(),
             media: None,
             boot: 0,
+            x64: false,
+            bios: false,
         }
     }
     pub fn disk(&self) -> String {
@@ -153,7 +159,22 @@ pub fn boot(
     fs::create_dir_all(dir.join("keymaps"))?;
     let lock = File::create(dir.join("session.lock"))?;
     lock.try_lock().context("Another local session is active")?;
-    let uefi = machine.boot != 0;
+    ensure!(!machine.x64 || (machine.media.is_some() && machine.boot != 0), "PC guests require their own x86_64 ISO");
+    let direct_linux = machine.boot == 0;
+    let bios = machine.x64 && machine.bios;
+    if machine.x64 {
+        for name in [
+            "edk2-x86_64-code.fd",
+            "edk2-i386-vars.fd",
+            "bios-256k.bin",
+            "vgabios-stdvga.bin",
+            "kvmvapic.bin",
+            "linuxboot_dma.bin",
+            "efi-e1000e.rom",
+        ] {
+            unpack(app, &dir, name).with_context(|| format!("Copying {name}"))?;
+        }
+    }
     for name in [
         "edk2-aarch64-code.fd",
         "keymaps/en-us",
@@ -169,7 +190,7 @@ pub fn boot(
         && !fs::metadata(dir.join("alpine.iso")).is_ok_and(|m| m.len() == 432574464)
     {
         unpack(app, &dir, "alpine.iso")
-            .context("Install the full Preview 2 APK. The previous live image is missing.")?;
+            .context("Install the full Preview 3 APK. The previous live image is missing.")?;
     }
     let mut aliases = String::new();
     app.asset_manager().open(c"aliases").context("No library map")?.read_to_string(&mut aliases)?;
@@ -197,7 +218,7 @@ pub fn boot(
     }
     let mut config: VmConfig = serde_json::from_value(serde_json::json!({
        "format":emupilot_machine::model::FORMAT,"id":machine.id,"name":machine.name,
-       "arch":"aarch64","guest":if machine.media.is_some(){"linux-arm64"}else{"alpine-arm64"},"firmware":"uefi","accel":"emulated","cpu":{"sockets":1,"cores":machine.cpus},"memory_mib":machine.ram
+       "arch":if machine.x64{"x86_64"}else{"aarch64"},"guest":if machine.x64{"linux-x64"}else if machine.media.is_some(){"linux-arm64"}else{"alpine-arm64"},"firmware":if bios{"bios"}else{"uefi"},"accel":"emulated","cpu":{"sockets":1,"cores":machine.cpus},"memory_mib":machine.ram
     }))?;
     if machine.boot != 2 {
         config.drives.push(MediaDrive::disc(
@@ -220,16 +241,23 @@ pub fn boot(
             forwards: vec![],
         });
     }
-    config.disks.push(Disk { id: "disk0".into(), file: disk.into(), bus: DiskBus::Virtio, independent: false });
+    config.disks.push(Disk {
+        id: "disk0".into(),
+        file: disk.into(),
+        bus: if machine.x64 { DiskBus::Sata } else { DiskBus::Virtio },
+        independent: false,
+    });
     config.unknown.insert("emupilotMobileBoot".into(), serde_json::json!(machine.boot));
     config.display.width = 1024;
     config.display.height = 768;
-    if uefi {
+    if !direct_linux && !machine.x64 {
         unpack(app, &dir, "edk2-arm-vars.fd")?;
     }
     if path.exists() {
         let mut existing = VmConfig::load(&path)?;
+        ensure!(existing.arch == config.arch, "Guest architecture cannot change after creation");
         if existing.saved_state.is_none() {
+            existing.firmware = config.firmware;
             existing.unknown.insert("emupilotMobileBoot".into(), serde_json::json!(machine.boot));
             existing.cpu = config.cpu;
             existing.memory_mib = config.memory_mib;
@@ -240,13 +268,8 @@ pub fn boot(
     }
     config.save(&path)?;
     let prefs = Prefs { qemu_dir: Some(lib), ..Prefs::default() };
-    let env = Arc::new(Env {
-        host: Host,
-        run_dir: root,
-        direct_linux: !uefi,
-        prefs: Mutex::new(prefs),
-        sink: Box::new(|_| {}),
-    });
+    let env =
+        Arc::new(Env { host: Host, run_dir: root, direct_linux, prefs: Mutex::new(prefs), sink: Box::new(|_| {}) });
     let vm = Vm::open(env, &path)?;
     if let Some(id) = restore {
         vm.go_to_snapshot(id)?;

@@ -16,7 +16,7 @@ if ((Get-FileHash $Iso).Hash -ne '81f50cab6bf7737a24e5fcac660d70fac1109f713d0085
 $dest = "$repo\dist"
 New-Item -ItemType Directory -Force $dest | Out-Null
 $suffix = if ($UpdateOnly) { '-update' } else { '' }
-$out = "$dest\EmuPilot-ARM64-preview-2$suffix.apk"
+$out = "$dest\EmuPilot-ARM64-preview-3$suffix.apk"
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("emupilot-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $temp | Out-Null
 $unsigned = "$temp\unsigned.apk"

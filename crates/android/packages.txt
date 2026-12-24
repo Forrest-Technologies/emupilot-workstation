@@ -67,3 +67,4 @@ pool/main/q/qemu-utils/qemu-utils_1:11.1.4_aarch64.deb b9d1896da6945183d243715c8
 pool/main/t/termux-licenses/termux-licenses_2.2_all.deb a3265cd1cf7d04754f2fb683eaf5b21918263792fd714457127900c1d6d9bcd9 https://termux.dev
 pool/main/z/zlib/zlib_1.4_aarch64.deb e3027565ae50bcd8ba5113c988b589754ae192c9cc3e6afbe3e4ed7c06b2598e https://www.zlib.net/
 pool/main/z/zstd/zstd_1.6.0_aarch64.deb c487af7d68664585cc5187330acc7a7a054614cb742fcbb1d8a62e214bb3368a https://github.com/facebook/zstd
+pool/main/q/qemu-system-x86-64-headless/qemu-system-x86-64-headless_1:11.1.4_aarch64.deb 255e20f412831d4df301161b4116fdc3842a8b4eb83bef31e8788d6ef20d606c https://www.qemu.org
