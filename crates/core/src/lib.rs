@@ -1,6 +1,7 @@
 //! Everything EmuPilot Workstation does that is not drawing windows.
 
 pub mod compress;
+pub mod download;
 pub mod forward;
 pub mod hardware;
 #[cfg_attr(unix, path = "unix_host.rs")]
@@ -13,6 +14,7 @@ pub mod remote;
 pub mod setup;
 pub mod shares;
 pub mod transfer;
+pub mod update;
 pub mod vm;
 
 // Keep the original import paths for the desktop, MCP and integration tests.

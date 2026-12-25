@@ -63,6 +63,8 @@ jobs:
   build:
     needs: version
     uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
   package:
     needs: [version, build]
     runs-on: ubuntu-24.04

@@ -243,6 +243,7 @@ pub fn top(app: &App, index: usize) -> Vec<Entry> {
         _ => b
             .item("&Keyboard Shortcuts", Cmd::Shortcuts)
             .separator()
+            .item("Check for &Updates...", Cmd::CheckForUpdates)
             .icon("&About EmuPilot Workstation", Icon::Info, Cmd::About)
             .done(),
     }

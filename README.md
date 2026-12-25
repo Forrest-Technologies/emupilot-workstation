@@ -29,6 +29,8 @@ It is version 0.1 and still young. There is also an ARM64 Android preview and a 
 2. Open the newest of the [releases, which include previews](https://github.com/Forrest-Technologies/emupilot-workstation/releases) and download `windows-x64.zip` or `windows-arm64.zip`. The builds are not signed, so Windows may warn about them.
 3. Extract the archive and run `emupilot-workstation.exe`. Leave the `emupilot-tools` files next to it.
 
+The app looks for a newer release once a day, downloads it, and installs it the next time it starts. **Help > Check for Updates** does this right away. Running VMs keep running. Change this or choose whether to get previews in **Edit > Preferences > Workspace**. If the app may not write to its own folder, as in Program Files, it only tells you about new releases.
+
 If the app can't find QEMU, set the folder in **Edit > Preferences > QEMU and Drivers**.
 
 | Action | Shortcut |
