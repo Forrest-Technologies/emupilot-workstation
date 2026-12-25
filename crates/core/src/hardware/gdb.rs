@@ -1,5 +1,6 @@
 //! The few words of GDB's remote protocol that are needed to stop, step and change emulated processors.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -122,6 +123,36 @@ impl Debugger {
             }
             Err(e) => Err(e).context("waiting for the guest to stop"),
         }
+    }
+
+    /// The numbers of all system registers of an ARM processor.
+    pub fn system_registers(&mut self) -> Result<HashMap<String, u32>> {
+        // QEMU makes the list when somebody asks what the processor has.
+        self.document("target.xml")?;
+        let list = self.document("system-registers.xml")?;
+        let value =
+            |line: &str, name: &str| Some(line.split_once(&format!("{name}=\""))?.1.split_once('"')?.0.to_owned());
+        let numbers = list.split("<reg ").filter_map(|r| Some((value(r, "name")?, value(r, "regnum")?.parse().ok()?)));
+        Ok(numbers.collect())
+    }
+
+    fn document(&mut self, name: &str) -> Result<String> {
+        let mut text = String::new();
+        loop {
+            let part = self.ask(&format!("qXfer:features:read:{name}:{:x},ff0", text.len()))?;
+            let (last, more) = (part.strip_prefix('l'), part.strip_prefix('m'));
+            text += last.or(more).context("QEMU does not say which registers the processor has.")?;
+            if last.is_some() {
+                return Ok(text);
+            }
+        }
+    }
+
+    pub fn register(&mut self, cpu: u32, number: u32) -> Result<u64> {
+        self.expect_ok(&format!("Hgp01.{:02x}", cpu + 1), "find the processor")?;
+        let digits = self.ask(&format!("p{number:x}"))?;
+        let value = u64::from_str_radix(&digits, 16).ok().filter(|_| digits.len() == 16);
+        value.map(u64::swap_bytes).context("QEMU does not tell the value of that register.")
     }
 
     pub fn set_register(&mut self, cpu: u32, number: u32, bytes: &[u8]) -> Result<()> {

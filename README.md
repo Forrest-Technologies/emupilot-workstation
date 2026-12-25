@@ -19,13 +19,17 @@ It is version 0.1 and still young. There is also an ARM64 Android preview and a 
 - Runs guests that match the host CPU at hardware speed through Windows Hypervisor Platform. Other guests are emulated, which is much slower.
 - Copies files to and from guests, by drag and drop, copy and paste, or a file window.
 - Shares the clipboard and folders with Windows guests that have EmuPilot Tools installed.
-- Shows and changes the registers, memory and devices of a running guest.
+- Shows and changes the registers, memory and devices of a running guest, and says what they mean.
+- Lists the programs that run in a guest, without installing anything in it.
+- Unpacks a packed program: it lets the program unpack itself, and saves the original as a file.
 
 ## Install on Windows
 
 1. Install [QEMU for Windows](https://www.qemu.org/download/#windows). Hardware acceleration on ARM64 needs QEMU 11 or later. For acceleration on any host, turn on Windows Hypervisor Platform in Windows Features.
 2. Open the newest of the [releases, which include previews](https://github.com/Forrest-Technologies/emupilot-workstation/releases) and download `windows-x64.zip` or `windows-arm64.zip`. The builds are not signed, so Windows may warn about them.
 3. Extract the archive and run `emupilot-workstation.exe`. Leave the `emupilot-tools` files next to it.
+
+The app looks for a newer release once a day, downloads it, and installs it the next time it starts. **Help > Check for Updates** does this right away. Running VMs keep running. Change this or choose whether to get previews in **Edit > Preferences > Workspace**. If the app may not write to its own folder, as in Program Files, it only tells you about new releases.
 
 If the app can't find QEMU, set the folder in **Edit > Preferences > QEMU and Drivers**.
 
@@ -61,7 +65,7 @@ For clients that use an `mcpServers` block:
 }
 ~~~
 
-An agent can create VMs, see the screen, use the keyboard and mouse, and manage snapshots. Running commands and copying files requires a guest agent inside the VM. With EmuPilot Tools an agent can also read and set the guest's clipboard: text, pictures and files. There are also low-level tools for guest memory, CPU registers, devices and firmware.
+An agent can create VMs, see the screen, use the keyboard and mouse, and manage snapshots. Running commands and copying files requires a guest agent inside the VM. With EmuPilot Tools an agent can also read and set the guest's clipboard: text, pictures and files. There are also low-level tools for guest memory, CPU registers, devices and firmware. `explore` looks at the machine by names such as `cpu0/cr0`, and `extract` lists the guest's programs and unpacks one of them in a single call.
 
 By default, the app asks you before an agent first uses a VM, creates or deletes one, reaches its hardware, or touches files on your computer. It can use a VM it created without asking again. You can change the defaults in Preferences and override them for each VM. While an agent is working, a bar over the VM's screen shows what it is doing. **Take Control** on that bar stops it from changing anything until you hand the VM back. Each VM's folder has an `agents.log` of what agents did.
 
@@ -112,16 +116,33 @@ The compressed part is a `.brimg` file next to the machine. Only EmuPilot can re
 
 **VM > Inspect Hardware** (Ctrl+I) opens a window with the same low-level access that agents have:
 
-![The Hardware Inspector with the registers and next instructions of a paused x64 guest](docs/screenshots/inspector.png)
+![The Hardware Inspector explaining the bits of a control register of a paused x64 guest](docs/screenshots/inspector.png)
 
+- **Explore**: the whole machine as places with names, from a control register to a page table. Each bit says what it means, and changes wait until you choose **Write**.
+- **Programs**: what runs in the guest, kept up to date. Click one to see what it has in memory, or choose **Unpack**.
 - **Processor**: registers, privilege level, flags and the next instructions. Click a register to change it, or an instruction to run until the guest gets there.
 - **Memory**: a map of the machine and a hex view that highlights bytes as they change. Type over bytes and press Enter to write them.
 - **Devices**: PCI devices with their addresses and configuration space, which you can edit. You can also raise interrupts.
 - **Firmware**: ACPI tables and UEFI variables, for viewing only.
+- **Changes**: what you and agents have changed here, with a way to take it back.
 
 The window can pause and resume the guest, but does nothing else to it until you choose **Allow Changes**. A wrong write can crash the guest or damage its data, so take a snapshot first.
 
 Changing registers requires an emulated guest. Stepping and virtual addresses work on emulated guests and on hardware-accelerated ARM64 guests, not on accelerated x86_64 guests.
+
+### Unpack a program
+
+Packed programs, such as those made with UPX, hide their code until they run. To get the original:
+
+1. Set hardware acceleration to emulation in the settings of the machine, and start it.
+2. Open **Programs** in the Hardware Inspector, choose **Unpack When It Starts**, and enter the name of the program.
+3. Start the program in the guest.
+
+The original is saved in the machine's folder, with its headers, imports and entry point repaired, so that disassemblers open it. Read the notes next to it: they say what could not be recovered. When a function has several names, memory does not say which one the program asked for, so the file can name another one than the original does.
+
+**Unpack** next to a program that runs already saves it as it is now. Its entry point is then the one of its unpacker, because the right moment has passed. The same goes for guests that use hardware acceleration.
+
+This knows the programs of DOS, Windows, ReactOS, Linux and TempleOS. In other systems it looks at which address spaces are in use, and names what it can recognize in them. Protectors that translate code into their own instructions, or that never have all of it in memory at once, can't be undone this way. Run software you don't trust only in a machine without networking and shared folders.
 
 ## Other platforms
 
@@ -148,6 +169,14 @@ The console can also import a machine or disk, and compress the disks of a machi
 ./emupilot-console compress lab/Linux.ftvm
 ./emupilot-console decompress lab/Linux.ftvm
 ~~~
+
+It can also serve agents over MCP, with the machines in a folder:
+
+~~~sh
+claude mcp add --scope user emupilot -- /path/to/emupilot-console mcp /path/to/machines --allow
+~~~
+
+Nobody can be asked for approval there. Without `--allow`, whatever would need approval is refused.
 
 Your input is echoed, including passwords, and guest output goes straight to your terminal. Only run guests you trust.
 

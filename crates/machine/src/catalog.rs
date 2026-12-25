@@ -59,7 +59,7 @@ pub struct Guest {
     pub usb: Usb,
     /// Wants the PC of the nineties, with IDE disks and ISA slots.
     pub old_pc: bool,
-    /// Emulated processor for systems that a current one is too much for.
+    /// Emulated processor for systems that cannot handle the one with everything that QEMU knows.
     pub processor: Option<&'static str>,
     pub easy_install: EasyInstall,
 }
@@ -203,11 +203,17 @@ pub const GUESTS: &[Guest] = &[
     Guest { memory_mib: 1024, min_memory_mib: 256, disk_gib: 8, cores: 2, ..linux("alpine-x64", "Alpine Linux", X64) },
     linux("linux-x64", "Other Linux 64-bit", X64),
     other("freebsd-arm64", "FreeBSD 64-bit ARM", A64),
-    other("openbsd-arm64", "OpenBSD 64-bit ARM", A64),
+    // Its kernel panics on newer ones with an "FP exception in kernel".
+    Guest { processor: Some("neoverse-n1"), ..other("openbsd-arm64", "OpenBSD 64-bit ARM", A64) },
     other("netbsd-arm64", "NetBSD 64-bit ARM", A64),
     other("freebsd-x64", "FreeBSD 64-bit", X64),
     other("openbsd-x64", "OpenBSD 64-bit", X64),
     other("netbsd-x64", "NetBSD 64-bit", X64),
+    // It panics unless the processor is one that a Mac had.
+    Guest {
+        processor: Some("Skylake-Client-v4,vendor=GenuineIntel"),
+        ..other("darwin-x64", "Darwin and PureDarwin 64-bit", X64)
+    },
     Guest {
         disk_bus: DiskBus::Sata,
         nic: NicModel::E1000,

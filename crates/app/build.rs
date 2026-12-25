@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo::rerun-if-changed=res");
+    println!("cargo::rerun-if-env-changed=EMUPILOT_RELEASE");
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let manifest = root.join("res/app.manifest");
     println!("cargo::rustc-link-arg=/MANIFEST:EMBED");
     println!("cargo::rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
 
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("app.res");
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let release = std::env::var("EMUPILOT_RELEASE").ok().filter(|v| !v.is_empty());
+    let version = release.unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap());
     let mut res = entry(0, 0, 0, &[]);
     icon(&mut res, &root.join("res/app.ico"));
     res.extend(entry(16, 1, 0x0409, &version_info(&version)));
@@ -54,7 +56,8 @@ fn icon(res: &mut Vec<u8>, path: &Path) {
 }
 
 fn version_info(version: &str) -> Vec<u8> {
-    let parts: Vec<u16> = version.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+    let numbers = version.split('-').next().unwrap();
+    let parts: Vec<u16> = numbers.split('.').map(|p| p.parse().unwrap_or(0)).collect();
     let (high, low) = ((parts[0] as u32) << 16 | parts[1] as u32, (parts[2] as u32) << 16);
     let mut fixed = Vec::new();
     for value in [0xFEEF04BD, 0x10000, high, low, high, low, 0x3F, 0, 0x40004, 1, 0, 0, 0] {

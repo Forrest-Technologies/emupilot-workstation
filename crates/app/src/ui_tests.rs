@@ -27,6 +27,7 @@ use windows::core::*;
 use crate::app::{App, Cmd};
 use crate::dialogs;
 use crate::form::{CANCEL, Id, OK};
+use crate::gfx::{SKETCH, Sketch};
 use crate::win::*;
 
 mod inspect;
@@ -53,7 +54,7 @@ impl Driver {
             let mut class = [0u16; 16];
             unsafe {
                 let n = GetClassNameW(hwnd, &mut class) as usize;
-                if IsWindowVisible(hwnd).as_bool() && String::from_utf16_lossy(&class[..n]) == "#32770" {
+                if is_shown(hwnd) && String::from_utf16_lossy(&class[..n]) == "#32770" {
                     (*(l.0 as *mut Vec<HWND>)).push(hwnd);
                 }
             }
@@ -110,7 +111,7 @@ impl Driver {
 
     fn shot(&self, hwnd: HWND, name: &str) {
         unsafe extern "system" fn count(hwnd: HWND, l: LPARAM) -> BOOL {
-            let waiting = unsafe { IsWindowVisible(hwnd).as_bool() && GetUpdateRect(hwnd, None, false).as_bool() };
+            let waiting = unsafe { is_shown(hwnd) && GetUpdateRect(hwnd, None, false).as_bool() };
             unsafe { *(l.0 as *mut usize) += waiting as usize };
             true.into()
         }
@@ -176,7 +177,64 @@ impl Driver {
     }
 }
 
+/// Whether anything is ever shown. Services and remote shells run without a display, where Windows never asks a
+/// window to paint itself.
+fn has_display() -> bool {
+    static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWN.get_or_init(|| unsafe {
+        const VISIBLE: u32 = 1;
+        let mut flags = USEROBJECTFLAGS::default();
+        let size = size_of::<USEROBJECTFLAGS>() as u32;
+        let station = HANDLE(GetProcessWindowStation().unwrap().0);
+        let into = Some(&mut flags as *mut _ as *mut _);
+        GetUserObjectInformationW(station, UOI_FLAGS, into, size, None).is_err() || flags.dwFlags & VISIBLE != 0
+    })
+}
+
+/// `IsWindowVisible` also asks whether the desktop is visible, which it is not without a display.
+fn is_shown(hwnd: HWND) -> bool {
+    (unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32) & WS_VISIBLE.0 != 0
+}
+
+/// What one of our own windows looks like, painted into memory.
+fn sketch(hwnd: HWND) -> Option<Image> {
+    SKETCH.set(Some(Sketch::Wanted));
+    send(hwnd, WM_PAINT, 0, 0);
+    match SKETCH.take() {
+        Some(Sketch::Done(image)) => Some(image),
+        _ => None,
+    }
+}
+
+fn class_of(hwnd: HWND) -> String {
+    let mut class = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    String::from_utf16_lossy(&class[..n])
+}
+
+/// Does what Windows does when there is a display.
+fn paint_all() {
+    unsafe extern "system" fn collect(hwnd: HWND, l: LPARAM) -> BOOL {
+        if is_shown(hwnd) && class_of(hwnd).starts_with("EmuPilot") {
+            unsafe { (*(l.0 as *mut Vec<HWND>)).push(hwnd) };
+        }
+        true.into()
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    let into = LPARAM(&mut all as *mut _ as isize);
+    let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(collect), into) };
+    for window in all.clone() {
+        let _ = unsafe { EnumChildWindows(Some(window), Some(collect), into) };
+    }
+    all.into_iter().for_each(|hwnd| drop(sketch(hwnd)));
+}
+
 fn capture(hwnd: HWND, name: &str) {
+    if !has_display()
+        && let Some(image) = sketch(hwnd)
+    {
+        return std::fs::write(shots().join(format!("{name}.png")), encode_png(&image).unwrap()).unwrap();
+    }
     unsafe {
         let r = window_rect(hwnd);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
@@ -185,9 +243,7 @@ fn capture(hwnd: HWND, name: &str) {
         let bitmap = CreateCompatibleBitmap(screen, w, h);
         let old = SelectObject(dc, bitmap.into());
         // Our own windows draw with the GPU. Dialogs do not, and would be caught half painted with this flag.
-        let mut class = [0u16; 16];
-        let n = GetClassNameW(hwnd, &mut class) as usize;
-        let full = String::from_utf16_lossy(&class[..n]) != "#32770";
+        let full = class_of(hwnd) != "#32770";
         let _ = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(if full { PW_RENDERFULLCONTENT } else { 0 }));
         let header = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -303,6 +359,9 @@ impl Fixture {
                 }
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+        if !has_display() {
+            paint_all();
         }
     }
 }

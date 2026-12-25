@@ -3,23 +3,30 @@
 //! All of it is the machine that QEMU makes. Nothing here reaches the hardware or the kernel of the computer it
 //! runs on, and commands that would open files or start programs there are not passed on.
 
+pub mod atlas;
 mod cpu;
+pub mod extract;
 pub mod firmware;
 mod gdb;
 mod memory;
 pub mod packets;
 mod paging;
 mod probe;
+pub mod running;
+mod tap;
 mod trace;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::ThreadId;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use atlas::Home;
 pub use cpu::{Registers, Stop, can_change_register};
 pub use gdb::Trap;
 pub use memory::{Glance, Kind, MAX_READ, Region, Space, View};
@@ -36,9 +43,18 @@ pub struct Bench {
     probe: Mutex<Option<Probe>>,
     /// The page table that was found last.
     table: Mutex<Option<u64>>,
+    /// The one of the kernel, which stays the same until it starts anew, and an address that shows whether it has.
+    kernel: Mutex<Option<(u64, u64)>>,
     debugging: Mutex<()>,
     is_debugging: AtomicBool,
+    /// The one that is.
+    debugs: Mutex<Option<ThreadId>>,
     recordings: trace::Recordings,
+    /// What is in system registers of an ARM processor that stay the same, while it must not be stopped to ask it.
+    steady: Mutex<HashMap<String, u64>>,
+    /// Numbers of the system registers of an ARM processor.
+    system: Mutex<HashMap<String, u32>>,
+    journal: Mutex<Vec<atlas::Change>>,
 }
 
 impl Bench {
@@ -53,6 +69,8 @@ pub struct Hardware {
     sockets: Sockets,
     arch: Arch,
     cpus: u32,
+    /// Whose changes go into the journal, see [`Hardware::signed`].
+    who: Option<String>,
 }
 
 impl Vm {
@@ -72,6 +90,7 @@ impl Vm {
             sockets: Sockets::new(&self.env.run_dir, self.id),
             arch: config.arch,
             cpus: config.cpu.total(),
+            who: None,
         })
     }
 }
@@ -87,6 +106,7 @@ struct Debugging<'a> {
 
 impl Drop for Debugging<'_> {
     fn drop(&mut self) {
+        *self.hardware.session.bench.debugs.lock().unwrap() = None;
         self.hardware.session.bench.is_debugging.store(false, Ordering::SeqCst);
         if let Ok(paused) = self.hardware.is_paused() {
             self.hardware.vm.notice_pause(paused);
@@ -100,6 +120,12 @@ pub struct Slot {
     pub bus: u8,
     pub device: u8,
     pub function: u8,
+}
+
+impl std::fmt::Display for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:02x}:{:02x}.{}", self.bus, self.device, self.function)
+    }
 }
 
 impl Slot {
@@ -136,7 +162,13 @@ impl Hardware {
     fn debugging(&self) -> Debugging<'_> {
         let alone = self.session.bench.debugging.lock().unwrap();
         self.session.bench.is_debugging.store(true, Ordering::SeqCst);
+        *self.session.bench.debugs.lock().unwrap() = Some(std::thread::current().id());
         Debugging { hardware: self, _alone: alone }
+    }
+
+    /// Whether this is the thread that is debugging. Then the guest does not have to be stopped once more.
+    fn is_mine(&self) -> bool {
+        *self.session.bench.debugs.lock().unwrap() == Some(std::thread::current().id())
     }
 
     /// Asks QEMU's monitor for people. `cpu` matters to commands about a processor.
@@ -176,6 +208,12 @@ impl Hardware {
 
     pub fn port_out(&self, port: u16, width: u8, value: u64) -> Result<()> {
         self.need_ports()?;
+        let bytes = value.to_le_bytes();
+        let home = || Ok(Home::Port { port, width });
+        self.noted(home, bytes.get(..width as usize).unwrap_or(&bytes), || self.put_port(port, width, value))
+    }
+
+    fn put_port(&self, port: u16, width: u8, value: u64) -> Result<()> {
         self.with_probe(|p| p.port_out(port, width, value))
     }
 
@@ -214,6 +252,11 @@ impl Hardware {
             "Write 1, 2 or 4 bytes at a multiple of that."
         );
         ensure!(offset < 4096, "The configuration space of a PCI device has 4096 bytes.");
+        let home = || Ok(Home::Config { slot, offset, width });
+        self.noted(home, &value.to_le_bytes()[..width as usize], || self.put_config(slot, offset, width, value))
+    }
+
+    fn put_config(&self, slot: Slot, offset: u32, width: u8, value: u32) -> Result<()> {
         self.config_word(slot, offset, Some((width, value))).map(drop)
     }
 

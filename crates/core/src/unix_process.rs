@@ -67,3 +67,88 @@ impl Process {
         self.wait(Duration::from_secs(5));
     }
 }
+
+/// The memory of another process, as far as this system lets one reach it. Linux and Android do, for a process that
+/// this one has started. Others, such as macOS, do not, and then QEMU is asked instead.
+pub struct Memory {
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    pid: libc::pid_t,
+}
+
+impl Memory {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn of(pid: u32) -> std::io::Result<Self> {
+        Ok(Self { pid: pid as libc::pid_t })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub fn of(_pid: u32) -> std::io::Result<Self> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn move_bytes(&self, address: u64, local: *mut libc::c_void, length: usize, is_read: bool) -> std::io::Result<()> {
+        let mut done = 0;
+        while done < length {
+            let here = libc::iovec { iov_base: unsafe { local.cast::<u8>().add(done) }.cast(), iov_len: length - done };
+            let there =
+                libc::iovec { iov_base: (address as usize + done) as *mut libc::c_void, iov_len: length - done };
+            // SAFETY: both pieces are as long as stated, and the other process is only read or written by the kernel.
+            let moved = unsafe {
+                match is_read {
+                    true => libc::process_vm_readv(self.pid, &here, 1, &there, 1, 0),
+                    false => libc::process_vm_writev(self.pid, &here, 1, &there, 1, 0),
+                }
+            };
+            match moved {
+                -1 => return Err(std::io::Error::last_os_error()),
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                moved => done += moved as usize,
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn read(&self, address: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.move_bytes(address, buffer.as_mut_ptr().cast(), buffer.len(), true)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn write(&self, address: u64, bytes: &[u8]) -> std::io::Result<()> {
+        self.move_bytes(address, bytes.as_ptr().cast_mut().cast(), bytes.len(), false)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub fn read(&self, _address: u64, _buffer: &mut [u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub fn write(&self, _address: u64, _bytes: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    /// Processors of other systems see what was written. QEMU throws away code it has translated from memory that
+    /// the guest writes, and does not notice this, as on Windows.
+    pub fn code_changed(&self, _address: u64, _length: usize) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaches_the_memory_of_a_process() {
+        let memory = Memory::of(std::process::id()).unwrap();
+        let mut place = vec![1u8, 2, 3, 4];
+        let address = place.as_mut_ptr() as u64;
+        memory.write(address + 1, &[9, 8]).unwrap();
+        let mut seen = [0; 4];
+        memory.read(address, &mut seen).unwrap();
+        assert_eq!(seen, [1, 9, 8, 4]);
+        assert!(memory.read(16, &mut seen).is_err());
+    }
+}

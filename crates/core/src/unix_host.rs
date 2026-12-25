@@ -1,9 +1,22 @@
 use crate::model::{AccelChoice, Arch};
 use anyhow::{Result, ensure};
-pub use emupilot_machine::host::{Accel, Qemu};
+pub use emupilot_machine::host::{Accel, Qemu, audio};
 use std::os::unix::process::CommandExt;
 pub struct Host;
 impl Host {
+    /// Logical processors of this computer.
+    pub fn cpus(&self) -> u32 {
+        std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+    }
+
+    /// Largest guest that still leaves the system room to work.
+    pub fn max_guest_memory_mib(&self) -> u64 {
+        // SAFETY: these only answer questions.
+        let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+        let memory_mib = (pages.max(0) as u64).saturating_mul(size.max(0) as u64) >> 20;
+        memory_mib.saturating_sub(4096).max(memory_mib / 2)
+    }
+
     pub fn resolve_accel(&self, choice: AccelChoice, _arch: Arch, _qemu: &Qemu) -> Result<Accel> {
         ensure!(choice != AccelChoice::Hardware, "This host preview requires software emulation");
         Ok(Accel::Tcg)

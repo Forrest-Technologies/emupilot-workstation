@@ -9,6 +9,12 @@ cargo build --locked --workspace
 cargo test --locked --workspace -- --test-threads=1
 ~~~
 
+The hardware, atlas and extract tests of core boot only firmware, and are quick on their own:
+
+~~~powershell
+cargo test --locked -p emupilot-core --test hardware --test atlas --test extract
+~~~
+
 Run VM tests serially to limit peak guest memory. Some tests return early without QEMU or hardware acceleration. A green CI job alone cannot validate guest behavior.
 
 For native UI changes, run these tests on an interactive Windows host with QEMU. Each process opens a private desktop. Use a disposable test environment. Keep raw captures outside the repository. Only add approved EmuPilot screenshots after checking them for personal paths, guest data and third-party artwork.
@@ -29,8 +35,12 @@ For guest tests set EMUPILOT_UI_ISO to a verified Alpine Standard ARM64 ISO, the
 cargo test --locked -p emupilot-machine -p emupilot-tools-proto
 cargo test --locked -p emupilot-core --lib --test local_host
 cargo test --locked -p emupilot-core --test compressed -- --test-threads=1
+cargo test --locked -p emupilot-core --test hardware --test atlas --test extract -- --test-threads=1
+cargo test --locked -p emupilot-mcp --lib
 cargo run --locked -p emupilot-core --example emupilot-console -- --help
 ~~~
+
+The hardware, atlas and extract tests require QEMU for x86_64 and ARM64 together with its edk2 firmware files, which the packages of Ubuntu leave out. Homebrew has them.
 
 The compressed tests require qemu-img and qemu-io, and skip without them. Set EMUPILOT_DISK_SERVER to the absolute path of the built console to run them with the disk server as a process of its own, as the app does.
 
@@ -38,12 +48,14 @@ The local_host boot tests require QEMU and verified guest media. See the [integr
 
 ## Releases
 
-Run the [Release workflow](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/release.yml) on main and choose what to publish:
+Open pull requests against `develop`. Releases happen by themselves:
 
-- **preview** makes the next pre-release of the version in Cargo.toml, such as v0.1.0-preview.2.
-- **production** releases that version itself, such as v0.1.0, and marks it as the latest. Raise the version in Cargo.toml afterwards, and run `cargo update --workspace` for Cargo.lock.
+- **A merge to develop** publishes the next preview of the version in Cargo.toml, such as v0.1.0-preview.2.
+- **A merge of develop to main** releases that version itself, such as v0.1.0, and marks it as the latest. Raise the version in Cargo.toml on develop afterwards, and run `cargo update --workspace` for Cargo.lock. Until then, merges to main are built and tested but not released again.
 
-`gh workflow run release.yml -f kind=preview` does the same from a terminal. The workflow runs all of CI, and publishes the Windows app and the consoles for Linux and macOS only if everything passed.
+The [Release workflow](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/release.yml) can also be run by hand: a preview from develop or main, or a production release from main. `gh workflow run release.yml --ref develop -f kind=preview` does the same from a terminal. The workflow runs all of CI, and publishes the Windows app and the consoles for Linux and macOS only if everything passed.
+
+The Windows builds contain their version (EMUPILOT_RELEASE), which turns on [updates](crates/core/src/update.rs). The app takes an update from the ZIP file of a release, after comparing it with the SHA-256 digest that GitHub lists. Whoever can publish a release can therefore change the app of every user, so protect that permission.
 
 The Android preview is not part of releases, because it contains [software with other licenses](THIRD_PARTY.md).
 

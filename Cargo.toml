@@ -22,11 +22,17 @@ uuid = { version = "1", features = ["v4", "serde"] }
 socket2 = { version = "0.6", features = ["all"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset", "serde"] }
 sha2 = "0.11"
+semver = "1"
 fatfs = "0.3"
 roxmltree = "0.21"
 memchr = "2"
 brotli = "9"
 crc32fast = "1"
+flate2 = "1"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame", "safe-decode"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
 
 [profile.dev]
 opt-level = 1

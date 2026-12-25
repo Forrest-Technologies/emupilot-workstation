@@ -8,7 +8,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 
 use super::Hardware;
-use super::paging::{self, Format, Mapping, PAGE};
+use super::atlas::Scheme;
+use super::paging::{self, Mapping, PAGE};
 use crate::host::Accel;
 use crate::model::Arch;
 use crate::process::Memory;
@@ -64,10 +65,15 @@ pub struct Glance {
 pub struct View<'a> {
     hardware: &'a Hardware,
     regions: Vec<Region>,
-    process: Memory,
+    /// QEMU's own memory, where this computer lets other programs read it. Otherwise QEMU is asked for each piece.
+    process: Option<Memory>,
+    /// The system has refused to let this program read QEMU's memory.
+    is_refused: std::cell::Cell<bool>,
     /// Where regions start in the memory of QEMU.
     hosts: RefCell<HashMap<u64, u64>>,
     cache: RefCell<HashMap<u64, Vec<u8>>>,
+    /// How the first processor of a PC that was asked follows its page tables.
+    scheme: RefCell<Option<Option<Scheme>>>,
 }
 
 impl View<'_> {
@@ -75,7 +81,12 @@ impl View<'_> {
         &self.regions
     }
 
-    fn region(&self, address: u64) -> Option<&Region> {
+    /// Forgets the page tables that were read, because they can have changed.
+    pub(super) fn look_again(&self) {
+        self.cache.borrow_mut().clear();
+    }
+
+    pub(super) fn region(&self, address: u64) -> Option<&Region> {
         let at = self.regions.partition_point(|r| r.last < address);
         self.regions.get(at).filter(|r| r.start <= address)
     }
@@ -92,13 +103,42 @@ impl View<'_> {
     }
 
     /// Reads memory within one region.
-    fn read_content(&self, region: &Region, address: u64, buffer: &mut [u8]) -> Result<()> {
-        let host = self.host_address(region)? + (address - region.start);
-        self.process.read(host, buffer).with_context(|| format!("reading memory at {address:#x}"))
+    pub(super) fn read_content(&self, region: &Region, address: u64, buffer: &mut [u8]) -> Result<()> {
+        let host = self.host_address(region).map_err(|e| match region.kind {
+            // A PC has a part of the chip a second time below the first megabyte, where it looks like any other ROM.
+            Kind::Flash | Kind::Rom => {
+                anyhow!("The guest is giving commands to the flash chip {}. Try again in a moment.", region.name)
+            }
+            _ => e,
+        })?;
+        let host = host + (address - region.start);
+        let process = self.process.as_ref().filter(|_| !self.is_refused.get());
+        match process.map(|p| p.read(host, buffer)) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e))
+                if !matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported) =>
+            {
+                Err(e).with_context(|| format!("reading memory at {address:#x}"))
+            }
+            // Some systems do not let one program read another, even one it has started.
+            _ => {
+                self.is_refused.set(true);
+                let read = self.hardware.with_probe(|probe| probe.read_memory(address, buffer));
+                read.with_context(|| format!("reading memory at {address:#x}"))
+            }
+        }
+    }
+
+    /// QEMU's own memory, where only it can write.
+    fn process(&self) -> Result<&Memory> {
+        self.process.as_ref().filter(|_| !self.is_refused.get()).context(
+            "This computer does not let EmuPilot Workstation into the memory of QEMU, which this needs. It works on \
+             Windows and Linux.",
+        )
     }
 
     /// One entry of a page table. Tables are looked at again and again, so their pages are kept.
-    fn entry(&self, address: u64) -> Option<u64> {
+    pub(super) fn entry(&self, address: u64) -> Option<u64> {
         let page = address & !(PAGE - 1);
         if !self.cache.borrow().contains_key(&page) {
             let region = self.region(page).filter(|r| r.kind != Kind::Device)?;
@@ -111,12 +151,30 @@ impl View<'_> {
         Some(u64::from_le_bytes(cache[&page][at..at + 8].try_into().unwrap()))
     }
 
-    fn walk(&self, format: Format, table: u64, address: u64) -> Option<Mapping> {
-        paging::walk(format, table, address, |at| self.entry(at))
+    /// The same for tables whose entries can be shorter.
+    pub(super) fn number(&self, at: u64, width: u8) -> Option<u64> {
+        let whole = self.entry(at)?;
+        Some(if width == 8 { whole } else { whole >> ((at & 4) * 8) & 0xFFFF_FFFF })
+    }
+
+    fn scheme(&self, cpu: u32) -> Result<Option<Scheme>> {
+        if let Some(known) = &*self.scheme.borrow() {
+            return Ok(known.clone());
+        }
+        let registers = self.hardware.registers(cpu)?;
+        let of = |name| registers.get(name).unwrap_or(0);
+        let scheme = Scheme::of_pc(of("CR0"), of("CR3"), of("CR4"), of("EFER"));
+        *self.scheme.borrow_mut() = Some(scheme.clone());
+        Ok(scheme)
+    }
+
+    fn walk(&self, table: u64, address: u64) -> Option<Mapping> {
+        paging::walk(table, address, |at| self.entry(at))
     }
 
     /// Finds the top page table that knows all of `probes`, the first of them for certain.
-    fn find_table(&self, format: Format, probes: &[u64]) -> Result<Option<u64>> {
+    /// `leads_to` is where the first of them has to be in the machine's memory, if that is known.
+    fn find_table(&self, probes: &[u64], leads_to: Option<u64>) -> Result<Option<u64>> {
         let is_ram = |at: u64| self.region(at).is_some_and(|r| r.kind == Kind::Ram);
         let mut buffer = vec![0; PIECE];
         for region in self.regions.iter().filter(|r| r.kind == Kind::Ram) {
@@ -126,8 +184,9 @@ impl View<'_> {
                 self.read_content(region, start, piece)?;
                 for (page, at) in piece.as_chunks::<{ PAGE as usize }>().0.iter().zip((start..).step_by(PAGE as usize))
                 {
-                    if paging::may_be_top(format, page, probes[0], is_ram)
-                        && probes.iter().all(|p| self.walk(format, at, *p).is_some_and(|m| is_ram(m.physical)))
+                    if paging::may_be_top(page, probes[0], is_ram)
+                        && probes.iter().all(|p| self.walk(at, *p).is_some_and(|m| is_ram(m.physical)))
+                        && leads_to.is_none_or(|to| self.walk(at, probes[0]).is_some_and(|m| m.physical == to))
                     {
                         return Ok(Some(at));
                     }
@@ -139,10 +198,6 @@ impl View<'_> {
 }
 
 impl Hardware {
-    fn format(&self) -> Format {
-        if self.arch == Arch::Aarch64 { Format::Arm } else { Format::X86 }
-    }
-
     /// The regions of the machine's memory, or of the ports of a PC.
     pub fn map(&self, ports: bool) -> Result<Vec<Region>> {
         Ok(parse_map(&self.monitor(None, "info mtree -f")?, ports))
@@ -152,14 +207,16 @@ impl Hardware {
         Ok(View {
             hardware: self,
             regions: self.map(false)?,
-            process: Memory::of(self.session.pid()).context("opening the memory of the virtual machine")?,
+            process: Memory::of(self.session.pid()).ok(),
+            is_refused: Default::default(),
             hosts: RefCell::default(),
             cache: RefCell::default(),
+            scheme: RefCell::default(),
         })
     }
 
     /// Calls `each` with the parts of a range of virtual or physical addresses that are in one piece.
-    fn pieces(
+    pub(super) fn pieces(
         &self,
         view: &View,
         space: Space,
@@ -242,6 +299,11 @@ impl Hardware {
     /// Writes memory, device registers, or the content of the firmware chips. The last is gone when the machine
     /// is powered off, and only guests that use the real processor notice it at once.
     pub fn write(&self, space: Space, address: u64, bytes: &[u8], width: u8) -> Result<()> {
+        self.noted(|| self.spots(space, address, bytes.len()), bytes, || self.put(space, address, bytes, width))
+    }
+
+    /// Like [`Hardware::write`], without a word about it in the journal.
+    pub(super) fn put(&self, space: Space, address: u64, bytes: &[u8], width: u8) -> Result<()> {
         let view = self.view()?;
         // Nothing should be half written because the end turns out to be out of reach.
         self.pieces(&view, space, address, bytes.len(), |region, physical, part| match region.kind {
@@ -262,11 +324,12 @@ impl Hardware {
                 Kind::Ram => {
                     self.with_probe(|probe| probe.write_memory(physical, part))?;
                     let host = view.host_address(region)? + (physical - region.start);
-                    Ok(view.process.code_changed(host, part.len())?)
+                    // Without a way into QEMU, its processors find out on their own.
+                    Ok(view.process.as_ref().map_or(Ok(()), |p| p.code_changed(host, part.len()))?)
                 }
                 Kind::Rom | Kind::Flash => {
                     let host = view.host_address(region)? + (physical - region.start);
-                    Ok(view.process.write(host, part)?)
+                    Ok(view.process()?.write(host, part)?)
                 }
             }
         })
@@ -288,7 +351,7 @@ impl Hardware {
         for region in view.regions.iter().filter(|r| r.kind != Kind::Device) {
             let (first, last) = (region.start.max(within.start), region.last.min(within.end.saturating_sub(1)));
             // While the guest writes to a flash chip, nothing can be read there.
-            if first > last || (region.kind == Kind::Flash && view.host_address(region).is_err()) {
+            if first > last || (region.kind != Kind::Ram && view.host_address(region).is_err()) {
                 continue;
             }
             for start in (first..=last).step_by(PIECE) {
@@ -312,7 +375,15 @@ impl Hardware {
     pub fn translate(&self, view: &View, cpu: u32, table: Option<u64>, address: u64) -> Result<Mapping> {
         let nowhere = || anyhow!("{address:#x} is not in memory for this processor and address space.");
         if let Some(table) = table {
-            return view.walk(self.format(), table, address).with_context(nowhere);
+            if self.arch == Arch::Aarch64 {
+                return view.walk(table, address).with_context(nowhere);
+            }
+            // Those of a PC look different in 16, 32 and 64-bit systems.
+            let scheme = view.scheme(cpu)?.context("Paging is off, so there is no other page table to use.")?;
+            let scheme = scheme.with_root(table);
+            let steps = scheme.walk(address, |at| view.number(at, scheme.width));
+            let physical = steps.last().and_then(|s| scheme.target(s, address)).with_context(nowhere)?;
+            return Ok(Mapping { physical, left: PAGE - address % PAGE });
         }
         let answer = self.monitor(Some(cpu), &format!("gva2gpa {address:#x}"))?;
         if let Some(physical) = answer.strip_prefix("gpa: 0x").and_then(|p| u64::from_str_radix(p.trim(), 16).ok()) {
@@ -322,7 +393,7 @@ impl Hardware {
         // on the real processor.
         ensure!(self.arch == Arch::Aarch64 && self.session.accel == Accel::Whpx, nowhere());
         let table = self.table_in_use(view, cpu, address)?;
-        view.walk(Format::Arm, table, address).with_context(nowhere)
+        view.walk(table, address).with_context(nowhere)
     }
 
     /// The top page table for an address, recognized by what the processor is doing: its registers hold addresses
@@ -332,29 +403,47 @@ impl Hardware {
         let registers = self.registers(cpu)?;
         let mut probes: Vec<u64> = ["PC", "X30", "X29"].iter().filter_map(|r| registers.get(r)).collect();
         probes.retain(|p| *p != 0 && upper(*p) == upper(address));
+        let bench = &self.session.bench;
+        let kernel = bench.kernel.lock().unwrap().filter(|_| upper(address) == 1);
+        let kernel = kernel.filter(|(table, probe)| view.walk(*table, *probe).is_some()).map(|k| k.0);
         if probes.is_empty() {
+            if let Some(table) = kernel {
+                return Ok(table);
+            }
             let (side, other) = if upper(address) == 1 { ("a program", "kernel") } else { ("the kernel", "program") };
             bail!(
                 "Processor {cpu} is running {side} right now, so its {other} addresses cannot be followed. \
                  Try again, use another processor, or name the page table."
             );
         }
-        let bench = &self.session.bench;
         let known = *bench.table.lock().unwrap();
-        let fits = |table| probes.iter().all(|p| view.walk(Format::Arm, table, *p).is_some());
-        if let Some(table) = known.filter(|t| fits(*t)) {
+        let fits = |table: &u64| probes.iter().all(|p| view.walk(*table, *p).is_some());
+        if let Some(table) = kernel.filter(fits).or(known.filter(fits)) {
             return Ok(table);
         }
         // The other two are often not what they are supposed to be, such as in code without a stack frame.
-        let mut table = view.find_table(Format::Arm, &probes)?;
+        let mut table = view.find_table(&probes, None)?;
         if table.is_none() && probes.len() > 1 {
-            table = view.find_table(Format::Arm, &probes[..1])?;
+            table = view.find_table(&probes[..1], None)?;
         }
         let table = table.context(
             "The page tables in use could not be found. Only tables with pages of 4 KB and four levels are known.",
         )?;
-        *bench.table.lock().unwrap() = Some(table);
+        match upper(address) {
+            1 => *bench.kernel.lock().unwrap() = Some((table, probes[0])),
+            _ => *bench.table.lock().unwrap() = Some(table),
+        }
         Ok(table)
+    }
+
+    /// Finds the page tables of the kernel by something of which both addresses are known. That also works while the
+    /// processor is running a program.
+    pub(super) fn learn_kernel_table(&self, view: &View, address: u64, physical: u64) -> Result<bool> {
+        let found = view.find_table(&[address], Some(physical))?;
+        if let Some(table) = found {
+            *self.session.bench.kernel.lock().unwrap() = Some((table, address));
+        }
+        Ok(found.is_some())
     }
 }
 

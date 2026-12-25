@@ -709,6 +709,7 @@ mod tests {
     }
 
     /// Uses the PowerShell of this computer, which is the same as the one in guests.
+    #[cfg(windows)]
     #[test]
     fn powershell_scripts_end_with_the_right_code() {
         use std::os::windows::process::CommandExt;

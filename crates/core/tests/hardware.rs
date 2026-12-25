@@ -39,7 +39,8 @@ fn memory_and_devices_work(vm: &Arc<Vm>) {
     let device = map.iter().find(|r| r.kind == Kind::Device && !r.name.contains("flash")).unwrap();
     let seen = hardware.glance(Space::Physical, device.start, 16).unwrap();
     assert_eq!((seen.kind, seen.name.as_str(), seen.bytes.len()), (Kind::Device, device.name.as_str(), 0));
-    let ram = map.iter().rfind(|r| r.kind == Kind::Ram).unwrap();
+    // The memory of the machine itself, because the firmware may still be moving that of its devices.
+    let ram = map.iter().filter(|r| r.kind == Kind::Ram).max_by_key(|r| r.last - r.start).unwrap();
     assert_eq!(hardware.glance(Space::Physical, ram.last - 7, 64).unwrap().bytes.len(), 8);
     assert!(hardware.glance(Space::Physical, 0x7F_FFFF_0000, 4).is_err());
 
@@ -150,7 +151,7 @@ fn hardware_text(vm: &Arc<Vm>, command: &str) -> String {
 #[test]
 fn hardware_of_an_accelerated_arm_machine() {
     let Some(lab) = Lab::new("low") else { return };
-    if !lab.env.host.whpx || Arch::HOST != Arch::Aarch64 {
+    if !lab.has_whpx() || Arch::HOST != Arch::Aarch64 {
         return eprintln!("skipped: needs hardware virtualization on ARM64");
     }
     let vm = lab.create("alpine-arm64", |c| c.cpu.cores = 2);
