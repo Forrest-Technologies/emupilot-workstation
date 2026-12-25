@@ -281,6 +281,7 @@ dependencies = [
  "anyhow",
  "crc32fast",
  "emupilot-machine",
+ "emupilot-mcp",
  "emupilot-tools-proto",
  "fatfs",
  "flate2",

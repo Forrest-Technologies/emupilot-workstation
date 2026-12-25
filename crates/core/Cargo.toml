@@ -37,6 +37,8 @@ windows = { version = "0.101", features = [
 
 [dev-dependencies]
 flate2.workspace = true
+# The console serves agents too. A crate may use one that uses it for its examples and tests.
+emupilot-mcp.workspace = true
 emupilot-machine = { workspace = true, features = ["test-fixtures"] }
 
 [target.'cfg(unix)'.dependencies]
