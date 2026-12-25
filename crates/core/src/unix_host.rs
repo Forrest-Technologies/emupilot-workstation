@@ -1,6 +1,6 @@
 use crate::model::{AccelChoice, Arch};
 use anyhow::{Result, ensure};
-pub use emupilot_machine::host::{Accel, Qemu};
+pub use emupilot_machine::host::{Accel, Qemu, audio};
 use std::os::unix::process::CommandExt;
 pub struct Host;
 impl Host {

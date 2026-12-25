@@ -41,6 +41,7 @@ use crate::prefs::Prefs;
 use crate::process::Process;
 use crate::qmp::{Qmp, QmpEvent};
 use crate::remote::Calls;
+use crate::settings::{self, Template};
 use crate::shares::{Desk, Pasted};
 use crate::snapshot::{Captured, Snapshots};
 use crate::transfer::Offers;
@@ -577,6 +578,7 @@ impl Vm {
             sockets: &sockets,
             run_dir: &self.env.run_dir,
             networks: &networks,
+            audio: crate::host::audio(),
             nvram: nvram.as_deref(),
             seed: config.setup_volume.as_deref().filter(|f| self.folder().join(f).exists()),
             restore: config.saved_state.is_some(),
@@ -647,24 +649,36 @@ impl Vm {
             set_link(&session.qmp, nic, false)?;
         }
         if config.setup_volume.is_some() && catalog::guest(&config.guest, config.arch).family == Family::Windows {
-            self.confirm_disc_boot(accel);
+            self.confirm_disc_boot();
         }
         Ok(())
     }
 
-    /// Windows discs only start when a key is pressed within a few seconds, which would stall Automated setup.
-    /// Once Windows is on the disk the firmware prefers it, and a stray space does nothing.
-    fn confirm_disc_boot(self: &Arc<Self>, accel: Accel) {
-        let vm = Arc::downgrade(self);
-        let seconds = if accel == Accel::Whpx { 20 } else { 90 };
+    /// Windows discs only start when a key is pressed within a few seconds, which would stall Automated setup. When
+    /// that is depends on how fast this computer is, so it goes on until a system is being loaded from any drive.
+    fn confirm_disc_boot(self: &Arc<Self>) {
+        const LONGEST: Duration = Duration::from_secs(15 * 60);
+        /// Firmware and the question itself are far smaller than a system.
+        const LOADING: u64 = 16 << 20;
+        let (vm, end) = (Arc::downgrade(self), Instant::now() + LONGEST);
         std::thread::spawn(move || {
-            for _ in 0..seconds {
+            while Instant::now() < end {
                 std::thread::sleep(Duration::from_secs(1));
-                if !vm.upgrade().is_some_and(|vm| vm.send_keys(&["spc"]).is_ok()) {
+                let Some(vm) = vm.upgrade().filter(|vm| vm.power().is_live()) else { break };
+                if vm.most_read().is_ok_and(|bytes| bytes > LOADING) {
                     break;
                 }
+                // One that does not get through is no reason to give up.
+                let _ = vm.send_keys(&["spc"]);
             }
         });
+    }
+
+    /// How much the guest has read from the drive that it has read the most from.
+    fn most_read(&self) -> Result<u64> {
+        let all = self.live()?.qmp.execute("query-blockstats", Value::Null)?;
+        let read = |drive: &Value| drive["stats"]["rd_bytes"].as_u64();
+        Ok(all.as_array().into_iter().flatten().filter_map(read).max().unwrap_or(0))
     }
 
     /// What a raw disk holds may look like an overlay, but is up to the guest.
@@ -704,17 +718,26 @@ impl Vm {
     }
 
     fn prepare_nvram(&self, config: &VmConfig, qemu: &Qemu) -> Result<Option<String>> {
-        let Some(template) = plan::nvram_template(config) else { return Ok(None) };
+        let Some(template) = settings::template(config, qemu) else { return Ok(None) };
         let (found, [name, _]) = (self.nvram_file(), self.nvram_names());
         if found != name {
             std::fs::rename(self.folder().join(found), self.folder().join(&name))
                 .context("renaming the firmware settings file")?;
         }
         if !self.folder().join(&name).exists() {
-            let template = qemu.share(template);
-            Images { qemu, folder: self.folder() }
-                .convert(&template.to_string_lossy(), &name, "qcow2", "", &|_| {})
-                .context("creating the firmware settings file")?;
+            let create = |from: &Path| {
+                Images { qemu, folder: self.folder() }.convert(&from.to_string_lossy(), &name, "qcow2", "", &|_| {})
+            };
+            match template {
+                Template::File(file) => create(&file),
+                Template::Blank(bytes) => {
+                    let file = self.folder().join(format!("{name}.blank"));
+                    let created = std::fs::write(&file, bytes).map_err(Into::into).and_then(|()| create(&file));
+                    let _ = std::fs::remove_file(&file);
+                    created
+                }
+            }
+            .context("creating the firmware settings file")?;
         }
         Ok(Some(name))
     }

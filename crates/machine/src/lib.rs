@@ -18,4 +18,5 @@ pub mod packed;
 pub mod plan;
 pub mod prefs;
 pub mod qmp;
+pub mod settings;
 pub mod snapshot;

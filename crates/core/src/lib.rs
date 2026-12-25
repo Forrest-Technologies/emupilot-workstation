@@ -18,5 +18,6 @@ pub mod vm;
 
 // Keep the original import paths for the desktop, MCP and integration tests.
 pub use emupilot_machine::{
-    agents, base64, catalog, display, guest, image, iso, keys, lan, model, net, packed, plan, prefs, qmp, snapshot,
+    agents, base64, catalog, display, guest, image, iso, keys, lan, model, net, packed, plan, prefs, qmp, settings,
+    snapshot,
 };

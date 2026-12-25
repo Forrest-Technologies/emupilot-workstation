@@ -118,6 +118,33 @@ impl Qemu {
     }
 }
 
+/// The way QEMU plays sound. On Windows it looks at the devices of this moment, because QEMU does not start when the
+/// one that also records finds nothing to record from.
+pub fn audio() -> &'static str {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Media::Audio::{waveInGetNumDevs, waveOutGetNumDevs};
+        let (speakers, microphones) = unsafe { (waveOutGetNumDevs(), waveInGetNumDevs()) };
+        windows_audio(speakers > 0, microphones > 0)
+    }
+    #[cfg(not(windows))]
+    match std::env::consts::OS {
+        "macos" => "coreaudio",
+        "android" => "sdl",
+        _ => "pa",
+    }
+}
+
+#[cfg(windows)]
+fn windows_audio(speakers: bool, microphones: bool) -> &'static str {
+    match (speakers, microphones) {
+        (true, true) => "dsound",
+        (true, false) => "sdl",
+        // Guests can still play sound, it just goes nowhere.
+        (false, _) => "none",
+    }
+}
+
 fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     let mut parts = text.split_once("version ")?.1.split(|c: char| !c.is_ascii_digit()).map(str::parse);
     Some((parts.next()?.ok()?, parts.next()?.ok()?, parts.next().and_then(Result::ok).unwrap_or(0)))
@@ -203,6 +230,15 @@ fn json_text(mut bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn starts_without_anything_to_record_from() {
+        assert_eq!(windows_audio(true, true), "dsound");
+        assert_eq!(windows_audio(true, false), "sdl");
+        assert_eq!(windows_audio(false, true), "none");
+        assert_eq!(windows_audio(false, false), "none");
+    }
+
     #[test]
     fn prints_names_like_qemu() {
         let cases: [(&[u8], &str); 6] = [

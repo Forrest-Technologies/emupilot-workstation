@@ -362,9 +362,14 @@ impl Wizard<'_> {
             Page::Account => {
                 let Some(guest) = self.detected else { return };
                 let windows = guest.easy_install == EasyInstall::Windows;
-                [EDITION_LABEL, EDITION, KEY_LABEL, KEY].iter().for_each(|id| d.show(*id, windows));
+                let editions = setup::editions(guest, &self.media_label);
+                [EDITION_LABEL, EDITION].iter().for_each(|id| d.show(*id, windows));
+                // Windows to try out takes no key.
+                let takes_key = windows && editions.iter().any(|e| !e.1.is_empty());
+                [KEY_LABEL, KEY].iter().for_each(|id| d.show(*id, takes_key));
                 if windows {
-                    d.fill_combo(EDITION, setup::editions(guest).iter().map(|e| e.0), Some(self.edition));
+                    self.edition = self.edition.min(editions.len() - 1);
+                    d.fill_combo(EDITION, editions.iter().map(|e| e.0), Some(self.edition));
                     d.hint(KEY, "Optional. Windows can be activated later.");
                 }
                 d.set_text(FULL_NAME, &self.account.full_name);
@@ -770,7 +775,10 @@ impl Wizard<'_> {
         let windows = self.vm.guest.easy_install == EasyInstall::Windows;
         let easy = self.easy_install().then(|| Answers {
             account: self.account.clone(),
-            edition: setup::editions(self.vm.guest).get(self.edition).map_or("", |e| e.0).to_owned(),
+            edition: {
+                let editions = setup::editions(self.vm.guest, &self.media_label);
+                editions.get(self.edition).map_or("", |e| e.0).to_owned()
+            },
             product_key: self.product_key.clone(),
             media_label: self.media_label.clone(),
             locale: host_locale(),
