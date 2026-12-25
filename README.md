@@ -148,7 +148,7 @@ This knows the programs of DOS, Windows, ReactOS, Linux and TempleOS. In other s
 
 | Host | Status |
 | --- | --- |
-| Android, ARM64 | Preview app that runs one ARM64 or x86_64 guest at a time, emulated. You have to build the APK yourself. See the [Android README](crates/android/README.md). |
+| Android, ARM64 | Preview app that runs one ARM64 or x86_64 guest at a time, emulated. Download the APK from the [latest release](https://github.com/Forrest-Technologies/emupilot-workstation/releases/latest). See the [Android README](crates/android/README.md). |
 | Linux, x86_64 and ARM64 | Console for the machines and for AI agents (`emupilot-console mcp`), emulated. The builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. |
 | macOS, Intel and Apple Silicon | Console for the machines and for AI agents (`emupilot-console mcp`), emulated |
 

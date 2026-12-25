@@ -1,10 +1,10 @@
 # Android ARM64 device preview
 
-This private test build runs a local ARM64 QEMU process under the app UID. The Rust NativeActivity connects to QMP and RFB through Unix sockets in internal app storage. The test profile uses software emulation, 2 vCPUs, 1 GiB of guest memory, a sparse 2 GiB qcow2 disk and Alpine Standard 3.25.1 ARM64 live media. Preview 3 uses the desktop VM engine and .ftvm configuration files. It requests INTERNET for optional guest NAT, which defaults to off. No remote VM server is involved.
+The Android preview runs a local ARM64 QEMU process under the app UID. The Rust NativeActivity connects to QMP and RFB through Unix sockets in internal app storage. The test profile uses software emulation, 2 vCPUs, 1 GiB of guest memory, a sparse 2 GiB qcow2 disk and Alpine Standard 3.25.1 ARM64 live media. Preview 3 uses the desktop VM engine and .ftvm configuration files. It requests INTERNET for optional guest NAT, which defaults to off. No remote VM server is involved.
 
 ## Phone and tablet test
 
-1. Install the update APK over Preview 1 or 2 without clearing storage. It reuses the private Alpine ISO. For a fresh installation use the full APK. The manifest targets ARM64 devices starting at API 28.
+1. Download emupilot-<version>-android-arm64.apk from the [latest release](https://github.com/Forrest-Technologies/emupilot-workstation/releases/latest) and open it on the device. Each release installs over the last one and keeps its machines. A build you signed yourself has to be uninstalled first, because Android only updates an app signed with the same key. The app needs an ARM64 device with Android 9 (API 28) or later.
 2. Select **Start VM**. Alpine uses direct kernel boot and a serial terminal. **Type** requests the system keyboard. **Keys** opens the scancode keyboard as a fallback. Sign in as **root** without a password. Check that **uname -m** prints **aarch64**.
 3. **Video** switches to the graphical console. **Serial** returns to the terminal. Under **More**, test Pause, Resume, Snapshot and Suspend. The next launch of a suspended machine should restore its state. To discard current changes and return to a snapshot, use **Settings**, **Snapshots**, select a checkpoint, tap **Restore** and confirm.
 4. Use **+ New** to create a machine. Tap values under **Settings** to change core count, memory, disk capacity before creation, boot mode and NAT. Power off the machine before editing. In Android Files, share a trusted ISO to EmuPilot and select **ARM64** or **x86_64** to match the guest. The app copies it into private storage and creates a UEFI machine. After installation choose disk boot. A live session normally loses unsaved changes on reboot.
@@ -18,7 +18,7 @@ Only one guest runs at once. The ARM64 APK includes ARM64 and x86_64 system emul
 
 ## Rebuild privately
 
-The Rust source is Apache-2.0. The payload contains separately licensed QEMU, firmware, libraries, a fallback font and Alpine software. The project does not publish those binaries. Before distributing a combined package, review the licenses, attribution and corresponding source requirements for the exact payload. A local preview signing key is unsuitable for production.
+The Rust source is Apache-2.0. The payload contains separately licensed QEMU, firmware, libraries, a fallback font and Alpine software. Releases publish that combined package. Before distributing your own, review the licenses, attribution and corresponding source requirements for the exact payload. A local preview signing key cannot update the released app.
 
 Use a Linux shell with Bash, curl, dpkg-deb, coreutils, fonts-dejavu-core and the common Debian license files. Run **bash crates/android/stage.sh**. It checks each Termux package against the SHA-256 recorded in [packages.txt](packages.txt). That list was generated from an authenticated Termux ARM64 package index. If the rolling mirror drops a version, supply an existing cache via TERMUX_DEBS with files named after the package and a .deb extension. Keep the output outside Git. The build stages the executable and shared library files listed in [libraries.txt](libraries.txt) under lib/arm64-v8a. At runtime the app creates versioned library aliases and extracts only data assets into its private directory.
 

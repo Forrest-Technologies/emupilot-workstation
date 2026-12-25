@@ -10,7 +10,7 @@ The application icon and vector flight mark were drawn for EmuPilot. Control gly
 - Windows guest drivers are obtained separately from the [virtio-win project](https://github.com/virtio-win/virtio-win-pkg-scripts). Users supply their own guest operating systems and installation media. Names of other products and formats identify interoperability.
 - Before distributing a bundle containing third-party binaries, review the exact builds, preserve applicable notices, and fulfill corresponding source obligations where required. This repository does not provide a redistribution package for those components.
 
-The [private Android build](crates/android/README.md) stages separately licensed Termux binaries, QEMU firmware, DejaVu Sans and Alpine media locally. The [package manifest](crates/android/packages.txt) records pinned hashes. The test APK is excluded from public CI artifacts.
+The [Android app](crates/android/README.md) contains separately licensed Termux binaries, among them QEMU (GPL version 2), QEMU firmware, DejaVu Sans and Alpine media. The [package manifest](crates/android/packages.txt) records their pinned hashes and upstream projects, and the [Termux package recipes](https://github.com/termux/termux-packages) show how each was built. Their license texts are inside the APK under assets/licenses, and the APK of every release is published with the release.
 
 ## Rust dependencies
 
