@@ -281,8 +281,6 @@ jobs:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    # Remove this once it has passed on both. Until then it only informs, and does not hold up a release.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
         with:
@@ -293,7 +291,7 @@ jobs:
           "$brew" install qemu
           echo "$("$brew" --prefix qemu)/bin" >> "$GITHUB_PATH"
       - run: qemu-img --version
-      - run: cargo test --locked -p emupilot-core --test hardware --test atlas --test extract -- --test-threads=1
+      - run: cargo test --locked -p emupilot-core --test hardware --test atlas --test extract --no-fail-fast -- --test-threads=1 --nocapture
   android-native:
     runs-on: ubuntu-latest
     steps:
