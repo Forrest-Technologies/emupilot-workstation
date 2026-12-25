@@ -21,7 +21,7 @@ const TELLING: [&str; 8] = ["comm", "name", "pid", "id", "tgid", "state", "__sta
 /// Bytes of memory and where they are.
 pub struct Window {
     pub bytes: Vec<u8>,
-    parts: Vec<(u64, usize)>,
+    pub(super) parts: Vec<(u64, usize)>,
 }
 
 impl Window {
@@ -30,7 +30,7 @@ impl Window {
         self.parts.first().map(|p| p.0)
     }
 
-    fn part(&self, at: usize, length: usize) -> Home {
+    pub(super) fn part(&self, at: usize, length: usize) -> Home {
         let (mut skip, mut left) = (at, length);
         let mut found = Vec::new();
         for (address, size) in &self.parts {
@@ -98,11 +98,11 @@ impl Object {
 impl Atlas<'_> {
     pub fn window(&self, space: Space, address: u64, length: usize) -> Result<Window> {
         let mut window = Window { bytes: Vec::with_capacity(length), parts: Vec::new() };
-        self.hardware.pieces(&self.view, space, address, length, |region, physical, part| {
+        let view = self.view()?;
+        self.hardware.pieces(view, space, address, length, |region, physical, part| {
             ensure!(region.kind != Kind::Device, no_touch(&region.name, physical));
-            let mut bytes = vec![0; part.len()];
-            self.view.read_content(region, physical, &mut bytes)?;
-            window.bytes.extend(bytes);
+            window.bytes.resize(part.end, 0);
+            view.read_content(region, physical, &mut window.bytes[part.clone()])?;
             window.parts.push((physical, part.len()));
             Ok(())
         })?;

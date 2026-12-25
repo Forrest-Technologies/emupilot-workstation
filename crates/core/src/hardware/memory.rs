@@ -77,6 +77,46 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
+    /// Read a preview using this same address map, leaving devices untouched.
+    pub fn glance(&self, space: Space, address: u64, length: usize) -> Result<Glance> {
+        self.glance_parts(space, address, length, |_, _| {})
+    }
+
+    pub(super) fn glance_parts(
+        &self,
+        space: Space,
+        address: u64,
+        length: usize,
+        mut record: impl FnMut(u64, usize),
+    ) -> Result<Glance> {
+        ensure!(length > 0 && length <= MAX_READ, "Read between 1 byte and {} MB at a time.", MAX_READ >> 20);
+        let length = length.min(usize::try_from(u64::MAX - address).unwrap_or(usize::MAX));
+        let mut seen: Option<Glance> = None;
+        let result = self.hardware.pieces(self, space, address, length, |region, physical, part| {
+            let glance = seen.get_or_insert_with(|| Glance {
+                physical,
+                kind: region.kind,
+                name: region.name.clone(),
+                bytes: Vec::new(),
+            });
+            ensure!(region.kind != Kind::Device, "{} is a device.", region.name);
+            let before = glance.bytes.len();
+            glance.bytes.resize(part.end, 0);
+            if let Err(e) = self.read_content(region, physical, &mut glance.bytes[part]) {
+                // A partial result must contain only bytes that were read successfully.
+                glance.bytes.truncate(before);
+                return Err(e);
+            }
+            record(physical, glance.bytes.len() - before);
+            Ok(())
+        });
+        match (seen, result) {
+            (Some(glance), _) if glance.kind == Kind::Device || !glance.bytes.is_empty() => Ok(glance),
+            (_, Err(e)) => Err(e),
+            _ => bail!("Nothing is at {address:#x}."),
+        }
+    }
+
     pub fn regions(&self) -> &[Region] {
         &self.regions
     }
@@ -140,15 +180,17 @@ impl View<'_> {
     /// One entry of a page table. Tables are looked at again and again, so their pages are kept.
     pub(super) fn entry(&self, address: u64) -> Option<u64> {
         let page = address & !(PAGE - 1);
-        if !self.cache.borrow().contains_key(&page) {
-            let region = self.region(page).filter(|r| r.kind != Kind::Device)?;
-            let mut bytes = vec![0; PAGE as usize];
-            self.read_content(region, page, &mut bytes).ok()?;
-            self.cache.borrow_mut().insert(page, bytes);
-        }
-        let cache = self.cache.borrow();
         let at = (address - page) as usize & !7;
-        Some(u64::from_le_bytes(cache[&page][at..at + 8].try_into().unwrap()))
+        let value = |bytes: &[u8]| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        if let Some(bytes) = self.cache.borrow().get(&page) {
+            return Some(value(bytes));
+        }
+        let region = self.region(page).filter(|r| r.kind != Kind::Device)?;
+        let mut bytes = vec![0; PAGE as usize];
+        self.read_content(region, page, &mut bytes).ok()?;
+        let entry = value(&bytes);
+        self.cache.borrow_mut().insert(page, bytes);
+        Some(entry)
     }
 
     /// The same for tables whose entries can be shorter.
@@ -273,27 +315,7 @@ impl Hardware {
     /// serial port forgets a character once it was read.
     pub fn glance(&self, space: Space, address: u64, length: usize) -> Result<Glance> {
         ensure!(length > 0 && length <= MAX_READ, "Read between 1 byte and {} MB at a time.", MAX_READ >> 20);
-        let length = length.min(usize::try_from(u64::MAX - address).unwrap_or(usize::MAX));
-        let view = self.view()?;
-        let mut seen: Option<Glance> = None;
-        let result = self.pieces(&view, space, address, length, |region, physical, part| {
-            let glance = seen.get_or_insert_with(|| Glance {
-                physical,
-                kind: region.kind,
-                name: region.name.clone(),
-                bytes: Vec::new(),
-            });
-            ensure!(region.kind != Kind::Device, "{} is a device.", region.name);
-            let mut bytes = vec![0; part.len()];
-            view.read_content(region, physical, &mut bytes)?;
-            glance.bytes.extend(bytes);
-            Ok(())
-        });
-        match (seen, result) {
-            (Some(glance), _) if glance.kind == Kind::Device || !glance.bytes.is_empty() => Ok(glance),
-            (_, Err(e)) => Err(e),
-            _ => bail!("Nothing is at {address:#x}."),
-        }
+        self.view()?.glance(space, address, length)
     }
 
     /// Writes memory, device registers, or the content of the firmware chips. The last is gone when the machine
@@ -459,7 +481,7 @@ fn check_access(address: u64, length: usize, width: u8) -> Result<()> {
 }
 
 /// Reads the output of `info mtree -f`.
-fn parse_map(text: &str, ports: bool) -> Vec<Region> {
+pub(super) fn parse_map(text: &str, ports: bool) -> Vec<Region> {
     let wanted = if ports { " AS \"I/O\"," } else { " AS \"memory\"," };
     let views = text.split("FlatView #").filter(|v| v.lines().any(|l| l.starts_with(wanted)));
     let mut regions: Vec<Region> = Vec::new();

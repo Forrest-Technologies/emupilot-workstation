@@ -24,6 +24,19 @@ pub struct Hex {
 impl Hex {
     /// Takes in what was read. Bytes that were seen before and are different now start to glow.
     pub fn show(&mut self, base: u64, bytes: Vec<u8>, now: Instant) {
+        // Live refresh usually covers exactly the same addresses. Preserve old
+        // highlights and only touch timestamps for bytes that actually changed.
+        if base == self.base && bytes.len() == self.bytes.len() {
+            if self.bytes != bytes {
+                for (index, (old, new)) in self.bytes.iter().zip(&bytes).enumerate() {
+                    if old != new {
+                        self.changed[index] = Some(now);
+                    }
+                }
+                self.bytes = bytes;
+            }
+            return;
+        }
         let known = |i: usize| {
             let at = (base + i as u64).checked_sub(self.base)? as usize;
             Some((*self.bytes.get(at)?, self.changed[at]))
@@ -162,6 +175,21 @@ mod tests {
         hex.show(0x1000, bytes.to_vec(), Instant::now());
         hex.select(0x1000);
         hex
+    }
+
+    #[test]
+    fn refresh_preserves_existing_glow_and_staged_edits() {
+        let mut h = shown(&[1, 2, 3]);
+        let base = h.base;
+        let now = Instant::now();
+        h.staged.insert(base, 9);
+        h.show(base, vec![1, 5, 3], now);
+        let later = now + GLOW / 2;
+        h.show(base, vec![1, 5, 3], later);
+        h.show(base, vec![1, 5, 4], later);
+        assert_eq!(h.glow(1, later), 0.5);
+        assert_eq!(h.glow(2, later), 1.0);
+        assert_eq!(h.byte(base), Some(9));
     }
 
     #[test]

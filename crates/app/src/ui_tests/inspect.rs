@@ -74,6 +74,8 @@ fn work(f: &Fixture, vm: &Arc<Vm>, label: &str) {
     rest(f, &i);
     assert!(i.place().0.is_empty() && i.offers(|s| matches!(s, Spot::Visit(_))) > 4, "{}", i.message());
     shot("machine");
+    i.check_navigation_queue();
+    rest(f, &i);
     click(Spot::Visit("cpu0".into()));
     assert!(i.place().1.iter().any(|(name, _)| name == "position"), "{:?}", i.place());
     shot("machine-cpu");

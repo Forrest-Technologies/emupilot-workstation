@@ -6,7 +6,7 @@
 use std::io::{self, BufReader, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -344,6 +344,10 @@ impl Format {
         })
     }
 
+    fn swapped(&self) -> bool {
+        self.bytes == 4 && self.parts == [(0, 8), (8, 8), (16, 8)]
+    }
+
     fn convert_from(&self, from: &Frame, to: &mut Frame, area: &Area) {
         if !from.contains(area) || !to.contains(area) {
             return;
@@ -352,7 +356,12 @@ impl Format {
         let target = to.own();
         for (y, row) in source.chunks_exact(area.w).enumerate() {
             let start = (area.y + y) * stride + area.x;
-            target[start..start + area.w].iter_mut().zip(row).for_each(|(t, s)| *t = self.convert(*s));
+            let pixels = target[start..start + area.w].iter_mut().zip(row);
+            if self.swapped() {
+                pixels.for_each(|(t, s)| *t = s.swap_bytes() >> 8);
+            } else {
+                pixels.for_each(|(t, s)| *t = self.convert(*s));
+            }
         }
     }
 
@@ -369,6 +378,16 @@ impl Format {
             let target = &mut target[start..start + area.w];
             if self.is_ours() {
                 target.iter_mut().zip(row.as_chunks().0).for_each(|(t, s)| *t = u32::from_le_bytes(*s));
+            } else if self.swapped() {
+                target.iter_mut().zip(row.as_chunks().0).for_each(|(t, s)| *t = u32::from_be_bytes(*s) >> 8);
+            } else if self.bytes == 2 && self.parts == [(11, 5), (5, 6), (0, 5)] {
+                for (t, s) in target.iter_mut().zip(row.as_chunks().0) {
+                    let pixel = u32::from(u16::from_le_bytes(*s));
+                    let red = (pixel >> 11) * 255 / 31;
+                    let green = ((pixel >> 5) & 63) * 255 / 63;
+                    let blue = (pixel & 31) * 255 / 31;
+                    *t = red << 16 | green << 8 | blue;
+                }
             } else {
                 for (t, s) in target.iter_mut().zip(row.chunks_exact(self.bytes)) {
                     let mut pixel = [0u8; 4];
@@ -383,6 +402,36 @@ impl Format {
 
 // ---- What we call ------------------------------------------------------------------------------------
 
+/// Fixed-size little-endian D-Bus input calls differ only in serial and payload.
+/// Build their headers once with the ordinary encoder.
+struct InputCall<const N: usize>(Vec<u8>);
+
+impl<const N: usize> InputCall<N> {
+    fn new(interface: &str, member: &str, signature: &str) -> Self {
+        assert_eq!(signature.len(), N);
+        assert!(signature.bytes().all(|b| matches!(b, b'u' | b'i')));
+        let body = (0..N).fold(Body::default(), |body, _| body.u32(0));
+        Self(Message::post(CONSOLE, interface, member, signature, body).encode())
+    }
+
+    fn encode(&self, serial: u32, values: [u32; N]) -> Vec<u8> {
+        let mut bytes = self.0.clone();
+        bytes[8..12].copy_from_slice(&serial.to_le_bytes());
+        let start = bytes.len() - 4 * N;
+        for (part, value) in bytes[start..].as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            *part = value.to_le_bytes();
+        }
+        bytes
+    }
+}
+
+static POSITION: LazyLock<InputCall<2>> = LazyLock::new(|| InputCall::new(I_MOUSE, "SetAbsPosition", "uu"));
+static MOTION: LazyLock<InputCall<2>> = LazyLock::new(|| InputCall::new(I_MOUSE, "RelMotion", "ii"));
+static BUTTON_DOWN: LazyLock<InputCall<1>> = LazyLock::new(|| InputCall::new(I_MOUSE, "Press", "u"));
+static BUTTON_UP: LazyLock<InputCall<1>> = LazyLock::new(|| InputCall::new(I_MOUSE, "Release", "u"));
+static KEY_DOWN: LazyLock<InputCall<1>> = LazyLock::new(|| InputCall::new(I_KEYBOARD, "Press", "u"));
+static KEY_UP: LazyLock<InputCall<1>> = LazyLock::new(|| InputCall::new(I_KEYBOARD, "Release", "u"));
+
 struct Bus {
     stream: Stream,
     screen: Stream,
@@ -392,9 +441,8 @@ struct Bus {
 }
 
 impl Bus {
-    fn encode(&self, interface: &str, member: &str, signature: &str, body: Body) -> Vec<u8> {
-        let serial = self.serial.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
-        Message { serial, ..Message::post(CONSOLE, interface, member, signature, body) }.encode()
+    fn next_serial(&self) -> u32 {
+        self.serial.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1)
     }
 
     fn send(&self, message: Vec<u8>) {
@@ -415,8 +463,8 @@ impl Bus {
         let mut all = moved.unwrap_or_default();
         for (number, bit) in (0..).zip(BUTTONS) {
             if changed & bit != 0 {
-                let member = if buttons & bit != 0 { "Press" } else { "Release" };
-                all.extend(self.encode(I_MOUSE, member, "u", Body::default().u32(number)));
+                let call = if buttons & bit != 0 { &BUTTON_DOWN } else { &BUTTON_UP };
+                all.extend(call.encode(self.next_serial(), [number]));
             }
         }
         self.send(all);
@@ -426,19 +474,18 @@ impl Bus {
 impl Link for Bus {
     fn key(&self, scancode: u8, extended: bool, down: bool) {
         let code = if extended { scancode as u32 | 0x80 } else { scancode as u32 };
-        let member = if down { "Press" } else { "Release" };
-        let _ = self.outbox.send(Outgoing::Key(self.encode(I_KEYBOARD, member, "u", Body::default().u32(code))));
+        let call = if down { &KEY_DOWN } else { &KEY_UP };
+        let _ = self.outbox.send(Outgoing::Key(call.encode(self.next_serial(), [code])));
     }
 
     fn pointer(&self, x: usize, y: usize, buttons: u8) {
-        let body = Body::default().u32(x as u32).u32(y as u32);
-        self.mouse(buttons, Some(self.encode(I_MOUSE, "SetAbsPosition", "uu", body)));
+        self.mouse(buttons, Some(POSITION.encode(self.next_serial(), [x as u32, y as u32])));
     }
 
     fn motion(&self, dx: i32, dy: i32, buttons: u8) {
         if (dx, dy) != (0, 0) {
             // Every step counts, unlike positions.
-            self.send(self.encode(I_MOUSE, "RelMotion", "ii", Body::default().i32(dx).i32(dy)));
+            self.send(MOTION.encode(self.next_serial(), [dx as u32, dy as u32]));
         }
         self.mouse(buttons, None);
     }
@@ -447,7 +494,8 @@ impl Link for Bus {
         // The physical size lets the guest choose a scale that suits it.
         let mm = |pixels: usize| (pixels as f64 * 25.4 / dpi.max(1) as f64).round() as u16;
         let body = Body::default().u16(mm(width)).u16(mm(height)).i32(0).i32(0).u32(width as u32).u32(height as u32);
-        self.send(self.encode(I_CONSOLE, "SetUIInfo", "qqiiuu", body));
+        let call = Message::post(CONSOLE, I_CONSOLE, "SetUIInfo", "qqiiuu", body);
+        self.send(Message { serial: self.next_serial(), ..call }.encode());
     }
 
     /// Timings for screens are made of characters, which are this wide.
@@ -501,6 +549,50 @@ mod tests {
     }
 
     #[test]
+    fn input_matches_dbus_encoder() {
+        let serial = 0x1234_5678;
+        let reference = |interface, member, signature, body| {
+            Message { serial, ..Message::post(CONSOLE, interface, member, signature, body) }.encode()
+        };
+        for (call, interface, member) in [
+            (&KEY_DOWN, I_KEYBOARD, "Press"),
+            (&KEY_UP, I_KEYBOARD, "Release"),
+            (&BUTTON_DOWN, I_MOUSE, "Press"),
+            (&BUTTON_UP, I_MOUSE, "Release"),
+        ] {
+            assert_eq!(call.encode(serial, [193]), reference(interface, member, "u", Body::default().u32(193)));
+        }
+        assert_eq!(
+            POSITION.encode(serial, [300, 451]),
+            reference(I_MOUSE, "SetAbsPosition", "uu", Body::default().u32(300).u32(451))
+        );
+        assert_eq!(
+            MOTION.encode(serial, [u32::MAX, 28]),
+            reference(I_MOUSE, "RelMotion", "ii", Body::default().i32(-1).i32(28))
+        );
+    }
+
+    #[test]
+    fn converted_rows_match_scalar_with_padding() {
+        for code in [0x1002_0565, 0x2003_8888] {
+            let format = Format::new(code).unwrap();
+            let area = Area { x: 1, y: 1, w: 256, h: 256 };
+            let stride = 256 * format.bytes + 3;
+            let mut bytes = vec![0; stride * 256];
+            let mut expected = Vec::new();
+            for n in 0..=65535u32 {
+                let pixel = if format.bytes == 2 { n } else { n | (!n << 16) };
+                let start = n as usize / 256 * stride + n as usize % 256 * format.bytes;
+                bytes[start..start + format.bytes].copy_from_slice(&pixel.to_le_bytes()[..format.bytes]);
+                expected.push(format.convert(pixel));
+            }
+            let mut frame = Frame::blank(258, 258);
+            format.convert_bytes(&bytes, stride, &mut frame, &area).unwrap();
+            assert_eq!(frame.read(&area), expected);
+        }
+    }
+
+    #[test]
     fn pixel_formats() {
         let color = |code: u32, pixel: u32| Format::new(code).unwrap().convert(pixel);
         assert!(Format::new(0x2002_0888).unwrap().is_ours() && Format::new(0x2002_8888).unwrap().is_ours());
@@ -525,6 +617,47 @@ mod tests {
         l.shared.set_absolute(false);
         call(&mut l, "MouseSet", Body::default().i32(9).i32(5).i32(0)).unwrap();
         assert_eq!(events.lock().unwrap().last(), Some(&DisplayEvent::Updated));
+    }
+
+    #[test]
+    #[ignore = "local input and display throughput measurements"]
+    fn console_throughput() {
+        use std::time::Instant;
+        let (outbox, sent) = channel();
+        let (stream, screen) = Stream::pair().unwrap();
+        let bus = Bus { stream, screen, outbox, serial: AtomicU32::new(0), held: Mutex::new(0) };
+        for test in ["pointer", "key", "rgb565", "bgrx", "native"] {
+            let mut times = Vec::new();
+            let (w, h) = (1280, 800);
+            let area = Area { x: 0, y: 0, w, h };
+            let format = Format::new(match test {
+                "rgb565" => 0x1002_0565,
+                "bgrx" => 0x2003_0888,
+                _ => 0x2002_0888,
+            })
+            .unwrap();
+            let bytes: Vec<_> = (0..w * h * format.bytes).map(|i| i as u8).collect();
+            let mut frame = Frame::blank(w, h);
+            for _ in 0..21 {
+                let start = Instant::now();
+                if test == "pointer" || test == "key" {
+                    for n in 0..10000 {
+                        if test == "pointer" {
+                            bus.pointer(n % w, n % h, 0);
+                        } else {
+                            bus.key(30, false, n % 2 == 0);
+                        }
+                        std::hint::black_box(sent.try_recv().unwrap());
+                    }
+                } else {
+                    format.convert_bytes(std::hint::black_box(&bytes), w * format.bytes, &mut frame, &area).unwrap();
+                    std::hint::black_box(&frame);
+                }
+                times.push(start.elapsed().as_nanos());
+            }
+            times.sort_unstable();
+            println!("BENCH {test} median {} ns", times[10]);
+        }
     }
 
     #[test]
