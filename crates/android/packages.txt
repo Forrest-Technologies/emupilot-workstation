@@ -28,7 +28,7 @@ pool/main/libg/libgnutls/libgnutls_3.8.14_aarch64.deb bbbf782408c4e006fab1267e75
 pool/main/libi/libiconv/libiconv_1.19.1_aarch64.deb a1c6323eff4f660e16ae6f5832356444b3269c19a4f61146355a49e7c4be5ed1 https://www.gnu.org/software/libiconv/
 pool/main/libi/libidn2/libidn2_2.3.8-1_aarch64.deb a450a1ba25759ebf78738484a3efee316c51a1fe7bafb0b01a68e2c058a91020 https://www.gnu.org/software/libidn/#libidn2
 pool/main/libj/libjpeg-turbo/libjpeg-turbo_3.2.2_aarch64.deb a158c91d6dfc13d12a4168bf7bec95e57498ed39d74bbce2f94a207005d9ee41 https://libjpeg-turbo.virtualgl.org
-pool/main/libl/liblz4/liblz4_1.11.1_aarch64.deb 314d1a014f74f667122afd5e6b5d7541fbb60fab9e28086382568f8140b523ed https://lz4.github.io/lz4/
+pool/main/libl/liblz4/liblz4_1.12.0_aarch64.deb b7798db45541b223480d2552dd7ab4b7408788d12b82322c572e129ef5a3928b https://lz4.github.io/lz4/
 pool/main/libl/liblzma/liblzma_5.8.5_aarch64.deb 941f2d822b81dd649ff921d14c024f7823ae55d9ddb085292634a9eb430b0de7 https://tukaani.org/xz/
 pool/main/libl/liblzo/liblzo_2.10-5_aarch64.deb b8a6d232d592dcd6529589c817927cca3254f3ab40a85fce873d997ace7d1ca2 http://www.oberhumer.com/opensource/lzo
 pool/main/libm/libmp3lame/libmp3lame_4.1_aarch64.deb a7d6c13c198f719d519e06e324436bea2f9d8dd4b3433e5acba1d8dfe744255d https://lame.sourceforge.io/
