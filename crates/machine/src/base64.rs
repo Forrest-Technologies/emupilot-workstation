@@ -14,21 +14,40 @@ pub fn encode(bytes: &[u8]) -> String {
     String::from_utf8(text).expect("only letters from the table")
 }
 
+const VALUES: [u8; 256] = {
+    let mut values = [u8::MAX; 256];
+    let mut i = 0;
+    while i < LETTERS.len() {
+        values[LETTERS[i] as usize] = i as u8;
+        i += 1;
+    }
+    values
+};
+
 /// Line breaks and other white space are skipped.
 pub fn decode(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
+    // QEMU returns large unwrapped blocks. Decode whole groups until padding,
+    // whitespace or a partial group requires the general path.
+    let mut input = text.as_bytes();
+    while let Some((group, rest)) = input.split_first_chunk::<4>() {
+        let [a, b, c, d] = group.map(|ch| VALUES[ch as usize]);
+        if a | b | c | d == u8::MAX {
+            break;
+        }
+        bytes.extend_from_slice(&[a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d]);
+        input = rest;
+    }
     let (mut bits, mut count) = (0u32, 0);
-    let mut letters = text.bytes().filter(|c| !c.is_ascii_whitespace());
+    let mut letters = input.iter().copied().filter(|c| !c.is_ascii_whitespace());
     for c in letters.by_ref() {
-        let value = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        };
+        if c == b'=' {
+            break;
+        }
+        let value = VALUES[c as usize];
+        if value == u8::MAX {
+            return None;
+        }
         bits = bits << 6 | value as u32;
         count += 6;
         if count >= 8 {
@@ -53,6 +72,12 @@ mod tests {
         }
         let all: Vec<u8> = (0..=255).collect();
         assert_eq!(decode(&encode(&all)).unwrap(), all);
+        for i in 0..=all.len() {
+            let mut wrapped = encode(&all[..i]);
+            wrapped.insert(i, ' ');
+            assert_eq!(decode(&wrapped).unwrap(), all[..i]);
+        }
+        assert!(decode("Zm9v!AAA").is_none());
         assert_eq!(decode("Zm 9v\n").unwrap(), b"foo");
         assert!(decode("Zg==x").is_none() && decode("-").is_none());
     }
