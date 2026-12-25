@@ -115,12 +115,17 @@ jobs:
           # The agent stays a moment, so that the answers reach it before it goes.
           (printf '%s\n%s\n' "$hello" "$list"; sleep 5) | target/release/examples/emupilot-console mcp "$RUNNER_TEMP/vms" > mcp.txt
           grep -q '"name":"extract"' mcp.txt && grep -q '"name":"explore"' mcp.txt
+      # A slow mirror should not use up the time of the boot itself.
+      - name: Install QEMU
+        if: matrix.os == 'ubuntu-24.04'
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update -qq -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 qemu-system-x86 qemu-utils
       - name: Boot an x86_64 ISO and verify a guest shell
         if: matrix.os == 'ubuntu-24.04'
         timeout-minutes: 8
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y qemu-system-x86 qemu-utils
           export EMUPILOT_REQUIRE_QEMU=1
           export EMUPILOT_X64_ISO="$RUNNER_TEMP/alpine.iso"
           curl -fsSL --retry 3 https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-virt-3.25.1-x86_64.iso -o "$EMUPILOT_X64_ISO"
