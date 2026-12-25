@@ -1716,7 +1716,11 @@ pub fn explain_blocker(blocker: &str) -> String {
 fn errors_in_log(log: &str) -> Option<String> {
     let mut seen = BTreeMap::new();
     for (order, line) in log.lines().skip(2).enumerate() {
-        let Some((_, message)) = line.split_once(".exe: ") else { continue };
+        // QEMU starts its complaints with its own path: C:\q\qemu-system-x86_64.exe: or /usr/bin/qemu-img:
+        let Some((program, message)) = line.split_once(": ") else { continue };
+        if !program.rsplit(['/', '\\']).next().is_some_and(|name| name.starts_with("qemu-")) {
+            continue;
+        }
         let lower = message.to_lowercase();
         if !lower.starts_with("warning") && !lower.starts_with("info") && !message.trim().is_empty() {
             seen.entry(message.trim().to_owned()).or_insert(order);
@@ -1744,5 +1748,14 @@ mod tests {
                    C:\\q\\qemu-system-aarch64.exe: -drive x: Could not open 'a'\nnoise\n";
         assert_eq!(errors_in_log(log).as_deref(), Some("-drive x: Could not open 'a'"));
         assert_eq!(errors_in_log("a\nb.exe: x\n"), None);
+    }
+
+    #[test]
+    fn log_errors_are_found_on_every_system() {
+        let log = "EmuPilot Workstation 0.1.0\n\"/usr/bin/qemu-system-x86_64\" -x\n\n\
+                   /usr/bin/qemu-system-x86_64: -machine q35: unsupported machine type\n\
+                   /opt/homebrew/bin/qemu-img: warning: slow\n\
+                   note: other: not qemu\n";
+        assert_eq!(errors_in_log(log).as_deref(), Some("-machine q35: unsupported machine type"));
     }
 }
