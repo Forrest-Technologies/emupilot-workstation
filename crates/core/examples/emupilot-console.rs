@@ -5,8 +5,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [cmd, folder, rest @ ..] if cmd == "mcp" && (rest.is_empty() || rest == ["--allow"]) => {
-            let qemu = emupilot_core::host::Qemu::locate(None)?;
-            agents::serve(qemu, Path::new(folder), !rest.is_empty())
+            agents::serve(None, Path::new(folder), !rest.is_empty())
         }
         _ => {
             eprintln!("Use emupilot-workstation on Windows. Only emupilot-console mcp FOLDER [--allow] works here.");
@@ -32,7 +31,7 @@ fn main() -> anyhow::Result<()> {
         fs,
         io::{self, BufRead, Read, Write},
         os::unix::fs::DirBuilderExt,
-        path::Path,
+        path::{Path, PathBuf},
         sync::atomic::{AtomicBool, Ordering},
         sync::{Arc, Mutex, mpsc},
         time::Duration,
@@ -57,13 +56,15 @@ fn main() -> anyhow::Result<()> {
     }
     // A process of its own, so that a guest keeps its disks should this one end early.
     let _ = server::PROGRAM.set(std::env::current_exe()?);
-    let qemu = Qemu::locate(std::env::var_os("EMUPILOT_QEMU_BIN").as_deref().map(Path::new))?;
+    let qemu_bin = std::env::var_os("EMUPILOT_QEMU_BIN").map(PathBuf::from);
     if let [cmd, folder, rest @ ..] = args.as_slice()
         && cmd == "mcp"
         && (rest.is_empty() || rest == ["--allow"])
     {
-        return agents::serve(qemu, Path::new(folder), !rest.is_empty());
+        // Agents can look at the machines without QEMU. Whatever needs QEMU says so when it is asked.
+        return agents::serve(qemu_bin, Path::new(folder), !rest.is_empty());
     }
+    let qemu = Qemu::locate(qemu_bin.as_deref())?;
     if let [cmd, folder, iso] = args.as_slice()
         && cmd == "create-pc"
     {
@@ -197,7 +198,7 @@ mod agents {
 
     use anyhow::{Result, bail};
     use emupilot_core::agents::{Permission, Right};
-    use emupilot_core::host::{Host as Computer, Qemu};
+    use emupilot_core::host::Host as Computer;
     use emupilot_core::prefs::Prefs;
     use emupilot_core::setup::Software;
     use emupilot_core::vm::{Env, Vm};
@@ -211,7 +212,7 @@ mod agents {
     }
 
     /// Serves one agent on standard input and output until it closes them.
-    pub fn serve(qemu: Qemu, folder: &Path, allow: bool) -> Result<()> {
+    pub fn serve(qemu_dir: Option<PathBuf>, folder: &Path, allow: bool) -> Result<()> {
         std::fs::create_dir_all(folder)?;
         let folder = std::fs::canonicalize(folder)?;
         let run_dir = std::env::temp_dir().join(format!("ep-{}", uuid::Uuid::new_v4().simple()));
@@ -221,7 +222,7 @@ mod agents {
         #[cfg(windows)]
         let _ = &mut private;
         private.create(&run_dir)?;
-        let prefs = Prefs { qemu_dir: Some(qemu.dir), vm_folder: Some(folder.clone()), ..Default::default() };
+        let prefs = Prefs { qemu_dir, vm_folder: Some(folder.clone()), ..Default::default() };
         let env = Arc::new(Env {
             #[cfg(unix)]
             host: Computer,
