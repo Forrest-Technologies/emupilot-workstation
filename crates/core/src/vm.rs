@@ -577,7 +577,7 @@ impl Vm {
             sockets: &sockets,
             run_dir: &self.env.run_dir,
             networks: &networks,
-            audio: crate::host::audio(),
+            audio: crate::host::audio(&binary),
             nvram: nvram.as_deref(),
             seed: config.setup_volume.as_deref().filter(|f| self.folder().join(f).exists()),
             restore: config.saved_state.is_some(),

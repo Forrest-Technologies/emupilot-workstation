@@ -119,20 +119,50 @@ impl Qemu {
 }
 
 /// The way QEMU plays sound. On Windows it looks at the devices of this moment, because QEMU does not start when the
-/// one that also records finds nothing to record from.
-pub fn audio() -> &'static str {
+/// one that also records finds nothing to record from. Elsewhere it asks the QEMU `binary`, because builds differ in
+/// what they can play through, and QEMU does not start with one it lacks.
+pub fn audio(binary: &Path) -> &'static str {
     #[cfg(windows)]
     {
+        let _ = binary;
         use windows::Win32::Media::Audio::{waveInGetNumDevs, waveOutGetNumDevs};
         let (speakers, microphones) = unsafe { (waveOutGetNumDevs(), waveInGetNumDevs()) };
         windows_audio(speakers > 0, microphones > 0)
     }
-    #[cfg(not(windows))]
-    match std::env::consts::OS {
-        "macos" => "coreaudio",
-        "android" => "sdl",
-        _ => "pa",
+    #[cfg(target_os = "android")]
+    {
+        let _ = binary;
+        "sdl"
     }
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static KNOWN: OnceLock<Mutex<HashMap<PathBuf, &'static str>>> = OnceLock::new();
+        let known = KNOWN.get_or_init(Default::default);
+        if let Some(found) = known.lock().unwrap().get(binary) {
+            return found;
+        }
+        let output = Command::new(binary).args(["-audiodev", "help"]).output();
+        let listed = output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let preferred: &[&'static str] =
+            if cfg!(target_os = "macos") { &["coreaudio", "sdl"] } else { &["pa", "pipewire", "alsa", "sdl"] };
+        let found = unix_audio(&listed, preferred);
+        known.lock().unwrap().insert(binary.to_owned(), found);
+        found
+    }
+}
+
+/// The first of the preferred drivers that QEMU lists, or none: guests can still play sound, it just goes nowhere.
+/// When QEMU could not be asked, the first one, as before.
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+fn unix_audio(listed: &str, preferred: &[&'static str]) -> &'static str {
+    let names: Vec<&str> = listed.lines().map(str::trim).collect();
+    // QEMU always lists none, so without it nothing was read.
+    if !names.iter().any(|n| *n == "none" || n.eq_ignore_ascii_case("available audio drivers:")) {
+        return preferred[0];
+    }
+    preferred.iter().copied().find(|p| names.contains(p)).unwrap_or("none")
 }
 
 #[cfg(windows)]
@@ -237,6 +267,16 @@ mod tests {
         assert_eq!(windows_audio(true, false), "sdl");
         assert_eq!(windows_audio(false, true), "none");
         assert_eq!(windows_audio(false, false), "none");
+    }
+
+    #[test]
+    fn plays_sound_only_through_what_this_qemu_has() {
+        let linux: &[&str] = &["pa", "pipewire", "alsa", "sdl"];
+        assert_eq!(unix_audio("Available audio drivers:\nnone\nalsa\npa\nsdl\n", linux), "pa");
+        assert_eq!(unix_audio("Available audio drivers:\nnone\nalsa\noss\n", linux), "alsa");
+        assert_eq!(unix_audio("Available audio drivers:\nnone\nwav\n", linux), "none");
+        // A QEMU that could not be asked keeps the usual choice.
+        assert_eq!(unix_audio("", linux), "pa");
     }
 
     #[test]
