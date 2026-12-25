@@ -17,7 +17,15 @@ fn inspector_latency() {
     // Let the firmware finish its startup burst. Alternate operations so that
     // a slow interval is shared across them instead of biasing just one path.
     std::thread::sleep(std::time::Duration::from_secs(6));
+    let controls: Vec<_> = (0..4).map(|cpu| format!("cpu{cpu}/cr3")).collect();
+    let flags = ["cpu0/flags".to_string()];
+    vm.hardware().unwrap().mark("controls", &controls).unwrap();
+    vm.hardware().unwrap().mark("flags", &flags).unwrap();
     let paths = [
+        "compare-controls",
+        "compare-flags",
+        "mark-controls",
+        "search",
         "physical/0x4000000",
         "context",
         "first-preview",
@@ -38,6 +46,18 @@ fn inspector_latency() {
             let now = Instant::now();
             let hw = vm.hardware().unwrap();
             match path {
+                "compare-controls" => {
+                    std::hint::black_box(hw.compare("controls").unwrap());
+                }
+                "compare-flags" => {
+                    std::hint::black_box(hw.compare("flags").unwrap());
+                }
+                "mark-controls" => {
+                    assert!(hw.mark("controls", &controls).unwrap() > 0);
+                }
+                "search" => {
+                    assert_eq!(hw.find("paging", 1).unwrap().len(), 1);
+                }
                 "context" => {
                     let (place, field) = hw.look_in_context("cpu0/registers/rax").unwrap();
                     assert_eq!(field.as_deref(), Some("rax"));

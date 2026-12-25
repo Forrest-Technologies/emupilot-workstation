@@ -258,7 +258,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "emupilot-android"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "android-activity",
  "anyhow",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "emupilot-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "emupilot-machine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "brotli",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "emupilot-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "emupilot-core",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "emupilot-tools"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "emupilot-core",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "emupilot-tools-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "emupilot-winkit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "windows",
  "windows-core 0.101.0",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "emupilot-workstation"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "emupilot-core",

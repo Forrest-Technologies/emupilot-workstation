@@ -106,7 +106,7 @@ impl<'a> Atlas<'a> {
         if let Some(place) = self.place(&path)? {
             return Ok(place);
         }
-        let (mut place, field) = self.field(&path)?;
+        let (mut place, field) = self.field(&path, false)?;
         place.path = path;
         place.fields = vec![field];
         place.inside.clear();
@@ -120,7 +120,7 @@ impl<'a> Atlas<'a> {
         if let Some(place) = self.place(&path)? {
             return Ok((place, None));
         }
-        let (place, field) = self.field(&path)?;
+        let (place, field) = self.field(&path, true)?;
         Ok((place, Some(field.name)))
     }
 
@@ -137,14 +137,14 @@ impl<'a> Atlas<'a> {
             })?;
             return Ok((path, Field { name: "raw".into(), site: Some(site), ..Field::default() }));
         }
-        let (_, field) = self.field(&path)?;
+        let (_, field) = self.field(&path, false)?;
         Ok((path, field))
     }
 
-    fn field(&self, path: &str) -> Result<(Place, Field)> {
+    fn field(&self, path: &str, context: bool) -> Result<(Place, Field)> {
         let missing = || format!("There is no place '{path}'. Look at a shorter path to see what is there.");
         let (parent, name) = path.rsplit_once('/').with_context(missing)?;
-        let place = match self.place(parent)? {
+        let place = match self.parent(parent, (!context).then_some(name))? {
             Some(place) => place,
             // Behind a pointer.
             None => self.place(&format!("{parent}/*"))?.with_context(missing)?,
@@ -216,6 +216,10 @@ impl<'a> Atlas<'a> {
     }
 
     fn place(&self, path: &str) -> Result<Option<Place>> {
+        self.parent(path, None)
+    }
+
+    fn parent(&self, path: &str, only: Option<&str>) -> Result<Option<Place>> {
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
         let Some((first, rest)) = parts.split_first() else { return self.machine().map(Some) };
         match (*first, rest) {
@@ -235,9 +239,18 @@ impl<'a> Atlas<'a> {
             _ if first.starts_with("cpu") => {
                 let cpu = first[3..].parse().context("Processors are called cpu0, cpu1 and so on.")?;
                 self.hardware.check_cpu(cpu)?;
-                self.processor(cpu, rest)
+                self.processor(cpu, rest, only)
             }
             _ => Ok(None),
+        }
+    }
+
+    pub(super) fn prefetch_processors(&self) {
+        if self.hardware.cpus > 1
+            && self.processors.borrow().is_empty()
+            && let Ok(all) = self.hardware.all_registers()
+        {
+            self.processors.borrow_mut().extend(all);
         }
     }
 
@@ -247,12 +260,7 @@ impl<'a> Atlas<'a> {
             "An {} machine. Every place has a path, and what has a value can be changed by its path.",
             self.hardware.arch.label()
         );
-        if self.hardware.cpus > 1
-            && self.processors.borrow().is_empty()
-            && let Ok(all) = self.hardware.all_registers()
-        {
-            self.processors.borrow_mut().extend(all);
-        }
+        self.prefetch_processors();
         for cpu in 0..self.hardware.cpus {
             let state = self.registers(cpu).map(|r| self.doing(&r)).unwrap_or_default();
             place.enter(format!("cpu{cpu}"), state);
@@ -340,7 +348,7 @@ impl<'a> Atlas<'a> {
         }
     }
 
-    fn processor(&self, cpu: u32, rest: &[&str]) -> Result<Option<Place>> {
+    fn processor(&self, cpu: u32, rest: &[&str], only: Option<&str>) -> Result<Option<Place>> {
         let path = format!("cpu{cpu}");
         let Some((name, inner)) = rest.split_first() else { return self.overview(cpu).map(Some) };
         let name = name.to_ascii_lowercase();
@@ -352,7 +360,7 @@ impl<'a> Atlas<'a> {
         }
         let nothing_more = |place: Place| Ok(inner.is_empty().then_some(place));
         match name.as_str() {
-            "registers" => nothing_more(self.general(cpu)?),
+            "registers" => nothing_more(self.general(cpu, only)?),
             "flags" => nothing_more(self.flags(cpu)?),
             "pages" => self.pages(cpu, inner),
             "at" => {
@@ -450,7 +458,7 @@ impl<'a> Atlas<'a> {
         is_mapped.then(|| format!("cpu{cpu}/at/{value:#x}"))
     }
 
-    fn general(&self, cpu: u32) -> Result<Place> {
+    fn general(&self, cpu: u32, only: Option<&str>) -> Result<Place> {
         let registers = self.registers(cpu)?;
         let mut place = Place::new(format!("cpu{cpu}/registers"), "General registers", "");
         let names: Vec<String> = match self.hardware.arch {
@@ -470,7 +478,10 @@ impl<'a> Atlas<'a> {
                 is_mapping: false,
             };
             let field = place.add(name, format!("{value:#x}"), self.taught.symbol_at(value).unwrap_or_default());
-            field.link = self.link(cpu, value);
+            // A link can require a page-table walk. Skip siblings for isolated field reads.
+            if only.is_none_or(|wanted| wanted.eq_ignore_ascii_case(&field.name)) {
+                field.link = self.link(cpu, value);
+            }
             field.site = Some(site);
             field.fixed = self.why_fixed();
         }
@@ -626,11 +637,12 @@ impl<'a> Atlas<'a> {
         if !inner.is_empty() {
             return Ok(None);
         }
-        let low = wide(&self.window(space, base + index * 8, 8)?.bytes) as u64;
+        let first = self.window(space, base + index * 8, 8)?;
+        let low = wide(&first.bytes) as u64;
         let (table, length) = table(low);
         let mut place = Place::new(format!("{path}/{index}"), "Descriptor", format!("Selector {:#x}.", index * 8));
-        let window = self.window(space, base + index * 8, length)?;
-        let home = self.hardware.spots(space, base + index * 8, length)?;
+        let window = if length == 8 { first } else { self.window(space, base + index * 8, length)? };
+        let home = window.part(0, length);
         self.fill(&mut place, table, wide(&window.bytes), length as u32 * 8, home);
         place.notes.push("Processors notice a change when they load the segment the next time.".into());
         Ok(Some(place))
@@ -676,7 +688,7 @@ impl<'a> Atlas<'a> {
         let at = base + (index * length) as u64;
         let mut place = Place::new(format!("{path}/{index}"), exception(index), "");
         let window = self.window(space, at, length)?;
-        self.fill(&mut place, table, wide(&window.bytes), length as u32 * 8, self.hardware.spots(space, at, length)?);
+        self.fill(&mut place, table, wide(&window.bytes), length as u32 * 8, window.part(0, length));
         for field in &mut place.fields {
             match field.name.as_str() {
                 "handler" => field.link = Some(format!("cpu{cpu}/at/{}", field.value)),
@@ -1222,7 +1234,7 @@ impl<'a> Atlas<'a> {
     pub fn slide(&self, symbols: &Symbols) -> Option<(u64, String)> {
         let (at, names): (u64, &[&str]) = match self.hardware.arch {
             Arch::X86_64 => {
-                let (_, handler) = self.field("cpu0/idt/14/handler").ok()?;
+                let (_, handler) = self.field("cpu0/idt/14/handler", false).ok()?;
                 (parse_address(&handler.value).ok()?, &["asm_exc_page_fault", "page_fault", "async_page_fault"])
             }
             Arch::Aarch64 => (self.system(0, "vbar_el1").ok()?, &["vectors"]),
@@ -1235,13 +1247,19 @@ impl<'a> Atlas<'a> {
         let word = text.trim().to_lowercase();
         ensure!(!word.is_empty(), "Say what to look for.");
         let mut found = Vec::new();
-        let mut add = |path: String, name: &str, about: String| {
+        let add = |found: &mut Vec<Entry>, path: String, name: &str, about: String| {
             if found.len() < most && !found.iter().any(|e: &Entry| e.path == path) {
                 found.push(Entry { path, name: name.to_owned(), about });
             }
         };
+        if found.len() == most {
+            return Ok(found);
+        }
         if let Ok(address) = self.evaluate(0, text) {
-            add(format!("cpu0/at/{address:#x}"), text.trim(), format!("the address {address:#x}"));
+            add(&mut found, format!("cpu0/at/{address:#x}"), text.trim(), format!("the address {address:#x}"));
+        }
+        if found.len() == most {
+            return Ok(found);
         }
         let words_of: Vec<&str> = word.split_whitespace().collect();
         let has = |text: &str| {
@@ -1252,42 +1270,54 @@ impl<'a> Atlas<'a> {
         for control in if is_pc { &PC[..] } else { &ARM[..] } {
             let path = if is_pc { format!("cpu0/{}", control.name) } else { format!("cpu0/{}_el1", control.name) };
             if has(control.name) || has(control.title) {
-                add(path.clone(), control.name, control.title.into());
+                add(&mut found, path.clone(), control.name, control.title.into());
             }
             for bits in control.table.iter().filter(|b| describes(b, &has)) {
-                add(format!("{path}/{}", bits.name), bits.name, words(bits));
+                add(&mut found, format!("{path}/{}", bits.name), bits.name, words(bits));
             }
         }
         if is_pc {
             for (index, name) in
                 bits::EXCEPTIONS.iter().enumerate().filter(|(_, n)| has(n) && !n.starts_with("Reserved"))
             {
-                add(format!("cpu0/idt/{index}"), name, "exception".into());
+                add(&mut found, format!("cpu0/idt/{index}"), name, "exception".into());
             }
         }
         for bits in (if is_pc { &bits::RFLAGS[..] } else { &bits::PSTATE[..] }).iter().filter(|b| describes(b, &has)) {
-            add(format!("cpu0/flags/{}", bits.name), bits.name, words(bits));
+            add(&mut found, format!("cpu0/flags/{}", bits.name), bits.name, words(bits));
         }
         for bits in
             (if is_pc { &bits::X86_PAGE[..] } else { &bits::ARM_PAGE[..] }).iter().filter(|b| describes(b, &has))
         {
             let about = format!("{} (instead of pc, any address)", words(bits));
-            add(format!("cpu0/pages/pc/{}", bits.name), bits.name, about);
+            add(&mut found, format!("cpu0/pages/pc/{}", bits.name), bits.name, about);
+        }
+        if found.len() == most {
+            return Ok(found);
         }
         for device in self.pci(&[])?.into_iter().flat_map(|p| p.inside).filter(|e| has(&e.about) || has(&e.name)) {
-            add(device.path, &device.name, device.about);
+            add(&mut found, device.path, &device.name, device.about);
+        }
+        if found.len() == most {
+            return Ok(found);
         }
         for region in self.memory()?.inside.into_iter().filter(|e| has(&e.about)) {
-            add(region.path, &region.name, region.about);
+            add(&mut found, region.path, &region.name, region.about);
+        }
+        if found.len() == most {
+            return Ok(found);
         }
         for library in &self.taught.libraries {
             for (name, bytes) in library.matching(&word).into_iter().take(most / 2) {
-                add(format!("structures/{name}"), name, format!("structure of {bytes} bytes"));
+                add(&mut found, format!("structures/{name}"), name, format!("structure of {bytes} bytes"));
             }
+        }
+        if found.len() == most {
+            return Ok(found);
         }
         for symbols in &self.taught.symbols {
             for (name, address) in symbols.matching(&word, most) {
-                add(format!("cpu0/at/{address:#x}"), name, format!("symbol at {address:#x}"));
+                add(&mut found, format!("cpu0/at/{address:#x}"), name, format!("symbol at {address:#x}"));
             }
         }
         Ok(found)

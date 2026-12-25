@@ -267,10 +267,22 @@ fn a_pc_by_names() {
     let here = hardware.look("pages/pc", false).unwrap();
     assert!(here.about.contains("execute"), "{}", here.text(50));
     let found = hardware.find("page fault", 20).unwrap();
+    assert!(hardware.find("page fault", 0).unwrap().is_empty());
+    let first = hardware.find("page fault", 1).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].path, found[0].path);
     assert!(found.iter().any(|e| e.path == "cpu0/idt/14") && found.iter().any(|e| e.path == "cpu0/cr2"), "{found:?}");
 
     // One interrupt line, while the guest is not looking.
     vm.pause().unwrap();
+    let controls = ["cpu0/cr3".to_owned(), "cpu1/cr3".to_owned()];
+    assert!(hardware.mark("controls", &controls).unwrap() > 0);
+    assert!(hardware.compare("controls").unwrap().is_empty());
+    let isolated = hardware.look("cpu0/registers/RIP", false).unwrap();
+    let (context, _) = hardware.look_in_context("cpu0/registers/rip").unwrap();
+    let rip = context.fields.iter().find(|f| f.name == "rip").unwrap();
+    assert_eq!(isolated.fields[0].link, rip.link);
+    assert_eq!(isolated.fields[0].value, rip.value);
     hardware.mark("before", &[]).unwrap();
     assert!(hardware.compare("before").unwrap().is_empty());
     let made = hardware.change(&[("ioapic/20/vector".into(), "0x55".into())], "moves an interrupt").unwrap();

@@ -30,7 +30,7 @@ impl Window {
         self.parts.first().map(|p| p.0)
     }
 
-    fn part(&self, at: usize, length: usize) -> Home {
+    pub(super) fn part(&self, at: usize, length: usize) -> Home {
         let (mut skip, mut left) = (at, length);
         let mut found = Vec::new();
         for (address, size) in &self.parts {

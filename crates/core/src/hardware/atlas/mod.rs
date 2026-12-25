@@ -210,7 +210,7 @@ fn left_out(text: &mut String, all: usize, most: usize, what: &str) {
 #[derive(Default)]
 pub(crate) struct Knowledge {
     taught: Mutex<Taught>,
-    marks: Mutex<BTreeMap<String, Mark>>,
+    marks: Mutex<BTreeMap<String, Arc<Mark>>>,
     /// Which kind of system was found last.
     pub(super) system: Mutex<Option<&'static str>>,
     /// Where the first task of a Linux was found, or the name of the one of Windows.
@@ -343,7 +343,7 @@ impl Hardware {
 
     /// Places, symbols and structures that have to do with a word.
     pub fn find(&self, text: &str, most: usize) -> Result<Vec<Entry>> {
-        self.atlas(false)?.find(text, most)
+        self.for_lookup(false).find(text, most)
     }
 
     /// Adds up numbers, registers of a processor and symbols.
@@ -422,7 +422,7 @@ impl Hardware {
         let paths = if paths.is_empty() { self.usual_places() } else { paths.to_vec() };
         let mark = Mark { said: self.said(&paths, true)?, paths };
         let count = mark.said.len();
-        self.vm.knowledge.marks.lock().unwrap().insert(name.to_owned(), mark);
+        self.vm.knowledge.marks.lock().unwrap().insert(name.to_owned(), Arc::new(mark));
         Ok(count)
     }
 
@@ -433,13 +433,14 @@ impl Hardware {
     /// What is different now from when the mark was made.
     pub fn compare(&self, name: &str) -> Result<Vec<Difference>> {
         let marks = self.vm.knowledge.marks.lock().unwrap();
-        let mark = marks.get(name).with_context(|| {
+        let mark = marks.get(name).cloned().with_context(|| {
             let known: Vec<_> = marks.keys().cloned().collect();
             format!(
                 "There is no mark '{name}'. Marks: {}.",
                 if known.is_empty() { "none".into() } else { known.join(", ") }
             )
         })?;
+        drop(marks);
         Ok(differences(&mark.said, &self.said(&mark.paths, false)?))
     }
 
@@ -458,7 +459,13 @@ impl Hardware {
 
     /// All that `paths` say, by the name of each part. The first time, a place that does not exist is a mistake.
     fn said(&self, paths: &[String], strict: bool) -> Result<BTreeMap<String, String>> {
-        let atlas = self.atlas(false)?;
+        let atlas = self.for_lookup(false);
+        let mut cpus = paths.iter().filter_map(|path| path.split('/').next()?.strip_prefix("cpu")?.parse::<u32>().ok());
+        if let Some(first) = cpus.next()
+            && cpus.any(|cpu| cpu != first)
+        {
+            atlas.prefetch_processors();
+        }
         let mut said = BTreeMap::new();
         for path in paths {
             let place = match atlas.look(path) {
