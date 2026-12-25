@@ -44,7 +44,7 @@ The hardware, atlas and extract tests require QEMU for x86_64 and ARM64 together
 
 The compressed tests require qemu-img and qemu-io, and skip without them. Set EMUPILOT_DISK_SERVER to the absolute path of the built console to run them with the disk server as a process of its own, as the app does.
 
-The local_host boot tests require QEMU and verified guest media. See the [integration instructions](crates/android/README.md) for the environment variables. CI exercises BIOS boot on Linux x86_64. Android CI builds a temporary signed package and verifies the signature, alignment, and emulator entries. Testing the touch interface still requires a device.
+The local_host boot tests require QEMU and verified guest media. See the [integration instructions](crates/android/README.md) for the environment variables. CI exercises BIOS boot on Linux x86_64. Android CI builds a package signed with a throwaway key and verifies the signature, alignment, and emulator entries. Releases sign it with the release key instead. Testing the touch interface still requires a device.
 
 ## Releases
 
@@ -57,7 +57,7 @@ The [Release workflow](https://github.com/Forrest-Technologies/emupilot-workstat
 
 The Windows builds contain their version (EMUPILOT_RELEASE), which turns on [updates](crates/core/src/update.rs). The app takes an update from the ZIP file of a release, after comparing it with the SHA-256 digest that GitHub lists. Whoever can publish a release can therefore change the app of every user, so protect that permission.
 
-The Android preview is not part of releases, because it contains [software with other licenses](THIRD_PARTY.md).
+Releases also contain the Android APK, signed with the release key in the secrets ANDROID_RELEASE_KEYSTORE (a base64 PKCS12 file with the key "release") and ANDROID_RELEASE_KEYSTORE_PASSWORD. Android installs an update only if it is signed with the same key, so keep a copy of that key outside GitHub. Its versionCode comes from the version: 1.2.3-preview.4 is 1020304 and 1.2.3 is 1020399. The APK contains [software with other licenses](THIRD_PARTY.md).
 
 ## Workspace
 

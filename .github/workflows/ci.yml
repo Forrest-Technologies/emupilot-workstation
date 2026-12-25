@@ -12,6 +12,12 @@ on:
         description: The version that the app compares with those of newer releases.
         type: string
         required: true
+    secrets:
+      ANDROID_RELEASE_KEYSTORE:
+        description: The release key of the Android app, a base64 PKCS12 file with the key "release".
+        required: false
+      ANDROID_RELEASE_KEYSTORE_PASSWORD:
+        required: false
 permissions:
   contents: read
 jobs:
@@ -303,9 +309,31 @@ jobs:
           cargo build --locked -p emupilot-android --target aarch64-linux-android --release
           cargo test --locked -p emupilot-machine -p emupilot-tools-proto --target aarch64-linux-android --no-run
 
-      - name: Assemble, sign and verify a private test APK
+      - name: Assemble, sign and verify the APK
+        env:
+          VERSION: ${{ inputs.version }}
+          OUT: ${{ runner.temp }}/apk
+          # Only releases are signed with the release key, so that every one of them installs over the last.
+          KEYSTORE_BASE64: ${{ inputs.version && secrets.ANDROID_RELEASE_KEYSTORE || '' }}
+          KEYSTORE_PASSWORD: ${{ inputs.version && secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD || '' }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libarchive-tools fonts-dejavu-core
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+          if [[ -n "$VERSION" && -z "$KEYSTORE_BASE64" && "$GITHUB_EVENT_NAME" != pull_request ]]; then
+              echo "::error::A release needs the secrets ANDROID_RELEASE_KEYSTORE and ANDROID_RELEASE_KEYSTORE_PASSWORD."
+              exit 1
+          fi
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+              export KEYSTORE="$RUNNER_TEMP/release.p12"
+              base64 -d <<< "$KEYSTORE_BASE64" > "$KEYSTORE"
+          fi
           bash crates/android/ci-package.sh
+          rm -f "$RUNNER_TEMP/release.p12"
+      - uses: actions/upload-artifact@v4
+        if: inputs.version
+        with:
+          name: android-arm64
+          path: ${{ runner.temp }}/apk/emupilot.apk
+          if-no-files-found: error
+          compression-level: 0
