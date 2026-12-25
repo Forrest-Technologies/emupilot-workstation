@@ -55,6 +55,8 @@ Open pull requests against `develop`. Releases happen by themselves:
 
 The [Release workflow](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/release.yml) can also be run by hand: a preview from develop or main, or a production release from main. `gh workflow run release.yml --ref develop -f kind=preview` does the same from a terminal. The workflow runs all of CI, and publishes the Windows app and the consoles for Linux and macOS only if everything passed.
 
+The Windows builds contain their version (EMUPILOT_RELEASE), which turns on [updates](crates/core/src/update.rs). The app takes an update from the ZIP file of a release, after comparing it with the SHA-256 digest that GitHub lists. Whoever can publish a release can therefore change the app of every user, so protect that permission.
+
 The Android preview is not part of releases, because it contains [software with other licenses](THIRD_PARTY.md).
 
 ## Workspace

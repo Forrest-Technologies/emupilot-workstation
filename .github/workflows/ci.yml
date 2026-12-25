@@ -7,6 +7,11 @@ on:
   workflow_dispatch:
   # release.yml publishes what this builds.
   workflow_call:
+    inputs:
+      version:
+        description: The version that the app compares with those of newer releases.
+        type: string
+        required: true
 permissions:
   contents: read
 jobs:
@@ -62,6 +67,127 @@ jobs:
           name: dialogs
           path: ${{ runner.temp }}/shots
           if-no-files-found: ignore
+      - name: Install an update
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          EMUPILOT_RELEASE: 0.0.1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo +stable build --locked -p emupilot-workstation
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $folder = Join-Path $env:RUNNER_TEMP 'Büro app'
+          $env:EMUPILOT_DATA = Join-Path $env:RUNNER_TEMP 'data'
+          $app = Join-Path $folder 'emupilot-workstation.exe'
+          function Get-App { Get-Process emupilot-workstation -ErrorAction Ignore | Where-Object Path -eq $app }
+          function Stop-App { Get-App | Stop-Process -Force; Start-Sleep 2 }
+          # Puts an update in the waiting room. The app is the same program, but another file.
+          function Add-Update($version, $program, $note) {
+            $update = Join-Path $env:EMUPILOT_DATA "update\$version"
+            New-Item -ItemType Directory -Force $update | Out-Null
+            Copy-Item $program (Join-Path $update 'emupilot-workstation.exe')
+            if ($note) { Add-Content (Join-Path $update 'emupilot-workstation.exe') $note }
+            foreach ($arch in 'arm64', 'x64') { Set-Content (Join-Path $update "emupilot-tools-$arch.exe") $version }
+            (Get-FileHash (Join-Path $update 'emupilot-workstation.exe')).Hash
+          }
+          function Assert-Installed($when, $hash, $tools) {
+            Get-ChildItem $folder | Select-Object Name, Length | Out-Host
+            Get-Process | Where-Object MainWindowTitle | Select-Object Name, Path, MainWindowTitle | Out-Host
+            if ((Get-FileHash $app).Hash -ne $hash) { throw "${when}: another app is installed." }
+            foreach ($arch in 'arm64', 'x64') {
+              if ((Get-Content (Join-Path $folder "emupilot-tools-$arch.exe")) -ne $tools) { throw "${when}: other tools are installed." }
+            }
+            if (@(Get-App).Count -ne 1) { throw "${when}: the app does not run." }
+          }
+          function Assert-Failed($version) {
+            $failed = Get-Content (Join-Path $env:EMUPILOT_DATA 'failed-update')
+            if ($failed -ne $version) { throw "'$failed' was remembered instead of $version." }
+          }
+          New-Item -ItemType Directory -Force $folder, $env:EMUPILOT_DATA | Out-Null
+          # Real releases must not get in the way. What waits already is installed anyway.
+          Set-Content (Join-Path $env:EMUPILOT_DATA 'preferences.json') '{ "update": false }'
+          Copy-Item target\debug\emupilot-workstation.exe $app
+          foreach ($arch in 'arm64', 'x64') { Set-Content (Join-Path $folder "emupilot-tools-$arch.exe") '0.0.1' }
+
+          $new = Add-Update '0.0.2' $app 'new'
+          Start-Process $app
+          Start-Sleep 10
+          Assert-Installed 'An update' $new '0.0.2'
+          if (-not (Get-ChildItem $folder -Filter *.old)) { throw 'The old files were deleted too early.' }
+          # The new version has proved itself after a minute.
+          Start-Sleep 65
+          if (Get-ChildItem $folder -Include *.old, *.trial -Recurse) { throw 'The old files are still there.' }
+          Stop-App
+
+          # Windows refuses to start this one.
+          $text = Join-Path $env:RUNNER_TEMP 'broken.txt'
+          Set-Content $text 'broken'
+          Add-Update '0.0.3' $text | Out-Null
+          Start-Process $app
+          Start-Sleep 10
+          Assert-Installed 'A broken update' $new '0.0.2'
+          Assert-Failed '0.0.3'
+          Stop-App
+
+          # This one ends with an error at once.
+          Add-Update '0.0.4' (Join-Path $env:SystemRoot 'System32\where.exe') | Out-Null
+          Start-Process $app
+          Start-Sleep 10
+          Assert-Installed 'An update that ends' $new '0.0.2'
+          Assert-Failed '0.0.4'
+          Stop-App
+
+          # The same when nobody watches.
+          Add-Update '0.0.5' (Join-Path $env:SystemRoot 'System32\where.exe') | Out-Null
+          Start-Process $app '--background'
+          Start-Sleep 10
+          Assert-Installed 'An update in the background that ends' $new '0.0.2'
+          Assert-Failed '0.0.5'
+          Stop-App
+
+          # This one needs a function that Windows does not have, which only shows once its process exists.
+          $latin1 = [Text.Encoding]::Latin1
+          $code = $latin1.GetString([IO.File]::ReadAllBytes($app))
+          if (-not $code.Contains("GetTokenInformation`0")) { throw 'There is no import to break.' }
+          $unlinked = Join-Path $env:RUNNER_TEMP 'unlinked.exe'
+          $code = $code.Replace("GetTokenInformation`0", "GetTokenInformatioX`0")
+          [IO.File]::WriteAllBytes($unlinked, $latin1.GetBytes($code))
+          Add-Update '0.0.7' $unlinked | Out-Null
+          Start-Process $app
+          Start-Sleep 10
+          Assert-Installed 'An update that lacks something' $new '0.0.2'
+          Assert-Failed '0.0.7'
+          Stop-App
+
+          # In the background, Windows may show a message about it. The app gives up after half a minute.
+          Add-Update '0.0.8' $unlinked | Out-Null
+          Start-Process $app '--background'
+          Start-Sleep 45
+          Assert-Installed 'An update in the background that lacks something' $new '0.0.2'
+          Assert-Failed '0.0.8'
+          Stop-App
+
+          # This one starts, but never runs for long.
+          $short = Add-Update '0.0.6' $app 'short'
+          foreach ($attempt in 1, 2) {
+            Start-Process $app
+            Start-Sleep 10
+            Assert-Installed "Attempt $attempt" $short '0.0.6'
+            Stop-App
+          }
+          Start-Process $app
+          Start-Sleep 10
+          Assert-Installed 'After two crashes' $new '0.0.2'
+          Assert-Failed '0.0.6'
+          Stop-App
+
+          # The user is impatient, and starts the app again while it installs the update.
+          $twice = Add-Update '0.0.9' $app 'twice'
+          foreach ($attempt in 1..3) { Start-Process $app }
+          Start-Sleep 45
+          Assert-Installed 'After several starts at once' $twice '0.0.9'
+          Assert-Failed '0.0.6'
+          Stop-App
   windows-packages:
     runs-on: windows-latest
     steps:
@@ -70,6 +196,8 @@ jobs:
           persist-credentials: false
       - name: Build and verify both Windows architectures
         shell: pwsh
+        env:
+          EMUPILOT_RELEASE: ${{ inputs.version }}
         run: ./build.ps1
       - uses: actions/upload-artifact@v4
         with:

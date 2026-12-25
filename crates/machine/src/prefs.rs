@@ -100,6 +100,10 @@ pub struct Prefs {
     pub maximized: bool,
     pub networks: Networks,
     pub agents: Agents,
+    /// Looks for new versions of the app and gets them.
+    pub update: bool,
+    /// Also gets previews. Until the user decides, those who use one do.
+    pub update_to_previews: Option<bool>,
 }
 
 impl Default for Prefs {
@@ -124,6 +128,8 @@ impl Default for Prefs {
             maximized: false,
             networks: Networks::default(),
             agents: Agents::default(),
+            update: true,
+            update_to_previews: None,
         }
     }
 }
