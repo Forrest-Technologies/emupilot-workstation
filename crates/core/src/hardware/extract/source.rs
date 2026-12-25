@@ -100,8 +100,16 @@ impl<'a> Source<'a> {
 
     /// A number of up to 8 bytes, the lowest first.
     pub fn number(&self, address: u64, width: usize) -> Option<u64> {
-        let bytes = self.bytes(address, width)?;
-        Some(bytes.iter().rev().fold(0, |sum, b| sum << 8 | *b as u64))
+        // Most fields fit on one cached page. Only assemble a buffer for a split field.
+        address.checked_add(width as u64)?;
+        if width == 0 {
+            return Some(0);
+        }
+        let offset = (address % PAGE) as usize;
+        if width <= SIZE - offset {
+            return self.page(address, |page| get(page?, offset, width));
+        }
+        get(&self.bytes(address, width)?, 0, width)
     }
 
     /// Text up to its zero.
@@ -207,6 +215,17 @@ pub mod tests {
             }
             found
         })
+    }
+
+    #[test]
+    fn numbers_match_the_byte_reader_even_at_page_edges() {
+        let source = of(vec![(0x1000, (0..=255).cycle().take(0x2000).collect())]);
+        for address in [0xfff, 0x1000, 0x1ffd, 0x1fff, 0x2fff, 0x3000, u64::MAX] {
+            for width in 0..=8 {
+                let expected = source.bytes(address, width).and_then(|b| get(&b, 0, width));
+                assert_eq!(source.number(address, width), expected);
+            }
+        }
     }
 
     #[test]

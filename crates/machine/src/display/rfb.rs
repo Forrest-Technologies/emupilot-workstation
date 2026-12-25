@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -209,10 +209,29 @@ fn pump(
     }
 }
 
+// QEMU backs off after even one unchanged scan. A 20 Hz animation regularly misses
+// a 30 ms scan, so keep the normal scan cadence briefly after each real change.
+fn nudge_delay(visible: bool, idle: Duration) -> Duration {
+    if !visible {
+        HIDDEN_REFRESH
+    } else if idle < Duration::from_millis(180) {
+        Duration::from_millis(30)
+    } else {
+        NUDGE
+    }
+}
+
 fn keep_awake(shared: &Shared, outbox: &Outbox) {
+    let mut updates = 0;
+    let mut last_change = None;
     while !shared.closed.load(Ordering::SeqCst) {
         let viewers = shared.viewers.lock().unwrap();
-        let pause = if viewers.any() { NUDGE } else { HIDDEN_REFRESH };
+        let current = shared.updates.load(Ordering::Relaxed);
+        if current != updates {
+            last_change = Some(Instant::now());
+            updates = current;
+        }
+        let pause = nudge_delay(viewers.any(), last_change.map_or(NUDGE, |t| t.elapsed()));
         let (viewers, _) = shared.visibility.wait_timeout(viewers, pause).unwrap();
         if viewers.any() {
             let _ = outbox.send(Outgoing::Other(NOTHING.into()));
@@ -383,6 +402,14 @@ fn read_u32(r: &mut impl Read) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_scans_only_for_recently_changing_visible_screens() {
+        assert_eq!(nudge_delay(false, Duration::ZERO), HIDDEN_REFRESH);
+        assert_eq!(nudge_delay(true, Duration::from_millis(50)), Duration::from_millis(30));
+        assert_eq!(nudge_delay(true, Duration::from_millis(180)), NUDGE);
+        assert_eq!(nudge_delay(true, Duration::MAX), NUDGE);
+    }
 
     fn shared(width: usize, height: usize) -> Shared {
         Shared::new(Frame::blank(width, height))

@@ -661,8 +661,8 @@ impl Painter<'_> {
         let width = text + cell * 16.0 + pad - r.x;
         let area = Rect { w: width, ..r };
         c.round(area, 4.0, color::WINDOW);
-        let head: String = (0..ROW).map(|i| format!("{}{i:02x} ", if i == 8 { " " } else { "" })).collect();
-        self.mono(&head, bytes, r.y + c.u(4.0), row, see_through(color::FADED, 0.6));
+        let head = "00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f ";
+        self.mono(head, bytes, r.y + c.u(4.0), row, see_through(color::FADED, 0.6));
         let top = r.y + c.u(8.0) + row;
         let rows = (((r.bottom() - top - c.u(4.0)) / row) as usize).max(1);
         if self.s.page == Page::Memory { &self.i.rows } else { &self.i.other_rows }.set(rows);
@@ -673,6 +673,8 @@ impl Painter<'_> {
         // The gap in the middle makes columns easier to count.
         let column = |i: usize| bytes + cell * (i * 3 + (i >= 8) as usize) as f32;
 
+        // Reuse the three color layers across rows. No per-byte formatting allocations.
+        let mut layers = [const { (String::new(), String::new()) }; 3];
         for (line, chunk) in hex.bytes.chunks(ROW).skip(skipped).take(rows).enumerate() {
             let y = top + row * line as f32;
             let first = base.wrapping_add((line * ROW) as u64);
@@ -686,11 +688,15 @@ impl Painter<'_> {
                 c.fill(Rect::new(text + cell * from as f32, y, cell * (to + 1 - from) as f32, row), shade);
             }
             let shades = [color::TEXT, see_through(color::FADED, 0.5), color::AMBER];
-            let mut layers = [const { (String::new(), String::new()) }; 3];
+            for (numbers, letters) in &mut layers {
+                numbers.clear();
+                letters.clear();
+            }
             for (i, byte) in chunk.iter().enumerate() {
                 let address = first.wrapping_add(i as u64);
-                let value = hex.byte(address).unwrap_or(*byte);
-                let is_staged = hex.staged.contains_key(&address);
+                let staged = hex.staged.get(&address);
+                let value = *staged.unwrap_or(byte);
+                let is_staged = staged.is_some();
                 let (at, letter) = (Rect::new(column(i) - cell * 0.4, y, cell * 2.8, row), text + cell * i as f32);
                 let glow = hex.glow((skipped + line) * ROW + i, self.now);
                 let tint = match (is_staged, glow > 0.0) {
@@ -710,12 +716,17 @@ impl Painter<'_> {
                 let printable = (0x20..0x7F).contains(&value);
                 let of_byte = if is_staged { 2 } else { (value == 0) as usize };
                 let of_letter = if is_staged { 2 } else { !printable as usize };
-                let gap = if i == 8 { " " } else { "" };
                 for (layer, (numbers, letters)) in layers.iter_mut().enumerate() {
-                    numbers.push_str(gap);
-                    match layer == of_byte {
-                        true => numbers.push_str(&format!("{value:02x} ")),
-                        false => numbers.push_str("   "),
+                    if i == 8 {
+                        numbers.push(' ');
+                    }
+                    if layer == of_byte {
+                        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+                        numbers.push(DIGITS[(value >> 4) as usize] as char);
+                        numbers.push(DIGITS[(value & 15) as usize] as char);
+                        numbers.push(' ');
+                    } else {
+                        numbers.push_str("   ");
                     }
                     letters.push(match (layer == of_letter, printable) {
                         (true, true) => value as char,

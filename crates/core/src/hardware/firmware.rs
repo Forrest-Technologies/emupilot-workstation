@@ -199,10 +199,68 @@ fn split_tables(bytes: &[u8]) -> Vec<AcpiTable> {
 }
 
 impl Hardware {
-    /// The ACPI tables as QEMU hands them to the firmware.
+    /// ACPI tables from QEMU, or from the firmware once installed on macOS.
     pub fn acpi_tables(&self) -> Result<Vec<AcpiTable>> {
+        if cfg!(target_os = "macos") {
+            return self.installed_tables();
+        }
         let tables = self.read_block("/rom@etc/acpi/tables", usize::MAX)?;
         Ok(split_tables(&tables.context("This machine has no ACPI tables.")?))
+    }
+
+    /// Where the host cannot read QEMU's private ACPI block, use the checksummed
+    /// tables that UEFI installed in guest RAM. Never follow a pointer into MMIO.
+    fn installed_tables(&self) -> Result<Vec<AcpiTable>> {
+        let view = self.view()?;
+        let read = |at: u64, len: usize| -> Option<Vec<u8>> {
+            let region = view.region(at)?;
+            if region.kind != super::Kind::Ram || at.checked_add(len as u64 - 1)? > region.last {
+                return None;
+            }
+            let mut bytes = vec![0; len];
+            view.read_content(region, at, &mut bytes).ok()?;
+            Some(bytes)
+        };
+        let mut budget = 16 << 20;
+        let mut table = |at| -> Option<Vec<u8>> {
+            let length = number(&read(at, 36)?, 4)? as usize;
+            if !(36..=budget).contains(&length) {
+                return None;
+            }
+            budget -= length;
+            let bytes = read(at, length)?;
+            if number(&bytes, 4)? as usize != length {
+                return None;
+            }
+            (bytes.iter().copied().fold(0u8, u8::wrapping_add) == 0).then_some(bytes)
+        };
+        // EDK II puts its system tables near the high end of low RAM.
+        for region in view.regions().iter().filter(|r| r.kind == super::Kind::Ram && r.start < 1 << 32).rev() {
+            let end = region.last.saturating_add(1);
+            let start = region.start.max(end.saturating_sub(128 << 20));
+            for at in self.search(b"XSDT", start..end, 64)? {
+                let Some(root) = table(at) else { continue };
+                if !root.starts_with(b"XSDT") || root.len() > 36 + 256 * 8 || !(root.len() - 36).is_multiple_of(8) {
+                    continue;
+                }
+                let mut found = Vec::new();
+                for address in root[36..].as_chunks::<8>().0 {
+                    let Some(bytes) = table(u64::from_le_bytes(*address)) else { continue };
+                    if bytes.starts_with(b"FACP") {
+                        let extended = bytes.get(140..148).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+                        let dsdt = extended.filter(|p| *p != 0).or_else(|| number(&bytes, 40).map(u64::from));
+                        if let Some(data) = dsdt.and_then(&mut table).filter(|b| b.starts_with(b"DSDT")) {
+                            found.extend(split_tables(&data));
+                        }
+                    }
+                    found.extend(split_tables(&bytes));
+                }
+                if found.iter().any(|t| t.signature == "FACP") {
+                    return Ok(found);
+                }
+            }
+        }
+        bail!("No installed ACPI tables were found in guest RAM.")
     }
 
     /// The content of a piece of memory inside QEMU, whether the guest sees it at the moment or not.
@@ -236,7 +294,18 @@ impl Hardware {
     fn variable_chip(&self) -> Result<Vec<u8>> {
         // The guest cannot read the chip while it writes to it, but it is still there. Only its start is in use.
         let name = if self.arch == Arch::Aarch64 { "virt.flash1" } else { "system.flash1" };
-        self.read_block(name, 4 << 20)?.context("This machine's firmware keeps no variables.")
+        if !cfg!(target_os = "macos") {
+            return self.read_block(name, 4 << 20)?.context("This machine's firmware keeps no variables.");
+        }
+        let view = self.view()?;
+        let chip = view
+            .regions()
+            .iter()
+            .find(|r| r.name == name && r.kind == super::Kind::Flash)
+            .context("The firmware variable flash is missing or busy.")?;
+        let mut bytes = vec![0; (chip.last - chip.start + 1).min(4 << 20) as usize];
+        view.read_content(chip, chip.start, &mut bytes)?;
+        Ok(bytes)
     }
 }
 
