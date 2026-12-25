@@ -31,6 +31,11 @@ impl Host {
         }
     }
 
+    /// Logical processors of this computer, as on the other systems.
+    pub fn cpus(&self) -> u32 {
+        self.cpus
+    }
+
     /// Largest guest that still leaves Windows room to work.
     pub fn max_guest_memory_mib(&self) -> u64 {
         self.memory_mib.saturating_sub(4096).max(self.memory_mib / 2)
