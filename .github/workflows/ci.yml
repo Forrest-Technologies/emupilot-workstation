@@ -98,14 +98,22 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: cargo clippy --locked -p emupilot-machine -p emupilot-tools-proto --all-targets -- -D warnings
+      - run: cargo clippy --locked -p emupilot-machine -p emupilot-tools-proto -p emupilot-core -p emupilot-mcp --all-targets -- -D warnings
       - run: cargo test --locked -p emupilot-machine -p emupilot-tools-proto
       - run: cargo test --locked -p emupilot-core --lib --test local_host
+      - run: cargo test --locked -p emupilot-mcp --lib
       - name: Build the native Rust console
         run: |
           cargo build --locked --release -p emupilot-core --example emupilot-console
           target/release/examples/emupilot-console --help
           tar -czf emupilot-console.tar.gz LICENSE -C target/release/examples emupilot-console
+      - name: Serve an agent from the console
+        run: |
+          hello='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+          list='{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+          # The agent stays a moment, so that the answers reach it before it goes.
+          (printf '%s\n%s\n' "$hello" "$list"; sleep 5) | target/release/examples/emupilot-console mcp "$RUNNER_TEMP/vms" > mcp.txt
+          grep -q '"name":"extract"' mcp.txt && grep -q '"name":"explore"' mcp.txt
       - name: Boot an x86_64 ISO and verify a guest shell
         if: matrix.os == 'ubuntu-24.04'
         timeout-minutes: 8
@@ -124,6 +132,28 @@ jobs:
           name: console-${{ matrix.os }}
           path: emupilot-console.tar.gz
           if-no-files-found: error
+  # Memory, processors and devices of a guest on hosts other than Windows. The QEMU of Ubuntu comes without the firmware
+  # these tests start, and the one of Homebrew has it.
+  unix-hardware:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    # Remove this once it has passed on both. Until then it only informs, and does not hold up a release.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install QEMU
+        run: |
+          brew=$(command -v brew || echo /home/linuxbrew/.linuxbrew/bin/brew)
+          "$brew" install qemu
+          echo "$("$brew" --prefix qemu)/bin" >> "$GITHUB_PATH"
+      - run: qemu-img --version
+      - run: cargo test --locked -p emupilot-core --test hardware --test atlas --test extract -- --test-threads=1
   android-native:
     runs-on: ubuntu-latest
     steps:
