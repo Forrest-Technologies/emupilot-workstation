@@ -322,12 +322,23 @@ impl Hardware {
     }
 
     pub(super) fn atlas(&self, touch: bool) -> Result<Atlas<'_>> {
+        let atlas = self.for_lookup(touch);
+        atlas.view()?;
+        Ok(atlas)
+    }
+
+    fn for_lookup(&self, touch: bool) -> Atlas<'_> {
         Atlas::new(self, self.vm.knowledge.taught.lock().unwrap().clone(), touch)
     }
 
     /// What is at a place. Registers of devices are only read with `touch`, because that alone can change them.
     pub fn look(&self, path: &str, touch: bool) -> Result<Place> {
-        self.atlas(touch)?.look(path)
+        self.for_lookup(touch).look(path)
+    }
+
+    /// Read-only inspector navigation. Keep the whole place and select the requested field.
+    pub fn look_in_context(&self, path: &str) -> Result<(Place, Option<String>)> {
+        self.for_lookup(false).in_context(path)
     }
 
     /// Places, symbols and structures that have to do with a word.
@@ -337,7 +348,7 @@ impl Hardware {
 
     /// Adds up numbers, registers of a processor and symbols.
     pub fn evaluate(&self, cpu: u32, text: &str) -> Result<u64> {
-        self.atlas(false)?.evaluate(cpu, text)
+        self.for_lookup(false).evaluate(cpu, text)
     }
 
     /// `name+0x10` for an address that belongs to a symbol.

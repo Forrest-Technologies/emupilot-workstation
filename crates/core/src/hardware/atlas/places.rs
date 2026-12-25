@@ -1,6 +1,6 @@
 //! Where everything is, by name: processors with their tables, memory, devices, and what was taught.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -35,7 +35,7 @@ pub(super) fn no_touch(name: &str, address: u64) -> String {
 /// The machine at one moment.
 pub struct Atlas<'a> {
     pub hardware: &'a Hardware,
-    pub view: View<'a>,
+    view: OnceCell<Result<View<'a>>>,
     pub taught: Taught,
     touch: bool,
 
@@ -81,16 +81,21 @@ const VECTORS: [[&str; 4]; 2] = [
 ];
 
 impl<'a> Atlas<'a> {
-    pub fn new(hardware: &'a Hardware, taught: Taught, touch: bool) -> Result<Self> {
-        Ok(Self {
+    pub fn new(hardware: &'a Hardware, taught: Taught, touch: bool) -> Self {
+        Self {
             hardware,
-            view: hardware.view()?,
+            view: OnceCell::new(),
             taught,
             touch,
 
             processors: RefCell::default(),
             system: RefCell::default(),
-        })
+        }
+    }
+
+    /// Only memory-dependent paths need a map. Never share one between requests.
+    pub fn view(&self) -> Result<&View<'a>> {
+        self.view.get_or_init(|| self.hardware.view()).as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))
     }
 
     // ---- Names -----------------------------------------------------------------------------------------
@@ -107,6 +112,16 @@ impl<'a> Atlas<'a> {
         place.inside.clear();
         place.raw = None;
         Ok(place)
+    }
+
+    /// Keep the parent already read to resolve a field, including through a pointer.
+    pub fn in_context(&self, path: &str) -> Result<(Place, Option<String>)> {
+        let path = self.complete(path)?;
+        if let Some(place) = self.place(&path)? {
+            return Ok((place, None));
+        }
+        let (place, field) = self.field(&path)?;
+        Ok((place, Some(field.name)))
     }
 
     /// A field and its full name.
@@ -205,7 +220,7 @@ impl<'a> Atlas<'a> {
         let Some((first, rest)) = parts.split_first() else { return self.machine().map(Some) };
         match (*first, rest) {
             ("programs", rest) => self.program_places(rest),
-            ("memory", []) => Ok(Some(self.memory())),
+            ("memory", []) => Ok(Some(self.memory()?)),
             ("physical", []) => bail!("Name an address, such as physical/0x100000."),
             ("physical", [address, rest @ ..]) => {
                 let address = self.evaluate(0, address)?;
@@ -232,12 +247,20 @@ impl<'a> Atlas<'a> {
             "An {} machine. Every place has a path, and what has a value can be changed by its path.",
             self.hardware.arch.label()
         );
+        if self.hardware.cpus > 1
+            && self.processors.borrow().is_empty()
+            && let Ok(all) = self.hardware.all_registers()
+        {
+            self.processors.borrow_mut().extend(all);
+        }
         for cpu in 0..self.hardware.cpus {
             let state = self.registers(cpu).map(|r| self.doing(&r)).unwrap_or_default();
             place.enter(format!("cpu{cpu}"), state);
         }
         place.enter("programs", "what runs in the guest, each with its own memory");
-        let regions = self.view.regions();
+        // Both address spaces are in the same monitor response.
+        let tree = self.hardware.monitor(None, "info mtree -f")?;
+        let regions = super::super::memory::parse_map(&tree, false);
         let size = |r: &Region| r.last.wrapping_sub(r.start).saturating_add(1);
         let ram = regions.iter().filter(|r| r.kind == Kind::Ram).map(size).sum::<u64>();
         place.enter("memory", format!("{} regions with {} MB of memory", regions.len(), ram >> 20));
@@ -245,7 +268,11 @@ impl<'a> Atlas<'a> {
         if self.hardware.arch == Arch::X86_64 {
             place.enter("ioapic", "which device interrupt goes to which processor");
         }
-        if self.has_serial() {
+        let serial = match self.hardware.arch {
+            Arch::X86_64 => self.has_serial(&super::super::memory::parse_map(&tree, true)),
+            Arch::Aarch64 => self.has_serial(&regions),
+        };
+        if serial {
             place.enter("serial", "the first serial port");
         }
         let count = self.taught.symbols.iter().map(|s| s.len()).sum::<usize>();
@@ -318,6 +345,11 @@ impl<'a> Atlas<'a> {
         let Some((name, inner)) = rest.split_first() else { return self.overview(cpu).map(Some) };
         let name = name.to_ascii_lowercase();
         let is_pc = self.hardware.arch == Arch::X86_64;
+        // A field lookup will build its parent below. Avoid constructing that
+        // entire parent once just to discard it here.
+        if !inner.is_empty() && !matches!(name.as_str(), "pages" | "at" | "gdt" | "idt") {
+            return Ok(None);
+        }
         let nothing_more = |place: Place| Ok(inner.is_empty().then_some(place));
         match name.as_str() {
             "registers" => nothing_more(self.general(cpu)?),
@@ -680,7 +712,7 @@ impl<'a> Atlas<'a> {
 
     /// One entry of a page table.
     pub fn entry(&self, at: u64, width: u8) -> Option<u64> {
-        self.view.number(at, width)
+        self.view().ok()?.number(at, width)
     }
 
     /// The page tables that a processor uses for an address. `None` while there are none.
@@ -691,7 +723,7 @@ impl<'a> Atlas<'a> {
             return Ok(Scheme::of_pc(of("CR0"), of("CR3"), of("CR4"), of("EFER")));
         }
         if !self.hardware.has_debugger() {
-            return Ok(Some(Scheme::of_arm(self.hardware.table_in_use(&self.view, cpu, address)?, 48, false)));
+            return Ok(Some(Scheme::of_arm(self.hardware.table_in_use(self.view()?, cpu, address)?, 48, false)));
         }
         let level = level(&*self.registers(cpu)?);
         if self.system(cpu, &format!("sctlr_el{level}"))? & 1 == 0 {
@@ -722,6 +754,8 @@ impl<'a> Atlas<'a> {
 
     fn pages(&self, cpu: u32, rest: &[&str]) -> Result<Option<Place>> {
         const OFF: &str = "Paging is off, so every address is where it says.";
+        // A failed map query must not be reported as an empty set of mappings.
+        self.view()?;
         let path = format!("cpu{cpu}/pages");
         match rest {
             [] | ["writable-code"] => {
@@ -834,9 +868,9 @@ impl<'a> Atlas<'a> {
 
     // ---- Memory ----------------------------------------------------------------------------------------
 
-    fn memory(&self) -> Place {
+    fn memory(&self) -> Result<Place> {
         let mut place = Place::new("memory", "Memory map", "What is at which physical address.");
-        for region in self.view.regions() {
+        for region in self.view()?.regions() {
             let kind = match region.kind {
                 Kind::Ram => "memory",
                 Kind::Rom => "read-only memory",
@@ -850,13 +884,13 @@ impl<'a> Atlas<'a> {
                 about: format!("to {:#x}, {size}: {}, {kind}", region.last, region.name),
             });
         }
-        place
+        Ok(place)
     }
 
     /// Memory at an address, as numbers or as a structure.
     pub fn bytes(&self, space: Space, address: u64, path: String, rest: &[&str]) -> Result<Option<Place>> {
         if space == Space::Physical
-            && let Some(region) = self.view.region(address).filter(|r| r.kind == Kind::Device)
+            && let Some(region) = self.view()?.region(address).filter(|r| r.kind == Kind::Device)
         {
             return Ok(if rest.is_empty() { Some(self.device_register(region, address, path)?) } else { None });
         }
@@ -866,9 +900,10 @@ impl<'a> Atlas<'a> {
         if !rest.is_empty() {
             return Ok(None);
         }
-        let seen = self.hardware.glance(space, address, SHOWN)?;
+        let mut parts = Vec::new();
+        let seen = self.view()?.glance_parts(space, address, SHOWN, |at, len| parts.push((at, len)))?;
         ensure!(seen.kind != Kind::Device, no_touch(&seen.name, seen.physical));
-        let window = self.window(space, address, seen.bytes.len())?;
+        let window = super::walk::Window { bytes: seen.bytes, parts };
         let mut place = Place::new(path, self.taught.symbol_at(address).unwrap_or_default(), "");
         place.about = format!("At {:#x} in {}.", seen.physical, seen.name);
         let cpu = if let Space::Virtual { cpu, .. } = space { cpu } else { 0 };
@@ -888,7 +923,15 @@ impl<'a> Atlas<'a> {
             place.fields.push(window.show("text", 0, length, Part::Text));
         }
         for (index, line) in window.bytes.chunks(16).enumerate() {
-            let hex: Vec<_> = line.iter().map(|b| format!("{b:02x}")).collect();
+            const DIGITS: &[u8] = b"0123456789abcdef";
+            let mut hex = String::with_capacity(47);
+            for &byte in line {
+                if !hex.is_empty() {
+                    hex.push(' ');
+                }
+                hex.push(DIGITS[(byte >> 4) as usize] as char);
+                hex.push(DIGITS[(byte & 15) as usize] as char);
+            }
             let letters: String =
                 line.iter().map(|b| if (b' '..=b'~').contains(b) { *b as char } else { '.' }).collect();
             place.inside.push(Entry {
@@ -898,7 +941,7 @@ impl<'a> Atlas<'a> {
                     address.wrapping_add(index as u64 * 16)
                 ),
                 name: format!("+{:#x}", index * 16),
-                about: format!("{:47}  {letters}", hex.join(" ")),
+                about: format!("{hex:47}  {letters}"),
             });
         }
         if let Space::Virtual { cpu, .. } = space {
@@ -1021,7 +1064,7 @@ impl<'a> Atlas<'a> {
             let field = place.add(format!("bar{}", region["bar"].as_u64().unwrap_or(0)), value, meaning);
             field.fixed = "Moving it needs the size of the area. Use the configuration space itself.".into();
             // A device that is off, or behind a bridge that is, does not answer there.
-            let answers = is_memory && address >= 0 && self.view.region(address as u64).is_some();
+            let answers = is_memory && address >= 0 && self.view()?.region(address as u64).is_some();
             field.link = answers.then(|| format!("physical/{address:#x}"));
         }
         place.enter("command", brief(&bits::PCI_COMMAND, word(4) as u128, &["memory", "bus_master"], &self.taught));
@@ -1063,19 +1106,19 @@ impl<'a> Atlas<'a> {
         Ok(place)
     }
 
-    fn has_serial(&self) -> bool {
+    fn has_serial(&self, regions: &[Region]) -> bool {
         match self.hardware.arch {
-            Arch::X86_64 => {
-                self.hardware.map(true).is_ok_and(|m| m.iter().any(|r| r.start == 0x3F8 && r.name.contains("serial")))
-            }
-            Arch::Aarch64 => self.view.region(0x900_0000).is_some_and(|r| r.name == "pl011"),
+            Arch::X86_64 => regions.iter().any(|r| r.start == 0x3F8 && r.name.contains("serial")),
+            Arch::Aarch64 => regions.iter().any(|r| r.start <= 0x900_0000 && r.last >= 0x900_0000 && r.name == "pl011"),
         }
     }
 
     /// Only registers that can be read without a character getting lost.
     fn serial(&self, rest: &[&str]) -> Result<Option<Place>> {
-        ensure!(self.has_serial(), "This machine has no serial port.");
         let is_pc = self.hardware.arch == Arch::X86_64;
+        let present =
+            if is_pc { self.has_serial(&self.hardware.map(true)?) } else { self.has_serial(self.view()?.regions()) };
+        ensure!(present, "This machine has no serial port.");
         let registers: &[(&str, &str, u64, &'static [Bits])] = if is_pc {
             &[
                 ("interrupts", "When it interrupts", 0x3F9, &bits::UART_IER),
@@ -1234,7 +1277,7 @@ impl<'a> Atlas<'a> {
         for device in self.pci(&[])?.into_iter().flat_map(|p| p.inside).filter(|e| has(&e.about) || has(&e.name)) {
             add(device.path, &device.name, device.about);
         }
-        for region in self.memory().inside.into_iter().filter(|e| has(&e.about)) {
+        for region in self.memory()?.inside.into_iter().filter(|e| has(&e.about)) {
             add(region.path, &region.name, region.about);
         }
         for library in &self.taught.libraries {

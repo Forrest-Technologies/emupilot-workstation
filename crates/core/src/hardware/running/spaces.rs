@@ -71,7 +71,7 @@ fn tables(hardware: &Hardware, atlas: &Atlas) -> Result<Vec<u64>> {
     if hardware.arch == Arch::Aarch64 {
         // The kernel has tables of its own there, so there is nothing to compare with.
         let mut all = Loose::default();
-        let regions = atlas.view.regions();
+        let regions = atlas.view()?.regions();
         let is_memory = |at: u64| regions.iter().any(|r| r.kind == Kind::Ram && (r.start..=r.last).contains(&at));
         each_page(atlas, |page, at| all.add(page, at, is_memory))?;
         found.extend(all.tops().into_iter().filter(|t| !schemes.iter().any(|s| s.root == *t)).take(MOST));
@@ -89,10 +89,10 @@ fn tables(hardware: &Hardware, atlas: &Atlas) -> Result<Vec<u64>> {
 
 fn each_page(atlas: &Atlas, mut look: impl FnMut(&[u8; PAGE as usize], u64)) -> Result<()> {
     let mut buffer = vec![0; PIECE];
-    for region in atlas.view.regions().iter().filter(|r| r.kind == Kind::Ram) {
+    for region in atlas.view()?.regions().iter().filter(|r| r.kind == Kind::Ram) {
         for start in (region.start..region.last).step_by(PIECE) {
             let length = (region.last - start).saturating_add(1).min(PIECE as u64) as usize & !(PAGE as usize - 1);
-            atlas.view.read_content(region, start, &mut buffer[..length])?;
+            atlas.view()?.read_content(region, start, &mut buffer[..length])?;
             for (page, at) in
                 buffer[..length].as_chunks::<{ PAGE as usize }>().0.iter().zip((start..).step_by(PAGE as usize))
             {

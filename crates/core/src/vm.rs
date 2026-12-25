@@ -321,6 +321,12 @@ impl Vm {
         }
     }
 
+    /// Inspector metadata without cloning the disk list, devices and guest details.
+    pub fn processor_info(&self) -> (crate::model::Arch, u32, Option<Accel>) {
+        let s = self.lock();
+        (s.config.arch, s.config.cpu.total(), s.session.as_ref().map(|r| r.accel))
+    }
+
     pub fn power(&self) -> Power {
         self.lock().power
     }

@@ -1,0 +1,69 @@
+//! Measure real monitor round trips on a disposable four-CPU guest.
+//! Run with cargo test -p emupilot-core --test inspection_latency -- --ignored --nocapture.
+
+mod lab;
+
+use emupilot_core::hardware::Space;
+use lab::{Lab, until};
+use std::time::Instant;
+
+#[test]
+#[ignore = "benchmarks a local QEMU"]
+fn inspector_latency() {
+    let Some(lab) = Lab::new("inspector-latency") else { return };
+    let vm = lab.create("alpine-x64", |c| c.cpu.cores = 4);
+    vm.power_on(false).unwrap();
+    until("firmware", || vm.firmware_variables().is_ok_and(|v| v.iter().any(|v| v.name == "BootOrder")));
+    // Let the firmware finish its startup burst. Alternate operations so that
+    // a slow interval is shared across them instead of biasing just one path.
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    let paths = [
+        "physical/0x4000000",
+        "context",
+        "first-preview",
+        "handle",
+        "cpu0/registers",
+        "cpu0/flags",
+        "cpu0/cr3",
+        "memory",
+        "glance",
+        "",
+        "cpu0/registers/rax",
+    ];
+    let mut times = paths.map(|_| Vec::with_capacity(101));
+    for round in 0..101 {
+        for step in 0..paths.len() {
+            let index = (round + step) % paths.len();
+            let path = paths[index];
+            let now = Instant::now();
+            let hw = vm.hardware().unwrap();
+            match path {
+                "context" => {
+                    let (place, field) = hw.look_in_context("cpu0/registers/rax").unwrap();
+                    assert_eq!(field.as_deref(), Some("rax"));
+                    assert!(place.fields.len() > 1);
+                }
+                "first-preview" => {
+                    let view = hw.view().unwrap();
+                    std::hint::black_box(view.regions().to_vec());
+                    assert_eq!(view.glance(Space::Physical, 64 << 20, 512).unwrap().bytes.len(), 512);
+                }
+                "handle" => {
+                    std::hint::black_box(hw);
+                }
+                "glance" => {
+                    assert_eq!(hw.glance(Space::Physical, 64 << 20, 512).unwrap().bytes.len(), 512);
+                }
+                _ => {
+                    std::hint::black_box(hw.look(path, false).unwrap());
+                }
+            }
+            times[index].push(now.elapsed().as_nanos());
+        }
+    }
+    for (path, mut samples) in paths.into_iter().zip(times) {
+        samples.sort_unstable();
+        println!("BENCH {path:?} median {} ns p90 {}", samples[50], samples[90]);
+    }
+    vm.power_off().unwrap();
+}

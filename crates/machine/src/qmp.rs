@@ -69,14 +69,14 @@ impl Qmp {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
-                let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-                if let Some(name) = message.get("event").and_then(Value::as_str) {
-                    let data = message.get("data").cloned().unwrap_or(Value::Null);
-                    on_event(Some(QmpEvent { name: name.to_owned(), data }));
+                let Ok(mut message) = serde_json::from_str::<Value>(&line) else { continue };
+                if let Some(name) = message.get("event").and_then(Value::as_str).map(str::to_owned) {
+                    let data = message.get_mut("data").map(Value::take).unwrap_or(Value::Null);
+                    on_event(Some(QmpEvent { name, data }));
                 } else if let Some(id) = message.get("id").and_then(Value::as_u64)
                     && let Some(reply) = pending.lock().unwrap().remove(&id)
                 {
-                    let _ = reply.send(decode_reply(&message));
+                    let _ = reply.send(decode_reply(message));
                 }
             }
             closed.store(true, Ordering::SeqCst);
@@ -164,10 +164,10 @@ impl Drop for Qmp {
     }
 }
 
-fn decode_reply(message: &Value) -> Result<Value> {
+fn decode_reply(mut message: Value) -> Result<Value> {
     if let Some(error) = message.get("error") {
         let text = error.get("desc").and_then(Value::as_str).unwrap_or("unknown error");
         return Err(anyhow!("{text}"));
     }
-    Ok(message.get("return").cloned().unwrap_or(Value::Null))
+    Ok(message.get_mut("return").map(Value::take).unwrap_or(Value::Null))
 }

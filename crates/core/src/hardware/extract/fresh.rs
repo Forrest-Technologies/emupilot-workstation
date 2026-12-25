@@ -483,7 +483,7 @@ impl<'a> Chase<'a> {
             if said.is_empty() {
                 let reached = exits.reached()?;
                 for (cpu, at) in &reached {
-                    eyes.atlas.view.look_again();
+                    eyes.atlas.view()?.look_again();
                     let stack = hardware.registers(*cpu)?.stack();
                     if hardware.runner(&eyes, self.start, *at)? == Some(*cpu) && self.is_entered(&eyes, stack) {
                         self.is_unpacker = false;
@@ -502,7 +502,7 @@ impl<'a> Chase<'a> {
                 let is_watched = |p: &u64| (self.start..self.end).contains(p) && !self.gap.contains(p);
                 let Some(place) = place.filter(is_watched) else { continue };
                 // The page tables can have changed as well.
-                eyes.atlas.view.look_again();
+                eyes.atlas.view()?.look_again();
                 let is_begin = self.level.is_none() && self.begin == Some(block);
                 let is_new = before.is_fresh(&eyes, place);
                 // Only the change from one to the other matters.

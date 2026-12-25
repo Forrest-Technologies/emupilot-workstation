@@ -256,6 +256,11 @@ fn a_pc_by_names() {
     let handler = hardware.evaluate(0, value(&gate, "handler")).unwrap();
     assert!(handler > 0x1000 && gate.raw.unwrap().1 == 128);
     assert_eq!(hardware.look("cr0/PG", false).unwrap().fields[0].meaning, "paging is on");
+    let (parent, field) = hardware.look_in_context("cr0/pg").unwrap();
+    assert_eq!(parent.path, "cpu0/cr0");
+    assert_eq!(field.as_deref(), Some("PG"));
+    assert!(parent.fields.len() > 1);
+    assert!(hardware.look_in_context("cpu0").unwrap().1.is_none());
     let missing = hardware.look("cpu0/cr0/XX", false).unwrap_err().to_string();
     assert!(missing.contains("has no 'XX'") && missing.contains("PG"), "{missing}");
     assert!(hardware.look("cpu7", false).is_err() && hardware.look("nonsense", false).is_err());

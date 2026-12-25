@@ -148,7 +148,7 @@ impl<'a> Eyes<'a> {
     }
 
     fn region(&self, address: u64) -> Option<&Region> {
-        self.atlas.view.region(self.way(address)?.0)
+        self.atlas.view().ok()?.region(self.way(address)?.0)
     }
 
     /// Devices are left alone. Reading them could change them.
@@ -159,10 +159,11 @@ impl<'a> Eyes<'a> {
     fn page_by(&self, scheme: Option<&Scheme>, address: u64, bytes: &mut [u8]) -> bool {
         let physical = self.way_by(scheme, address).map(|w| w.0);
         let Some(physical) = physical.or_else(|| self.unmapped.get(&address).copied()) else { return false };
-        let region = self.atlas.view.region(physical).filter(|r| r.kind != Kind::Device);
+        let Ok(view) = self.atlas.view() else { return false };
+        let region = view.region(physical).filter(|r| r.kind != Kind::Device);
         let Some(region) = region else { return false };
         let room = (region.last - physical).saturating_add(1).min(bytes.len() as u64) as usize;
-        self.atlas.view.read_content(region, physical, &mut bytes[..room]).is_ok()
+        view.read_content(region, physical, &mut bytes[..room]).is_ok()
     }
 
     /// What is mapped, in order. Without page tables, all memory is.
@@ -172,7 +173,8 @@ impl<'a> Eyes<'a> {
             Some(scheme) => scheme.ranges(upper, MOST_RANGES, wanted, |at| self.atlas.entry(at, scheme.width)).0,
             None => {
                 let rights = Rights { write: true, user: true, run: true };
-                let memory = self.atlas.view.regions().iter().filter(|r| r.kind != Kind::Device);
+                let Ok(view) = self.atlas.view() else { return Vec::new() };
+                let memory = view.regions().iter().filter(|r| r.kind != Kind::Device);
                 memory.map(|r| Range { start: r.start, last: r.last, rights }).collect()
             }
         }
