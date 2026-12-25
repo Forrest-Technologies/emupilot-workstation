@@ -29,7 +29,7 @@ fn files(dir: &Path) -> Vec<String> {
 #[test]
 fn accelerated_machine_runs_pauses_snapshots_and_stops() {
     let Some(lab) = Lab::new("hw") else { return };
-    if !lab.env.host.whpx || Arch::HOST != Arch::Aarch64 {
+    if !lab.has_whpx() || Arch::HOST != Arch::Aarch64 {
         return eprintln!("skipped: needs hardware virtualization on ARM64");
     }
     let vm = lab.create("alpine-arm64", |_| {});
@@ -72,7 +72,7 @@ fn accelerated_machine_runs_pauses_snapshots_and_stops() {
 #[test]
 fn accelerated_machine_restarts() {
     let Some(lab) = Lab::new("restart") else { return };
-    if !lab.env.host.whpx || Arch::HOST != Arch::Aarch64 {
+    if !lab.has_whpx() || Arch::HOST != Arch::Aarch64 {
         return eprintln!("skipped: needs hardware virtualization on ARM64");
     }
     let vm = lab.create("alpine-arm64", |_| {});

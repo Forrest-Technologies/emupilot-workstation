@@ -150,7 +150,7 @@ fn hardware_text(vm: &Arc<Vm>, command: &str) -> String {
 #[test]
 fn hardware_of_an_accelerated_arm_machine() {
     let Some(lab) = Lab::new("low") else { return };
-    if !lab.env.host.whpx || Arch::HOST != Arch::Aarch64 {
+    if !lab.has_whpx() || Arch::HOST != Arch::Aarch64 {
         return eprintln!("skipped: needs hardware virtualization on ARM64");
     }
     let vm = lab.create("alpine-arm64", |c| c.cpu.cores = 2);

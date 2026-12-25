@@ -25,7 +25,6 @@ use uuid::Uuid;
 use crate::catalog::{self, Family};
 use crate::display::{Display, DisplayEvent, Route};
 use crate::guest::{Agent, Outbox, ToolsLink, rank_addresses};
-#[cfg(windows)]
 use crate::hardware::Bench;
 #[cfg(windows)]
 use crate::host::CREATE_NO_WINDOW;
@@ -193,7 +192,6 @@ pub struct Session {
     pub qmp: Arc<Qmp>,
     pub display: Display,
     pub accel: Accel,
-    #[cfg(windows)]
     pub(crate) bench: Bench,
     process: Process,
     tools: Mutex<Option<(ToolsLink, Arc<Calls>)>>,
@@ -211,7 +209,6 @@ impl Session {
     pub fn serial(&self) -> Result<(std::process::ChildStdin, std::process::ChildStdout)> {
         self.process.serial()
     }
-    #[cfg(windows)]
     pub(crate) fn pid(&self) -> u32 {
         self.process.pid
     }
@@ -249,6 +246,8 @@ pub struct Vm {
     pub(crate) interrupted: Arc<AtomicBool>,
     /// How many operations wait for one that gives way.
     waiting: AtomicUsize,
+    /// What is known about the system in the guest, which stays when it restarts.
+    pub(crate) knowledge: crate::hardware::atlas::Knowledge,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -278,6 +277,7 @@ impl Vm {
             operation: Mutex::new(()),
             interrupted: Arc::default(),
             waiting: AtomicUsize::new(0),
+            knowledge: Default::default(),
         }))
     }
 
@@ -350,7 +350,6 @@ impl Vm {
     }
 
     /// Takes note of the state the processors are in after something else than this VM changed it.
-    #[cfg(windows)]
     pub(crate) fn notice_pause(&self, paused: bool) {
         let mut state = self.lock();
         let power = if paused { Power::Paused } else { Power::Running };
@@ -791,7 +790,6 @@ impl Vm {
             qmp,
             display,
             accel,
-            #[cfg(windows)]
             bench: Bench::default(),
             process,
             tools: Mutex::new(None),
@@ -825,7 +823,6 @@ impl Vm {
             match events.recv_timeout(Duration::from_secs(5)) {
                 Ok(Some(event)) => match event.name.as_str() {
                     // A debugger pauses and continues all the time and says how it ended.
-                    #[cfg(windows)]
                     "STOP" | "RESUME" if session.bench.is_debugging() => {}
                     "STOP" if self.power() == Power::Running => self.set_power(Power::Paused),
                     "RESUME" if self.power() == Power::Paused => {

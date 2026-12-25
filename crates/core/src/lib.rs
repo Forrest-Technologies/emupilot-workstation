@@ -2,7 +2,6 @@
 
 pub mod compress;
 pub mod forward;
-#[cfg(windows)]
 pub mod hardware;
 #[cfg_attr(unix, path = "unix_host.rs")]
 pub mod host;
