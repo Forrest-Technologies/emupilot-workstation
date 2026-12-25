@@ -148,10 +148,17 @@ pub fn recommended_bus(guest: &Guest, easy: bool) -> DiskBus {
     }
 }
 
-/// Editions offered for Windows, with the setup keys Microsoft publishes for volume clients. They select
+/// Whether this is the label of a disc with Windows to try out, which Microsoft calls `X64FREE` instead of `X64FRE`.
+/// It has editions of its own that take no key.
+fn is_evaluation(media_label: &str) -> bool {
+    media_label.to_ascii_uppercase().split('_').any(|part| part.ends_with("FREE"))
+}
+
+/// Editions offered for Windows on this disc, with the setup keys Microsoft publishes for volume clients. They select
 /// an edition and do not activate it.
-pub fn editions(guest: &Guest) -> &'static [(&'static str, &'static str)] {
+pub fn editions(guest: &Guest, media_label: &str) -> &'static [(&'static str, &'static str)] {
     match guest.id {
+        id if is_evaluation(media_label) && !id.contains("server") => &[("Evaluation", "")],
         "windows-server-2025-x64" => &[
             ("Windows Server 2025 Standard (Desktop Experience)", "TVRH6-WHNXV-R9WG3-9XRFY-MY832"),
             ("Windows Server 2025 Datacenter (Desktop Experience)", "D764K-2NDRG-47T6Q-P8T8W-YP6DF"),
@@ -235,12 +242,22 @@ impl Unattended<'_> {
         let full_name =
             xml(if self.account.full_name.trim().is_empty() { &self.account.user } else { &self.account.full_name });
         let password = xml(&self.account.password);
-        let key = if is_product_key(self.product_key) {
-            self.product_key.to_uppercase()
+        let all = editions(self.guest, self.media_label);
+        let edition = all.iter().position(|(name, _)| *name == self.edition).unwrap_or(0);
+        let (key, from) = if is_product_key(self.product_key) {
+            (self.product_key.to_uppercase(), String::new())
+        } else if is_evaluation(self.media_label) {
+            // Without a key, its number says which one is meant. Every other one for servers has no desktop.
+            let number = if all.len() > 1 { 2 * (edition + 1) } else { 1 };
+            let from = format!(
+                "<InstallFrom><MetaData wcm:action=\"add\"><Key>/IMAGE/INDEX</Key><Value>{number}</Value></MetaData>\
+                 </InstallFrom>"
+            );
+            (String::new(), from)
         } else {
-            let all = editions(self.guest);
-            all.iter().find(|(name, _)| *name == self.edition).unwrap_or(&all[0]).1.to_owned()
+            (all[edition].1.to_owned(), String::new())
         };
+        let key = if key.is_empty() { key } else { format!("<Key>{key}</Key>") };
 
         let mut o = String::from(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<unattend xmlns=\"urn:schemas-microsoft-com:unattend\" \
@@ -314,9 +331,9 @@ impl Unattended<'_> {
                     &format!(
                         "{}\r\n      <DiskConfiguration><Disk wcm:action=\"add\"><DiskID>{disk}</DiskID><WillWipeDisk>true</WillWipeDisk>\
                          <CreatePartitions>{partitions}</CreatePartitions><ModifyPartitions>{formats}</ModifyPartitions></Disk>\
-                         </DiskConfiguration>\r\n      <ImageInstall><OSImage><InstallTo><DiskID>{disk}</DiskID>\
+                         </DiskConfiguration>\r\n      <ImageInstall><OSImage>{from}<InstallTo><DiskID>{disk}</DiskID>\
                          <PartitionID>{target}</PartitionID></InstallTo></OSImage></ImageInstall>\r\n      <UserData>\
-                         <ProductKey><Key>{key}</Key><WillShowUI>OnError</WillShowUI></ProductKey><AcceptEula>true</AcceptEula>\
+                         <ProductKey>{key}<WillShowUI>OnError</WillShowUI></ProductKey><AcceptEula>true</AcceptEula>\
                          <FullName>{full_name}</FullName></UserData>",
                         commands(&checks)
                     ),
@@ -654,6 +671,30 @@ mod tests {
             let components = doc.descendants().filter(|n| n.tag_name().name() == "component");
             assert!(components.into_iter().all(|c| c.attribute("processorArchitecture") == Some(arch)));
         }
+    }
+
+    #[test]
+    fn windows_to_try_out_is_chosen_by_its_number() {
+        let account = account();
+        let text = |guest: &str, label: &'static str, edition: &'static str| {
+            Unattended { media_label: label, edition, ..unattended(guest, &account) }.windows()
+        };
+        let number = |text: &str| {
+            let doc = roxmltree::Document::parse(text).unwrap();
+            let found = doc.descendants().find(|n| {
+                n.tag_name().name() == "Value"
+                    && n.parent().unwrap().has_tag_name(("urn:schemas-microsoft-com:unattend", "MetaData"))
+            });
+            found.and_then(|n| n.text()).map(str::to_owned)
+        };
+        let trial = text("windows11-x64", "CESE_X64FREE_EN-US_DV9", "Pro");
+        assert_eq!(number(&trial).as_deref(), Some("1"));
+        assert!(!trial.contains("W269N"), "its key would be refused");
+        let server = editions(catalog::guest("windows-server-2025-x64", Arch::X86_64), "SSS_X64FREE_EN-US_DV9");
+        let datacenter = text("windows-server-2025-x64", "SSS_X64FREE_EN-US_DV9", server[1].0);
+        assert_eq!(number(&datacenter).as_deref(), Some("4"));
+        let bought = text("windows11-x64", "CCCOMA_X64FRE_EN-US_DV9", "Pro");
+        assert!(number(&bought).is_none() && bought.contains("<Key>W269N"));
     }
 
     #[test]

@@ -20,15 +20,25 @@ sha2.workspace = true
 fatfs.workspace = true
 roxmltree.workspace = true
 memchr.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+lz4_flex.workspace = true
+lzma-rust2.workspace = true
+ruzstd.workspace = true
+iced-x86.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
   "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Registry",
   "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security",
-  "Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_Networking_WinSock",
+  "Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_Networking_WinSock", "Win32_System_IO",
+  "Win32_System_Pipes",
 ] }
 
 [dev-dependencies]
+flate2.workspace = true
+# The console serves agents too. A crate may use one that uses it for its examples and tests.
+emupilot-mcp.workspace = true
 emupilot-machine = { workspace = true, features = ["test-fixtures"] }
 
 [target.'cfg(unix)'.dependencies]

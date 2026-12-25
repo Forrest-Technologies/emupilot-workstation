@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use emupilot_core::agents::Right;
 use emupilot_core::base64;
+use emupilot_core::model::AccelChoice;
 use emupilot_core::setup::Software;
 use emupilot_core::vm::{Env, Power, Vm};
 use emupilot_mcp::{Caller, Host, Server, transport};
@@ -319,7 +320,7 @@ fn hardware_from_the_outside() {
     let Some(lab) = Lab::new("mcp-hardware") else { return };
     let site = Site::new(lab.env.clone());
     for guest in ["linux-arm64", "linux-x64"] {
-        let vm = lab.create(guest, |_| {});
+        let vm = lab.create(guest, |c| c.accel = AccelChoice::Emulated);
         site.vms.lock().unwrap().push(vm);
     }
     let server = Server::new(site.clone());
@@ -401,6 +402,71 @@ fn hardware_from_the_outside() {
     let click = json!({ "vm": pc, "action": "key", "text": "a" });
     assert!(agent.refusal("computer", click).contains("paused"));
     agent.tool("set_power", json!({ "vm": pc, "action": "resume" }));
+
+    // Things come out of memory as files, and code that was just written is caught when it runs.
+    let extract =
+        |action: &str, address: &str| json!({ "vm": pc, "action": action, "address": address, "physical": true });
+    agent.tool("memory", json!({ "vm": pc, "action": "write", "address": "0x6000000", "text": "take me out" }));
+    let found = agent.tool("extract", extract("identify", "0x6000000")).text;
+    assert!(found.contains("length 0xb: End of the text"), "{found}");
+    let mut wanted = extract("save", "0x6000000");
+    (wanted["length"], wanted["as"]) = (11.into(), "rust".into());
+    let saved = agent.tool("extract", wanted).text;
+    assert!(saved.contains(".rs on this computer") && saved.contains("MEMORY_6000000: [u8; 11]"), "{saved}");
+    let program =
+        agent.tool("extract", json!({ "vm": pc, "action": "save", "address": "pc", "name": "driver.efi" })).text;
+    assert!(program.contains("saved as program") && program.contains("driver.efi"), "{program}");
+    let mut patient = extract("catch", "0x6000000");
+    (patient["length"], patient["timeout_seconds"]) = (4096.into(), 1.into());
+    let nothing = agent.tool("extract", patient).text;
+    assert!(nothing.contains("No code that was written"), "{nothing}");
+
+    // Firmware is all that runs, and programs that do not come are not waited for longer than asked.
+    let programs = agent.tool("extract", json!({ "vm": pc, "action": "programs" })).text;
+    assert!(programs.contains("Everything in memory") && programs.contains("on processor 0"), "{programs}");
+    let unpack = json!({ "vm": pc, "action": "unpack", "program": "packed.exe", "timeout_seconds": 1 });
+    let nobody = agent.refusal("extract", unpack.clone());
+    assert!(nobody.contains("No program 'packed.exe' has started. Waited 1 seconds"), "{nobody}");
+    let mut nameless = unpack;
+    nameless.as_object_mut().unwrap().remove("program");
+    assert!(agent.refusal("extract", nameless).contains("`program` is missing"));
+    let read = json!({ "vm": pc, "action": "read", "address": "0x1000", "program": "notepad.exe" });
+    assert!(agent.refusal("memory", read).contains("No program 'notepad.exe' is running"));
+
+    // The same machine by names.
+    let look = |path: &str| json!({ "vm": pc, "path": path });
+    assert!(agent.tool("explore", json!({ "vm": pc })).text.contains("ioapic"));
+    let gate = agent.tool("explore", look("cpu0/idt/#PF")).text;
+    assert!(gate.starts_with("cpu0/idt/14: Page fault (#PF)") && gate.contains("handler"), "{gate}");
+    let found = agent.tool("explore", json!({ "vm": pc, "action": "find", "text": "read-only pages" })).text;
+    assert!(found.contains("cpu0/cr0/WP"), "{found}");
+    let shape = "struct boot { u32 magic; char name[8]; struct boot *next; };";
+    agent.tool("teach", json!({ "vm": pc, "action": "structures", "text": shape }));
+    let bytes = "ef be ad de 6f 6e 65 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
+    agent.tool("memory", json!({ "vm": pc, "action": "write", "address": "0x5000000", "bytes": bytes }));
+    let boot = agent.tool("explore", look("physical/0x5000000/boot")).text;
+    assert!(boot.contains("\"one\"") && boot.contains("0xdeadbeef"), "{boot}");
+    let name = json!([{ "path": "physical/0x5000000/boot/name", "value": "two" }]);
+    let preview = agent.tool("adjust", json!({ "vm": pc, "action": "preview", "changes": name })).text;
+    assert!(preview.contains("\"one\" -> \"two\"") && preview.contains("Nothing was changed"), "{preview}");
+    let set = json!({ "vm": pc, "action": "set", "changes": name });
+    assert!(agent.refusal("adjust", set.clone()).contains("`why`"));
+    let mut set = set;
+    set["why"] = "to test it".into();
+    agent.tool("adjust", set);
+    let changes = agent.tool("explore", json!({ "vm": pc, "action": "changes" })).text;
+    let last = changes.lines().next().unwrap();
+    assert!(last.contains("\"two\"") && last.ends_with(": to test it"), "{changes}");
+    let id: u32 = last.split('.').next().unwrap().parse().unwrap();
+    agent.tool("adjust", json!({ "vm": pc, "action": "undo", "id": id }));
+    assert!(agent.tool("explore", look("physical/0x5000000/boot/name")).text.contains("\"one\""));
+    agent.tool("explore", json!({ "vm": pc, "action": "mark", "paths": ["physical/0x5000000/boot"] }));
+    agent.tool("memory", json!({ "vm": pc, "action": "write", "address": "0x5000000", "bytes": "01 00 00 00" }));
+    let compared = agent.tool("explore", json!({ "vm": pc, "action": "compare" })).text;
+    assert!(
+        compared.contains("physical/0x5000000/boot/magic: 3735928559") && compared.lines().count() == 1,
+        "{compared}"
+    );
 
     // Nothing below the system without that right.
     site.denied.lock().unwrap().insert("Hardware");

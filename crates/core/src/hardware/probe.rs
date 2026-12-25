@@ -78,6 +78,16 @@ impl Probe {
         Ok(())
     }
 
+    /// Memory as the bus has it, for where this program cannot look into QEMU itself.
+    pub fn read_memory(&mut self, address: u64, bytes: &mut [u8]) -> Result<()> {
+        for (piece, at) in bytes.chunks_mut(PIECE).zip((address..).step_by(PIECE)) {
+            let answer = self.ask(&format!("b64read {at:#x} {:#x}", piece.len()))?;
+            let read = base64::decode(answer.trim()).filter(|r| r.len() == piece.len());
+            piece.copy_from_slice(&read.context("QEMU's test channel answered with something else than memory.")?);
+        }
+        Ok(())
+    }
+
     pub fn port_in(&mut self, port: u16, width: u8) -> Result<u64> {
         self.number(&format!("in{} {port:#x}", port_letter(width)?))
     }

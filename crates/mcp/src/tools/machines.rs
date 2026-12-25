@@ -158,7 +158,7 @@ fn list(call: &Call, _: Nothing) -> Result<Reply> {
         "virtual_machines": vms,
         "this_computer": {
             "processor": Arch::HOST.label(),
-            "logical_processors": env.host.cpus,
+            "logical_processors": env.host.cpus(),
             "most_memory_for_a_guest_mb": env.host.max_guest_memory_mib(),
             "qemu": qemu,
         },
@@ -334,7 +334,7 @@ fn network(name: &str) -> Result<Option<Network>> {
 fn check_size(host: &emupilot_core::host::Host, memory: Option<u64>, cpus: Option<u32>) -> Result<()> {
     let most = host.max_guest_memory_mib();
     ensure!(memory.is_none_or(|m| (4..=most).contains(&m)), "Memory has to be between 4 and {most} MB.");
-    ensure!(cpus.is_none_or(|c| (1..=host.cpus).contains(&c)), "This computer has {} processors.", host.cpus);
+    ensure!(cpus.is_none_or(|c| (1..=host.cpus()).contains(&c)), "This computer has {} processors.", host.cpus());
     Ok(())
 }
 
@@ -373,7 +373,7 @@ fn create(call: &Call, input: Create) -> Result<Reply> {
         let free = free_name(&parent, name);
         bail!("There is already a folder '{name}' in {}. '{free}' is free.", parent.display());
     }
-    let mut vm = NewVm::recommended(guest, name, parent.join(name), env.host.cpus);
+    let mut vm = NewVm::recommended(guest, name, parent.join(name), env.host.cpus());
     vm.memory_mib = input.memory_mb.unwrap_or(vm.memory_mib);
     vm.cpu.cores = input.cpus.unwrap_or(vm.cpu.cores);
     let gib = check_disk(input.disk_gb.unwrap_or(guest.disk_gib))?;

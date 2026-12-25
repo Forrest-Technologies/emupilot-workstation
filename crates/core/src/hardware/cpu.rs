@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 use super::Hardware;
+use super::atlas::Home;
 use super::gdb::{Debugger, Trap};
 use super::memory::{Space, View};
 use super::paging::PAGE;
@@ -35,7 +36,34 @@ impl Registers {
 
     /// Address of the next instruction.
     pub fn position(&self) -> u64 {
-        self.get("PC").or_else(|| self.get("RIP")).or_else(|| self.get("EIP")).unwrap_or(0)
+        if let Some(at) = self.get("PC").or_else(|| self.get("RIP")) {
+            return at;
+        }
+        // Outside of 64-bit code it counts from where the segment begins.
+        self.segment("CS").wrapping_add(self.get("EIP").unwrap_or(0)) & 0xFFFF_FFFF
+    }
+
+    /// Address of what was put on the stack last.
+    pub fn stack(&self) -> u64 {
+        if let Some(at) = self.get("SP").or_else(|| self.get("RSP")) {
+            return at;
+        }
+        self.segment("SS").wrapping_add(self.get("ESP").unwrap_or(0)) & 0xFFFF_FFFF
+    }
+
+    /// Where the segment with the code begins and the last address in it, if the processor is in its 32-bit mode.
+    pub fn code_segment(&self) -> Option<(u64, u64)> {
+        const VIRTUAL_8086: u64 = 1 << 17;
+        let is_protected = self.get("CR0")? & 1 == 1 && self.get("EFL")? & VIRTUAL_8086 == 0;
+        let line = self.text.lines().find(|l| l.starts_with("CS") && is_protected)?;
+        let limit = u64::from_str_radix(line.split('=').nth(1)?.split_whitespace().nth(2)?, 16).ok()?;
+        Some((self.segment("CS"), limit))
+    }
+
+    /// Where a segment begins, as it was loaded.
+    fn segment(&self, name: &str) -> u64 {
+        let line = self.text.lines().find(|l| l.starts_with(name)).and_then(|l| l.split('=').nth(1));
+        line.and_then(|l| u64::from_str_radix(l.split_whitespace().nth(1)?, 16).ok()).unwrap_or(0)
     }
 }
 
@@ -53,7 +81,7 @@ impl Hardware {
         self.cpus
     }
 
-    fn check_cpu(&self, cpu: u32) -> Result<()> {
+    pub(super) fn check_cpu(&self, cpu: u32) -> Result<()> {
         ensure!(cpu < self.cpus, "This machine has the processors 0 to {}.", self.cpus - 1);
         Ok(())
     }
@@ -69,7 +97,7 @@ impl Hardware {
         self.session.accel == Accel::Tcg
     }
 
-    fn debugger(&self) -> Result<Debugger> {
+    pub(super) fn debugger(&self) -> Result<Debugger> {
         let socket = self.sockets.debugger();
         if let Ok(debugger) = Debugger::connect(&socket) {
             return Ok(debugger);
@@ -83,11 +111,11 @@ impl Hardware {
         Ok(self.session.qmp.execute("query-status", Value::Null)?["running"] != true)
     }
 
-    fn halt(&self) -> Result<()> {
+    pub(super) fn halt(&self) -> Result<()> {
         self.session.qmp.execute("stop", Value::Null).map(drop)
     }
 
-    fn go_on(&self) -> Result<()> {
+    pub(super) fn go_on(&self) -> Result<()> {
         self.session.qmp.execute("cont", Value::Null).map(drop)
     }
 
@@ -253,15 +281,69 @@ impl Hardware {
             "Registers can only be changed on an emulated processor. In the virtual machine's settings, set \
              hardware acceleration to emulation."
         );
-        let (number, length) = register_number(self.arch, name)
+        let (_, length) = register_number(self.arch, name)
             .with_context(|| format!("'{name}' cannot be changed. Use a general register, the stack or the flags."))?;
+        let home = || Ok(Home::Register { cpu, name: name.to_owned(), width: length });
+        self.held(|| self.noted(home, &value.to_le_bytes()[..length], || self.put_register(cpu, name, value)))
+    }
+
+    /// Only while the guest is held, see [`Hardware::held`].
+    pub(super) fn put_register(&self, cpu: u32, name: &str, value: u64) -> Result<()> {
+        let (number, length) =
+            register_number(self.arch, name).with_context(|| format!("'{name}' cannot be changed."))?;
+        self.debugger()?.set_register(cpu, number, &value.to_le_bytes()[..length])
+    }
+
+    /// Nobody else debugs and the guest stands still while `work` goes on. It must not ask for the same again.
+    pub(super) fn held<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         let _alone = self.debugging();
         let was_paused = self.is_paused()?;
-        let result = self.debugger()?.set_register(cpu, number, &value.to_le_bytes()[..length]);
+        self.halt()?;
+        let result = work();
         if !was_paused {
             self.go_on()?;
         }
         result
+    }
+
+    /// Does something while a processor of a PC sees the memory of another program.
+    fn with_table<T>(&self, cpu: u32, table: u64, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.held(|| {
+            let own = self.registers(cpu)?.get("CR3").context("QEMU does not show CR3.")?;
+            if own == table {
+                return work();
+            }
+            ensure!(
+                self.has_debugger(),
+                "Code of another program can only be shown on an emulated processor. In the virtual machine's \
+                 settings, set hardware acceleration to emulation."
+            );
+            // Where it is matters even if nothing was mapped there: the guest is held, and it is put back at once.
+            self.put_register(cpu, "CR3", table)?;
+            let result = work();
+            self.put_register(cpu, "CR3", own).context("The page table of the guest could not be put back.")?;
+            result
+        })
+    }
+
+    /// The system registers of an emulated ARM processor, only while the guest is held.
+    pub(super) fn system_register(&self, cpu: u32, name: &str) -> Result<u64> {
+        let mut debugger = self.debugger()?;
+        let mut known = self.session.bench.system.lock().unwrap();
+        if known.is_empty() {
+            *known = debugger.system_registers()?;
+        }
+        let number = known.get(name).with_context(|| format!("This processor has no register {name}."))?;
+        debugger.register(cpu, *number)
+    }
+
+    /// Makes emulated processors look at the page tables again, only while the guest is held. QEMU throws all
+    /// translations away when it begins to watch something that is on two pages.
+    pub(super) fn forget_translations(&self) -> Result<()> {
+        let (watch, across) = (Trap::Write(16), PAGE - 8);
+        let mut debugger = self.debugger()?;
+        debugger.set_trap(watch, across, self.instruction_length())?;
+        debugger.clear_trap(watch, across, self.instruction_length())
     }
 
     /// `count` instructions in the notation of QEMU's disassembler.
@@ -274,10 +356,14 @@ impl Hardware {
             Space::Virtual { cpu, table } => (cpu, table),
         };
         self.check_cpu(cpu)?;
-        if self.has_debugger() && table.is_none() {
-            return self.monitor(Some(cpu), &format!("x /{count}i {address:#x}"));
+        let listing = || self.monitor(Some(cpu), &format!("x /{count}i {address:#x}"));
+        if table.is_none() && (self.has_debugger() || self.arch == Arch::X86_64) {
+            return listing();
         }
-        ensure!(self.arch == Arch::Aarch64, "Without page table of its own, only the physical address works here.");
+        if self.arch == Arch::X86_64 {
+            // Instructions have any length there, so it is the disassembler that has to see them in one piece.
+            return self.with_table(cpu, table.unwrap_or(0), listing);
+        }
         let view = self.view()?;
         let mut text = String::new();
         let (mut at, end) = (address & !3, (address & !3) + count as u64 * 4);
@@ -308,14 +394,14 @@ impl<'a> Loops<'a> {
             let physical = hardware.translate(view, cpu, None, *address)?.physical;
             let original = hardware.read(Space::Physical, physical, 4, 4)?;
             loops.originals.push((physical, original));
-            hardware.write(Space::Physical, physical, &LOOP, 4)?;
+            hardware.put(Space::Physical, physical, &LOOP, 4)?;
         }
         Ok(loops)
     }
 
     fn undo(&mut self) -> Result<()> {
         while let Some((physical, original)) = self.originals.last() {
-            self.hardware.write(Space::Physical, *physical, original, 4)?;
+            self.hardware.put(Space::Physical, *physical, original, 4)?;
             self.originals.pop();
         }
         Ok(())
@@ -370,6 +456,12 @@ fn register_number(arch: Arch, name: &str) -> Option<(u32, usize)> {
         "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
         "rip",
     ];
+    const CONTROL: [(&str, u32); 6] = [("cr0", 27), ("cr2", 28), ("cr3", 29), ("cr4", 30), ("cr8", 31), ("efer", 32)];
+    if let Some((_, number)) = CONTROL.iter().find(|c| c.0 == name) {
+        return Some((*number, 8));
+    }
+    // Outside of 64-bit code they go by the names of their lower halves.
+    let name = if name.len() == 3 && name.starts_with('e') { format!("r{}", &name[1..]) } else { name };
     match name.as_str() {
         "eflags" | "rflags" | "rfl" => Some((17, 4)),
         _ => NAMES.iter().position(|n| *n == name).map(|n| (n as u32, 8)),
@@ -457,6 +549,9 @@ mod tests {
         let find = |name: &str| pc.iter().find(|(n, _)| n == name).map(|(_, v)| *v);
         assert_eq!((find("R8"), find("RIP"), find("CR0")), (Some(7), Some(0x7ef6_6af1), Some(0x8001_0033)));
         assert_eq!((find("GDT"), find("CPL")), (Some(0x7f9d_c000), None));
+        let text = "EAX=00000000 EBX=00000000\nEIP=00000105 EFL=00000202\nCS =2011 00020110 0000ffff 00009b00";
+        let old = Registers { text: text.into(), values: parse_registers(text) };
+        assert_eq!(old.position(), 0x2_0215, "segments count in real mode");
     }
 
     #[test]

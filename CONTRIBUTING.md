@@ -9,6 +9,12 @@ cargo build --locked --workspace
 cargo test --locked --workspace -- --test-threads=1
 ~~~
 
+The hardware, atlas and extract tests of core boot only firmware, and are quick on their own:
+
+~~~powershell
+cargo test --locked -p emupilot-core --test hardware --test atlas --test extract
+~~~
+
 Run VM tests serially to limit peak guest memory. Some tests return early without QEMU or hardware acceleration. A green CI job alone cannot validate guest behavior.
 
 For native UI changes, run these tests on an interactive Windows host with QEMU. Each process opens a private desktop. Use a disposable test environment. Keep raw captures outside the repository. Only add approved EmuPilot screenshots after checking them for personal paths, guest data and third-party artwork.
@@ -29,8 +35,12 @@ For guest tests set EMUPILOT_UI_ISO to a verified Alpine Standard ARM64 ISO, the
 cargo test --locked -p emupilot-machine -p emupilot-tools-proto
 cargo test --locked -p emupilot-core --lib --test local_host
 cargo test --locked -p emupilot-core --test compressed -- --test-threads=1
+cargo test --locked -p emupilot-core --test hardware --test atlas --test extract -- --test-threads=1
+cargo test --locked -p emupilot-mcp --lib
 cargo run --locked -p emupilot-core --example emupilot-console -- --help
 ~~~
+
+The hardware, atlas and extract tests require QEMU for x86_64 and ARM64 together with its edk2 firmware files, which the packages of Ubuntu leave out. Homebrew has them.
 
 The compressed tests require qemu-img and qemu-io, and skip without them. Set EMUPILOT_DISK_SERVER to the absolute path of the built console to run them with the disk server as a process of its own, as the app does.
 

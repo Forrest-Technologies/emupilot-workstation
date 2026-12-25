@@ -11,7 +11,7 @@ use crate::model::{AccelChoice, Arch};
 /// Oldest release whose ARM64 Windows build has WHPX.
 const MIN_WHPX_ARM: (u32, u32) = (11, 0);
 
-pub use emupilot_machine::host::{Accel, CREATE_NO_WINDOW, Qemu};
+pub use emupilot_machine::host::{Accel, CREATE_NO_WINDOW, Qemu, audio};
 
 #[derive(Debug, Clone)]
 pub struct Host {
@@ -29,6 +29,11 @@ impl Host {
             memory_mib,
             whpx: whpx_present(),
         }
+    }
+
+    /// Logical processors of this computer, as on the other systems.
+    pub fn cpus(&self) -> u32 {
+        self.cpus
     }
 
     /// Largest guest that still leaves Windows room to work.

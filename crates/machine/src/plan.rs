@@ -78,6 +78,8 @@ pub struct PlanInput<'a> {
     pub sockets: &'a Sockets,
     pub run_dir: &'a Path,
     pub networks: &'a Networks,
+    /// Where sound goes, see [`crate::host::audio`].
+    pub audio: &'a str,
     /// NVRAM image, relative to the VM folder.
     pub nvram: Option<&'a str>,
     /// Unattended-setup volume to attach as a removable drive.
@@ -199,9 +201,9 @@ pub fn command_line(input: &PlanInput) -> Vec<String> {
     a.add(
         "-cpu",
         match (input.accel, c.arch) {
+            (Accel::Tcg, _) if guest.processor.is_some() => guest.processor.unwrap(),
             // Architected pointer authentication is very slow to emulate.
             (Accel::Tcg, Arch::Aarch64) => "max,pauth-impdef=on",
-            (Accel::Tcg, _) if guest.processor.is_some() => guest.processor.unwrap(),
             // Several operating systems mishandle 5-level paging on emulated CPUs.
             (Accel::Tcg, Arch::X86_64) => "max,la57=off",
             _ => "host",
@@ -249,13 +251,7 @@ pub fn command_line(input: &PlanInput) -> Vec<String> {
     display(&mut a, input);
 
     if c.sound {
-        let backend = match std::env::consts::OS {
-            "windows" => "dsound",
-            "macos" => "coreaudio",
-            "android" => "sdl",
-            _ => "pa",
-        };
-        a.add("-audiodev", format!("{backend},id=snd0"));
+        a.add("-audiodev", format!("{},id=snd0", input.audio));
         if old_pc {
             a.device("AC97,audiodev=snd0");
             a.device("sb16,audiodev=snd0");
@@ -333,15 +329,6 @@ fn firmware(a: &mut Args, input: &PlanInput) {
     a.add("-drive", format!("if=pflash,unit=0,format=raw,readonly=on,file={code}"));
     if let Some(nvram) = input.nvram {
         a.add("-drive", format!("if=pflash,unit=1,format=qcow2,file={}", file_arg(nvram)));
-    }
-}
-
-/// Template the NVRAM image is created from.
-pub fn nvram_template(config: &VmConfig) -> Option<&'static str> {
-    match (config.arch, config.firmware) {
-        (_, Firmware::Bios) => None,
-        (Arch::Aarch64, _) => Some("edk2-arm-vars.fd"),
-        (Arch::X86_64, _) => Some("edk2-i386-vars.fd"),
     }
 }
 
@@ -537,6 +524,7 @@ mod tests {
             sockets: &sockets,
             run_dir: Path::new(r"C:/run"),
             networks: &networks,
+            audio: "dsound",
             nvram: Some("nvram.qcow2"),
             seed: None,
             restore: false,
@@ -824,6 +812,7 @@ mod local_tests {
             sockets: &sockets,
             run_dir: &lab.0,
             networks: &Networks::default(),
+            audio: "none",
             nvram: None,
             seed: None,
             restore: false,

@@ -1,5 +1,9 @@
 //! What the Hardware Inspector looks like.
 
+mod explore;
+mod extract;
+mod programs;
+
 use std::time::Instant;
 
 use emupilot_core::hardware::{Kind, Region, can_change_register};
@@ -7,7 +11,7 @@ use emupilot_core::model::Arch;
 use emupilot_core::vm::Power;
 
 use super::hex::{GLOW, Hex, ROW};
-use super::{Grid, Inspector, Page, Spot, State, flags, privilege};
+use super::{Grid, Inspector, PAGES, Page, Spot, State, flags, privilege};
 use crate::gfx::{Align, Canvas, Color, Font, Rect};
 use crate::icons::Icon;
 use crate::surface::{Target, color};
@@ -29,7 +33,7 @@ fn see_through(color: Color, amount: f32) -> Color {
     ((amount * 254.0) as u32 + 1).min(255) << 24 | color
 }
 
-fn size_text(bytes: u64) -> String {
+pub(super) fn size_text(bytes: u64) -> String {
     let units = [(30, "GB"), (20, "MB"), (10, "KB")];
     let unit = units.into_iter().find(|(shift, _)| bytes >> shift > 0);
     let Some((shift, unit)) = unit else { return format!("{bytes} byte{}", if bytes == 1 { "" } else { "s" }) };
@@ -93,6 +97,9 @@ impl Painter<'_> {
             let pad = c.u(16.0);
             let body = Rect::new(middle.x + pad, middle.y + pad, middle.w - 2.0 * pad, middle.h - 1.5 * pad);
             match self.s.page {
+                Page::Explore => self.explore(body),
+                Page::Programs => self.programs(body),
+                Page::Changes => self.changes(body),
                 Page::Processor => self.processor(body),
                 Page::Memory => self.memory(body),
                 Page::Devices => self.devices(body),
@@ -102,6 +109,9 @@ impl Painter<'_> {
             self.nothing(middle);
         }
         self.footer(Rect::new(side, c.height - bottom, c.width - side, bottom));
+        if self.s.page != Page::Programs {
+            self.sheet(middle);
+        }
     }
 
     fn nothing(&self, r: Rect) {
@@ -293,14 +303,17 @@ impl Painter<'_> {
         let c = self.c;
         c.fill(r, color::WINDOW);
         c.fill(Rect::new(r.right() - 1.0, r.y, 1.0, r.h), color::LINE);
-        let pages = [
-            (Page::Processor, Icon::Cpu, "Processor"),
-            (Page::Memory, Icon::Memory, "Memory"),
-            (Page::Devices, Icon::Board, "Devices"),
-            (Page::Firmware, Icon::Firmware, "Firmware"),
-        ];
         let mut y = r.y + c.u(10.0);
-        for (index, (page, icon, label)) in pages.into_iter().enumerate() {
+        for (index, page) in PAGES.into_iter().enumerate() {
+            let (icon, label) = match page {
+                Page::Explore => (Icon::Compass, "Explore"),
+                Page::Programs => (Icon::Seamless, "Programs"),
+                Page::Processor => (Icon::Cpu, "Processor"),
+                Page::Memory => (Icon::Memory, "Memory"),
+                Page::Devices => (Icon::Board, "Devices"),
+                Page::Firmware => (Icon::Firmware, "Firmware"),
+                Page::Changes => (Icon::SnapRevert, "Changes"),
+            };
             let row = Rect::new(r.x, y, r.w - 1.0, c.u(40.0));
             let spot = Spot::Page(page);
             if self.s.page == page {
@@ -333,9 +346,10 @@ impl Painter<'_> {
             let y = r.y + c.u(7.0);
             let width = self.button_width(None, write) + self.button_width(None, discard) + c.u(6.0);
             let mut x = right - width;
-            self.button(&mut x, y, None, write, Spot::Write, "Write the changed bytes together (Enter)");
-            self.button(&mut x, y, None, discard, Spot::Discard, "Forget the changed bytes (Esc)");
-            let text = format!("{staged} byte{} to write", if staged == 1 { "" } else { "s" });
+            self.button(&mut x, y, None, write, Spot::Write, "Write all of it together (Enter)");
+            self.button(&mut x, y, None, discard, Spot::Discard, "Forget what was not written (Esc)");
+            let what = if s.page == Page::Explore { "change" } else { "byte" };
+            let text = format!("{staged} {what}{} to write", if staged == 1 { "" } else { "s" });
             let area = Rect::new(r.x, r.y, right - width - c.u(12.0) - r.x, r.h);
             self.text_right(&text, area, Font::Bold, color::AMBER);
             right = area.right() - c.measure(&text, Font::Bold) - c.u(12.0);
@@ -516,7 +530,12 @@ impl Painter<'_> {
         let mut x = r.x;
         for (spot, label, chosen, tip) in [
             (Spot::Physical, "Physical", !s.virtually, "Addresses of the machine"),
-            (Spot::Virtual, "Virtual", s.virtually, "Addresses as the chosen processor sees them right now"),
+            (
+                Spot::Virtual,
+                "Virtual",
+                s.virtually && s.seen.is_none(),
+                "Addresses as the chosen processor sees them right now",
+            ),
         ] {
             let area = Rect::new(x, y, c.u(70.0), c.u(28.0));
             // The page tables of an accelerated PC are out of reach.
@@ -525,21 +544,28 @@ impl Painter<'_> {
             x += area.w + c.u(2.0);
         }
         x += c.u(10.0);
+        let tip = "Choose a program that runs in the guest, to see its memory or what it unpacks (Ctrl+P)";
+        self.button(&mut x, y, None, "Programs...", Spot::Programs, tip);
         self.button(&mut x, y, None, "Go To...", Spot::GoTo, "Show an address or where a register points (Ctrl+G)");
         self.button(&mut x, y, Some(Icon::Search), "Find...", Spot::Find, "Find text or bytes in memory (Ctrl+F)");
         if s.matches.len() > 1 {
             self.button(&mut x, y, None, "Next", Spot::FindNext, "Show the next match (F3)");
         }
+        self.button(&mut x, y, None, "Explain", Spot::Explain, "Show what is at the cursor in words (Ctrl+E)");
         if let Some(about) = &s.about {
             let mut text = about.name.clone();
             if s.virtually {
                 text += &format!(", physical {:#x}", about.physical);
             }
+            if let Some(seen) = &s.seen {
+                text = format!("Memory of {}: {text}", seen.name);
+            }
             let area = Rect::new(x + c.u(8.0), y, r.right() - x - c.u(8.0), c.u(28.0));
             self.text_right(&text, area, Font::Normal, color::MUTED);
         }
 
-        let y = y + c.u(28.0) + c.u(12.0);
+        let y = y + c.u(28.0) + c.u(8.0);
+        let y = self.selection(Rect::new(r.x, y, r.w, c.u(28.0))) + c.u(10.0);
         let body = Rect::new(r.x, y, r.w, r.bottom() - y);
         if s.on_device() && s.memory.bytes.is_empty() {
             return self.untouched(body);
@@ -639,7 +665,7 @@ impl Painter<'_> {
         self.mono(&head, bytes, r.y + c.u(4.0), row, see_through(color::FADED, 0.6));
         let top = r.y + c.u(8.0) + row;
         let rows = (((r.bottom() - top - c.u(4.0)) / row) as usize).max(1);
-        self.i.rows.set(rows);
+        if self.s.page == Page::Memory { &self.i.rows } else { &self.i.other_rows }.set(rows);
         let skipped = skipped.min(hex.bytes.len().div_ceil(ROW).saturating_sub(rows));
         let base = hex.base + (skipped * ROW) as u64;
         let inside = Rect::new(area.x, top, area.w, row * rows as f32);
@@ -652,6 +678,13 @@ impl Painter<'_> {
             let first = base.wrapping_add((line * ROW) as u64);
             self.number(first, digits, r.x + pad, y, row, color::MUTED);
             // Characters of one color are drawn together, which is much faster than each on its own.
+            if let Some((from, to)) = hex.selection().filter(|s| s.1 >= first && s.0 <= first.saturating_add(15)) {
+                let (from, to) = (from.saturating_sub(first) as usize, (to - first).min(15) as usize);
+                let (left, right) = (column(from) - cell * 0.4, column(to) + cell * 2.4);
+                let shade = see_through(color::ACCENT, 0.28);
+                c.fill(Rect::new(left, y, right - left, row), shade);
+                c.fill(Rect::new(text + cell * from as f32, y, cell * (to + 1 - from) as f32, row), shade);
+            }
             let shades = [color::TEXT, see_through(color::FADED, 0.5), color::AMBER];
             let mut layers = [const { (String::new(), String::new()) }; 3];
             for (i, byte) in chunk.iter().enumerate() {
@@ -760,6 +793,8 @@ impl Painter<'_> {
             self.button(&mut x, r.y, None, "Send NMI", Spot::Nmi, "Send the interrupt that cannot be masked");
         }
         let Some(device) = s.devices.get(s.device) else { return };
+        self.button(&mut x, r.y, None, "Explain", Spot::Explain, "Show this device in words (Ctrl+E)");
+        self.extract_button(&mut x, r.y);
         let mut y = r.y + c.u(28.0) + c.u(14.0);
         y = self.title(Rect { y, ..r }, &device.name);
         c.text(&details[s.device], Rect::new(r.x, y, r.w, c.u(20.0)), Font::Normal, color::MUTED, Align::Left);
@@ -790,9 +825,12 @@ impl Painter<'_> {
         let items = s.firmware.iter().map(|p| (p.name.as_str(), p.detail.as_str()));
         self.list(list, "Tables and Variables", s.piece, items);
         let Some(piece) = s.firmware.get(s.piece) else { return };
-        let y = self.title(r, &piece.name);
+        let room = self.button_width(None, "Extract As...") + c.u(12.0);
+        let y = self.title(Rect { w: r.w - room, ..r }, &piece.name);
         let text = format!("{}, {}", piece.detail, size_text(piece.bytes.len() as u64));
-        c.text(&text, Rect::new(r.x, y, r.w, c.u(20.0)), Font::Normal, color::MUTED, Align::Left);
+        c.text(&text, Rect::new(r.x, y, r.w - room, c.u(20.0)), Font::Normal, color::MUTED, Align::Left);
+        let mut x = r.right() - self.button_width(None, "Extract As...");
+        self.extract_button(&mut x, r.y);
         let y = y + c.u(28.0);
         self.hex(Rect::new(r.x, y, r.w, r.bottom() - y), &s.content, 5, s.skipped);
     }

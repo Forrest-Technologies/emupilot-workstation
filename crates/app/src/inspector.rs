@@ -4,8 +4,11 @@
 //! A window starts out only looking. Whatever could disturb the guest waits until the user allows changes, and
 //! that includes reading device registers. QEMU can take its time to answer, so a thread of its own asks it.
 
+mod explore;
+mod extract;
 mod hex;
 mod paint;
+mod programs;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -16,6 +19,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use emupilot_core::hardware::extract::{Examined, Form};
 use emupilot_core::hardware::{Glance, Hardware, Kind, Region, Registers, Slot, Space, parse_address};
 use emupilot_core::host::Accel;
 use emupilot_core::model::Arch;
@@ -34,10 +38,16 @@ use crate::dialogs::prompt;
 use crate::gfx::Rect;
 use crate::surface::{Surface, Target, color};
 use crate::win::*;
+use explore::Explorer;
+use extract::{Caught, Destination, Offer, Sheet};
 use hex::{GLOW, Hex, ROW, access_width, first_access};
+use programs::{Programs, Seen};
 
 const CLASS: PCWSTR = w!("EmuPilotInspector");
 const TIMER: usize = 1;
+/// What a mouse message says was held down.
+const LEFT_BUTTON: usize = 1;
+const SHIFT: usize = 4;
 /// How often a window that shows something live looks again.
 const PULSE: u32 = 400;
 /// How long "Run to here" waits for the guest to come by.
@@ -45,16 +55,26 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// Instructions listed from the one that is next.
 const LISTING: u32 = 64;
 const MOST_MATCHES: usize = 500;
+/// How the window signs what it changes. Agents see that in the list of changes.
+const USER: &str = "the user";
+const ONLY_LOOKS: &str = "This window only looks. Choose Allow Changes first (Ctrl+L).";
 /// The part of a PCI device's configuration space that every device has.
 const CONFIG: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    Explore,
+    Programs,
     Processor,
     Memory,
     Devices,
     Firmware,
+    Changes,
 }
+
+/// In the order they are listed, and as Ctrl with a number picks them.
+const PAGES: [Page; 7] =
+    [Page::Explore, Page::Programs, Page::Processor, Page::Memory, Page::Devices, Page::Firmware, Page::Changes];
 
 /// What can be clicked in the window.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +103,60 @@ pub enum Spot {
     Item(usize),
     Interrupt,
     Nmi,
+    /// A place in the machine by its path.
+    Visit(String),
+    Back,
+    Forward,
+    /// The place of what the page has at its cursor.
+    Explain,
+    /// The bytes of the place on display.
+    Bytes,
+    /// Reads the registers of the device on display.
+    Touch,
+    /// A field of the place on display.
+    Field(String),
+    /// Asks for a value of the chosen field.
+    Value,
+    /// One of the values that the chosen field can have.
+    Choice(usize),
+    Teach,
+    TeachLinux,
+    Undo(u32),
+    Mark,
+    /// What is different from a mark.
+    Compare(String),
+    AllChanges,
+    /// Offers places to select up to.
+    SelectTo,
+    /// One of these places.
+    End(usize),
+    /// Asks for an address to select up to.
+    EndAt,
+    SeekStart,
+    SeekEnd,
+    /// Offers the kinds of files that what is selected can become.
+    ExtractAs,
+    Extract(Form),
+    Copy(Form),
+    /// Runs until a program has unpacked itself.
+    Catch,
+    /// Goes back to the list of what runs in the guest.
+    Programs,
+    /// What one of these has in memory.
+    Images(usize),
+    /// Shows one of those in memory.
+    Image(usize),
+    /// Saves one of those as a file.
+    SaveImage(usize),
+    /// Saves what a program unpacks, one in the list or the one whose parts are listed.
+    Unpack(Option<usize>),
+    /// The same for one that has not started yet.
+    UnpackLater,
+    /// Shows a file that was made in its folder.
+    Reveal(usize),
+    /// The space between what a sheet offers.
+    Sheet,
+    CloseSheet,
 }
 
 impl Spot {
@@ -97,6 +171,11 @@ impl Spot {
                 | Spot::Write
                 | Spot::Interrupt
                 | Spot::Nmi
+                | Spot::Touch
+                | Spot::Value
+                | Spot::Choice(_)
+                | Spot::Undo(_)
+                | Spot::Catch
         )
     }
 }
@@ -147,6 +226,8 @@ struct State {
     code_at: Option<u64>,
     map: Vec<Region>,
     virtually: bool,
+    /// The program whose virtual addresses these are, instead of the one that the processor runs.
+    seen: Option<Seen>,
     /// Address of the first row of memory.
     at: u64,
     memory: Hex,
@@ -159,9 +240,15 @@ struct State {
     firmware: Vec<Piece>,
     piece: usize,
     content: Hex,
+    explorer: Explorer,
+    sheet: Option<Sheet>,
+    /// What was found where the sheet was opened.
+    examined: Examined,
+    caught: Option<Caught>,
+    programs: Programs,
     /// First visible row of the list or registers on the page.
     scroll: usize,
-    /// Rows of the hex view above the visible ones, where it does not follow `at`.
+    /// Rows above the visible ones in what is next to that. The hex view of memory follows `at` instead.
     skipped: usize,
     /// Something the user has asked for is going on.
     busy: Option<String>,
@@ -196,10 +283,20 @@ pub struct Inspector {
     jobs: Sender<Job>,
     wheel: Cell<i32>,
     grid: Cell<Grid>,
-    /// Rows of the hex view that fit.
+    /// Rows of memory that fit.
     rows: Cell<usize>,
+    /// The same for the bytes or fields on the other pages.
+    other_rows: Cell<usize>,
     /// How far the list or the registers on the page can scroll.
     most: Cell<usize>,
+    /// The same for places inside of the one on display.
+    most_inside: Cell<usize>,
+    /// Upper right corner of the sheet.
+    corner: Cell<(f32, f32)>,
+    /// Rows of the sheet that fit.
+    sheet_rows: Cell<usize>,
+    /// The mouse is selecting bytes.
+    dragging: Cell<bool>,
 }
 
 fn find(serial: u64) -> Option<Rc<Inspector>> {
@@ -228,7 +325,12 @@ pub fn open(app: &App, vm: &Arc<Vm>) {
         wheel: Cell::default(),
         grid: Cell::default(),
         rows: Cell::new(16),
+        other_rows: Cell::new(16),
         most: Cell::default(),
+        most_inside: Cell::default(),
+        corner: Cell::default(),
+        sheet_rows: Cell::new(1),
+        dragging: Cell::default(),
     });
     let Some(hwnd) = create_window(&vm.name()) else { return };
     // Ends when the window is gone and nobody can send work any more.
@@ -302,7 +404,7 @@ fn create_window(name: &str) -> Option<HWND> {
 impl State {
     fn new(power: Power) -> Self {
         Self {
-            page: Page::Processor,
+            page: Page::Explore,
             unlocked: false,
             power,
             cpu: 0,
@@ -312,6 +414,7 @@ impl State {
             code_at: None,
             map: Vec::new(),
             virtually: false,
+            seen: None,
             at: 0,
             memory: Hex::default(),
             about: None,
@@ -323,6 +426,11 @@ impl State {
             firmware: Vec::new(),
             piece: 0,
             content: Hex::default(),
+            explorer: Explorer::default(),
+            sheet: None,
+            examined: Examined::default(),
+            caught: None,
+            programs: Programs::default(),
             scroll: 0,
             skipped: 0,
             busy: None,
@@ -366,10 +474,19 @@ impl State {
     /// The hex view on the page.
     fn hex(&mut self) -> Option<&mut Hex> {
         match self.page {
-            Page::Processor => None,
+            Page::Explore | Page::Programs | Page::Processor | Page::Changes => None,
             Page::Memory => Some(&mut self.memory),
             Page::Devices => Some(&mut self.config),
             Page::Firmware => Some(&mut self.content),
+        }
+    }
+
+    fn shown_hex(&self) -> Option<&Hex> {
+        match self.page {
+            Page::Explore | Page::Programs | Page::Processor | Page::Changes => None,
+            Page::Memory => Some(&self.memory),
+            Page::Devices => Some(&self.config),
+            Page::Firmware => Some(&self.content),
         }
     }
 
@@ -378,13 +495,14 @@ impl State {
         match self.page {
             Page::Memory => self.memory.staged.len(),
             Page::Devices => self.config.staged.len(),
+            Page::Explore => self.explorer.plans.len(),
             _ => 0,
         }
     }
 
     fn take_registers(&mut self, mut registers: Registers) {
         // Of these there is only a half, which looks like a number of its own.
-        registers.values.retain(|(name, _)| !name.starts_with("FPR") && !name.starts_with("XMM"));
+        registers.values.retain(|(name, _)| !is_half(name));
         let now = Instant::now();
         self.changed.retain(|_, since| now.duration_since(*since) < GLOW);
         if let Some(old) = &self.registers {
@@ -550,7 +668,7 @@ impl Inspector {
         let said = {
             let s = self.state.borrow();
             // What was read from a device stays until the user asks for something else.
-            if s.page == Page::Memory && s.on_device() {
+            if s.page == Page::Memory && s.on_device() || s.page == Page::Explore && s.explorer.has_read_device() {
                 return;
             }
             (s.message.clone(), s.is_problem)
@@ -575,6 +693,9 @@ impl Inspector {
             s.page
         };
         match page {
+            Page::Explore => self.look_at_place(),
+            Page::Programs => self.look_at_programs(asked),
+            Page::Changes => self.look_at_changes(),
             Page::Processor => self.look_at_processor(),
             Page::Memory => self.look_at_memory(),
             Page::Devices => self.look_at_devices(),
@@ -589,7 +710,7 @@ impl Inspector {
         };
         self.look_at(
             move |vm| {
-                let hardware = vm.hardware()?;
+                let hardware = engine(vm)?;
                 let registers = hardware.registers(cpu)?;
                 let at = registers.position();
                 // Code runs far too fast to follow. On ARM, finding it can also mean searching all of the memory.
@@ -610,18 +731,18 @@ impl Inspector {
 
     fn look_at_memory(&self) {
         let rows = self.rows.get().max(1);
-        let (at, cpu, virtually, knows_map) = {
+        let (at, target, knows_map) = {
             let s = self.state.borrow();
-            (s.at, s.cpu, s.virtually, !s.map.is_empty())
+            (s.at, s.space(), !s.map.is_empty())
         };
         self.look_at(
             move |vm| {
-                let hardware = vm.hardware()?;
+                let hardware = engine(vm)?;
                 let map = if knows_map { Vec::new() } else { hardware.map(false)? };
                 // The main memory is a better place to begin than address 0, where a device or nothing may be.
                 let main = map.iter().filter(|r| r.kind == Kind::Ram).max_by_key(|r| r.last - r.start);
-                let at = main.filter(|_| at == 0 && !virtually).map_or(at, |r| r.start);
-                Ok((map, at, hardware.glance(space(virtually, cpu), at, rows * ROW)))
+                let at = main.filter(|_| at == 0 && target == Space::Physical).map_or(at, |r| r.start);
+                Ok((map, at, hardware.glance(target, at, rows * ROW)))
             },
             |s, (map, at, glance)| {
                 if !map.is_empty() {
@@ -643,7 +764,7 @@ impl Inspector {
         };
         self.look_at(
             move |vm| {
-                let hardware = vm.hardware()?;
+                let hardware = engine(vm)?;
                 let devices: Vec<Device> = hardware.pci_devices()?.iter().filter_map(described).collect();
                 let shown = devices.get(wanted.min(devices.len().saturating_sub(1)));
                 Ok((shown.map(|d| read_config(&hardware, d.slot, paused)), devices))
@@ -667,7 +788,7 @@ impl Inspector {
                     });
                     pieces.collect::<Vec<_>>()
                 });
-                let tables = vm.hardware()?.acpi_tables().map(|list| {
+                let tables = engine(vm)?.acpi_tables().map(|list| {
                     let pieces = list.into_iter().map(|t| Piece {
                         name: t.signature,
                         detail: format!("ACPI table, revision {}", t.revision),
@@ -699,9 +820,11 @@ impl Inspector {
         let (live, glowing) = {
             let s = self.state.borrow();
             // Without a debugger, following virtual addresses can mean searching all of the memory.
-            let steady = !s.virtually || s.is_paused() || self.is_emulated();
+            let steady = !s.virtually || s.seen.is_some() || s.is_paused() || self.is_emulated();
             let live = match s.page {
-                Page::Processor => true,
+                Page::Explore => s.explorer.is_due(self.arch(), Instant::now()),
+                Page::Programs => s.programs.is_due(),
+                Page::Processor | Page::Changes => true,
                 Page::Memory => !s.on_device() && steady,
                 Page::Devices | Page::Firmware => false,
             };
@@ -709,6 +832,7 @@ impl Inspector {
             let end = Instant::now() - Duration::from_millis(PULSE as u64);
             let glowing = s.memory.is_glowing(end)
                 || s.config.is_glowing(end)
+                || s.explorer.is_glowing(end)
                 || s.changed.values().any(|t| end.saturating_duration_since(*t) < GLOW);
             (live && !s.halted && s.busy.is_none(), glowing)
         };
@@ -746,17 +870,25 @@ impl Inspector {
         {
             let mut s = self.state.borrow_mut();
             (s.page, s.scroll, s.skipped) = (page, 0, 0);
+            s.sheet = None;
         }
         self.look(true);
     }
 
     fn show_memory(&self, address: u64, virtually: bool) {
+        self.show_in(address, virtually, None);
+    }
+
+    /// The same, but virtual addresses can be those of a program that no processor is running.
+    fn show_in(&self, address: u64, virtually: bool, seen: Option<Seen>) {
         {
             let mut s = self.state.borrow_mut();
-            if s.virtually != virtually {
+            if s.virtually != virtually || s.seen != seen {
                 s.memory.clear();
             }
             s.page = Page::Memory;
+            s.sheet = None;
+            s.seen = seen;
             s.virtually = virtually;
             s.at = address & !(ROW as u64 - 1);
             s.memory.select(address);
@@ -765,17 +897,21 @@ impl Inspector {
     }
 
     fn run(&self, spot: Spot) {
-        let (cpu, paused) = {
+        let (page, cpu, paused) = {
             let mut s = self.state.borrow_mut();
             if spot.changes() && !s.may_change() {
                 if s.is_ready() && (spot != Spot::Write || s.staged() > 0) {
-                    s.say("This window only looks. Choose Allow Changes first (Ctrl+L).");
+                    s.say(ONLY_LOOKS);
                 }
                 drop(s);
                 self.repaint();
                 return;
             }
-            (s.cpu, s.is_paused())
+            // On that page, the list is all there is.
+            if spot != Spot::Sheet && s.page != Page::Programs {
+                s.sheet = None;
+            }
+            (s.page, s.cpu, s.is_paused())
         };
         match spot {
             Spot::Page(page) => self.show_page(page),
@@ -786,6 +922,7 @@ impl Inspector {
                 if !s.unlocked {
                     s.memory.discard();
                     s.config.discard();
+                    s.explorer.plans.clear();
                 }
             }
             Spot::Pause => self.act(
@@ -795,7 +932,7 @@ impl Inspector {
             ),
             Spot::Step => self.act(
                 "Stepping",
-                move |vm| vm.hardware()?.step(cpu, 1),
+                move |vm| engine(vm)?.step(cpu, 1),
                 move |_, at| format!("CPU {cpu} is at {at:#x}."),
             ),
             Spot::Refresh => {
@@ -803,6 +940,7 @@ impl Inspector {
                     let mut s = self.state.borrow_mut();
                     s.map.clear();
                     s.code_at = None;
+                    s.programs.is_known = false;
                 }
                 self.look(true);
             }
@@ -820,7 +958,7 @@ impl Inspector {
             Spot::Register(name) => self.change_register(&name),
             Spot::Line(address) => self.act(
                 format!("Running to {address:#x}"),
-                move |vm| vm.hardware()?.run_until(&[address], &[], PATIENCE),
+                move |vm| engine(vm)?.run_until(&[address], &[], PATIENCE),
                 move |s, stop| match stop {
                     Some(stop) => {
                         if s.cpu != stop.cpu {
@@ -833,13 +971,22 @@ impl Inspector {
             ),
             Spot::Place(address) => self.show_memory(address, false),
             Spot::Physical | Spot::Virtual => self.change_space(spot == Spot::Virtual),
-            Spot::GoTo => self.go_to(),
-            Spot::Find => self.search(),
+            Spot::GoTo if page == Page::Memory => self.go_to(),
+            Spot::GoTo => self.ask_for_place(),
+            Spot::Find if page == Page::Memory => self.search(),
+            Spot::Find => self.find_places(),
             Spot::FindNext => self.next_match(),
             Spot::ReadDevice => self.read_device(),
+            Spot::Write if page == Page::Explore => self.write_plans(),
             Spot::Write => self.write(),
             Spot::Discard => {
-                if let Some(hex) = self.state.borrow_mut().hex() {
+                let mut s = self.state.borrow_mut();
+                if page == Page::Explore {
+                    s.explorer.plans.clear();
+                } else if let Some(hex) = s.hex() {
+                    if hex.staged.is_empty() {
+                        hex.select(hex.cursor);
+                    }
                     hex.discard();
                 }
             }
@@ -847,10 +994,42 @@ impl Inspector {
             Spot::Interrupt => self.interrupt(),
             Spot::Nmi => self.act(
                 "Sending the interrupt",
-                |vm| vm.hardware()?.interrupt_everything(),
+                |vm| engine(vm)?.interrupt_everything(),
                 |_, ()| "Sent a non-maskable interrupt.".into(),
             ),
             Spot::Hex => {}
+            Spot::Visit(path) => self.visit(&path),
+            Spot::Back => self.go_along(true),
+            Spot::Forward => self.go_along(false),
+            Spot::Explain => self.explain(),
+            Spot::Bytes => self.show_bytes(),
+            Spot::Touch => self.touch(),
+            Spot::Field(name) => self.choose(name),
+            Spot::Value => self.ask_for_value(),
+            Spot::Choice(index) => self.pick_value(index),
+            Spot::Teach => self.learn_from_file(),
+            Spot::TeachLinux => self.learn_linux(),
+            Spot::Undo(id) => self.undo(id),
+            Spot::Mark => self.mark(),
+            Spot::Compare(name) => self.compare(name),
+            Spot::AllChanges => self.state.borrow_mut().explorer.compared = None,
+            Spot::SelectTo => self.offer(Offer::Ends),
+            Spot::End(index) => self.select_end(index),
+            Spot::EndAt => self.ask_for_end(),
+            Spot::SeekStart => self.seek(false, false),
+            Spot::SeekEnd => self.seek(true, false),
+            Spot::ExtractAs => self.offer(Offer::Forms),
+            Spot::Extract(form) => self.take(form, Destination::File(None)),
+            Spot::Copy(form) => self.take(form, Destination::Clipboard),
+            Spot::Catch => self.catch(),
+            Spot::Programs => self.show_programs(),
+            Spot::SaveImage(index) => self.save_image(index),
+            Spot::Images(index) => self.show_images(index),
+            Spot::Image(index) => self.show_image(index),
+            Spot::Unpack(index) => self.unpack(index),
+            Spot::UnpackLater => self.unpack_later(),
+            Spot::Reveal(index) => self.reveal(index),
+            Spot::Sheet | Spot::CloseSheet => {}
         }
         self.repaint();
     }
@@ -869,7 +1048,7 @@ impl Inspector {
 
     fn set_register(&self, cpu: u32, name: String, value: u64) {
         let said = format!("{name} on CPU {cpu} is now {value:#x}.");
-        self.act("Changing the register", move |vm| vm.hardware()?.set_register(cpu, &name, value), move |_, ()| said);
+        self.act("Changing the register", move |vm| engine(vm)?.set_register(cpu, &name, value), move |_, ()| said);
     }
 
     /// Shows the same place through the eyes of a processor or of the machine, as far as it is known.
@@ -878,7 +1057,8 @@ impl Inspector {
             let s = self.state.borrow();
             let physical = s.about.as_ref().map(|a| a.physical);
             let position = s.registers.as_ref().map(Registers::position);
-            (if virtually { position } else { physical }.unwrap_or(s.at), s.virtually == virtually)
+            let same = s.virtually == virtually && s.seen.is_none();
+            (if virtually { position } else { physical }.unwrap_or(s.at), same)
         };
         if !same {
             self.show_memory(address, virtually);
@@ -900,7 +1080,9 @@ impl Inspector {
         if let Some(text) = prompt(self.hwnd(), "Go to Address", label, &format!("{at:#x}"), check)
             && let Ok((address, virtually)) = find(&text)
         {
-            self.show_memory(address, virtually);
+            // A number is meant as the program on display sees it, and a register is the processor's.
+            let seen = self.state.borrow().seen.clone().filter(|_| parse_address(&text).is_ok());
+            self.show_in(address, virtually, seen);
         }
     }
 
@@ -923,7 +1105,7 @@ impl Inspector {
         }
         self.repaint();
         self.ask(
-            move |vm| vm.hardware()?.search(&bytes, 0..u64::MAX, MOST_MATCHES),
+            move |vm| engine(vm)?.search(&bytes, 0..u64::MAX, MOST_MATCHES),
             |i, result| {
                 {
                     let mut s = i.state.borrow_mut();
@@ -967,7 +1149,7 @@ impl Inspector {
         let length = if room < 4 { room } else { room & !3 };
         self.act(
             "Reading the device",
-            move |vm| vm.hardware()?.read(Space::Physical, address, length, access_width(address, length)),
+            move |vm| engine(vm)?.read(Space::Physical, address, length, access_width(address, length)),
             move |s, bytes| {
                 let count = bytes.len();
                 s.memory.show(at, bytes, Instant::now());
@@ -986,7 +1168,7 @@ impl Inspector {
             };
             let slot = s.devices.get(s.device).map(|d| d.slot);
             let in_memory = s.page == Page::Memory;
-            (in_memory, hex.runs(), hex.staged.len(), in_memory && s.on_device(), slot, space(s.virtually, s.cpu))
+            (in_memory, hex.runs(), hex.staged.len(), in_memory && s.on_device(), slot, s.space())
         };
         if runs.is_empty() {
             return;
@@ -995,7 +1177,7 @@ impl Inspector {
         self.act(
             "Writing",
             move |vm| {
-                let hardware = vm.hardware()?;
+                let hardware = engine(vm)?;
                 let map = if in_memory { hardware.map(false)? } else { Vec::new() };
                 for (address, bytes) in runs {
                     if in_memory {
@@ -1052,7 +1234,7 @@ impl Inspector {
         self.act(
             "Raising the interrupt",
             move |vm| {
-                let hardware = vm.hardware()?;
+                let hardware = engine(vm)?;
                 hardware.set_interrupt(line, true)?;
                 std::thread::sleep(Duration::from_millis(20));
                 hardware.set_interrupt(line, false)
@@ -1068,16 +1250,20 @@ impl Inspector {
         let look = {
             let mut s = self.state.borrow_mut();
             let shifted = |v: usize, most: usize| (v as i64 + rows).clamp(0, most as i64) as usize;
-            let visible = self.rows.get();
+            let visible = self.other_rows.get();
             match s.page {
                 Page::Memory => {
                     let by = rows.unsigned_abs() * ROW as u64;
                     let to = if rows < 0 { s.at.saturating_sub(by) } else { s.at.saturating_add(by) };
                     s.at = to & !(ROW as u64 - 1);
                 }
-                Page::Processor => s.scroll = shifted(s.scroll, self.most.get()),
-                Page::Devices | Page::Firmware if over_list => s.scroll = shifted(s.scroll, self.most.get()),
-                Page::Devices | Page::Firmware => {
+                Page::Programs => {}
+                Page::Processor | Page::Changes => s.scroll = shifted(s.scroll, self.most.get()),
+                Page::Explore if !over_list => s.skipped = shifted(s.skipped, self.most_inside.get()),
+                Page::Explore | Page::Devices | Page::Firmware if over_list => {
+                    s.scroll = shifted(s.scroll, self.most.get())
+                }
+                Page::Explore | Page::Devices | Page::Firmware => {
                     let count = s.hex().map_or(0, |h| h.bytes.len().div_ceil(ROW));
                     s.skipped = shifted(s.skipped, count.saturating_sub(visible));
                 }
@@ -1092,15 +1278,40 @@ impl Inspector {
 
     fn on_key(&self, key: VIRTUAL_KEY) -> bool {
         let control = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        let in_memory = self.state.borrow().page == Page::Memory;
+        let page = self.state.borrow().page;
+        if self.state.borrow().sheet.is_some() && (page != Page::Programs || !control && is_for_list(key)) {
+            return self.on_sheet_key(key);
+        }
+        let (in_memory, exploring) = (page == Page::Memory, page == Page::Explore);
+        let number = key.0.checked_sub(VK_1.0).and_then(|n| PAGES.get(n as usize));
         let spot = match (control, key) {
-            (true, VK_1) => Spot::Page(Page::Processor),
-            (true, VK_2) => Spot::Page(Page::Memory),
-            (true, VK_3) => Spot::Page(Page::Devices),
-            (true, VK_4) => Spot::Page(Page::Firmware),
+            (true, _) if number.is_some() => Spot::Page(*number.unwrap()),
             (true, VK_L) => Spot::Lock,
-            (true, VK_G) if in_memory => Spot::GoTo,
-            (true, VK_F) if in_memory => Spot::Find,
+            (true, VK_E) if matches!(page, Page::Memory | Page::Devices | Page::Processor) => Spot::Explain,
+            // From everywhere else, both lead to a place.
+            (true, VK_G) => Spot::GoTo,
+            (true, VK_F) if in_memory || exploring => Spot::Find,
+            (true, VK_T) if in_memory => Spot::SelectTo,
+            (true, VK_P) if in_memory => Spot::Programs,
+            (true, VK_S) if self.can_extract() => Spot::ExtractAs,
+            (true, VK_C) if self.can_extract() => {
+                if self.state.borrow().selected().is_some() {
+                    self.run(Spot::Copy(Form::Hex));
+                }
+                return true;
+            }
+            (true, VK_HOME | VK_END) if self.can_extract() => {
+                self.seek(key == VK_END, is_shift_down());
+                self.repaint();
+                return true;
+            }
+            (true, VK_A) if self.can_extract() => {
+                self.seek(false, false);
+                self.seek(true, true);
+                self.repaint();
+                return true;
+            }
+            (false, VK_BACK) if exploring => Spot::Back,
             (false, VK_F3) if in_memory => Spot::FindNext,
             (false, VK_F5) => Spot::Refresh,
             (false, VK_F8) => Spot::Pause,
@@ -1114,9 +1325,42 @@ impl Inspector {
         true
     }
 
+    /// While a sheet is open, the keys belong to it.
+    fn on_sheet_key(&self, key: VIRTUAL_KEY) -> bool {
+        let spot = match key {
+            VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END => {
+                let visible = self.sheet_rows.get();
+                let by = match key {
+                    VK_UP => -1,
+                    VK_DOWN => 1,
+                    VK_PRIOR => -(visible as isize),
+                    VK_NEXT => visible as isize,
+                    VK_HOME => isize::MIN,
+                    _ => isize::MAX,
+                };
+                self.state.borrow_mut().pick_next(by, visible);
+                self.repaint();
+                return true;
+            }
+            VK_RETURN => {
+                let s = self.state.borrow();
+                s.sheet.and_then(|sheet| s.offers().get(sheet.picked).cloned())
+            }
+            VK_ESCAPE | VK_BACK if self.state.borrow().page == Page::Programs => Some(Spot::Programs),
+            VK_ESCAPE => Some(Spot::CloseSheet),
+            _ => None,
+        };
+        if let Some(spot) = spot {
+            self.run(spot);
+        }
+        true
+    }
+
     fn move_cursor(&self, key: VIRTUAL_KEY) -> bool {
         let row = ROW as i64;
-        let visible = self.rows.get().max(1) as i64;
+        let is_memory = self.state.borrow().page == Page::Memory;
+        let visible = if is_memory { &self.rows } else { &self.other_rows }.get().max(1) as i64;
+        let column = self.state.borrow().shown_hex().map_or(0, |h| (h.cursor % ROW as u64) as i64);
         let by = match key {
             VK_LEFT => -1,
             VK_RIGHT => 1,
@@ -1124,6 +1368,8 @@ impl Inspector {
             VK_DOWN => row,
             VK_PRIOR => -visible * row,
             VK_NEXT => visible * row,
+            VK_HOME => -column,
+            VK_END => row - 1 - column,
             VK_BACK => {
                 if let Some(hex) = self.state.borrow_mut().hex() {
                     hex.erase();
@@ -1134,8 +1380,13 @@ impl Inspector {
             _ => return false,
         };
         let page = self.state.borrow().page;
-        if page == Page::Processor {
-            self.scroll(by.signum(), true);
+        if page == Page::Explore && matches!(key, VK_UP | VK_DOWN) && self.choose_next(key == VK_DOWN) {
+            self.repaint();
+            return true;
+        }
+        if matches!(page, Page::Explore | Page::Processor | Page::Changes) {
+            let has_fields = self.most.get() > 0 || page != Page::Explore;
+            self.scroll(by.signum(), has_fields);
             return true;
         }
         let rows = {
@@ -1146,7 +1397,7 @@ impl Inspector {
             if page != Page::Memory && hex.byte(to).is_none() {
                 return true;
             }
-            hex.select(to);
+            hex.go(to, is_shift_down());
             let line = (to / ROW as u64) as i128 - top as i128;
             (if line < 0 { line } else { (line - visible as i128 + 1).max(0) }) as i64
         };
@@ -1161,11 +1412,11 @@ impl Inspector {
         let Some(digit) = char::from_u32(unit as u32).and_then(|c| c.to_digit(16)) else { return };
         {
             let mut s = self.state.borrow_mut();
-            if !matches!(s.page, Page::Memory | Page::Devices) || !s.is_ready() {
+            if !matches!(s.page, Page::Memory | Page::Devices) || !s.is_ready() || s.sheet.is_some() {
                 return;
             }
             if !s.unlocked {
-                s.say("This window only looks. Choose Allow Changes first (Ctrl+L).");
+                s.say(ONLY_LOOKS);
             } else if let Some(hex) = s.hex() {
                 hex.type_digit(digit as u8);
             }
@@ -1190,6 +1441,38 @@ impl Inspector {
         (column < ROW).then(|| g.base.saturating_add((y / g.row) as u64 * ROW as u64 + column as u64))
     }
 
+    /// Selects up to the pointer. Outside of the bytes, more of them come into view.
+    fn drag_to(&self, p: POINT) {
+        let g = self.grid.get();
+        if g.row <= 0.0 {
+            return;
+        }
+        let beyond = |distance: f32| 1 + (distance / g.row) as i64;
+        let (y, last) = (p.y as f32, g.area.bottom() - 1.0);
+        let rows = if y < g.area.y {
+            -beyond(g.area.y - y)
+        } else if y > last {
+            beyond(y - last)
+        } else {
+            0
+        };
+        if rows != 0 {
+            self.scroll(rows, false);
+        }
+        let end = g.text + g.cell * ROW as f32 - 1.0;
+        let inside = POINT { x: (p.x as f32).clamp(g.bytes, end) as i32, y: y.clamp(g.area.y, last) as i32 };
+        let Some(address) = self.address_at(inside) else { return };
+        let in_memory = self.state.borrow().page == Page::Memory;
+        if let Some(hex) = self.state.borrow_mut().hex() {
+            // What has just come into view is not painted yet.
+            let address = address.saturating_add_signed(rows * ROW as i64);
+            if address != hex.cursor && (in_memory || hex.byte(address).is_some()) {
+                hex.extend(address);
+            }
+        }
+        self.repaint();
+    }
+
     fn on_message(&self, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         let hwnd = self.hwnd();
         match message {
@@ -1200,24 +1483,36 @@ impl Inspector {
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_SIZE => self.repaint(),
             WM_TIMER => self.on_timer(),
-            WM_MOUSEMOVE => self.surface.mouse_move(point_of(l)),
+            WM_MOUSEMOVE if self.dragging.get() && w.0 & LEFT_BUTTON != 0 => self.drag_to(point_of(l)),
+            WM_MOUSEMOVE => {
+                // The button can have come up over another window.
+                self.dragging.set(false);
+                self.surface.mouse_move(point_of(l));
+            }
             WM_MOUSELEAVE => self.surface.mouse_leave(),
             WM_LBUTTONDOWN => {
                 let p = point_of(l);
+                unsafe { SetCapture(hwnd) };
                 if let Some((Target::Inspect(Spot::Hex), _)) = self.surface.press(p)
                     && let Some(address) = self.address_at(p)
                     && let Some(hex) = self.state.borrow_mut().hex().filter(|h| h.byte(address).is_some())
                 {
-                    hex.select(address);
+                    hex.go(address, w.0 & SHIFT != 0);
+                    self.dragging.set(true);
                 }
-                unsafe { SetCapture(hwnd) };
             }
             WM_LBUTTONUP => {
+                self.dragging.set(false);
                 let clicked = self.surface.release(point_of(l));
                 let _ = unsafe { ReleaseCapture() };
                 if let Some((Target::Inspect(spot), _)) = clicked {
                     self.run(spot);
                 }
+            }
+            WM_MOUSEWHEEL if self.state.borrow().sheet.is_some() => {
+                let turns = notches(&self.wheel, high(w.0 as isize));
+                self.state.borrow_mut().scroll_sheet(-3 * turns as isize, self.sheet_rows.get());
+                self.repaint();
             }
             WM_MOUSEWHEEL => match notches(&self.wheel, high(w.0 as isize)) {
                 0 => {}
@@ -1230,6 +1525,8 @@ impl Inspector {
             WM_KEYDOWN if self.on_key(VIRTUAL_KEY(w.0 as u16)) => {}
             // F10 would open the menu of the window.
             WM_SYSKEYDOWN if w.0 == VK_F10.0 as usize => _ = self.on_key(VK_F10),
+            WM_SYSKEYDOWN if w.0 == VK_LEFT.0 as usize => self.run(Spot::Back),
+            WM_SYSKEYDOWN if w.0 == VK_RIGHT.0 as usize => self.run(Spot::Forward),
             WM_CHAR => self.on_character(w.0),
             WM_GETMINMAXINFO => {
                 let info = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
@@ -1244,8 +1541,24 @@ impl Inspector {
     }
 }
 
-fn space(virtually: bool, cpu: u32) -> Space {
-    if virtually { Space::Virtual { cpu, table: None } } else { Space::Physical }
+/// The hardware, with whatever this window does to it signed.
+fn engine(vm: &Arc<Vm>) -> Result<Hardware> {
+    Ok(vm.hardware()?.signed(USER))
+}
+
+fn is_shift_down() -> bool {
+    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+}
+
+/// Registers of 128 bits, by the names that versions of QEMU have for them.
+fn is_half(name: &str) -> bool {
+    let is_numbered = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
+    ["FPR", "XMM", "Q"].iter().any(|kind| name.strip_prefix(kind).is_some_and(is_numbered))
+}
+
+/// Whether this key moves in a list, takes a row or leaves it.
+fn is_for_list(key: VIRTUAL_KEY) -> bool {
+    [VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_HOME, VK_END, VK_RETURN, VK_ESCAPE, VK_BACK].contains(&key)
 }
 
 /// Splits what the disassembler says into addresses and instructions.
@@ -1448,6 +1761,12 @@ mod tests {
         let set: Vec<_> = flags(Arch::X86_64, &pc).into_iter().filter(|f| f.2).map(|f| f.0).collect();
         assert_eq!(set, ["ZF", "IF"]);
         assert_eq!(privilege(Arch::X86_64, &registers("nothing", &[])), None);
+    }
+
+    #[test]
+    fn halves_of_registers_are_left_out() {
+        assert!(is_half("Q00") && is_half("XMM15") && is_half("FPR3"));
+        assert!(!is_half("X20") && !is_half("FPCR") && !is_half("RIP"));
     }
 
     #[test]

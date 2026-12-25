@@ -214,7 +214,12 @@ impl Hardware {
             bail!("QEMU describes its memory in an unknown way.")
         };
         let mut bytes = vec![0; (used as usize).min(limit)];
-        Memory::of(self.session.pid())?.read(host, &mut bytes)?;
+        // Only QEMU has it, and the guest does not see it, so the test channel does not reach it either.
+        let refused = || {
+            "This computer does not let EmuPilot Workstation into the memory of QEMU, where this is. It works on Windows \
+             and Linux."
+        };
+        Memory::of(self.session.pid()).and_then(|m| m.read(host, &mut bytes)).with_context(refused)?;
         Ok(Some(bytes))
     }
 

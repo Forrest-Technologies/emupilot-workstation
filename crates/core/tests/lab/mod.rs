@@ -33,9 +33,15 @@ impl Lab {
         let problems = Arc::new(Mutex::new(Vec::new()));
         let seen = problems.clone();
         let env = Arc::new(Env {
+            #[cfg(windows)]
             host: Host::probe(),
+            #[cfg(unix)]
+            host: Host,
             run_dir: dir.join("run"),
+            #[cfg(windows)]
             switch_exe: PathBuf::from("unused"),
+            #[cfg(unix)]
+            direct_linux: false,
             prefs: Mutex::new(Prefs::default()),
             sink: Box::new(move |event| {
                 if let Event::Problem { title, detail, .. } = event {
@@ -58,6 +64,16 @@ impl Lab {
         let vm = Vm::open(self.env.clone(), &file).unwrap();
         self.vms.lock().unwrap().push(vm.clone());
         vm
+    }
+}
+
+impl Lab {
+    /// Guests can run on the processor itself through Windows' hypervisor.
+    pub fn has_whpx(&self) -> bool {
+        #[cfg(windows)]
+        return self.env.host.whpx;
+        #[cfg(unix)]
+        false
     }
 }
 

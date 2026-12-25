@@ -25,7 +25,6 @@ use uuid::Uuid;
 use crate::catalog::{self, Family};
 use crate::display::{Display, DisplayEvent, Route};
 use crate::guest::{Agent, Outbox, ToolsLink, rank_addresses};
-#[cfg(windows)]
 use crate::hardware::Bench;
 #[cfg(windows)]
 use crate::host::CREATE_NO_WINDOW;
@@ -41,6 +40,7 @@ use crate::prefs::Prefs;
 use crate::process::Process;
 use crate::qmp::{Qmp, QmpEvent};
 use crate::remote::Calls;
+use crate::settings::{self, Template};
 use crate::shares::{Desk, Pasted};
 use crate::snapshot::{Captured, Snapshots};
 use crate::transfer::Offers;
@@ -192,7 +192,6 @@ pub struct Session {
     pub qmp: Arc<Qmp>,
     pub display: Display,
     pub accel: Accel,
-    #[cfg(windows)]
     pub(crate) bench: Bench,
     process: Process,
     tools: Mutex<Option<(ToolsLink, Arc<Calls>)>>,
@@ -210,7 +209,6 @@ impl Session {
     pub fn serial(&self) -> Result<(std::process::ChildStdin, std::process::ChildStdout)> {
         self.process.serial()
     }
-    #[cfg(windows)]
     pub(crate) fn pid(&self) -> u32 {
         self.process.pid
     }
@@ -248,6 +246,8 @@ pub struct Vm {
     pub(crate) interrupted: Arc<AtomicBool>,
     /// How many operations wait for one that gives way.
     waiting: AtomicUsize,
+    /// What is known about the system in the guest, which stays when it restarts.
+    pub(crate) knowledge: crate::hardware::atlas::Knowledge,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -277,6 +277,7 @@ impl Vm {
             operation: Mutex::new(()),
             interrupted: Arc::default(),
             waiting: AtomicUsize::new(0),
+            knowledge: Default::default(),
         }))
     }
 
@@ -349,7 +350,6 @@ impl Vm {
     }
 
     /// Takes note of the state the processors are in after something else than this VM changed it.
-    #[cfg(windows)]
     pub(crate) fn notice_pause(&self, paused: bool) {
         let mut state = self.lock();
         let power = if paused { Power::Paused } else { Power::Running };
@@ -577,6 +577,7 @@ impl Vm {
             sockets: &sockets,
             run_dir: &self.env.run_dir,
             networks: &networks,
+            audio: crate::host::audio(&binary),
             nvram: nvram.as_deref(),
             seed: config.setup_volume.as_deref().filter(|f| self.folder().join(f).exists()),
             restore: config.saved_state.is_some(),
@@ -647,24 +648,36 @@ impl Vm {
             set_link(&session.qmp, nic, false)?;
         }
         if config.setup_volume.is_some() && catalog::guest(&config.guest, config.arch).family == Family::Windows {
-            self.confirm_disc_boot(accel);
+            self.confirm_disc_boot();
         }
         Ok(())
     }
 
-    /// Windows discs only start when a key is pressed within a few seconds, which would stall Automated setup.
-    /// Once Windows is on the disk the firmware prefers it, and a stray space does nothing.
-    fn confirm_disc_boot(self: &Arc<Self>, accel: Accel) {
-        let vm = Arc::downgrade(self);
-        let seconds = if accel == Accel::Whpx { 20 } else { 90 };
+    /// Windows discs only start when a key is pressed within a few seconds, which would stall Automated setup. When
+    /// that is depends on how fast this computer is, so it goes on until a system is being loaded from any drive.
+    fn confirm_disc_boot(self: &Arc<Self>) {
+        const LONGEST: Duration = Duration::from_secs(15 * 60);
+        /// Firmware and the question itself are far smaller than a system.
+        const LOADING: u64 = 16 << 20;
+        let (vm, end) = (Arc::downgrade(self), Instant::now() + LONGEST);
         std::thread::spawn(move || {
-            for _ in 0..seconds {
+            while Instant::now() < end {
                 std::thread::sleep(Duration::from_secs(1));
-                if !vm.upgrade().is_some_and(|vm| vm.send_keys(&["spc"]).is_ok()) {
+                let Some(vm) = vm.upgrade().filter(|vm| vm.power().is_live()) else { break };
+                if vm.most_read().is_ok_and(|bytes| bytes > LOADING) {
                     break;
                 }
+                // One that does not get through is no reason to give up.
+                let _ = vm.send_keys(&["spc"]);
             }
         });
+    }
+
+    /// How much the guest has read from the drive that it has read the most from.
+    fn most_read(&self) -> Result<u64> {
+        let all = self.live()?.qmp.execute("query-blockstats", Value::Null)?;
+        let read = |drive: &Value| drive["stats"]["rd_bytes"].as_u64();
+        Ok(all.as_array().into_iter().flatten().filter_map(read).max().unwrap_or(0))
     }
 
     /// What a raw disk holds may look like an overlay, but is up to the guest.
@@ -704,17 +717,26 @@ impl Vm {
     }
 
     fn prepare_nvram(&self, config: &VmConfig, qemu: &Qemu) -> Result<Option<String>> {
-        let Some(template) = plan::nvram_template(config) else { return Ok(None) };
+        let Some(template) = settings::template(config, qemu) else { return Ok(None) };
         let (found, [name, _]) = (self.nvram_file(), self.nvram_names());
         if found != name {
             std::fs::rename(self.folder().join(found), self.folder().join(&name))
                 .context("renaming the firmware settings file")?;
         }
         if !self.folder().join(&name).exists() {
-            let template = qemu.share(template);
-            Images { qemu, folder: self.folder() }
-                .convert(&template.to_string_lossy(), &name, "qcow2", "", &|_| {})
-                .context("creating the firmware settings file")?;
+            let create = |from: &Path| {
+                Images { qemu, folder: self.folder() }.convert(&from.to_string_lossy(), &name, "qcow2", "", &|_| {})
+            };
+            match template {
+                Template::File(file) => create(&file),
+                Template::Blank(bytes) => {
+                    let file = self.folder().join(format!("{name}.blank"));
+                    let created = std::fs::write(&file, bytes).map_err(Into::into).and_then(|()| create(&file));
+                    let _ = std::fs::remove_file(&file);
+                    created
+                }
+            }
+            .context("creating the firmware settings file")?;
         }
         Ok(Some(name))
     }
@@ -768,7 +790,6 @@ impl Vm {
             qmp,
             display,
             accel,
-            #[cfg(windows)]
             bench: Bench::default(),
             process,
             tools: Mutex::new(None),
@@ -802,7 +823,6 @@ impl Vm {
             match events.recv_timeout(Duration::from_secs(5)) {
                 Ok(Some(event)) => match event.name.as_str() {
                     // A debugger pauses and continues all the time and says how it ended.
-                    #[cfg(windows)]
                     "STOP" | "RESUME" if session.bench.is_debugging() => {}
                     "STOP" if self.power() == Power::Running => self.set_power(Power::Paused),
                     "RESUME" if self.power() == Power::Paused => {
@@ -1696,7 +1716,11 @@ pub fn explain_blocker(blocker: &str) -> String {
 fn errors_in_log(log: &str) -> Option<String> {
     let mut seen = BTreeMap::new();
     for (order, line) in log.lines().skip(2).enumerate() {
-        let Some((_, message)) = line.split_once(".exe: ") else { continue };
+        // QEMU starts its complaints with its own path: C:\q\qemu-system-x86_64.exe: or /usr/bin/qemu-img:
+        let Some((program, message)) = line.split_once(": ") else { continue };
+        if !program.rsplit(['/', '\\']).next().is_some_and(|name| name.starts_with("qemu-")) {
+            continue;
+        }
         let lower = message.to_lowercase();
         if !lower.starts_with("warning") && !lower.starts_with("info") && !message.trim().is_empty() {
             seen.entry(message.trim().to_owned()).or_insert(order);
@@ -1724,5 +1748,14 @@ mod tests {
                    C:\\q\\qemu-system-aarch64.exe: -drive x: Could not open 'a'\nnoise\n";
         assert_eq!(errors_in_log(log).as_deref(), Some("-drive x: Could not open 'a'"));
         assert_eq!(errors_in_log("a\nb.exe: x\n"), None);
+    }
+
+    #[test]
+    fn log_errors_are_found_on_every_system() {
+        let log = "EmuPilot Workstation 0.1.0\n\"/usr/bin/qemu-system-x86_64\" -x\n\n\
+                   /usr/bin/qemu-system-x86_64: -machine q35: unsupported machine type\n\
+                   /opt/homebrew/bin/qemu-img: warning: slow\n\
+                   note: other: not qemu\n";
+        assert_eq!(errors_in_log(log).as_deref(), Some("-machine q35: unsupported machine type"));
     }
 }

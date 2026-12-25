@@ -14,6 +14,8 @@ pub struct Hex {
     pub bytes: Vec<u8>,
     changed: Vec<Option<Instant>>,
     pub cursor: u64,
+    /// Where a selection that ends at the cursor began. It can reach beyond the bytes on display.
+    anchor: Option<u64>,
     /// The first digit of the byte at the cursor is in place.
     halfway: bool,
     pub staged: BTreeMap<u64, u8>,
@@ -38,12 +40,36 @@ impl Hex {
 
     pub fn select(&mut self, address: u64) {
         self.cursor = address;
+        self.anchor = None;
         self.halfway = false;
+    }
+
+    /// Moves the cursor and selects everything up to there from where it was, or from where that began.
+    pub fn extend(&mut self, address: u64) {
+        self.anchor.get_or_insert(self.cursor);
+        self.cursor = address;
+        self.halfway = false;
+    }
+
+    pub fn go(&mut self, address: u64, extend: bool) {
+        if extend { self.extend(address) } else { self.select(address) }
+    }
+
+    pub fn mark(&mut self, first: u64, last: u64) {
+        self.select(first);
+        self.extend(last);
+    }
+
+    /// The first and the last address of what is selected, if that is more than the byte at the cursor.
+    pub fn selection(&self) -> Option<(u64, u64)> {
+        let anchor = self.anchor.filter(|a| *a != self.cursor)?;
+        Some((anchor.min(self.cursor), anchor.max(self.cursor)))
     }
 
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.changed.clear();
+        self.anchor = None;
         self.discard();
     }
 
@@ -68,8 +94,12 @@ impl Hex {
         (0..width).try_fold(0, |sum, i| Some(sum | (self.byte(self.cursor.checked_add(i)?)? as u64) << (8 * i)))
     }
 
-    /// One hexadecimal digit at the cursor. Returns whether there was a byte to change.
+    /// One hexadecimal digit at the cursor, or at the start of the selection. Returns whether there was a byte to
+    /// change.
     pub fn type_digit(&mut self, digit: u8) -> bool {
+        if let Some((first, _)) = self.selection().filter(|s| self.byte(s.0).is_some()) {
+            self.select(first);
+        }
         let Some(old) = self.byte(self.cursor) else { return false };
         if self.halfway {
             self.staged.insert(self.cursor, old & 0xF0 | digit);
@@ -151,6 +181,27 @@ mod tests {
         assert!(!hex.type_digit(1), "there is nothing behind the end");
         hex.select(0xFFF);
         assert!(!hex.type_digit(1), "nor before the start");
+    }
+
+    #[test]
+    fn a_selection_goes_both_ways_and_beyond_what_is_shown() {
+        let mut hex = shown(&[0; 16]);
+        assert_eq!(hex.selection(), None);
+        hex.extend(0x1004);
+        hex.extend(0x9000);
+        assert_eq!(hex.selection(), Some((0x1000, 0x9000)));
+        hex.extend(0x800);
+        assert_eq!(hex.selection(), Some((0x800, 0x1000)));
+        hex.extend(0x1000);
+        assert_eq!(hex.selection(), None, "the byte at the cursor alone is none");
+        // Looking elsewhere keeps it, and moving the cursor does not.
+        hex.mark(0x1002, 0x1005);
+        hex.show(0x2000, vec![0; 16], Instant::now());
+        assert_eq!(hex.selection(), Some((0x1002, 0x1005)));
+        hex.show(0x1000, vec![0; 16], Instant::now());
+        // Typing begins at its start.
+        assert!(hex.type_digit(7));
+        assert_eq!((hex.byte(0x1002), hex.selection(), hex.cursor), (Some(0x70), None, 0x1002));
     }
 
     #[test]
