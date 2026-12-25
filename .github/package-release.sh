@@ -67,12 +67,14 @@ package() {
     done
     (cd "$output" && sha256sum -- *.zip *.tar.gz > SHA256SUMS)
     cat > "$output/NOTES.md" <<END
+EmuPilot Workstation runs on Windows, Linux, macOS and Android. The desktop app is for Windows so far, and the console runs the machines and serves AI agents on Linux and macOS.
+
 | System | Download |
 | --- | --- |
 | Windows, x64 | \`emupilot-workstation-$version-windows-x64.zip\` |
 | Windows, ARM64 | \`emupilot-workstation-$version-windows-arm64.zip\` |
-| Linux, serial console only | \`emupilot-console-$version-linux-x64.tar.gz\` or \`linux-arm64\` |
-| macOS, serial console only | \`emupilot-console-$version-macos-arm64.tar.gz\` (Apple silicon) or \`macos-x64\` (Intel) |
+| Linux, console and MCP server for agents | \`emupilot-console-$version-linux-x64.tar.gz\` or \`linux-arm64\` |
+| macOS, console and MCP server for agents | \`emupilot-console-$version-macos-arm64.tar.gz\` (Apple silicon) or \`macos-x64\` (Intel) |
 
 QEMU is a separate download. The Linux builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. The [README](https://github.com/Forrest-Technologies/emupilot-workstation/blob/v$version/README.md) has the installation steps.
 
