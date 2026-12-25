@@ -1,6 +1,8 @@
 //! What agents can do. Every tool is a structure for its input, whose comments are the documentation agents get,
 //! and a function.
 
+mod atlas;
+mod extract;
 mod guest;
 mod hardware;
 mod machines;
@@ -343,7 +345,9 @@ impl Reply {
 }
 
 pub fn all() -> Vec<Tool> {
-    [machines::tools(), screen::tools(), guest::tools(), hardware::tools()].into_iter().flatten().collect()
+    let parts =
+        [machines::tools(), screen::tools(), guest::tools(), atlas::tools(), extract::tools(), hardware::tools()];
+    parts.into_iter().flatten().collect()
 }
 
 /// Shortens a text in the middle, where it hurts least, and says so.

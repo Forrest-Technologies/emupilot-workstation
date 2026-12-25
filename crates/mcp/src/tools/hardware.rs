@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use emupilot_core::base64;
 use emupilot_core::hardware::firmware::{GLOBAL, Variable};
-use emupilot_core::hardware::{Hardware, Kind, Registers, Slot, Space, Trap, packets, parse_address};
+use emupilot_core::hardware::{Hardware, Kind, Slot, Space, Trap, packets, parse_address};
 use emupilot_core::model::{Arch, IDENTITY};
 use emupilot_core::vm::{Power, Vm};
 use schemars::JsonSchema;
@@ -47,8 +47,8 @@ pub fn tools() -> Vec<Tool> {
             "Examine and change memory",
             "Works on the whole memory of the virtual machine, unnoticed by the guest: map lists what is where, read, \
              write, search for bytes or text, translate virtual addresses, and save a range to a file. Physical \
-             addresses include the registers of devices. Virtual addresses are those of what `cpu` is running, or of \
-             the page table in `table`.",
+             addresses include the registers of devices. Virtual addresses are those of `program`, or of what `cpu` is \
+             running.",
             Effect::Destroys,
             memory,
         )
@@ -92,7 +92,7 @@ pub fn tools() -> Vec<Tool> {
 // ---- Words and numbers ---------------------------------------------------------------------------------
 
 /// Models write numbers and addresses with and without quotes.
-fn loose<'de, D: Deserializer<'de>>(source: D) -> std::result::Result<Option<String>, D::Error> {
+pub(super) fn loose<'de, D: Deserializer<'de>>(source: D) -> std::result::Result<Option<String>, D::Error> {
     Ok(match Value::deserialize(source)? {
         Value::Null => None,
         Value::String(text) => Some(text),
@@ -107,35 +107,6 @@ fn loose_list<'de, D: Deserializer<'de>>(source: D) -> std::result::Result<Vec<S
         one => vec![one],
     };
     Ok(all.into_iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).collect())
-}
-
-/// Understands `0x1000`, `pc` and `x0 + 0x10 - 8`.
-fn evaluate(text: &str, registers: impl Fn() -> Result<Registers>) -> Result<u64> {
-    let mut sum = 0u64;
-    let mut rest = text.trim();
-    ensure!(!rest.is_empty(), "An address is missing.");
-    let (mut known, mut minus) = (None, false);
-    loop {
-        let end = rest.find(['+', '-']).unwrap_or(rest.len());
-        let term = rest[..end].trim();
-        let value = if term.starts_with(|c: char| c.is_ascii_digit()) {
-            parse_address(term)?
-        } else {
-            if known.is_none() {
-                known = Some(registers()?);
-            }
-            let registers = known.as_ref().unwrap();
-            let named = registers.get(term).or_else(|| (term.eq_ignore_ascii_case("pc")).then(|| registers.position()));
-            match named {
-                Some(value) => value,
-                None => parse_address(term)?,
-            }
-        };
-        sum = if minus { sum.wrapping_sub(value) } else { sum.wrapping_add(value) };
-        let Some(sign) = rest[end..].chars().next() else { return Ok(sum) };
-        minus = sign == '-';
-        rest = &rest[end + 1..];
-    }
 }
 
 fn number(text: &str, name: &str) -> Result<u64> {
@@ -204,7 +175,7 @@ fn words(bytes: &[u8], address: u64, width: usize) -> String {
     text
 }
 
-fn paused(vm: &Vm) -> &'static str {
+pub(super) fn paused(vm: &Vm) -> &'static str {
     if vm.power() == Power::Paused { "The guest is paused. Go on with set_power (resume)." } else { "" }
 }
 
@@ -287,9 +258,9 @@ fn processor(call: &Call, input: Processor) -> Result<Reply> {
     let looks = matches!(input.action, Registers | Disassemble);
     let what = if looks { "Examining the processors" } else { "Controlling the processors" };
     let vm = call.board(input.vm.as_deref(), what, !looks)?;
-    let hardware = vm.hardware()?;
+    let hardware = vm.hardware()?.signed(&call.caller.name);
     let cpu = input.cpu;
-    let place = |text: &str| evaluate(text, || hardware.registers(cpu));
+    let place = |text: &str| hardware.evaluate(cpu, text);
     match input.action {
         Registers => Ok(Reply::text(hardware.registers(cpu)?.text)),
         Disassemble => {
@@ -317,7 +288,10 @@ fn processor(call: &Call, input: Processor) -> Result<Reply> {
             };
             let mut text = match stop.watched {
                 Some(watched) => format!("Processor {} has touched {watched:#x}, just before:\n", stop.cpu),
-                None => format!("Processor {} has arrived at {:#x}.\n", stop.cpu, stop.address),
+                None => {
+                    let symbol = hardware.symbol_at(stop.address).map(|s| format!(" ({s})")).unwrap_or_default();
+                    format!("Processor {} has arrived at {:#x}{symbol}.\n", stop.cpu, stop.address)
+                }
             };
             text += &position(&hardware, stop.cpu)?;
             Ok(Reply::text(text + paused(&vm)))
@@ -358,10 +332,10 @@ struct Memory {
     /// Processor whose virtual addresses are meant.
     #[serde(default)]
     cpu: u32,
-    /// Physical address of the top page table to use for virtual addresses, for a program that is not running now.
+    /// Program whose virtual addresses are meant: its name, number or page table, as `extract` programs lists them.
     #[serde(default, deserialize_with = "loose")]
     #[schemars(with = "Option<String>")]
-    table: Option<String>,
+    program: Option<String>,
     /// For read and save: how many bytes. For search: how far. Everything when left out, and 256 bytes for read.
     #[serde(default, deserialize_with = "loose")]
     #[schemars(with = "Option<String>")]
@@ -427,13 +401,13 @@ fn memory(call: &Call, input: Memory) -> Result<Reply> {
     use MemoryAction::*;
     let acts = input.action == Write;
     let vm = call.board(input.vm.as_deref(), if acts { "Changing memory" } else { "Examining memory" }, acts)?;
-    let hardware = vm.hardware()?;
+    let hardware = vm.hardware()?.signed(&call.caller.name);
     let cpu = input.cpu;
-    let place = |text: Option<&String>| evaluate(text.context("`address` is missing.")?, || hardware.registers(cpu));
-    let table = input.table.as_deref().map(|t| number(t, "table")).transpose()?;
-    let space = match input.space {
-        Which::Physical => Space::Physical,
-        Which::Virtual => Space::Virtual { cpu, table },
+    let place = |text: Option<&String>| hardware.evaluate(cpu, text.context("`address` is missing.")?);
+    let space = match (&input.program, input.space) {
+        (Some(program), _) => hardware.space_of(program, cpu)?,
+        (None, Which::Physical) => Space::Physical,
+        (None, Which::Virtual) => Space::Virtual { cpu, table: None },
     };
     let length = input.length.as_deref().map(|l| number(l, "length")).transpose()?;
     ensure!(matches!(input.width, 1 | 2 | 4 | 8), "`width` is 1, 2, 4 or 8.");
@@ -500,6 +474,7 @@ fn memory(call: &Call, input: Memory) -> Result<Reply> {
         }
         Translate => {
             let address = place(input.address.as_ref())?;
+            let table = if let Space::Virtual { table, .. } = space { table } else { None };
             let mapping = hardware.translate(&hardware.view()?, cpu, table, address)?;
             Ok(Reply::text(format!(
                 "{address:#x} is at the physical address {:#x}, and {} bytes from there on belong to the same page.",
@@ -599,7 +574,7 @@ fn devices(call: &Call, input: Devices) -> Result<Reply> {
     let looks = matches!(input.action, Pci | ReadConfig | ReadPort | Properties | Monitor);
     let what = if looks { "Examining devices" } else { "Controlling devices" };
     let vm = call.board(input.vm.as_deref(), what, !looks)?;
-    let hardware = vm.hardware()?;
+    let hardware = vm.hardware()?.signed(&call.caller.name);
     let slot = || {
         let text = input.slot.as_deref().context("`slot` is missing.")?;
         Slot::parse(text.trim()).with_context(|| format!("'{text}' is not a PCI device. Write it like 00:02.0."))
@@ -1057,25 +1032,6 @@ fn last_lines(file: &Path, filter: &str, limit: usize) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn addresses_can_use_registers() {
-        let registers = || {
-            let values = vec![("RIP".into(), 0x4000), ("X0".into(), 0x100), ("SP".into(), 8)];
-            Ok(Registers { text: String::new(), values })
-        };
-        let value = |text: &str| evaluate(text, registers).unwrap();
-        assert_eq!(value("0x1000"), 0x1000);
-        assert_eq!(value(" 4096 "), 4096);
-        assert_eq!(value("pc"), 0x4000);
-        assert_eq!(value("x0 + 0x10 - 8"), 0x108);
-        assert_eq!(value("sp-0x10"), 8u64.wrapping_sub(16));
-        assert_eq!(value("ffff800012340000"), 0xffff_8000_1234_0000);
-        assert!(evaluate("", registers).is_err() && evaluate("r99", registers).is_err());
-        assert!(evaluate("x0+", registers).is_err());
-        // Nobody is asked for registers when none are named.
-        assert!(evaluate("0x10+1", || bail!("not needed")).is_ok());
-    }
 
     #[test]
     fn bytes_are_written_in_many_ways() {

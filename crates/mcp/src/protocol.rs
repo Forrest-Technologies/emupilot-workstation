@@ -40,6 +40,8 @@ and more certain than looking at pictures. computer takes pictures and uses mous
 guest, also while it boots.
 - All screen coordinates are those of the pictures from computer, whatever the resolution of the guest.
 - Take a snapshot before something risky. Reverting takes seconds.
+- explore shows the virtual hardware and the memory of a guest by names and in words, adjust changes them and can take \
+that back, and teach adds the symbols and structures of the system. Prefer them to raw addresses and bytes.
 - processor, memory, devices, firmware and trace work with the virtual hardware itself, unnoticed by the guest.
 - The user may be asked before something is allowed. When a tool says that they have not answered yet, tell them and \
 call it again.
