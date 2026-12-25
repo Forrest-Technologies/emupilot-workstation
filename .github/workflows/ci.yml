@@ -1,7 +1,8 @@
 name: Rust
 on:
   push:
-    branches: ['**']
+    # release.yml runs all of this for develop and main before it publishes anything.
+    branches-ignore: [develop, main]
   pull_request:
   workflow_dispatch:
   # release.yml publishes what this builds.
