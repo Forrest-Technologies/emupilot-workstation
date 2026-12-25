@@ -404,7 +404,7 @@ impl Tokens<'_> {
 
 /// A window surface. Create one per window and call [`Canvas::draw`] from `WM_PAINT`.
 pub struct Canvas {
-    target: ID2D1HwndRenderTarget,
+    target: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
     pub k: f32,
     pub width: f32,
@@ -415,6 +415,18 @@ pub struct Canvas {
 
 thread_local! {
     static SERIAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Has the next surface that is painted end up in memory instead.
+#[cfg(test)]
+pub enum Sketch {
+    Wanted,
+    Done(emupilot_winkit::image::Image),
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static SKETCH: std::cell::Cell<Option<Sketch>> = const { std::cell::Cell::new(None) };
 }
 
 impl Canvas {
@@ -435,12 +447,60 @@ impl Canvas {
             let brush = target.CreateSolidColorBrush(&rgb(0), None)?;
             SERIAL.set(SERIAL.get() + 1);
             let (width, height) = (size.width as f32, size.height as f32);
-            Ok(Self { target, brush, k: dpi_scale(hwnd), width, height, serial: SERIAL.get() })
+            Ok(Self { target: target.into(), brush, k: dpi_scale(hwnd), width, height, serial: SERIAL.get() })
         })
+    }
+
+    /// Paints into memory, which works without a display.
+    #[cfg(test)]
+    fn sketch(hwnd: HWND, paint: impl Fn(&Canvas)) -> Result<emupilot_winkit::image::Image> {
+        let area = client_rect(hwnd);
+        let (width, height) = (area.right.max(1), area.bottom.max(1));
+        let (dc, bitmap, pixels) = dib(width, height);
+        let old = unsafe { SelectObject(dc, bitmap.into()) };
+        let canvas = with_factory(|f| unsafe {
+            let properties = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: OPAQUE,
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let target = f.d2d.CreateDCRenderTarget(&properties)?;
+            target.BindDC(dc, &area)?;
+            let brush = target.CreateSolidColorBrush(&rgb(0), None)?;
+            SERIAL.set(SERIAL.get() + 1);
+            let (width, height) = (width as f32, height as f32);
+            Ok::<_, Error>(Self {
+                target: target.into(),
+                brush,
+                k: dpi_scale(hwnd),
+                width,
+                height,
+                serial: SERIAL.get(),
+            })
+        })?;
+        unsafe {
+            canvas.target.BeginDraw();
+            paint(&canvas);
+            canvas.target.EndDraw(None, None)?;
+            let _ = GdiFlush();
+            let drawn = std::slice::from_raw_parts(pixels, (width * height) as usize);
+            let pixels = drawn.iter().map(|p| p | 0xFF00_0000).collect();
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bitmap.into());
+            Ok(emupilot_winkit::image::Image { width: width as u32, height: height as u32, pixels })
+        }
     }
 
     /// Runs `paint` between `BeginDraw` and `EndDraw`, recreating the surface when the device was lost.
     pub fn paint(slot: &RefCell<Option<Canvas>>, hwnd: HWND, paint: impl Fn(&Canvas)) {
+        #[cfg(test)]
+        if let Some(Sketch::Wanted) = SKETCH.take() {
+            let drawn = Self::sketch(hwnd, paint);
+            return SKETCH.set(drawn.ok().map(Sketch::Done));
+        }
         for _ in 0..2 {
             if slot.borrow().is_none() {
                 *slot.borrow_mut() = Canvas::new(hwnd).ok();
@@ -450,7 +510,7 @@ impl Canvas {
             let area = client_rect(hwnd);
             let size = D2D_SIZE_U { width: area.right.max(1) as u32, height: area.bottom.max(1) as u32 };
             if (size.width as f32, size.height as f32) != (c.width, c.height) {
-                let _ = unsafe { c.target.Resize(&size) };
+                let _ = c.target.cast::<ID2D1HwndRenderTarget>().and_then(|window| unsafe { window.Resize(&size) });
                 (c.width, c.height) = (size.width as f32, size.height as f32);
             }
             c.k = dpi_scale(hwnd);

@@ -166,6 +166,10 @@ icons! {
         line("M8 3V6 M12 3V6 M16 3V6 M8 18V21 M12 18V21 M16 18V21", 0x8A97A3, 1.6), fill("M3 6H21V18H3Z", INK),
         line("M6.5 10H17.5 M6.5 14H13", SKY, 1.6),
     ],
+    Compass: [
+        line("M12 2A10 10 0 1 1 11.99 2Z", INK, 1.8),
+        fill("M16.5 7.5L13.5 13.5L10.5 10.5Z", BLUE), fill("M7.5 16.5L10.5 10.5L13.5 13.5Z", 0x7F9BB3),
+    ],
     Search: [line("M10 3.5A6.5 6.5 0 1 1 9.99 3.5Z M15 15L21 21", 0x77838F, 2.0)],
     Close: [line("M6 6L18 18 M18 6L6 18", INK, 2.0)],
     Maximize: [line("M5 5H19V19H5Z",INK,1.7)],
