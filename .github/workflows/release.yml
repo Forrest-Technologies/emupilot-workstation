@@ -1,7 +1,11 @@
-# Publishes the builds of a commit on main as a release, once every check of ci.yml has passed for it.
-# Start it with "Run workflow", or with: gh workflow run release.yml -f kind=preview
+# Publishes the builds of a commit as a release, once every check of ci.yml has passed for it.
+# A push to develop publishes the next preview. A push to main publishes the version in Cargo.toml,
+# unless that version has been released already.
+# "Run workflow", or gh workflow run release.yml -f kind=preview, does the same by hand.
 name: Release
 on:
+  push:
+    branches: [develop, main]
   workflow_dispatch:
     inputs:
       kind:
@@ -28,6 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -36,14 +41,25 @@ jobs:
       - name: Choose the version
         id: version
         env:
-          KIND: ${{ inputs.kind || 'preview' }}
+          KIND: ${{ inputs.kind || (github.ref == 'refs/heads/main' && 'production' || 'preview') }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
-              echo "::error::Releases are made from main."
-              exit 1
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              case "$KIND:$GITHUB_REF" in
+                  production:refs/heads/main | preview:refs/heads/main | preview:refs/heads/develop) ;;
+                  production:*) echo "::error::Production releases are made from main."; exit 1 ;;
+                  *) echo "::error::Previews are made from develop or main."; exit 1 ;;
+              esac
+          fi
+          current=$(bash .github/package-release.sh current)
+          if [[ "$GITHUB_EVENT_NAME" == push && "$KIND" == production ]] &&
+              git rev-parse -q --verify "refs/tags/v$current" >/dev/null; then
+              # A merge to main that keeps the version is still built and tested, but not released again.
+              echo "::notice::$current has been released already. Raise the version in Cargo.toml to release again."
+              { echo "version=$current"; echo "publish=false"; } | tee -a "$GITHUB_OUTPUT"
+              exit 0
           fi
           version=$(bash .github/package-release.sh version "$KIND")
-          echo "$version" | tee -a "$GITHUB_OUTPUT"
+          { echo "$version"; echo "publish=true"; } | tee -a "$GITHUB_OUTPUT"
   build:
     needs: version
     uses: ./.github/workflows/ci.yml
@@ -74,7 +90,7 @@ jobs:
           path: release
           if-no-files-found: error
   publish:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'pull_request' && needs.version.outputs.publish == 'true'
     needs: [version, package]
     runs-on: ubuntu-24.04
     permissions:

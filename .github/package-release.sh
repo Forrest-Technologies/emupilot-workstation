@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 # The parts of release.yml that also work outside of GitHub Actions.
+#   package-release.sh current                                 says the version in Cargo.toml
 #   package-release.sh version preview|production              says which version comes next
 #   package-release.sh package VERSION BUILDS LICENSES OUTPUT  makes the downloads from the artifacts of ci.yml
 set -euo pipefail
 
-version() {
-    local current number=0 tag
+current() {
+    local current
     current=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
     if [[ ! "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "The version '$current' in Cargo.toml is not of the form 1.2.3." >&2
         exit 1
     fi
+    echo "$current"
+}
+
+version() {
+    local current number=0 tag
+    current=$(current)
     # A preview of a version comes before the version itself.
     if git rev-parse -q --verify "refs/tags/v$current" >/dev/null; then
         echo "$current has been released already. Raise the version in Cargo.toml first." >&2
