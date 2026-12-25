@@ -1108,6 +1108,15 @@ impl Shell {
         if status.power == Power::Paused {
             return "Paused. Press Ctrl+Shift+P to continue.".into();
         }
+        let config = &status.config;
+        if status.power == Power::Running
+            && status.accel == Some(Accel::Tcg)
+            && config.setup_volume.is_some()
+            && catalog::guest(&config.guest, config.arch).family == catalog::Family::Windows
+        {
+            let keys = if app.console.has_input() { "Ctrl+Alt to release input" } else { "Ctrl+G for input" };
+            return format!("Emulated Windows setup can show the same screen for several minutes. {keys}.");
+        }
         let follows = app.console.follows_pointer();
         match app.console.has_input() {
             true if follows => "To return to your computer, move the pointer outside or press Ctrl+Alt.",
