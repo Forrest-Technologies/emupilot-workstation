@@ -65,27 +65,23 @@ struct Painter<'a> {
 
 impl Inspector {
     pub(super) fn paint(&self) {
-        let status = self.vm.status();
+        let (arch, cpus, accel) = self.vm.processor_info();
         let s = self.state.borrow();
         let now = Instant::now();
         Canvas::paint(&self.surface.canvas, self.hwnd(), |c| {
             self.surface.begin();
             self.grid.set(Grid::default());
-            let p = Painter {
-                i: self,
-                c,
-                s: &s,
-                arch: status.config.arch,
-                is_emulated: self.is_emulated(),
-                cpus: status.config.cpu.total(),
-                now,
-            };
-            p.window(&status.config.name);
+            let p = Painter { i: self, c, s: &s, arch, is_emulated: accel == Some(super::Accel::Tcg), cpus, now };
+            p.window(&self.vm.name());
         });
     }
 }
 
 impl Painter<'_> {
+    fn can_step(&self) -> bool {
+        self.is_emulated || self.arch == Arch::Aarch64
+    }
+
     fn window(&self, name: &str) {
         let c = self.c;
         c.clear(color::PAGE);
@@ -266,7 +262,7 @@ impl Painter<'_> {
         let paused = s.is_paused();
         let (icon, label) = if paused { (Icon::Play, "Resume") } else { (Icon::Pause, "Pause") };
         let mut buttons = vec![(icon, label, Spot::Pause, "Pause or resume the virtual machine (F8)")];
-        if self.i.can_step() {
+        if self.can_step() {
             buttons.push((Icon::Step, "Step", Spot::Step, "Execute one instruction (F10)"));
         }
         buttons.push((Icon::Refresh, "Refresh", Spot::Refresh, "Look at everything again (F5)"));
@@ -493,7 +489,7 @@ impl Painter<'_> {
             if index == 0 {
                 c.round(area, 3.0, see_through(color::ACCENT, 0.18));
                 c.fill(Rect { w: c.u(3.0), ..area }, color::ACCENT);
-            } else if self.i.can_step() && self.is_hot(&spot) {
+            } else if self.can_step() && self.is_hot(&spot) {
                 c.round(area, 3.0, color::HOVER);
             }
             let x = area.x + c.u(10.0);
@@ -504,7 +500,7 @@ impl Painter<'_> {
             let shade = if index == 0 { color::HEADING } else { color::TEXT };
             let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
             c.text(&text, Rect::new(x, area.y, area.right() - x, row), Font::Mono, shade, Align::Left);
-            if index > 0 && self.i.can_step() {
+            if index > 0 && self.can_step() {
                 self.add(area, spot, "Run until a processor gets here");
             }
         }
@@ -539,7 +535,7 @@ impl Painter<'_> {
         ] {
             let area = Rect::new(x, y, c.u(70.0), c.u(28.0));
             // The page tables of an accelerated PC are out of reach.
-            let reacts = spot == Spot::Physical || self.i.can_step();
+            let reacts = spot == Spot::Physical || self.can_step();
             self.chip(area, label, chosen, reacts.then_some(spot), tip);
             x += area.w + c.u(2.0);
         }

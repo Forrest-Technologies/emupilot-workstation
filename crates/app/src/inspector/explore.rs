@@ -164,7 +164,10 @@ fn surroundings(place: &Place) -> Option<(String, String)> {
 
 /// Shows a place, and which field of it was asked for.
 fn show(hardware: &Hardware, path: &str) -> Result<(Place, Option<String>)> {
-    let place = hardware.look(path, false)?;
+    let (place, selected) = hardware.look_in_context(path)?;
+    if selected.is_some() {
+        return Ok((place, selected));
+    }
     let Some((parent, name)) = surroundings(&place) else { return Ok((place, None)) };
     // It can be behind a pointer.
     let whole = [parent.clone(), format!("{parent}/*")]

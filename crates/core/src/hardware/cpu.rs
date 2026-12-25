@@ -89,7 +89,15 @@ impl Hardware {
     pub fn registers(&self, cpu: u32) -> Result<Registers> {
         self.check_cpu(cpu)?;
         let text = self.monitor(Some(cpu), "info registers")?;
-        Ok(Registers { values: parse_registers(&text), text: text.trim().to_owned() })
+        let text = if text.starts_with(char::is_whitespace) { text.trim_start().to_owned() } else { text };
+        Ok(Registers { values: parse_registers(&text), text })
+    }
+
+    /// Fetch a whole overview in one monitor round trip. Older monitors may only
+    /// return one processor, so callers still fetch missing CPUs individually.
+    pub(super) fn all_registers(&self) -> Result<Vec<(u32, Registers)>> {
+        let text = self.monitor(None, "info registers -a")?;
+        Ok(split_processors(&text, self.cpus))
     }
 
     /// Whether QEMU can stop the processors by itself, which also allows to watch memory and change registers.
@@ -418,6 +426,24 @@ impl Drop for Loops<'_> {
     }
 }
 
+/// Associate each valid block with the CPU number printed by QEMU.
+fn split_processors(text: &str, cpus: u32) -> Vec<(u32, Registers)> {
+    text.trim_start()
+        .split("\nCPU#")
+        .enumerate()
+        .filter_map(|(index, block)| {
+            let block = if index == 0 { block.strip_prefix("CPU#")? } else { block };
+            let (id, body) = block.split_once('\n')?;
+            let cpu = id.trim().parse::<u32>().ok().filter(|id| *id < cpus)?;
+            let values = parse_registers(body);
+            if values.is_empty() {
+                return None;
+            }
+            Some((cpu, Registers { values, text: format!("CPU#{}", block.trim_end()) }))
+        })
+        .collect()
+}
+
 /// Reads `NAME=hex`, where the name can be followed by a space and the value preceded by some.
 fn parse_registers(text: &str) -> Vec<(String, u64)> {
     let mut values = Vec::new();
@@ -529,6 +555,16 @@ fn moved(line: &str, offset: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overview_uses_cpu_ids_and_leaves_missing_cpus_for_individual_queries() {
+        let all = split_processors(
+            "\nCPU#2\nRIP=0000000000012345\nCPU#0\nRIP=0000000000001000\nCPU#1\nerror\nCPU#3\nRIP=00000000",
+            3,
+        );
+        assert_eq!(all.iter().map(|(id, r)| (*id, r.position())).collect::<Vec<_>>(), [(2, 0x12345), (0, 0x1000)]);
+        assert!(split_processors("unknown option", 4).is_empty());
+    }
 
     #[test]
     fn reads_registers_of_both_architectures() {

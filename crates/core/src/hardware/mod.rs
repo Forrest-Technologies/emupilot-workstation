@@ -83,13 +83,13 @@ impl Vm {
     /// The hardware of a machine that is powered on.
     pub fn hardware(self: &Arc<Self>) -> Result<Hardware> {
         let session = self.live()?;
-        let config = self.status().config;
+        let (arch, cpus, _) = self.processor_info();
         Ok(Hardware {
             vm: self.clone(),
             session,
             sockets: Sockets::new(&self.env.run_dir, self.id),
-            arch: config.arch,
-            cpus: config.cpu.total(),
+            arch,
+            cpus,
             who: None,
         })
     }
@@ -178,7 +178,10 @@ impl Hardware {
             arguments["cpu-index"] = cpu.into();
         }
         let answer = self.session.qmp.execute("human-monitor-command", arguments)?;
-        Ok(answer.as_str().unwrap_or_default().replace('\r', "").trim_end().to_owned())
+        let Value::String(answer) = answer else { return Ok(String::new()) };
+        let mut text = if answer.contains('\r') { answer.replace('\r', "") } else { answer };
+        text.truncate(text.trim_end().len());
+        Ok(text)
     }
 
     /// The monitor for somebody who is not trusted with the host.

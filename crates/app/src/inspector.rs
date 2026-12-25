@@ -281,6 +281,8 @@ pub struct Inspector {
     surface: Surface,
     state: RefCell<State>,
     jobs: Sender<Job>,
+    // Only automatic and navigation reads can be superseded. Edits always run in order.
+    latest_view: Arc<AtomicU64>,
     wheel: Cell<i32>,
     grid: Cell<Grid>,
     /// Rows of memory that fit.
@@ -322,6 +324,7 @@ pub fn open(app: &App, vm: &Arc<Vm>) {
         surface: Surface::default(),
         state: RefCell::new(State::new(vm.power())),
         jobs,
+        latest_view: Arc::default(),
         wheel: Cell::default(),
         grid: Cell::default(),
         rows: Cell::new(16),
@@ -564,12 +567,12 @@ impl Inspector {
     }
 
     fn arch(&self) -> Arch {
-        self.vm.status().config.arch
+        self.vm.processor_info().0
     }
 
     /// QEMU can only change registers of processors it emulates itself.
     fn is_emulated(&self) -> bool {
-        self.vm.status().accel == Some(Accel::Tcg)
+        self.vm.processor_info().2 == Some(Accel::Tcg)
     }
 
     /// Accelerated PCs run on without a way to stop them at an instruction.
@@ -589,8 +592,21 @@ impl Inspector {
         work: impl FnOnce(&Arc<Vm>) -> Result<T> + Send + 'static,
         then: impl FnOnce(&Inspector, Result<T>) + Send + 'static,
     ) {
+        self.enqueue(None, work, then);
+    }
+
+    fn enqueue<T: Send + 'static>(
+        &self,
+        view: Option<u64>,
+        work: impl FnOnce(&Arc<Vm>) -> Result<T> + Send + 'static,
+        then: impl FnOnce(&Inspector, Result<T>) + Send + 'static,
+    ) {
         let serial = self.serial;
+        let latest = self.latest_view.clone();
         let _ = self.jobs.send(Box::new(move |vm| {
+            if view.is_some_and(|id| id != latest.load(Ordering::Acquire)) {
+                return;
+            }
             let result = work(vm);
             on_ui(move || {
                 if let Some(inspector) = find(serial) {
@@ -612,7 +628,7 @@ impl Inspector {
             s.looking = true;
             s.view
         };
-        self.ask(work, move |i, result| {
+        self.enqueue(Some(view), work, move |i, result| {
             let mut s = i.state.borrow_mut();
             if s.view != view {
                 return;
@@ -687,6 +703,8 @@ impl Inspector {
             }
             if asked {
                 s.view += 1;
+                self.latest_view.store(s.view, Ordering::Release);
+                s.looking = false;
                 s.halted = false;
                 s.say("");
             }
@@ -738,11 +756,12 @@ impl Inspector {
         self.look_at(
             move |vm| {
                 let hardware = engine(vm)?;
-                let map = if knows_map { Vec::new() } else { hardware.map(false)? };
+                let view = hardware.view()?;
+                let map = if knows_map { Vec::new() } else { view.regions().to_vec() };
                 // The main memory is a better place to begin than address 0, where a device or nothing may be.
                 let main = map.iter().filter(|r| r.kind == Kind::Ram).max_by_key(|r| r.last - r.start);
                 let at = main.filter(|_| at == 0 && target == Space::Physical).map_or(at, |r| r.start);
-                Ok((map, at, hardware.glance(target, at, rows * ROW)))
+                Ok((map, at, view.glance(target, at, rows * ROW)))
             },
             |s, (map, at, glance)| {
                 if !map.is_empty() {
@@ -817,6 +836,9 @@ impl Inspector {
 
     /// Looks again at what can change by itself.
     fn on_timer(&self) {
+        if unsafe { IsIconic(self.hwnd()) }.as_bool() {
+            return;
+        }
         let (live, glowing) = {
             let s = self.state.borrow();
             // Without a debugger, following virtual addresses can mean searching all of the memory.
@@ -830,13 +852,14 @@ impl Inspector {
             };
             // One more picture than needed takes away the last trace.
             let end = Instant::now() - Duration::from_millis(PULSE as u64);
-            let glowing = s.memory.is_glowing(end)
-                || s.config.is_glowing(end)
-                || s.explorer.is_glowing(end)
-                || s.changed.values().any(|t| end.saturating_duration_since(*t) < GLOW);
+            let glowing = match s.page {
+                Page::Processor => s.changed.values().any(|t| end.saturating_duration_since(*t) < GLOW),
+                Page::Explore => s.explorer.is_glowing(end),
+                _ => s.shown_hex().is_some_and(|hex| hex.is_glowing(end)),
+            };
             (live && !s.halted && s.busy.is_none(), glowing)
         };
-        if live && !unsafe { IsIconic(self.hwnd()) }.as_bool() {
+        if live {
             self.look(false);
         }
         if glowing {
@@ -855,6 +878,7 @@ impl Inspector {
             (s.code_at, s.code) = (None, Ok(Vec::new()));
             if !power.is_live() || power == Power::Restarting {
                 s.forget();
+                self.latest_view.store(s.view, Ordering::Release);
             }
             s.is_on()
         };
@@ -1534,7 +1558,10 @@ impl Inspector {
                 info.ptMinTrackSize = POINT { x: (930.0 * k) as i32, y: (600.0 * k) as i32 };
             }
             WM_DPICHANGED => place(hwnd, unsafe { *(l.0 as *const RECT) }),
-            WM_DESTROY => app().inspectors.borrow_mut().retain(|i| i.serial != self.serial),
+            WM_DESTROY => {
+                self.latest_view.store(u64::MAX, Ordering::Release);
+                app().inspectors.borrow_mut().retain(|i| i.serial != self.serial);
+            }
             _ => return None,
         }
         Some(LRESULT(0))
@@ -1696,6 +1723,47 @@ impl Inspector {
     pub fn offers(&self, wanted: impl Fn(&Spot) -> bool) -> usize {
         let regions = self.surface.regions.borrow();
         regions.iter().filter(|r| matches!(&r.target, Target::Inspect(spot) if wanted(spot))).count()
+    }
+
+    /// Hold the worker until navigation has superseded every queued preview.
+    /// An explicit operation between them must still execute.
+    pub fn check_navigation_queue(&self) {
+        let (release, wait) = channel();
+        let (ran, results) = channel();
+        self.jobs
+            .send(Box::new(move |_| {
+                let _ = wait.recv();
+            }))
+            .unwrap();
+        for n in 0..8 {
+            let sent = ran.clone();
+            self.look_at(
+                move |_| {
+                    let _ = sent.send(n);
+                    Ok(())
+                },
+                |_, ()| {},
+            );
+            if n == 3 {
+                let sent = ran.clone();
+                self.ask(
+                    move |_| {
+                        let _ = sent.send(100);
+                        Ok(())
+                    },
+                    |_, _| {},
+                );
+            }
+        }
+        self.look(true);
+        self.jobs
+            .send(Box::new(move |_| {
+                let _ = ran.send(101);
+            }))
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(results.recv_timeout(Duration::from_secs(5)).unwrap(), 100);
+        assert_eq!(results.recv_timeout(Duration::from_secs(30)).unwrap(), 101);
     }
 
     pub fn is_idle(&self) -> bool {
