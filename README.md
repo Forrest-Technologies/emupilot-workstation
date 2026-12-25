@@ -3,9 +3,9 @@
 [![CI](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/ci.yml/badge.svg)](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache_2.0-57e5c1)](LICENSE)
 
-EmuPilot Workstation is a virtual machine manager for Windows, written in Rust on top of QEMU. It has a built-in MCP server, so Claude Code, Cursor, Codex and other MCP clients can use the same VMs you do.
+EmuPilot Workstation is a cross-platform virtual machine manager, written in Rust on top of QEMU. It has a built-in MCP server, so Claude Code, Cursor, Codex and other MCP clients can use the same VMs you do.
 
-It is version 0.1 and still young. There is also an ARM64 Android preview and a serial console for Linux and macOS.
+It runs on Windows, Linux, macOS and Android. The desktop app with its windows is for Windows so far. On Linux and macOS, the console runs the machines and serves AI agents, Hardware Inspector tools included. Android has a preview app. It is version 0.1 and still young.
 
 ![The home screen, with buttons to create, open or import a machine and connect an AI agent](docs/screenshots/workspace.png)
 
@@ -144,13 +144,13 @@ The original is saved in the machine's folder, with its headers, imports and ent
 
 This knows the programs of DOS, Windows, ReactOS, Linux and TempleOS. In other systems it looks at which address spaces are in use, and names what it can recognize in them. Protectors that translate code into their own instructions, or that never have all of it in memory at once, can't be undone this way. Run software you don't trust only in a machine without networking and shared folders.
 
-## Other platforms
+## Linux, macOS and Android
 
 | Host | Status |
 | --- | --- |
-| Android, ARM64 | Preview app that runs one ARM64 or x86_64 guest at a time, emulated. You have to build the APK yourself. See the [Android README](crates/android/README.md). |
-| Linux, x86_64 and ARM64 | Serial console only, emulated. The builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. |
-| macOS, Intel and Apple Silicon | Serial console only, emulated |
+| Android, ARM64 | Preview app that runs one ARM64 or x86_64 guest at a time, emulated. Download the APK from the [latest release](https://github.com/Forrest-Technologies/emupilot-workstation/releases/latest). See the [Android README](crates/android/README.md). |
+| Linux, x86_64 and ARM64 | Console for the machines and for AI agents (`emupilot-console mcp`), emulated. The builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. |
+| macOS, Intel and Apple Silicon | Console for the machines and for AI agents (`emupilot-console mcp`), emulated |
 
 For the serial console, download `emupilot-console` for your system from the same release. You need `qemu-img` and `qemu-system-x86_64` on your PATH, and an x86_64 ISO that boots from BIOS and has a serial login. Alpine Virt works:
 

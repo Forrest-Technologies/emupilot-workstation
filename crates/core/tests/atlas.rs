@@ -170,6 +170,18 @@ fn symbols_name_addresses(lab: &Lab, vm: &Arc<Vm>) {
     vm.forget("toy.map").unwrap();
 }
 
+/// Test the CPU on a fresh boot. A long walk through the inspector can leave
+/// the firmware halted waiting for an interrupt, which the test masks.
+#[test]
+fn changes_to_page_tables_take_effect() {
+    for guest in ["alpine-x64", "alpine-arm64"] {
+        let Some(lab) = Lab::new("atlas-pages") else { return };
+        let vm = start(&lab, guest);
+        processors_notice_changed_page_tables(&vm, guest == "alpine-x64");
+        vm.power_off().unwrap();
+    }
+}
+
 /// A program that copies a number from one place to another, over and over, notices changes at once.
 fn processors_notice_changed_page_tables(vm: &Arc<Vm>, is_pc: bool) {
     let hardware = vm.hardware().unwrap().signed("Tester");
@@ -281,7 +293,6 @@ fn a_pc_by_names() {
 
     structures_can_be_read_changed_and_followed(&vm);
     symbols_name_addresses(&lab, &vm);
-    processors_notice_changed_page_tables(&vm, true);
     vm.power_off().unwrap();
 }
 
@@ -302,7 +313,6 @@ fn an_arm_machine_by_names() {
 
     structures_can_be_read_changed_and_followed(&vm);
     symbols_name_addresses(&lab, &vm);
-    processors_notice_changed_page_tables(&vm, false);
     vm.power_off().unwrap();
 }
 

@@ -65,20 +65,25 @@ package() {
         cp "$licenses" "$folder/LICENSES.txt"
         tar -czf "$output/$name.tar.gz" -C "$work" "$name"
     done
-    (cd "$output" && sha256sum -- *.zip *.tar.gz > SHA256SUMS)
+    # Signed with the release key, so it installs over the last release. Its licenses are inside, under assets.
+    cp "$builds/android-arm64/emupilot.apk" "$output/emupilot-$version-android-arm64.apk"
+    (cd "$output" && sha256sum -- *.zip *.tar.gz *.apk > SHA256SUMS)
     cat > "$output/NOTES.md" <<END
+EmuPilot Workstation runs on Windows, Linux, macOS and Android. The desktop app is for Windows so far, and the console runs the machines and serves AI agents on Linux and macOS.
+
 | System | Download |
 | --- | --- |
 | Windows, x64 | \`emupilot-workstation-$version-windows-x64.zip\` |
 | Windows, ARM64 | \`emupilot-workstation-$version-windows-arm64.zip\` |
-| Linux, serial console only | \`emupilot-console-$version-linux-x64.tar.gz\` or \`linux-arm64\` |
-| macOS, serial console only | \`emupilot-console-$version-macos-arm64.tar.gz\` (Apple silicon) or \`macos-x64\` (Intel) |
+| Linux, console and MCP server for agents | \`emupilot-console-$version-linux-x64.tar.gz\` or \`linux-arm64\` |
+| macOS, console and MCP server for agents | \`emupilot-console-$version-macos-arm64.tar.gz\` (Apple silicon) or \`macos-x64\` (Intel) |
+| Android 9 or later, ARM64, preview | \`emupilot-$version-android-arm64.apk\` |
 
-QEMU is a separate download. The Linux builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. The [README](https://github.com/Forrest-Technologies/emupilot-workstation/blob/v$version/README.md) has the installation steps.
+On Windows, Linux and macOS, QEMU is a separate download. The Android app brings its own QEMU and an Alpine Linux live image to try it with. The Linux builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. The [README](https://github.com/Forrest-Technologies/emupilot-workstation/blob/v$version/README.md) has the installation steps.
 
 These builds are not signed, so Windows and macOS may warn about them. \`SHA256SUMS\` has the checksums.
 
-The Android preview is not included. It has to be [built from source](https://github.com/Forrest-Technologies/emupilot-workstation/blob/v$version/crates/android/README.md).
+The Android app installs over the last release without losing its machines. Allow installing from your browser or file manager when Android asks. What it can do so far is in [its README](https://github.com/Forrest-Technologies/emupilot-workstation/blob/v$version/crates/android/README.md). It includes QEMU and other software under the GPL and other licenses, listed in \`assets/licenses\` inside the APK, built by [Termux](https://github.com/termux/termux-packages) from the sources linked in [packages.txt](https://github.com/Forrest-Technologies/emupilot-workstation/blob/v$version/crates/android/packages.txt).
 END
     ls -l "$output"
 }
