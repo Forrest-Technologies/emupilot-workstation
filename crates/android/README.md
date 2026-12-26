@@ -1,20 +1,59 @@
-# Android ARM64 device preview
+# EmuPilot on Android
 
-The Android preview runs a local ARM64 QEMU process under the app UID. The Rust NativeActivity connects to QMP and RFB through Unix sockets in internal app storage. The test profile uses software emulation, 2 vCPUs, 1 GiB of guest memory, a sparse 2 GiB qcow2 disk and Alpine Standard 3.25.1 ARM64 live media. Preview 3 uses the desktop VM engine and .ftvm configuration files. It requests INTERNET for optional guest NAT, which defaults to off. No remote VM server is involved.
+The Android app runs virtual machines on the phone or tablet itself, with the QEMU that comes in the package and the same engine as the desktop. Nothing runs on a server. Guests are emulated, so an ARM64 guest is slow and a PC guest is slower. The app needs an ARM64 device with Android 9 (API 28) or later.
 
-## Phone and tablet test
+Download emupilot-<version>-android-arm64.apk from the [latest release](https://github.com/Forrest-Technologies/emupilot-workstation/releases/latest) and open it on the device. Each release installs over the last one and keeps its machines. A build you signed yourself has to be uninstalled first, because Android only updates an app signed with the same key.
 
-1. Download emupilot-<version>-android-arm64.apk from the [latest release](https://github.com/Forrest-Technologies/emupilot-workstation/releases/latest) and open it on the device. Each release installs over the last one and keeps its machines. A build you signed yourself has to be uninstalled first, because Android only updates an app signed with the same key. The app needs an ARM64 device with Android 9 (API 28) or later.
-2. Select **Start VM**. Alpine uses direct kernel boot and a serial terminal. **Type** requests the system keyboard. **Keys** opens the scancode keyboard as a fallback. Sign in as **root** without a password. Check that **uname -m** prints **aarch64**.
-3. **Video** switches to the graphical console. **Serial** returns to the terminal. Under **More**, test Pause, Resume, Snapshot and Suspend. The next launch of a suspended machine should restore its state. To discard current changes and return to a snapshot, use **Settings**, **Snapshots**, select a checkpoint, tap **Restore** and confirm.
-4. Use **+ New** to create a machine. Tap values under **Settings** to change core count, memory, disk capacity before creation, boot mode and NAT. Power off the machine before editing. In Android Files, share a trusted ISO to EmuPilot and select **ARM64** or **x86_64** to match the guest. The app copies it into private storage and creates a UEFI machine. After installation choose disk boot. A live session normally loses unsaved changes on reboot.
-5. Use guest shutdown when possible. Forced stops or Android reclaiming the app can interrupt disk writes. Use disposable data. Report the last visible screen, device model and OS version without personal information.
+## The library
 
-## Desktop parity
+The app opens with the list of machines. Tap one to see and change it, **New** to create an ARM64 machine or a PC, and **Media** for the installation images. The first machine, Alpine Linux, starts without any setup: sign in as **root** without a password.
 
-The Android UI uses the same Vm lifecycle implementation as Windows for launch, shutdown, pause, restart, snapshots and suspend. The Linux integration test covers serial login, pause, resume, suspend to disk, restore, snapshot rollback and deletion. Android execution remains an independent device gate.
+To install something else, share its ISO with EmuPilot from the Files app and say whether it is for ARM64 or for x86_64. The app copies it and creates a machine that starts from it. Images can be renamed and deleted under **Media**. One that a machine still uses is not deleted.
 
-Only one guest runs at once. The ARM64 APK includes ARM64 and x86_64 system emulators. PC guests use software translation and SATA storage. Settings > Boot cycles through UEFI and legacy BIOS modes, with ISO attached or disk only. This does not provide Secure Boot or TPM support. Concurrent tabs, the full disk and clone manager, OVF and VMX workflows, networking beyond NAT, audio, guest desktop integration, hardware debugging, MCP and approval UI remain incomplete on Android. Use of the shared engine alone does not establish feature parity. The Windows hardware debugger remains Windows-specific.
+## A machine
+
+| Setting | What can be changed |
+| --- | --- |
+| Name | Any name. |
+| Processors | 1 up to the cores of the device. |
+| Memory | In steps, or typed in MiB. |
+| Disk | Its size before the first start. Afterwards **Grow disk** makes it larger. |
+| Starts from | The built-in Linux kernel (ARM64), installation media, or the disk, with UEFI or legacy BIOS for a PC. |
+| Media | Which image is in the drive. |
+| Network | Off, or NAT with a VirtIO or Intel e1000e adapter. |
+| Forwarded ports | Ports of the device that lead to ports of the guest, such as 2222 to 22. |
+| Screen | Fitted to the window of the device, or a fixed resolution. |
+
+**More** has Duplicate, Snapshots, Discard saved state, and Delete. A suspended machine keeps its hardware until it is started or its saved state is discarded. Snapshots can be taken while the machine is off or running, renamed, deleted, and gone back to.
+
+## The console
+
+A machine that starts from the kernel shows its serial terminal. Every other one shows its screen. **Term** and **Screen** switch between the two.
+
+| On the screen | What it does |
+| --- | --- |
+| Tap | Click. |
+| Move | Drag what is under the finger. As a trackpad: move the pointer, and tap twice and hold to drag. |
+| Hold | Right click. |
+| Two fingers, tap | Right click. |
+| Two fingers, move | Scroll. |
+| Pinch | Zoom in, and move around while zoomed. |
+| **Touch** or **Pad** | The finger is where the pointer is, or it moves the pointer like a trackpad. Guests with a mouse that only moves relatively use the trackpad. |
+| **Fit**, **1:1**, **200%** | How large the guest's picture is. At 1:1 one pixel of the guest is one pixel of the device. |
+
+With **Screen** set to fit, the guest is asked for the resolution of the window, also after the device was turned. Guests with a VirtIO display driver follow.
+
+**Type** opens the keyboard of Android. **Keys** shows a strip with Esc, Tab, Ctrl, Alt, Shift, the arrows, the function keys and common combinations such as Ctrl+Alt+Del. Ctrl, Alt and Shift stay held for the next key. A keyboard connected by USB or Bluetooth sends its keys to the guest as a PC keyboard would. In the terminal, a pinch changes the size of the text and a drag scrolls back.
+
+**Power** has Pause, Restart, Shut down, Suspend, Power off, and Take snapshot. **Hide** removes the bars and leaves a small **Bars** button to get them back. Back opens the Power menu, so that a machine is not left by accident.
+
+## What is missing
+
+Only one machine runs at a time. There is no Secure Boot and no TPM, no sound, no shared clipboard or folders, no import of OVF or VMX, no network other than NAT, and no Hardware Inspector or MCP server. The keyboard of Android sends keys, not text, so letters that the US keyboard of the guest does not have do not arrive. Use guest shutdown where possible: when Android ends the app, the guest ends with it.
+
+## What was tested
+
+Everything that decides or draws is in modules without Android in them (app, console, model, canvas, keys). Their tests run on a desktop with **cargo test -p emupilot-android**. Setting EMUPILOT_ANDROID_PICTURES to a folder makes the test **pictures** write each screen there as a PNG, for a phone, a phone held sideways and a tablet. The package is built, signed and checked by CI. None of that shows how the app behaves on a device, so a release is tried on a phone before it is called good.
 
 ## Rebuild privately
 

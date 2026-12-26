@@ -8,18 +8,23 @@ repository.workspace = true
 description = "EmuPilot Workstation Android local console"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
-[target.'cfg(target_os = "android")'.dependencies]
+[dependencies]
 emupilot-machine.workspace = true
-android-activity = { version = "0.6", features = ["native-activity"] }
-ndk = "0.9"
-jni = "0.21"
+emupilot-core.workspace = true
 fontdue = "0.9"
 anyhow.workspace = true
 serde_json.workspace = true
-libc = "0.2"
 vt100 = "0.16"
 serde.workspace = true
 uuid.workspace = true
-emupilot-core.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+ndk = "0.9"
+jni = "0.21"
+libc = "0.2"
+
+[dev-dependencies]
+png = "0.18"
