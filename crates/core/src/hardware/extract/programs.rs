@@ -27,6 +27,8 @@ pub struct Program {
     /// Spread out by a loader, and not as in a file.
     pub is_loaded: bool,
     pub what: String,
+    /// What it calls itself, such as `kernel32.dll`. Libraries do, and most programs do not.
+    pub name: String,
     /// Address of its first instruction.
     pub entry: u64,
     /// Name, address and length of its parts, if it is loaded.
@@ -56,6 +58,7 @@ impl Program {
             length,
             is_loaded,
             what,
+            name: String::new(),
             entry,
             sections: Vec::new(),
             is_library: false,
@@ -270,12 +273,14 @@ fn of_pe(source: &Source, start: u64) -> Option<Program> {
     };
     let name = pe.directory(&head, 0).filter(|_| is_loaded);
     let name = name.and_then(|(at, _)| source.number(start + at + 12, 4)).filter(|n| *n != 0);
-    let name = name.and_then(|n| source.text(start + n, 128)).map(|n| format!("{n}, ")).unwrap_or_default();
+    let name = name.and_then(|n| source.text(start + n, 128)).unwrap_or_default();
+    let called = if name.is_empty() { String::new() } else { format!("{name}, ") };
     Some(Program {
         start,
         length,
         is_loaded,
-        what: format!("{name}{kind} ({})", machine(get(&head, pe.at + 4, 2)?)),
+        what: format!("{called}{kind} ({})", machine(get(&head, pe.at + 4, 2)?)),
+        name,
         entry: start + get(&head, pe.optional + 16, 4)?,
         sections: match is_loaded {
             true => pe.sections.iter().map(|s| (s.name.clone(), start + s.at, s.size.max(s.raw_size))).collect(),
@@ -286,6 +291,15 @@ fn of_pe(source: &Source, start: u64) -> Option<Program> {
         has_libraries: !(10..=13).contains(&subsystem),
         format: Format::Pe,
     })
+}
+
+/// What a loaded program or library of any kind offers to others by name.
+pub fn offered(source: &Source, start: u64) -> Option<Exports> {
+    if source.number(start, 2) == Some(0x5A4D) {
+        return exports(source, start);
+    }
+    let head = head(source, start);
+    Elf::read(&head)?.exports(source, start)
 }
 
 /// The functions that a loaded library offers.
@@ -584,25 +598,90 @@ impl Elf {
         })
     }
 
-    /// What a loaded library calls itself.
-    fn name(&self, source: &Source, start: u64) -> Option<String> {
+    /// What the list for the loader of a loaded program says under each of `wanted`.
+    fn links<const N: usize>(&self, source: &Source, start: u64, wanted: [u64; N]) -> Option<[Option<u64>; N]> {
         const MOST_LINKS: u64 = 256;
         let (width, moved) = (if self.is_wide { 8 } else { 4 }, start.wrapping_sub(self.first()));
         let list = self.links?.wrapping_add(moved);
-        let (mut names, mut name) = (None, None);
+        let mut found = [None; N];
         for i in 0..MOST_LINKS {
             let at = list.checked_add(i * width as u64 * 2)?;
             let value = source.number(at + width as u64, width)?;
             match source.number(at, width)? {
                 0 => break,
-                5 => names = Some(value),
-                14 => name = Some(value),
-                _ => {}
+                kind => {
+                    if let Some(index) = wanted.iter().position(|w| *w == kind) {
+                        found[index] = Some(value);
+                    }
+                }
             }
         }
-        // Some loaders have turned this into an address already.
-        let names = names.map(|n| if n >= start && moved != 0 { n } else { n.wrapping_add(moved) })?;
-        source.text(names.checked_add(name?)?, 128)
+        Some(found)
+    }
+
+    /// Where something is that the list for the loader points to. Some loaders have turned that into an address
+    /// already.
+    fn linked(&self, start: u64, value: u64) -> u64 {
+        let moved = start.wrapping_sub(self.first());
+        if value >= start && moved != 0 { value } else { value.wrapping_add(moved) }
+    }
+
+    /// What a loaded library calls itself.
+    fn name(&self, source: &Source, start: u64) -> Option<String> {
+        let [names, name] = self.links(source, start, [5, 14])?;
+        source.text(self.linked(start, names?).checked_add(name?)?, 128)
+    }
+
+    /// How many functions and variables a loaded program has in its list for other programs. Nothing says so
+    /// directly: the tables for finding one by its name do, and without them the names that follow the list.
+    fn count(&self, source: &Source, start: u64, list: u64, names: u64) -> u64 {
+        const OLD_TABLE: u64 = 4;
+        const NEW_TABLE: u64 = 0x6FFF_FEF5;
+        let number = |at: u64| source.number(at, 4);
+        let tables = self.links(source, start, [OLD_TABLE, NEW_TABLE]).unwrap_or_default();
+        if let Some(count) = tables[0].and_then(|at| number(self.linked(start, at) + 4)) {
+            return count;
+        }
+        let new = || {
+            let at = self.linked(start, tables[1]?);
+            let (buckets, first, filters) = (number(at)?, number(at + 4)?, number(at + 8)?);
+            let buckets_at = at + 16 + filters * if self.is_wide { 8 } else { 4 };
+            let chains = buckets_at + buckets * 4;
+            let mut last = (0..buckets.min(1 << 20)).filter_map(|i| number(buckets_at + i * 4)).max()?;
+            if last < first {
+                return Some(first);
+            }
+            // Every chain ends with a number whose lowest bit is set.
+            while number(chains + (last - first) * 4)? & 1 == 0 {
+                last += 1;
+            }
+            Some(last + 1)
+        };
+        new().unwrap_or_else(|| names.saturating_sub(list) / if self.is_wide { 24 } else { 16 })
+    }
+
+    /// The functions and variables that a loaded program offers to others, by where they are.
+    fn exports(&self, source: &Source, start: u64) -> Option<Exports> {
+        const MOST: u64 = 1 << 18;
+        let [names, list] = self.links(source, start, [5, 6])?;
+        let (names, list) = (self.linked(start, names?), self.linked(start, list?));
+        let (size, moved) = (if self.is_wide { 24 } else { 16 }, start.wrapping_sub(self.first()));
+        let count = self.count(source, start, list, names).min(MOST);
+        let entries = source.known(list, (count * size) as usize).0;
+        let mut found = Exports { library: self.name(source, start).unwrap_or_default(), ..Exports::default() };
+        for entry in entries.chunks_exact(size as usize).skip(1) {
+            let (kind, section, value) = match self.is_wide {
+                true => (get(entry, 4, 1)?, get(entry, 6, 2)?, get(entry, 8, 8)?),
+                false => (get(entry, 12, 1)?, get(entry, 14, 2)?, get(entry, 4, 4)?),
+            };
+            // Things it has itself, which are no names for a section or a file.
+            if section == 0 || value == 0 || !matches!(kind & 15, 0 | 1 | 2 | 10) {
+                continue;
+            }
+            let Some(name) = source.text(names + get(entry, 0, 4)?, 512).filter(|n| !n.is_empty()) else { continue };
+            found.add(value.wrapping_add(moved), Some(name), 0);
+        }
+        Some(found)
     }
 
     /// The first address that the program wants, at the start of a page.
@@ -642,8 +721,9 @@ fn of_elf(source: &Source, start: u64) -> Option<Program> {
         _ => "file",
     };
     let entry = if is_loaded { start.wrapping_add(elf.entry.wrapping_sub(elf.first())) } else { elf.entry };
-    let name = is_loaded.then(|| elf.name(source, start)).flatten().map(|n| format!("{n}, ")).unwrap_or_default();
-    let what = format!("{name}ELF {kind} ({})", machine(get(&head, 18, 2)?));
+    let name = is_loaded.then(|| elf.name(source, start)).flatten().unwrap_or_default();
+    let called = if name.is_empty() { String::new() } else { format!("{name}, ") };
+    let what = format!("{called}ELF {kind} ({})", machine(get(&head, 18, 2)?));
     // Those that can be loaded anywhere and need a loader are programs, and those without one are libraries.
     let has_loader = (0..get(&head, if elf.is_wide { 56 } else { 44 }, 2)?.min(64)).any(|i| {
         let (table, size) = if elf.is_wide { (get(&head, 32, 8), 54) } else { (get(&head, 28, 4), 42) };
@@ -652,7 +732,7 @@ fn of_elf(source: &Source, start: u64) -> Option<Program> {
     });
     let is_library = elf.kind != 2 && !(elf.kind == 3 && has_loader);
     let mut program = Program::plain(Format::Elf, start, length, is_loaded, what, entry);
-    (program.is_library, program.pointer) = (is_library, pointer(get(&head, 18, 2)?));
+    (program.is_library, program.pointer, program.name) = (is_library, pointer(get(&head, 18, 2)?), name);
     Some(program)
 }
 

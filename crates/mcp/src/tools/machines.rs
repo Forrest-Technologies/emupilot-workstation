@@ -10,7 +10,7 @@ use emupilot_core::host::Accel;
 use emupilot_core::iso;
 use emupilot_core::library::{NewDisk, NewVm, free_name};
 use emupilot_core::model::{
-    AccelChoice, Arch, Disk, DriveKind, Media, MediaDrive, Network, PortForward, SharedFolder, validate_name,
+    AccelChoice, Arch, Disk, DriveKind, Media, MediaDrive, Network, NicModel, PortForward, SharedFolder, validate_name,
 };
 use emupilot_core::remote::Reach;
 use emupilot_core::setup::{self, Account, Answers};
@@ -59,8 +59,8 @@ pub fn tools() -> Vec<Tool> {
             "change_vm",
             "Change a virtual machine",
             "Changes settings. Name, description, disc, network connection, shared folders and resolution can change \
-             while the virtual machine runs. Memory, processors, disks, kind of network and emulation need it powered \
-             off.",
+             while the virtual machine runs. Memory, processors, disks, kind of network, network adapter and \
+             emulation need it powered off.",
             Effect::Changes,
             change,
         ),
@@ -216,6 +216,8 @@ fn details(vm: &Vm) -> Value {
         json!({
             "id": n.id,
             "network": n.network.label(),
+            "adapter": n.model.id(),
+            "adapter_name": n.model.label(),
             "mac": n.mac,
             "connected": n.connect_at_power_on,
             "forwarded_ports": n.forwards.iter().map(forwarded).collect::<Vec<_>>(),
@@ -275,6 +277,10 @@ struct Create {
     cpus: Option<u32>,
     /// `nat` (default), `host_only`, `lan:NAME` for a network shared with other virtual machines, or `none`.
     network: Option<String>,
+    /// Kind of network adapter, if the system has no driver for the usual one of its guest: virtio, e1000e, e1000,
+    /// igb, vmxnet3, rtl8139 or usb-net, and for PCs also pcnet, ne2k-pci, ne2k-isa, i82559er, tulip and
+    /// e1000-82545em. A wrong name lists them with what each is for.
+    network_adapter: Option<String>,
     /// The user to create in the guest, with administrator rights.
     user: Option<User>,
     /// Emulate the processor even if the guest could run on the real one. Slow, but then `processor` can also change
@@ -317,6 +323,14 @@ fn find_guest(id: Option<&str>, label: Option<&str>, image: bool) -> Result<&'st
             format!("{what} Say in `guest` which system it is. {}", known())
         }),
     }
+}
+
+/// The adapter with this name, among those that a machine of this kind can have.
+fn adapter(name: &str, arch: Arch) -> Result<NicModel> {
+    NicModel::named(name, arch).with_context(|| {
+        let known: Vec<_> = NicModel::choices(arch).iter().map(|m| format!("{}: {}", m.id(), m.label())).collect();
+        format!("A machine with {} has no network adapter '{name}'. It can have:\n{}", arch.label(), known.join("\n"))
+    })
 }
 
 fn network(name: &str) -> Result<Option<Network>> {
@@ -387,6 +401,9 @@ fn create(call: &Call, input: Create) -> Result<Reply> {
     }
     if let Some(name) = &input.network {
         vm.network = network(name)?;
+    }
+    if let Some(name) = &input.network_adapter {
+        vm.nic_model = adapter(name, guest.arch)?;
     }
     vm.disk_bus = setup::recommended_bus(guest, easy);
     let answers = input.user.map(|user| answers(call.host(), user, label.unwrap_or_default()));
@@ -498,6 +515,8 @@ struct Change {
     compress_disks: Option<bool>,
     /// `nat`, `host_only`, or `lan:NAME` for a network shared with other virtual machines.
     network: Option<String>,
+    /// Another kind of network adapter, as for create_vm. The guest sees new hardware and needs a driver for it.
+    network_adapter: Option<String>,
     /// Plugs the network cable in or out.
     connected: Option<bool>,
     /// Emulate the processor even if the guest could run on the real one.
@@ -574,8 +593,15 @@ fn change(call: &Call, input: Change) -> Result<Reply> {
             if compress { vm.compress_disk(&disk.id)? } else { vm.decompress_disk(&disk.id)? }
         }
     }
-    if input.network.is_some() || input.connected.is_some() {
-        let nic = vm.status().config.nics.first().cloned().context("This virtual machine has no network adapter.")?;
+    if input.network.is_some() || input.connected.is_some() || input.network_adapter.is_some() {
+        let config = vm.status().config;
+        let nic = config.nics.first().cloned().context("This virtual machine has no network adapter.")?;
+        if let Some(name) = &input.network_adapter {
+            let wanted = adapter(name, config.arch)?;
+            if wanted != nic.model {
+                vm.edit(true, |c| c.nics[0].model = wanted)?;
+            }
+        }
         if let Some(name) = &input.network {
             let wanted = network(name)?.context("Use `connected` to take the virtual machine off the network.")?;
             if wanted != nic.network {
@@ -876,6 +902,14 @@ mod tests {
         let unknown = find_guest(Some("beos"), None, false).unwrap_err().to_string();
         assert!(unknown.contains("debian-arm64"), "{unknown}");
         assert!(find_guest(None, None, true).is_err());
+    }
+
+    #[test]
+    fn adapters_have_names_and_a_wrong_one_lists_them() {
+        assert_eq!(adapter("PCnet", Arch::X86_64).unwrap(), NicModel::Pcnet);
+        assert_eq!(adapter("ne2k_isa", Arch::X86_64).unwrap(), NicModel::Ne2kIsa);
+        let unknown = adapter("pcnet", Arch::Aarch64).unwrap_err().to_string();
+        assert!(unknown.contains("virtio: VirtIO") && !unknown.contains("pcnet: "), "{unknown}");
     }
 
     #[test]

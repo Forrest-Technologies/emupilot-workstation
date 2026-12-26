@@ -41,7 +41,8 @@ impl Exports {
         found.map(|f| f.2.as_str())
     }
 
-    fn address_of(&self, function: &str) -> Option<u64> {
+    /// Where a function is, by its name or by its number as `#12`.
+    pub fn address_of(&self, function: &str) -> Option<u64> {
         match function.strip_prefix('#') {
             Some(number) => {
                 let number: u16 = number.parse().ok()?;
@@ -52,6 +53,18 @@ impl Exports {
                 self.addresses.iter().find(|f| f.1.0.as_deref() == Some(function)).map(|f| *f.0).or_else(twin)
             }
         }
+    }
+
+    /// The function that an address belongs to, and how far it is from where that begins. Only functions with a
+    /// name count, and nothing says where one ends.
+    pub fn at(&self, address: u64) -> Option<(&str, u64)> {
+        let mut before = self.addresses.range(..=address).rev();
+        before.find_map(|(start, (name, _))| Some((name.as_deref()?, address - start)))
+    }
+
+    /// All that have a name, in the order of their addresses.
+    pub fn named(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.addresses.iter().filter_map(|(at, (name, _))| Some((name.as_deref()?, *at)))
     }
 
     /// Adds a function. If it is there already under another name, the plainest name is the one it is called by.

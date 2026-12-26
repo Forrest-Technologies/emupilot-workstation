@@ -73,7 +73,8 @@ pub struct View<'a> {
     hosts: RefCell<HashMap<u64, u64>>,
     cache: RefCell<HashMap<u64, Vec<u8>>>,
     /// How the first processor of a PC that was asked follows its page tables.
-    scheme: RefCell<Option<Option<Scheme>>>,
+    /// How each processor that was asked translates addresses.
+    schemes: RefCell<HashMap<u32, Option<Scheme>>>,
 }
 
 impl View<'_> {
@@ -200,13 +201,13 @@ impl View<'_> {
     }
 
     fn scheme(&self, cpu: u32) -> Result<Option<Scheme>> {
-        if let Some(known) = &*self.scheme.borrow() {
+        if let Some(known) = self.schemes.borrow().get(&cpu) {
             return Ok(known.clone());
         }
         let registers = self.hardware.registers(cpu)?;
         let of = |name| registers.get(name).unwrap_or(0);
         let scheme = Scheme::of_pc(of("CR0"), of("CR3"), of("CR4"), of("EFER"));
-        *self.scheme.borrow_mut() = Some(scheme.clone());
+        self.schemes.borrow_mut().insert(cpu, scheme.clone());
         Ok(scheme)
     }
 
@@ -253,7 +254,7 @@ impl Hardware {
             is_refused: Default::default(),
             hosts: RefCell::default(),
             cache: RefCell::default(),
-            scheme: RefCell::default(),
+            schemes: RefCell::default(),
         })
     }
 
@@ -406,6 +407,16 @@ impl Hardware {
             let steps = scheme.walk(address, |at| view.number(at, scheme.width));
             let physical = steps.last().and_then(|s| scheme.target(s, address)).with_context(nowhere)?;
             return Ok(Mapping { physical, left: PAGE - address % PAGE });
+        }
+        // The tables of a PC are read here, which takes a thousandth of the time of asking QEMU for every page. What
+        // they do not say, QEMU is asked, which knows the odd cases.
+        if self.arch == Arch::X86_64
+            && let Some(scheme) = view.scheme(cpu)?
+            && let steps = scheme.walk(address, |at| view.number(at, scheme.width))
+            && let Some(step) = steps.last()
+            && let Some(physical) = scheme.target(step, address)
+        {
+            return Ok(Mapping { physical, left: step.covers - (address & (step.covers - 1)) });
         }
         let answer = self.monitor(Some(cpu), &format!("gva2gpa {address:#x}"))?;
         if let Some(physical) = answer.strip_prefix("gpa: 0x").and_then(|p| u64::from_str_radix(p.trim(), 16).ok()) {

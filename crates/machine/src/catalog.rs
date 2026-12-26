@@ -227,7 +227,8 @@ pub const GUESTS: &[Guest] = &[
         ..other("haiku-x64", "Haiku 64-bit", X64)
     },
     Guest { nic: NicModel::E1000, usb: Usb::Two, ..old_pc("reactos", "ReactOS") },
-    Guest { min_memory_mib: 512, memory_mib: 2048, ..old_pc("templeos", "TempleOS") },
+    // It has no network of its own. The ones that were written for it and its descendants drive this adapter.
+    Guest { min_memory_mib: 512, memory_mib: 2048, nic: NicModel::Pcnet, ..old_pc("templeos", "TempleOS") },
     Guest {
         memory_mib: 64,
         disk_gib: 2,

@@ -449,7 +449,11 @@ pub fn image_format(disk: &Disk) -> &'static str {
 fn network(a: &mut Args, input: &PlanInput) {
     let usb_net = format!("usb-net,bus={}", input_port(input.config));
     let first = 1 + input.config.disks.len() + input.config.drives.len();
-    for (boot, nic) in (first..).zip(&input.config.nics) {
+    let mut nics: Vec<_> = (first..).zip(&input.config.nics).collect();
+    // QEMU takes the adapter on the ISA bus for a second one of another if it comes after an NE2000 for PCI, and
+    // does not start then. Each keeps its place in the order to boot from.
+    nics.sort_by_key(|(_, nic)| !nic.model.is_isa());
+    for (boot, nic) in nics {
         let id = &nic.id;
         let user = |net: &Subnet, restrict: bool| {
             let mut s = format!("user,id={id},net={},dhcpstart={}", net.cidr(), net.dhcp_start());
@@ -476,13 +480,13 @@ fn network(a: &mut Args, input: &PlanInput) {
             },
         );
         let (device, extra) = match nic.model {
-            NicModel::Virtio => ("virtio-net-pci", format!(",bootindex={boot}")),
-            NicModel::E1000e => ("e1000e", format!(",bootindex={boot}")),
-            NicModel::Vmxnet3 => ("vmxnet3", format!(",bootindex={boot}")),
-            NicModel::E1000 => ("e1000", format!(",bootindex={boot}")),
-            NicModel::Rtl8139 => ("rtl8139", format!(",bootindex={boot}")),
-            NicModel::Pcnet => ("pcnet", format!(",bootindex={boot}")),
             NicModel::UsbNet => (usb_net.as_str(), String::new()),
+            // Nothing tells a system where a device on this bus is, so it is where drivers look first.
+            model if model.is_isa() => (
+                model.device(),
+                format!(",iobase={:#x},irq={},bootindex={boot}", NicModel::ISA_PORT, NicModel::ISA_IRQ),
+            ),
+            model => (model.device(), format!(",bootindex={boot}")),
         };
         a.device(format!("{device},netdev={id},mac={},id={id}-dev{extra}", nic.mac));
     }
@@ -635,6 +639,36 @@ mod tests {
             &plan(&c, Accel::Whpx),
             "stream,id=net0,server=off,reconnect-ms=1000,addr.type=unix,addr.path=C:/run/lan-",
         );
+    }
+
+    #[test]
+    fn every_adapter_is_a_device_of_qemu() {
+        let mut c = sample();
+        c.arch = Arch::X86_64;
+        for (model, device) in [
+            (NicModel::Virtio, "virtio-net-pci,netdev=net0,mac="),
+            (NicModel::Igb, "igb,netdev=net0,mac="),
+            (NicModel::I82545em, "e1000-82545em,netdev=net0,mac="),
+            (NicModel::I82559er, "i82559er,netdev=net0,mac="),
+            (NicModel::Tulip, "tulip,netdev=net0,mac="),
+            (NicModel::Ne2kPci, "ne2k_pci,netdev=net0,mac="),
+            (NicModel::Ne2kIsa, "ne2k_isa,netdev=net0,mac="),
+        ] {
+            c.nics[0].model = model;
+            assert_has(&plan(&c, Accel::Tcg), &format!("-device {device}"));
+        }
+        assert_has(&plan(&c, Accel::Tcg), "id=net0-dev,iobase=0x300,irq=10,bootindex=");
+        c.nics[0].model = NicModel::UsbNet;
+        let line = plan(&c, Accel::Tcg);
+        assert_has(&line, "-device usb-net,bus=");
+        assert!(!line.contains("net0-dev,bootindex"), "{line}");
+        // The one on the ISA bus comes first, whichever was added first. QEMU does not start otherwise.
+        c.nics[0].model = NicModel::Ne2kPci;
+        let mut second = c.nics[0].clone();
+        (second.id, second.model) = ("net1".into(), NicModel::Ne2kIsa);
+        c.nics.push(second);
+        let line = plan(&c, Accel::Tcg);
+        assert!(line.find("-device ne2k_isa").unwrap() < line.find("-device ne2k_pci").unwrap(), "{line}");
     }
 
     #[test]
