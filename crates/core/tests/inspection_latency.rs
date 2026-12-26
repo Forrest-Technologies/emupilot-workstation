@@ -87,3 +87,61 @@ fn inspector_latency() {
     }
     vm.power_off().unwrap();
 }
+
+/// How long the questions about programs take in a Linux that nobody prepared. `EMUPILOT_X64_ISO` is the image for
+/// virtual machines of Alpine Linux.
+#[test]
+#[ignore = "benchmarks a local QEMU, needs EMUPILOT_X64_ISO"]
+fn program_latency() {
+    use emupilot_core::model::{AccelChoice, Media};
+    let Ok(iso) = std::env::var("EMUPILOT_X64_ISO") else { return };
+    let Some(lab) = Lab::new("program-latency") else { return };
+    let vm = lab.create("alpine-x64", |c| {
+        c.accel = AccelChoice::Emulated;
+        c.cpu.cores = 2;
+        c.memory_mib = 1024;
+        c.drives[0].media = Media::Image(iso.clone());
+    });
+    vm.power_on(false).unwrap();
+    let hw = vm.hardware().unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(300);
+    while !hw.programs().is_ok_and(|s| s.programs.iter().any(|p| p.name.contains("getty"))) {
+        assert!(Instant::now() < deadline, "Linux did not start");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    let timed = |what: &str, rounds: usize, work: &mut dyn FnMut()| {
+        let mut samples: Vec<_> = (0..rounds)
+            .map(|_| {
+                let now = Instant::now();
+                work();
+                now.elapsed().as_micros()
+            })
+            .collect();
+        samples.sort_unstable();
+        println!("BENCH {what:?} median {} us worst {}", samples[rounds / 2], samples[rounds - 1]);
+    };
+    let here = Space::Virtual { cpu: 0, table: None };
+    let kernel = hw.registers(0).unwrap().position() & !0xF_FFFF;
+    timed("programs", 11, &mut || drop(std::hint::black_box(hw.programs().unwrap())));
+    let all = hw.programs().unwrap();
+    println!("{}: {} programs", all.name, all.programs.len());
+    let key = all.programs.iter().find(|p| p.name.contains("getty")).unwrap().key();
+    timed("program by name", 11, &mut || drop(std::hint::black_box(hw.program(&key).unwrap())));
+    let getty = hw.program(&key).unwrap();
+    timed("images", 11, &mut || drop(std::hint::black_box(hw.images(&getty).unwrap())));
+    timed("read 1 MB of the kernel", 11, &mut || {
+        std::hint::black_box(hw.read(here, kernel, 1 << 20, 1).unwrap());
+    });
+    timed("read 256 bytes of the kernel", 51, &mut || {
+        std::hint::black_box(hw.read(here, kernel, 256, 1).unwrap());
+    });
+    let image = hw.images(&getty).unwrap()[0].thing.start;
+    timed("read 64 KB of a program", 11, &mut || {
+        std::hint::black_box(hw.read(getty.space, image, 64 << 10, 1).unwrap());
+    });
+    timed("examine", 11, &mut || drop(std::hint::black_box(hw.examine(getty.space, image).unwrap())));
+    timed("search all memory", 5, &mut || {
+        std::hint::black_box(hw.search(b"Linux version", 0..u64::MAX, 1000).unwrap());
+    });
+    vm.power_off().unwrap();
+}

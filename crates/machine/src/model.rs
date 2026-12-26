@@ -201,20 +201,46 @@ pub enum NicModel {
     E1000,
     Rtl8139,
     Pcnet,
+    Igb,
+    /// The Intel adapter that Macs had.
+    #[serde(rename = "e1000-82545em")]
+    I82545em,
+    I82559er,
+    Tulip,
+    Ne2kPci,
+    Ne2kIsa,
 }
 
 impl NicModel {
+    /// Where an NE2000 on the ISA bus is, which its driver has to be told.
+    pub const ISA_PORT: u16 = 0x300;
+    pub const ISA_IRQ: u8 = 10;
+
     pub fn choices(arch: Arch) -> &'static [NicModel] {
         match arch {
-            Arch::Aarch64 => &[NicModel::Virtio, NicModel::E1000e, NicModel::UsbNet],
+            Arch::Aarch64 => &[
+                NicModel::Virtio,
+                NicModel::E1000e,
+                NicModel::UsbNet,
+                NicModel::Vmxnet3,
+                NicModel::Igb,
+                NicModel::E1000,
+                NicModel::Rtl8139,
+            ],
             Arch::X86_64 => &[
                 NicModel::Virtio,
                 NicModel::E1000e,
                 NicModel::UsbNet,
                 NicModel::Vmxnet3,
+                NicModel::Igb,
                 NicModel::E1000,
+                NicModel::I82545em,
+                NicModel::I82559er,
                 NicModel::Rtl8139,
                 NicModel::Pcnet,
+                NicModel::Tulip,
+                NicModel::Ne2kPci,
+                NicModel::Ne2kIsa,
             ],
         }
     }
@@ -227,8 +253,63 @@ impl NicModel {
             NicModel::Vmxnet3 => "vmxnet3",
             NicModel::E1000 => "Intel e1000 (Windows Vista and 7)",
             NicModel::Rtl8139 => "Realtek RTL8139 (Windows 2000 and XP)",
-            NicModel::Pcnet => "AMD PCnet (DOS and Windows 98)",
+            NicModel::Pcnet => "AMD PCnet (DOS, Windows 98 and TempleOS)",
+            NicModel::Igb => "Intel 82576 (igb, as in servers)",
+            NicModel::I82545em => "Intel e1000 82545EM (macOS and Darwin)",
+            NicModel::I82559er => "Intel PRO/100 (i82559)",
+            NicModel::Tulip => "DEC 21143 Tulip (systems of the nineties)",
+            NicModel::Ne2kPci => "NE2000 on PCI (small and self-made systems)",
+            NicModel::Ne2kIsa => "NE2000 on ISA, port 0x300 and IRQ 10 (DOS)",
         }
+    }
+
+    /// What it is called in the file of a machine, and by whoever chooses one by name.
+    pub fn id(self) -> &'static str {
+        match self {
+            NicModel::Virtio => "virtio",
+            NicModel::E1000e => "e1000e",
+            NicModel::UsbNet => "usb-net",
+            NicModel::Vmxnet3 => "vmxnet3",
+            NicModel::E1000 => "e1000",
+            NicModel::Rtl8139 => "rtl8139",
+            NicModel::Pcnet => "pcnet",
+            NicModel::Igb => "igb",
+            NicModel::I82545em => "e1000-82545em",
+            NicModel::I82559er => "i82559er",
+            NicModel::Tulip => "tulip",
+            NicModel::Ne2kPci => "ne2k-pci",
+            NicModel::Ne2kIsa => "ne2k-isa",
+        }
+    }
+
+    /// The device of QEMU. The one for USB also needs a port.
+    pub fn device(self) -> &'static str {
+        match self {
+            NicModel::Virtio => "virtio-net-pci",
+            NicModel::Ne2kPci => "ne2k_pci",
+            NicModel::Ne2kIsa => "ne2k_isa",
+            other => other.id(),
+        }
+    }
+
+    /// Whether it sits on the bus of the first PCs, where every device has a fixed place.
+    pub fn is_isa(self) -> bool {
+        self == NicModel::Ne2kIsa
+    }
+
+    /// The one that `text` means, by its name here or in QEMU, however that is written.
+    pub fn named(text: &str, arch: Arch) -> Option<Self> {
+        let plain = |t: &str| t.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+        let wanted = plain(text);
+        let wanted = match wanted.as_str() {
+            "virtio-net" | "virtio-net-pci" => "virtio",
+            "e1000-82540em" => "e1000",
+            "ne2000" | "ne2k" => "ne2k-pci",
+            "usb" => "usb-net",
+            "i82559" | "pro100" | "eepro100" => "i82559er",
+            other => other,
+        };
+        Self::choices(arch).iter().copied().find(|m| m.id() == wanted || plain(m.device()) == wanted)
     }
 }
 
@@ -615,6 +696,12 @@ impl VmConfig {
                 problems.push(format!("'{id}' is not a valid device identifier."));
             }
         }
+        if self.nics.iter().any(|n| !NicModel::choices(self.arch).contains(&n.model)) {
+            problems.push("This kind of machine has no place for one of its network adapters.".into());
+        }
+        if self.nics.iter().filter(|n| n.model.is_isa()).count() > 1 {
+            problems.push("Only one network adapter can be on the ISA bus, where each has a fixed place.".into());
+        }
         for nic in &self.nics {
             if !is_valid_mac(&nic.mac) {
                 problems.push(format!("'{}' is not a valid unicast MAC address.", nic.mac));
@@ -848,6 +935,35 @@ mod tests {
         c.firmware = Firmware::UefiSecure;
         c.disks.extend((1..4).map(|n| Disk { id: format!("disk{n}"), ..c.disks[0].clone() }).collect::<Vec<_>>());
         assert_eq!(c.problems().len(), 2, "{:?}", c.problems());
+    }
+
+    #[test]
+    fn network_adapters_go_by_name() {
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            for model in NicModel::choices(arch) {
+                assert_eq!(serde_json::to_value(model).unwrap(), model.id(), "the file says the same");
+                assert_eq!(NicModel::named(model.id(), arch), Some(*model));
+                assert_eq!(NicModel::named(model.device(), arch), Some(*model), "as QEMU calls it");
+            }
+        }
+        assert_eq!(NicModel::named(" NE2K_PCI ", Arch::X86_64), Some(NicModel::Ne2kPci));
+        assert_eq!(NicModel::named("virtio-net", Arch::Aarch64), Some(NicModel::Virtio));
+        assert_eq!(NicModel::named("pro100", Arch::X86_64), Some(NicModel::I82559er));
+        assert_eq!(NicModel::named("pcnet", Arch::Aarch64), None, "nothing for ARM drives it");
+        assert_eq!(NicModel::named("token-ring", Arch::X86_64), None);
+    }
+
+    #[test]
+    fn adapters_have_to_fit_the_machine() {
+        let mut c = sample();
+        c.nics[0].model = NicModel::Ne2kIsa;
+        assert!(c.problems().iter().any(|p| p.contains("no place")), "{:?}", c.problems());
+        c.arch = Arch::X86_64;
+        assert!(c.problems().is_empty(), "{:?}", c.problems());
+        c.nics.push(Nic { id: "net1".into(), ..c.nics[0].clone() });
+        assert!(c.problems().iter().any(|p| p.contains("ISA bus")), "{:?}", c.problems());
+        c.nics[1].model = NicModel::Ne2kPci;
+        assert!(c.problems().is_empty(), "{:?}", c.problems());
     }
 
     #[test]
