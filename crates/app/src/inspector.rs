@@ -233,6 +233,8 @@ struct State {
     memory: Hex,
     about: Option<About>,
     matches: Vec<u64>,
+    /// The program in whose memory they are, if they are not places in the machine's.
+    matches_of: Option<Seen>,
     matched: usize,
     devices: Vec<Device>,
     device: usize,
@@ -422,6 +424,7 @@ impl State {
             memory: Hex::default(),
             about: None,
             matches: Vec::new(),
+            matches_of: None,
             matched: 0,
             devices: Vec::new(),
             device: 0,
@@ -1099,15 +1102,41 @@ impl Inspector {
             let named = registers.as_ref().and_then(|r| r.get(text));
             named.map_or_else(|| parse_address(text).map(|a| (a, virtually)), |value| Ok((value, true)))
         };
-        let label = "Address, or the name of a register:";
-        let check = |text: &str| find(text).map(drop);
-        if let Some(text) = prompt(self.hwnd(), "Go to Address", label, &format!("{at:#x}"), check)
-            && let Ok((address, virtually)) = find(&text)
-        {
+        let label = "Address, register, or a name such as libc!malloc or kernel32+0x1000:";
+        let check = |text: &str| {
+            anyhow::ensure!(!text.trim().is_empty(), "Enter an address, a register, or the name of a library.");
+            Ok(())
+        };
+        let Some(text) = prompt(self.hwnd(), "Go to Address", label, &format!("{at:#x}"), check) else { return };
+        if let Ok((address, virtually)) = find(&text) {
             // A number is meant as the program on display sees it, and a register is the processor's.
             let seen = self.state.borrow().seen.clone().filter(|_| parse_address(&text).is_ok());
-            self.show_in(address, virtually, seen);
+            return self.show_in(address, virtually, seen);
         }
+        // Libraries and their functions are found by name, wherever they were loaded this time. That takes a look
+        // into the guest.
+        let (seen, cpu) = {
+            let s = self.state.borrow();
+            (s.seen.clone(), s.cpu)
+        };
+        let key = seen.as_ref().map(|s| s.key.clone());
+        self.ask(
+            move |vm| {
+                let engine = engine(vm)?;
+                let running = match &key {
+                    Some(key) => engine.running_as(key, cpu)?,
+                    None => engine.seen_as(Space::Virtual { cpu, table: None }),
+                };
+                engine.address_in(&running, cpu, &text)
+            },
+            move |i, result| match result {
+                Ok(address) => i.show_in(address, true, seen),
+                Err(e) => {
+                    i.state.borrow_mut().complain(format!("{e:#}"));
+                    i.repaint();
+                }
+            },
+        );
     }
 
     fn search(&self) {
@@ -1128,18 +1157,28 @@ impl Inspector {
             s.matches.clear();
         }
         self.repaint();
+        // While a program is on display, its memory is meant, and what is found is shown as it sees it.
+        let (seen, cpu) = {
+            let s = self.state.borrow();
+            (s.seen.clone().filter(|_| s.virtually), s.cpu)
+        };
+        let space = seen.as_ref().map_or(Space::Physical, |seen| Space::Virtual { cpu, table: Some(seen.table) });
         self.ask(
-            move |vm| engine(vm)?.search(&bytes, 0..u64::MAX, MOST_MATCHES),
-            |i, result| {
+            move |vm| engine(vm)?.search_in(space, &bytes, None, MOST_MATCHES),
+            move |i, result| {
                 {
                     let mut s = i.state.borrow_mut();
                     s.busy = None;
-                    match result {
-                        Ok(found) if found.is_empty() => return s.say("Not found in memory."),
-                        Ok(found) => s.matches = found,
-                        Err(e) => return s.complain(format!("{e:#}")),
+                    match (result, &seen) {
+                        (Ok(found), Some(seen)) if found.is_empty() => {
+                            return s.say(format!("Not found in the memory of {}.", seen.name));
+                        }
+                        (Ok(found), None) if found.is_empty() => return s.say("Not found in memory."),
+                        (Ok(found), _) => s.matches = found,
+                        (Err(e), _) => return s.complain(format!("{e:#}")),
                     }
                     s.matched = s.matches.len() - 1;
+                    s.matches_of = seen;
                 }
                 i.next_match();
             },
@@ -1147,16 +1186,21 @@ impl Inspector {
     }
 
     fn next_match(&self) {
-        let (address, text) = {
+        let (address, text, seen) = {
             let mut s = self.state.borrow_mut();
             if s.matches.is_empty() {
                 return;
             }
             s.matched = (s.matched + 1) % s.matches.len();
             let more = if s.matches.len() == MOST_MATCHES { " or more" } else { "" };
-            (s.matches[s.matched], format!("Match {} of {}{more}.", s.matched + 1, s.matches.len()))
+            let of = s.matches_of.as_ref().map(|seen| format!(" in {}", seen.name)).unwrap_or_default();
+            let text = format!("Match {} of {}{more}{of}.", s.matched + 1, s.matches.len());
+            (s.matches[s.matched], text, s.matches_of.clone())
         };
-        self.show_memory(address, false);
+        match seen {
+            Some(seen) => self.show_in(address, true, Some(seen)),
+            None => self.show_memory(address, false),
+        }
         self.state.borrow_mut().say(text);
     }
 

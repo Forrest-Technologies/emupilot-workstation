@@ -147,13 +147,143 @@ fn code_that_was_just_made_is_caught(vm: &Arc<Vm>, is_pc: bool) {
     assert!(leftovers.into_iter().all(|f| !f.file_name().to_string_lossy().starts_with("events")));
 }
 
+/// A library for Windows as a loader spreads it out, called `probe.dll`, that offers `alpha` and `beta`.
+fn library() -> Vec<u8> {
+    let mut image = vec![0u8; 0x3000];
+    let mut number = |at: usize, width: usize, value: u64| {
+        image[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+    };
+    let optional = 0x98;
+    let head = [
+        (0, 2, 0x5A4D),
+        (0x3C, 4, 0x80),
+        (0x80, 4, 0x4550),
+        (0x84, 2, 0x8664),
+        (0x86, 2, 2),
+        (0x94, 2, 240),
+        (0x96, 2, 0x2022),
+        (optional, 2, 0x20B),
+        (optional + 16, 4, 0x1000),
+        (optional + 24, 8, 0x1_8000_0000),
+        (optional + 32, 4, 0x1000),
+        (optional + 36, 4, 0x1000),
+        (optional + 56, 4, 0x3000),
+        (optional + 60, 4, 0x400),
+        (optional + 68, 2, 3),
+        (optional + 108, 4, 16),
+        (optional + 112, 4, 0x2000),
+        (optional + 116, 4, 0x100),
+    ];
+    let exports =
+        [(16, 4, 1), (20, 4, 2), (24, 4, 2), (12, 4, 0x2070), (28, 4, 0x2040), (32, 4, 0x2050), (36, 4, 0x2060)];
+    let lists = [(0x2040, 4, 0x1000), (0x2044, 4, 0x1010), (0x2050, 4, 0x2080), (0x2054, 4, 0x2090), (0x2062, 2, 1)];
+    for (at, width, value) in head.into_iter().chain(exports.map(|e| (0x2000 + e.0, e.1, e.2))).chain(lists) {
+        number(at, width, value);
+    }
+    for (index, (name, at)) in [(".text", 0x1000u64), (".edata", 0x2000)].into_iter().enumerate() {
+        let section = optional + 240 + index * 40;
+        image[section..section + name.len()].copy_from_slice(name.as_bytes());
+        for (field, value) in [(8, 0x1000), (12, at), (16, 0x1000), (20, at), (36, 0x4000_0040)] {
+            image[section + field..section + field + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        }
+    }
+    for (at, text) in [(0x2070, "probe.dll"), (0x2080, "alpha"), (0x2090, "beta")] {
+        image[at..at + text.len()].copy_from_slice(text.as_bytes());
+    }
+    image[0x1000..0x1020].fill(0x90);
+    image
+}
+
+/// A library is found by its name wherever it was loaded, and so is what it offers. Addresses say what they are in.
+fn names_stay_while_addresses_change(hardware: &Hardware) {
+    let all = hardware.seen_as(Space::Physical);
+    let first = free_place(hardware) + (16 << 20);
+    for place in [first, first + 0x7_0000] {
+        hardware.write(Space::Physical, first, &[0; 0x8_0000], 1).unwrap();
+        hardware.write(Space::Physical, place, &library(), 1).unwrap();
+        let modules = hardware.modules(&all, true).unwrap();
+        let found = modules.around(place + 0x1234).unwrap_or_else(|| panic!("not found among {}", modules.all.len()));
+        assert_eq!((found.name.as_str(), found.start, found.length), ("probe.dll", place, 0x3000), "{found:?}");
+        assert!(found.is_library && found.what.contains("library for Windows"), "{found:?}");
+        for (text, address) in [
+            ("probe", place),
+            ("PROBE.DLL + 0x20", place + 0x20),
+            ("probe!beta", place + 0x1010),
+            ("probe.dll!alpha+0x8-4", place + 0x1004),
+            ("!beta", place + 0x1010),
+            ("0x10 + probe!beta", place + 0x1020),
+        ] {
+            assert_eq!(hardware.address_in(&all, 0, text).unwrap(), address, "{text}");
+        }
+        for (address, name) in [
+            (place, "probe.dll"),
+            (place + 0x800, "probe.dll+0x800"),
+            (place + 0x1000, "probe.dll!alpha"),
+            (place + 0x1012, "probe.dll!beta+0x2"),
+        ] {
+            assert_eq!(hardware.name_of(&all, address).as_deref(), Some(name), "{address:#x}");
+        }
+        let (areas, _) = hardware.areas(&all).unwrap();
+        let named: Vec<_> = areas.iter().filter(|a| a.what.starts_with("probe.dll")).collect();
+        let parts: Vec<_> = named.iter().map(|a| (a.start - place, a.last - place, a.what.as_str())).collect();
+        let expected = [
+            (0, 0xFFF, "probe.dll headers"),
+            (0x1000, 0x1FFF, "probe.dll .text"),
+            (0x2000, 0x2FFF, "probe.dll .edata"),
+        ];
+        assert_eq!(parts, expected);
+        assert!(areas.windows(2).all(|a| a[0].last < a[1].start), "in order, and nothing twice");
+    }
+    let unknown = hardware.address_in(&all, 0, "probe!gamma").unwrap_err().to_string();
+    assert!(unknown.contains("probe.dll offers nothing called 'gamma'"), "{unknown}");
+    let unknown = hardware.address_in(&all, 0, "nothing!alpha").unwrap_err().to_string();
+    assert!(unknown.contains("Nothing in memory is called 'nothing'") && unknown.contains("probe.dll"), "{unknown}");
+    assert!(hardware.address_in(&all, 0, "probe!bet").unwrap_err().to_string().contains("Close to it: beta"));
+    assert_eq!(hardware.address_in(&all, 0, "0x1000+8").unwrap(), 0x1008);
+}
+
+/// The frames that functions leave on the stack say who called whom, and without frames the stack still does.
+fn callers_are_found_on_the_stack(vm: &Arc<Vm>, is_pc: bool) {
+    let hardware = vm.hardware().unwrap().signed("Tester");
+    vm.pause().unwrap();
+    let place = free_place(&hardware) + (48 << 20);
+    let code = hardware.registers(0).unwrap().position();
+    let words = |all: &[u64]| all.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    hardware.write(Space::Physical, place, &[0; 0x3000], 1).unwrap();
+    // Two frames: the first one leads to the second, and that one to nothing.
+    let (first, second) = (place + 0x40, place + 0x100);
+    hardware.write(Space::Physical, first, &words(&[second, code + 0x20]), 1).unwrap();
+    hardware.write(Space::Physical, second, &words(&[0, code + 0x40]), 1).unwrap();
+    let (frame, stack) = if is_pc { ("rbp", "rsp") } else { ("x29", "sp") };
+    let set = |name: &str, value: u64| hardware.set_register(0, name, value).unwrap();
+    set(stack, place);
+    set(frame, first);
+    let callers = hardware.callers(0, 16).unwrap();
+    let found: Vec<_> = callers.iter().map(|c| (c.address, c.kept, c.is_certain)).collect();
+    let expected = [(code, None, true), (code + 0x20, Some(first + 8), true), (code + 0x40, Some(second + 8), true)];
+    assert_eq!(found, expected, "{callers:x?}");
+    let shown = hardware.look("cpu0/callers", false).unwrap();
+    assert_eq!(shown.inside.len(), 3);
+    assert!(shown.inside[1].about.starts_with(&format!("{:#x}", code + 0x20)), "{:?}", shown.inside);
+
+    // Without frames, what is on the stack and leads into code is named, and what leads to data is not.
+    set(frame, 0);
+    hardware.write(Space::Physical, place, &[0; 0x3000], 1).unwrap();
+    hardware.write(Space::Physical, place, &words(&[place + 0x800, 7, code + 0x60]), 1).unwrap();
+    let callers = hardware.callers(0, 16).unwrap();
+    let found: Vec<_> = callers.iter().map(|c| (c.address, c.kept, c.is_certain)).collect();
+    assert_eq!(found, [(code, None, true), (code + 0x60, Some(place + 16), false)], "{callers:x?}");
+}
+
 fn everything(name: &str, guest: &str, is_pc: bool) {
     let Some(lab) = Lab::new(name) else { return };
     let vm = start(&lab, guest);
     let hardware = vm.hardware().unwrap().signed("Tester");
     programs_become_files(&hardware);
     data_is_recognized_and_unpacked(&hardware);
+    names_stay_while_addresses_change(&hardware);
     code_that_was_just_made_is_caught(&vm, is_pc);
+    callers_are_found_on_the_stack(&vm, is_pc);
     vm.power_off().unwrap();
 }
 

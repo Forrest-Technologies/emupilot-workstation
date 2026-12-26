@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::Hardware;
+use super::running::Running;
+use super::{Hardware, parse_address};
 use crate::model::Arch;
 use crate::vm::Vm;
 use bits::{Form, Piece};
@@ -349,6 +350,16 @@ impl Hardware {
     /// Adds up numbers, registers of a processor and symbols.
     pub fn evaluate(&self, cpu: u32, text: &str) -> Result<u64> {
         self.for_lookup(false).evaluate(cpu, text)
+    }
+
+    /// The same in the memory of a program, where its libraries count too: `libc`, `kernel32!CreateFileW+0x10`.
+    pub fn address_in(&self, running: &Running, cpu: u32, text: &str) -> Result<u64> {
+        let atlas = self.for_lookup(false);
+        names::evaluate(text, |name| match atlas.known(cpu, name)? {
+            // Any word could be the name of a library, but a number is a number.
+            None if name.contains('!') || parse_address(name).is_err() => self.named_place(running, name, true),
+            found => Ok(found),
+        })
     }
 
     /// `name+0x10` for an address that belongs to a symbol.

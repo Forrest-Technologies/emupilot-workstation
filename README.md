@@ -15,12 +15,13 @@ It runs on Windows, Linux, macOS and Android. The desktop app with its windows i
 - Imports VMX, OVF and OVA machines, and VMDK, VHD, VHDX, VDI, qcow2 and raw disks.
 - Keeps disks compressed with Brotli and runs guests straight from them.
 - Takes snapshots, and makes full or linked clones.
-- Connects VMs over private networks.
+- Connects VMs over private networks, with thirteen network adapters to choose from, so that old and unusual systems find one they have a driver for.
 - Runs guests that match the host CPU at hardware speed through Windows Hypervisor Platform. Other guests are emulated, which is much slower.
 - Copies files to and from guests, by drag and drop, copy and paste, or a file window.
 - Shares the clipboard and folders with Windows guests that have EmuPilot Tools installed.
 - Shows and changes the registers, memory and devices of a running guest, and says what they mean.
-- Lists the programs that run in a guest, without installing anything in it.
+- Lists the programs that run in a guest, without installing anything in it, with a map of the memory of each and the functions of its libraries.
+- Finds things by name wherever the guest loaded them this time: `kernel32!CreateFileW` is an address everywhere an address is asked for.
 - Unpacks a packed program: it lets the program unpack itself, and saves the original as a file.
 
 ## Install on Windows
@@ -65,7 +66,7 @@ For clients that use an `mcpServers` block:
 }
 ~~~
 
-An agent can create VMs, see the screen, use the keyboard and mouse, and manage snapshots. Running commands and copying files requires a guest agent inside the VM. With EmuPilot Tools an agent can also read and set the guest's clipboard: text, pictures and files. There are also low-level tools for guest memory, CPU registers, devices and firmware. `explore` looks at the machine by names such as `cpu0/cr0`, and `extract` lists the guest's programs and unpacks one of them in a single call.
+An agent can create VMs, see the screen, use the keyboard and mouse, and manage snapshots. Running commands and copying files requires a guest agent inside the VM. With EmuPilot Tools an agent can also read and set the guest's clipboard: text, pictures and files. There are also low-level tools for guest memory, CPU registers, devices and firmware. `explore` looks at the machine by names such as `cpu0/cr0`. `extract` lists the guest's programs, maps the memory of one, lists what its libraries offer, saves any of it as a file, and unpacks a packed program in a single call. `processor` and `memory` take a `program`, so an agent can search one program's memory, stop where it calls `kernel32!CreateFileW`, and ask who called what a processor is doing. `create_vm` and `change_vm` choose the network adapter.
 
 By default, the app asks you before an agent first uses a VM, creates or deletes one, reaches its hardware, or touches files on your computer. It can use a VM it created without asking again. You can change the defaults in Preferences and override them for each VM. While an agent is working, a bar over the VM's screen shows what it is doing. **Take Control** on that bar stops it from changing anything until you hand the VM back. Each VM's folder has an `agents.log` of what agents did.
 
@@ -119,7 +120,7 @@ The compressed part is a `.brimg` file next to the machine. Only EmuPilot can re
 ![The Hardware Inspector explaining the bits of a control register of a paused x64 guest](docs/screenshots/inspector.png)
 
 - **Explore**: the whole machine as places with names, from a control register to a page table. Each bit says what it means, and changes wait until you choose **Write**.
-- **Programs**: what runs in the guest, kept up to date. Click one to see what it has in memory, or choose **Unpack**.
+- **Programs**: what runs in the guest, kept up to date. Click one to see what it has in memory, or choose **Unpack**. While a program is on display, **Find** searches its memory, and **Go to Address** takes names such as `libc!malloc`.
 - **Processor**: registers, privilege level, flags and the next instructions. Click a register to change it, or an instruction to run until the guest gets there.
 - **Memory**: a map of the machine and a hex view that highlights bytes as they change. Type over bytes and press Enter to write them.
 - **Devices**: PCI devices with their addresses and configuration space, which you can edit. You can also raise interrupts.
@@ -129,6 +130,20 @@ The compressed part is a `.brimg` file next to the machine. Only EmuPilot can re
 The window can pause and resume the guest, but does nothing else to it until you choose **Allow Changes**. A wrong write can crash the guest or damage its data, so take a snapshot first.
 
 Changing registers requires an emulated guest. Stepping and virtual addresses work on emulated guests and on hardware-accelerated ARM64 guests, not on accelerated x86_64 guests.
+
+### Names instead of addresses
+
+A system loads programs and libraries somewhere else each time it starts them, so an address from one run is worth nothing in the next. Names stay. Wherever an address is asked for, in the window and in the tools for agents, these work:
+
+- `kernel32` or `libc`: where that library begins in the program on display. The ending is optional.
+- `kernel32!CreateFileW`: a function that the library offers. `!CreateFileW` looks in all of them.
+- `notepad+0x1234`, `libc!malloc+0x10`, `rsp+8`: sums with numbers, registers and symbols that were taught.
+
+In **Explore**, each program has `areas`, the map of its memory with what every piece belongs to, and `functions`, what its libraries offer. Each processor has `callers`: who called what it is doing. This reads the export tables of Windows libraries and the dynamic symbols of ELF libraries in the guest's memory, so nothing has to be installed or taught. Functions that a library keeps to itself have no name there; teach symbols for those.
+
+### Network adapters
+
+New machines get the adapter that their system has a driver for. Others are in the settings of the machine: Intel adapters from the 82540EM to the 82576, VMware's VMXNET3, Realtek RTL8139, AMD PCnet, the DEC Tulip, and NE2000 for PCI and for the ISA bus of the first PCs, at port 0x300 and interrupt 10. TempleOS gets a PCnet, which is the only adapter its network stacks drive. Versions before 0.1.3 do not open a machine that uses one of the adapters that are new in 0.1.3.
 
 ### Unpack a program
 

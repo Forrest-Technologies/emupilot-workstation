@@ -193,7 +193,7 @@ impl<'a> Atlas<'a> {
     }
 
     fn is_of_cpu(&self, name: &str) -> bool {
-        let common = ["registers", "flags", "pages", "at"];
+        let common = ["registers", "flags", "pages", "callers", "at"];
         common.contains(&name)
             || match self.hardware.arch {
                 Arch::X86_64 => ["segments", "gdt", "idt"].contains(&name) || PC.iter().any(|c| c.name == name),
@@ -203,16 +203,26 @@ impl<'a> Atlas<'a> {
 
     /// Adds up numbers, registers and symbols.
     pub fn evaluate(&self, cpu: u32, text: &str) -> Result<u64> {
-        names::evaluate(text, |name| {
-            let found =
-                register(self.hardware.arch, &*self.registers(cpu)?, name).or_else(|| self.taught.address(name));
-            Ok(match found {
-                None if arm_control(name).is_some() && self.hardware.arch == Arch::Aarch64 => {
-                    Some(self.system(cpu, name)?)
-                }
-                found => found,
-            })
+        names::evaluate(text, |name| match self.known(cpu, name)? {
+            // `kernel32!CreateFileW`, in what that processor is running.
+            None if name.contains('!') => {
+                self.hardware.named_place(&self.hardware.seen_as(self.space(cpu)), name, false)
+            }
+            found => Ok(found),
         })
+    }
+
+    /// What a register or a symbol stands for.
+    pub(in super::super) fn known(&self, cpu: u32, name: &str) -> Result<Option<u64>> {
+        let found = register(self.hardware.arch, &*self.registers(cpu)?, name).or_else(|| self.taught.address(name));
+        Ok(match found {
+            None if arm_control(name).is_some() && self.hardware.arch == Arch::Aarch64 => Some(self.system(cpu, name)?),
+            found => found,
+        })
+    }
+
+    fn space(&self, cpu: u32) -> Space {
+        Space::Virtual { cpu, table: None }
     }
 
     fn place(&self, path: &str) -> Result<Option<Place>> {
@@ -363,6 +373,7 @@ impl<'a> Atlas<'a> {
             "registers" => nothing_more(self.general(cpu, only)?),
             "flags" => nothing_more(self.flags(cpu)?),
             "pages" => self.pages(cpu, inner),
+            "callers" => nothing_more(self.callers(cpu)?),
             "at" => {
                 let (address, rest) = inner.split_first().context("Name an address, such as at/0x100000 or at/pc.")?;
                 let address = self.evaluate(cpu, address)?;
@@ -388,6 +399,28 @@ impl<'a> Atlas<'a> {
                 None => Ok(None),
             },
         }
+    }
+
+    fn callers(&self, cpu: u32) -> Result<Place> {
+        let path = format!("cpu{cpu}");
+        let callers = self.hardware.callers(cpu, 64)?;
+        let about = match callers.iter().skip(1).all(|c| c.is_certain) {
+            true => "Where it is, and where it goes back to from there, the nearest first.",
+            false => {
+                "Where it is, and the addresses of code on its stack, the nearest first. This code keeps no frames, so \
+                 some of them are left over from calls that are done."
+            }
+        };
+        let mut place = Place::new(format!("{path}/callers"), "Who called this", about);
+        for (index, caller) in callers.into_iter().enumerate() {
+            let kept = caller.kept.map(|k| format!("kept at {k:#x}")).unwrap_or_else(|| "it is here".into());
+            place.inside.push(Entry {
+                path: format!("{path}/at/{:#x}", caller.address),
+                name: format!("{index}"),
+                about: format!("{:#x}  {}  ({kept})", caller.address, caller.name.unwrap_or_default()),
+            });
+        }
+        Ok(place)
     }
 
     fn overview(&self, cpu: u32) -> Result<Place> {
@@ -436,6 +469,7 @@ impl<'a> Atlas<'a> {
             place.notes.push("Its system registers are only known for emulated processors.".into());
         }
         place.enter("pages", "what is mapped where, and who can use it");
+        place.enter("callers", "who called what it is doing, and where it goes back to");
         place.enter("at", "memory as this processor sees it, for example at/pc");
         Ok(place)
     }

@@ -10,7 +10,7 @@ use emupilot_core::hardware::{Hardware, Space, parse_address};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::hardware::{loose, paused};
+use super::hardware::{Seen, loose, paused};
 use super::{Call, Effect, Reply, Tool, shortened, size, tool};
 
 /// Text that is shown in the answer. More goes to a file.
@@ -21,21 +21,24 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "extract",
             "Take programs and data out of memory",
-            "Makes files of what is in a guest's memory, unnoticed by the guest, whatever system that runs.\n\
-             programs lists what runs in the guest, or with `program` the images that this one has loaded or made.\n\
-             unpack does all of it for a packed program: waits until `program` starts (start it after this call, or \
-             before), follows it while it unpacks itself, and saves the original with its headers, imports and entry \
-             point, and what else it had hidden. The guest goes on afterwards. A program that runs already is saved \
-             as it is now.\n\
+            "Shows what programs have in memory and makes files of it, unnoticed by the guest, in any system.\n\
+             programs lists what runs, or with `program` what that one has loaded or made, by name.\n\
+             areas maps the memory of a program: each piece, its rights and what it belongs to, such as \
+             `kernel32.dll .text`. functions lists what `module` offers by name, or the libraries without it. \
+             `containing` narrows both.\n\
+             Addresses can be names that stay wherever things are loaded, in all tools: `libc`, \
+             `kernel32!CreateFileW+0x10`.\n\
              identify says what is at an address (programs, compressed data, tables, pictures, text) and where it \
-             ends, also from the middle of a program.\n\
-             save takes it out as a file. As a program, a loaded PE or ELF image gets its headers, sections and \
-             import table repaired, so that disassemblers open it. unpacked decompresses gzip, zlib, Zstandard, XZ, \
-             LZMA and LZ4. Known things need no length. Pages that are not in memory are named.\n\
-             catch does one step of unpacking, for full control. It lets the guest run until it executes code in the \
-             range that was written since then, reports where that code begins and what was written, and leaves the \
-             guest paused. Without address or program, all memory is watched, which suits boot code. Needs emulated \
-             processors (change_vm, emulate), and unpack needs them to find the entry point.",
+             ends.\n\
+             save takes it out as a file, packed or not: `program` alone saves the one that runs, `address` any \
+             library by name. A loaded PE or ELF image gets headers, sections and imports repaired for \
+             disassemblers. unpacked decompresses gzip, zlib, Zstandard, XZ, LZMA and LZ4. Known things need no \
+             length.\n\
+             unpack does it all for a packed program: waits until `program` starts, follows it while it unpacks \
+             itself, and saves the original with its entry point. The guest goes on.\n\
+             catch does one step of that: runs the guest until it executes code written since, reports it, and \
+             leaves it paused. Without address or program, all memory is watched. Both need emulated processors \
+             (change_vm, emulate).",
             Effect::Changes,
             extract,
         )
@@ -54,7 +57,8 @@ struct Extract {
     #[serde(default, deserialize_with = "loose")]
     #[schemars(with = "Option<String>")]
     program: Option<String>,
-    /// Where, such as `0x140000000`, `pc` or `rsp+0x20`. Where `program` begins when left out.
+    /// Where, such as `0x140000000`, `pc`, `rsp+0x20`, `libc` or `kernel32!CreateFileW`. Where `program` begins when
+    /// left out.
     #[serde(default, deserialize_with = "loose")]
     #[schemars(with = "Option<String>")]
     address: Option<String>,
@@ -68,6 +72,13 @@ struct Extract {
     /// Processor whose virtual addresses are meant.
     #[serde(default)]
     cpu: u32,
+
+    /// For functions: the program or library whose functions are wanted, by name or by where it begins.
+    #[serde(default, deserialize_with = "loose")]
+    #[schemars(with = "Option<String>")]
+    module: Option<String>,
+    /// For areas and functions: only lines with this in them, such as `stack`, `.text` or `File`.
+    containing: Option<String>,
 
     /// For save: the kind of file. What suits it best when left out.
     #[serde(rename = "as")]
@@ -91,6 +102,8 @@ enum Action {
     Identify,
     Save,
     Catch,
+    Areas,
+    Functions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, JsonSchema)]
@@ -127,15 +140,17 @@ fn extract(call: &Call, input: Extract) -> Result<Reply> {
         Action::Identify => "Examining memory",
         Action::Save => "Taking something out of memory",
         Action::Catch => "Waiting for code to be unpacked",
+        Action::Areas | Action::Functions => "Looking at the memory of a program",
     };
     let vm = call.board(input.vm.as_deref(), what, matches!(input.action, Action::Catch | Action::Unpack))?;
     let hardware = vm.hardware()?.signed(&call.caller.name);
     let cpu = input.cpu;
-    let place = |text: &Option<String>| text.as_deref().map(|t| hardware.evaluate(cpu, t)).transpose();
     let timeout = Duration::from_secs(input.timeout_seconds.clamp(1, 600) as u64);
     match (input.action, input.program.as_deref()) {
         (Action::Programs, None) => return Ok(Reply::text(listed(&hardware.programs()?))),
-        (Action::Programs, Some(program)) => return Ok(Reply::text(images(&hardware, &hardware.program(program)?)?)),
+        (Action::Programs, Some(program)) => {
+            return Ok(Reply::text(images(&hardware, &hardware.running_as(program, cpu)?)?));
+        }
         (Action::Unpack, program) => {
             let program = program.context("`program` is missing. Its name is enough, also before it starts.")?;
             let unpacked = hardware.unpack(program, timeout, &|step| call.tell(&step))?;
@@ -143,23 +158,29 @@ fn extract(call: &Call, input: Extract) -> Result<Reply> {
         }
         _ => {}
     }
+    let seen = Seen::of(&hardware, input.program.as_deref(), input.physical, cpu)?;
+    let place = |text: &Option<String>| text.as_deref().map(|t| seen.place(t)).transpose();
     let mut address = place(&input.address)?;
-    let space = match &input.program {
-        Some(program) if !input.physical => {
-            if address.is_none() {
-                address = hardware.program(program)?.image;
-            }
-            hardware.space_of(program, cpu)?
-        }
-        _ if input.physical => Space::Physical,
-        _ => Space::Virtual { cpu, table: None },
-    };
+    if address.is_none() && input.program.is_some() {
+        address = seen.running.as_ref().and_then(|r| r.image);
+    }
+    let space = seen.space;
+    let containing = input.containing.as_deref().unwrap_or_default().to_lowercase();
     let length = input.length.as_deref().map(parse_address).transpose().context("`length` is not a number")?;
     match input.action {
         Action::Programs | Action::Unpack => unreachable!(),
+        Action::Areas => {
+            let running = seen.running.as_ref().context("Physical memory has no areas. See `memory` map.")?;
+            Ok(Reply::text(areas(&hardware, running, &containing)?))
+        }
+        Action::Functions => {
+            let running = seen.running.as_ref().context("Name a `program`, or leave out `physical`.")?;
+            Ok(Reply::text(functions(&hardware, running, input.module.as_deref(), &containing)?))
+        }
         Action::Identify => {
             let address = address.context("`address` is missing.")?;
-            Ok(Reply::text(described(&hardware, space, address)?))
+            let name = seen.name(address).map(|n| format!("{n}\n")).unwrap_or_default();
+            Ok(Reply::text(name + &described(&hardware, space, address)?))
         }
         Action::Save => {
             let start = address.context("`address` is missing.")?;
@@ -215,9 +236,66 @@ fn listed(system: &System) -> String {
 
 fn images(hardware: &Hardware, program: &Running) -> Result<String> {
     let mut text = format!("{} has these programs and libraries in memory:\n", program.name);
-    for image in hardware.images(program)? {
-        let made = if image.is_made { ", which it has made itself" } else { "" };
-        let _ = writeln!(text, "{:#x}  {:#x}  {}{made}", image.thing.start, image.thing.length, image.thing.what);
+    for module in &hardware.modules(program, true)?.all {
+        let made = if module.is_made { ", which it has made itself" } else { "" };
+        // Some say what they are called in what they are.
+        let called = if module.name.is_empty() || module.what.starts_with(&module.name) { "" } else { &module.name };
+        let called = if called.is_empty() { String::new() } else { format!("{called}, ") };
+        let _ = writeln!(text, "{:#x}  {:#x}  {called}{}{made}", module.start, module.length, module.what);
+    }
+    text += "See `areas` for all of its memory, and `functions` for what these offer by name.\n";
+    Ok(text)
+}
+
+/// The memory of a program, one line for each piece.
+fn areas(hardware: &Hardware, running: &Running, containing: &str) -> Result<String> {
+    let (areas, is_cut) = hardware.areas(running)?;
+    let mut text = String::new();
+    let mut shown = 0;
+    for area in areas.iter().filter(|a| a.text().to_lowercase().contains(containing)) {
+        shown += 1;
+        if text.len() < MOST_SHOWN {
+            let _ = writeln!(text, "{:#x} {}", area.start, area.text());
+        }
+    }
+    if shown == 0 {
+        return Ok(match areas.len() {
+            0 => "It has no memory of its own.".into(),
+            all => format!("None of its {all} areas has that in it."),
+        });
+    }
+    if text.len() >= MOST_SHOWN || is_cut {
+        let _ =
+            writeln!(text, "There are {shown}. Narrow them with `containing`, such as a library, `stack` or `write`.");
+    }
+    Ok(text)
+}
+
+/// What a library offers by name, or the libraries that there are.
+fn functions(hardware: &Hardware, running: &Running, module: Option<&str>, containing: &str) -> Result<String> {
+    let Some(module) = module else {
+        let modules = hardware.modules(running, false)?;
+        let mut text = String::new();
+        for module in modules.all.iter().filter(|m| !m.name.is_empty() && m.name.to_lowercase().contains(containing)) {
+            let _ = writeln!(text, "{:#x}  {}", module.start, module.name);
+        }
+        return Ok(match text.is_empty() {
+            true => "Nothing in its memory says what it is called.".into(),
+            false => text + "Name one of them as `module` for what it offers.\n",
+        });
+    };
+    let (module, offered) = hardware.functions(running, module)?;
+    let label = module.label();
+    let mut all: Vec<_> = offered.named().filter(|f| f.0.to_lowercase().contains(containing)).collect();
+    all.sort_unstable();
+    let mut text =
+        format!("{label} at {:#x} offers these {}. Each is `{label}!<name>` as an address.\n", module.start, all.len());
+    for (name, address) in &all {
+        if text.len() >= MOST_SHOWN {
+            text += "There are more. Narrow them with `containing`.\n";
+            break;
+        }
+        let _ = writeln!(text, "{address:#x}  {name}");
     }
     Ok(text)
 }

@@ -241,7 +241,11 @@ fn every_network_adapter_is_plugged_in() {
                 assert!(tree.contains("iobase = 768 (0x300)") && tree.contains("irq = 10 (0xa)"), "{tree}");
             } else if *model != NicModel::UsbNet {
                 let devices = vm.hardware().unwrap().pci_devices().unwrap();
-                assert!(devices.iter().any(|d| d["qdev_id"] == "net0-dev"), "{guest}: {} is not on the PCI bus", model.id());
+                assert!(
+                    devices.iter().any(|d| d["qdev_id"] == "net0-dev"),
+                    "{guest}: {} is not on the PCI bus",
+                    model.id()
+                );
             }
             vm.power_off().unwrap();
         }

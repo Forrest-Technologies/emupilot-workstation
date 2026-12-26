@@ -449,7 +449,11 @@ pub fn image_format(disk: &Disk) -> &'static str {
 fn network(a: &mut Args, input: &PlanInput) {
     let usb_net = format!("usb-net,bus={}", input_port(input.config));
     let first = 1 + input.config.disks.len() + input.config.drives.len();
-    for (boot, nic) in (first..).zip(&input.config.nics) {
+    let mut nics: Vec<_> = (first..).zip(&input.config.nics).collect();
+    // QEMU takes the adapter on the ISA bus for a second one of another if it comes after an NE2000 for PCI, and
+    // does not start then. Each keeps its place in the order to boot from.
+    nics.sort_by_key(|(_, nic)| !nic.model.is_isa());
+    for (boot, nic) in nics {
         let id = &nic.id;
         let user = |net: &Subnet, restrict: bool| {
             let mut s = format!("user,id={id},net={},dhcpstart={}", net.cidr(), net.dhcp_start());
@@ -478,9 +482,10 @@ fn network(a: &mut Args, input: &PlanInput) {
         let (device, extra) = match nic.model {
             NicModel::UsbNet => (usb_net.as_str(), String::new()),
             // Nothing tells a system where a device on this bus is, so it is where drivers look first.
-            model if model.is_isa() => {
-                (model.device(), format!(",iobase={:#x},irq={},bootindex={boot}", NicModel::ISA_PORT, NicModel::ISA_IRQ))
-            }
+            model if model.is_isa() => (
+                model.device(),
+                format!(",iobase={:#x},irq={},bootindex={boot}", NicModel::ISA_PORT, NicModel::ISA_IRQ),
+            ),
             model => (model.device(), format!(",bootindex={boot}")),
         };
         a.device(format!("{device},netdev={id},mac={},id={id}-dev{extra}", nic.mac));
@@ -657,6 +662,13 @@ mod tests {
         let line = plan(&c, Accel::Tcg);
         assert_has(&line, "-device usb-net,bus=");
         assert!(!line.contains("net0-dev,bootindex"), "{line}");
+        // The one on the ISA bus comes first, whichever was added first. QEMU does not start otherwise.
+        c.nics[0].model = NicModel::Ne2kPci;
+        let mut second = c.nics[0].clone();
+        (second.id, second.model) = ("net1".into(), NicModel::Ne2kIsa);
+        c.nics.push(second);
+        let line = plan(&c, Accel::Tcg);
+        assert!(line.find("-device ne2k_isa").unwrap() < line.find("-device ne2k_pci").unwrap(), "{line}");
     }
 
     #[test]

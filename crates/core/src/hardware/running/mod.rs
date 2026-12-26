@@ -7,6 +7,7 @@
 pub mod dos;
 mod extender;
 mod files;
+mod layout;
 mod linux;
 mod nt;
 mod spaces;
@@ -14,19 +15,25 @@ mod temple;
 mod unpack;
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 
 use super::atlas::{Atlas, Entry, Place, Scheme, size};
-use super::extract::{Eyes, Image, Source};
+use super::extract::{Eyes, Image, Nature, Source};
 use super::{Hardware, Space, parse_address};
 use crate::model::Arch;
+pub(super) use layout::Known;
+pub use layout::{Area, Caller, Module, Modules};
 pub use unpack::{Kept, Stage, Unpacked};
 
 /// How often to look for the programs of a system that was there before, and how long to wait in between.
 const TRIES: usize = 4;
 const AGAIN: Duration = Duration::from_millis(5);
+/// For so long, the programs that were found are the ones that run.
+const SAME: Duration = Duration::from_secs(1);
+/// The most lines of a list of areas or functions. Nobody reads more, and a part of a name finds the rest.
+const MOST_SHOWN: usize = 4000;
 
 /// Where the pages are that belong to a program but are not in its page tables yet, if its system tells.
 pub(super) fn unmapped(hardware: &Hardware, space: Space) -> HashMap<u64, u64> {
@@ -169,7 +176,9 @@ impl Hardware {
             if !is_special || *name != spaces::NAME {
                 *self.vm.knowledge.system.lock().unwrap() = Some(name);
             }
-            return Ok(System { name, programs });
+            let system = System { name, programs };
+            *self.session.bench.known.system.lock().unwrap() = Some((Instant::now(), system.clone()));
+            return Ok(system);
         }
         anyhow::bail!("No programs were found. The guest may still be starting.")
     }
@@ -189,17 +198,35 @@ impl Hardware {
 
     /// The one with this name, number or page table.
     pub fn program(&self, wanted: &str) -> Result<Running> {
+        // Who looks at a program asks for it many times in a row, and finding all of them takes a while.
+        let known = self.session.bench.known.system.lock().unwrap().clone();
+        if let Some((seen, system)) = known
+            && seen.elapsed() < SAME
+            && let Ok(found) = system.pick(wanted)
+        {
+            return Ok(found);
+        }
         self.programs()?.pick(wanted)
     }
 
     /// How a program sees memory. Its page table can also be named when nothing knows a program that it belongs to.
     pub fn space_of(&self, wanted: &str, cpu: u32) -> Result<Space> {
+        self.running_as(wanted, cpu).map(|running| running.space)
+    }
+
+    /// The program that is meant, with its memory as processor `cpu` follows page tables. For a page table that no
+    /// program is known to have, it is whatever that table is of.
+    pub fn running_as(&self, wanted: &str, cpu: u32) -> Result<Running> {
         match self.program(wanted) {
-            Ok(Running { space: Space::Virtual { table, .. }, .. }) => Ok(Space::Virtual { cpu, table }),
-            Ok(running) => Ok(running.space),
+            Ok(mut running) => {
+                if let Space::Virtual { table, .. } = running.space {
+                    running.space = Space::Virtual { cpu, table };
+                }
+                Ok(running)
+            }
             Err(e) => match parse_address(wanted) {
                 Ok(table) if table != 0 && table.is_multiple_of(0x1000) => {
-                    Ok(Space::Virtual { cpu, table: Some(table) })
+                    Ok(self.seen_as(Space::Virtual { cpu, table: Some(table) }))
                 }
                 _ => Err(e),
             },
@@ -209,7 +236,25 @@ impl Hardware {
     /// The programs and libraries that `running` has in memory. That includes those that it has put there itself, which
     /// its system knows nothing of.
     pub fn images(&self, running: &Running) -> Result<Vec<Image>> {
-        self.images_in(running.space, running.part)
+        let mut images = self.images_in(running.space, running.part)?;
+        // Programs seldom say what they are called, but their system does.
+        let name = file_name(&running.name);
+        let mut programs = images.iter_mut().filter_map(|image| match &mut image.thing.nature {
+            Nature::Program(program) => Some((program, &mut image.thing.what)),
+            _ => None,
+        });
+        let own = match running.image {
+            Some(image) => programs.find(|(program, _)| program.start == image),
+            None => programs.find(|(program, _)| !program.is_library),
+        };
+        if let Some((program, what)) = own
+            && program.name.is_empty()
+            && !name.is_empty()
+        {
+            program.name = name.to_owned();
+            *what = format!("{name}, {what}");
+        }
+        Ok(images)
     }
 }
 
@@ -236,7 +281,8 @@ impl Atlas<'_> {
         let path = format!("programs/{}", running.key());
         match rest {
             [] => {
-                let about = "What it has in memory. Add at/<address> to look at its addresses.";
+                let about = "What it has in memory. Add at/<address> to look at its addresses. An address can be a \
+                             name that stays the same wherever things are loaded: at/libc, at/kernel32!CreateFileW+0x10.";
                 let mut place = Place::new(&path, &running.name, about);
                 if let Some(id) = running.id {
                     place.add("id", id.to_string(), "");
@@ -257,20 +303,94 @@ impl Atlas<'_> {
                     let shape = if is_linux { "/task_struct" } else { "" };
                     field.link = Some(format!("cpu0/at/{record:#x}{shape}"));
                 }
-                for Image { thing, is_made } in self.hardware.images(&running)? {
-                    let made = if is_made { ", with code made in memory" } else { "" };
-                    let start = thing.start;
+                let about = "all of its memory in order, and what each piece belongs to";
+                place.inside.push(Entry { path: format!("{path}/areas"), name: "areas".into(), about: about.into() });
+                let about = "what its libraries offer by name, and where that is now";
+                place.inside.push(Entry {
+                    path: format!("{path}/functions"),
+                    name: "functions".into(),
+                    about: about.into(),
+                });
+                for module in &self.hardware.modules(&running, false)?.all {
+                    let made = if module.is_made { ", with code made in memory" } else { "" };
+                    let (start, what) = (module.start, &module.what);
+                    // Some say what they are called in what they are.
+                    let called =
+                        if module.name.is_empty() || what.starts_with(&module.name) { "" } else { &module.name };
+                    let called = if called.is_empty() { String::new() } else { format!("{called}: ") };
                     place.inside.push(Entry {
                         path: format!("{path}/at/{start:#x}"),
                         name: format!("{start:#x}"),
-                        about: format!("{}, {}{made}", size(thing.length), thing.what),
+                        about: format!("{called}{}, {what}{made}", size(module.length)),
+                    });
+                }
+                Ok(Some(place))
+            }
+            ["areas"] => {
+                let (areas, is_cut) = self.hardware.areas(&running)?;
+                let about =
+                    "Its memory in order. Each piece is of one kind, and says what it belongs to if that is known.";
+                let mut place = Place::new(format!("{path}/areas"), format!("Memory of {}", running.name), about);
+                if is_cut || areas.len() > MOST_SHOWN {
+                    place.notes.push(format!("These are the first {MOST_SHOWN}. There are more."));
+                }
+                for area in areas.into_iter().take(MOST_SHOWN) {
+                    place.inside.push(Entry {
+                        path: format!("{path}/at/{:#x}", area.start),
+                        name: format!("{:#x}", area.start),
+                        about: area.text(),
+                    });
+                }
+                Ok(Some(place))
+            }
+            ["functions"] => {
+                let about =
+                    "The programs and libraries that say what they are called. Each leads to what it offers by name.";
+                let mut place =
+                    Place::new(format!("{path}/functions"), format!("Functions of {}", running.name), about);
+                for module in self.hardware.modules(&running, false)?.all.iter().filter(|m| !m.name.is_empty()) {
+                    place.inside.push(Entry {
+                        path: format!("{path}/functions/{}", module.name),
+                        name: module.name.clone(),
+                        about: format!("at {:#x}, {}", module.start, module.what),
+                    });
+                }
+                Ok(Some(place))
+            }
+            ["functions", wanted, part @ ..] => {
+                let (module, offered) = self.hardware.functions(&running, wanted)?;
+                let label = module.label();
+                let part = part.first().map(|p| p.to_lowercase());
+                let mut all: Vec<_> = offered.named().collect();
+                all.retain(|f| part.as_ref().is_none_or(|p| f.0.to_lowercase().contains(p)));
+                all.sort_unstable();
+                let about = format!(
+                    "What {label} offers by name: {} functions and variables. `{label}!<name>` is an address wherever \
+                     addresses are asked for. Add a part of a name to see only those with it.",
+                    all.len()
+                );
+                let mut place = Place::new(format!("{path}/functions/{label}"), format!("Functions of {label}"), about);
+                if all.len() > MOST_SHOWN {
+                    place.notes.push(format!("These are the first {MOST_SHOWN} of {}.", all.len()));
+                }
+                for (name, address) in all.into_iter().take(MOST_SHOWN) {
+                    place.inside.push(Entry {
+                        path: format!("{path}/at/{address:#x}"),
+                        name: name.to_owned(),
+                        about: format!("{address:#x}, {label}+{:#x}", address - module.start),
                     });
                 }
                 Ok(Some(place))
             }
             ["at", address, rest @ ..] => {
-                let address = self.evaluate(0, address)?;
-                self.bytes(running.space, address, format!("{path}/at/{address:#x}"), rest)
+                let address = self.hardware.address_in(&running, 0, address)?;
+                let place = self.bytes(running.space, address, format!("{path}/at/{address:#x}"), rest)?;
+                Ok(place.map(|mut place| {
+                    if place.title.is_empty() {
+                        place.title = self.hardware.name_of(&running, address).unwrap_or_default();
+                    }
+                    place
+                }))
             }
             _ => Ok(None),
         }

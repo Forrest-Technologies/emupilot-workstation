@@ -143,5 +143,40 @@ fn program_latency() {
     timed("search all memory", 5, &mut || {
         std::hint::black_box(hw.search(b"Linux version", 0..u64::MAX, 1000).unwrap());
     });
+    timed("modules, looked for anew", 11, &mut || drop(std::hint::black_box(hw.modules(&getty, true).unwrap())));
+    timed("modules", 11, &mut || drop(std::hint::black_box(hw.modules(&getty, false).unwrap())));
+    timed("areas", 11, &mut || drop(std::hint::black_box(hw.areas(&getty).unwrap())));
+    timed("address of a function by name", 51, &mut || {
+        std::hint::black_box(hw.address_in(&getty, 0, "libc.musl-x86_64.so.1!malloc+0x10").unwrap());
+    });
+    let malloc = hw.address_in(&getty, 0, "libc!malloc").unwrap();
+    timed("name of an address", 51, &mut || drop(std::hint::black_box(hw.name_of(&getty, malloc + 3))));
+    timed("search a program", 11, &mut || {
+        std::hint::black_box(hw.search_in(getty.space, b"/bin/", None, 1000).unwrap());
+    });
+
+    // What all that says about a program that nobody prepared.
+    let modules = hw.modules(&getty, true).unwrap();
+    let names: Vec<_> = modules.all.iter().map(|m| (m.name.as_str(), m.start, m.is_library)).collect();
+    println!("{names:x?}");
+    assert!(modules.all.iter().any(|m| m.name == "libc.musl-x86_64.so.1"), "{names:?}");
+    assert!(modules.all.iter().any(|m| !m.is_library && m.name == getty.name), "{names:?}");
+    assert_eq!(hw.name_of(&getty, malloc + 3).as_deref(), Some("libc.musl-x86_64.so.1!malloc+0x3"));
+    let (libc, offered) = hw.functions(&getty, "libc").unwrap();
+    assert!(offered.named().count() > 500 && libc.start < malloc, "{}", offered.named().count());
+    let (areas, is_cut) = hw.areas(&getty).unwrap();
+    for area in &areas {
+        println!("{:#x} {}", area.start, area.text());
+    }
+    assert!(!is_cut && areas.iter().any(|a| a.what.starts_with("libc.musl") && a.rights.contains("execute")));
+    assert!(areas.iter().any(|a| a.what.starts_with(&getty.name)), "its own program is among them");
+    let found = hw.search_in(getty.space, b"/bin/", None, 1000).unwrap();
+    assert!(!found.is_empty() && found.windows(2).all(|f| f[0] < f[1]), "{found:x?}");
+    assert!(found.iter().all(|at| hw.read(getty.space, *at, 5, 1).unwrap() == b"/bin/"));
+    let place = hw.look(&format!("programs/{key}/functions/libc/malloc"), false).unwrap();
+    assert!(place.inside.iter().any(|e| e.name == "malloc"), "{:?}", place.inside);
+    let place = hw.look(&format!("programs/{key}/at/libc!malloc"), false).unwrap();
+    assert_eq!(place.title, "libc.musl-x86_64.so.1!malloc");
+    assert!(hw.look(&format!("programs/{key}/areas"), false).unwrap().inside.len() == areas.len());
     vm.power_off().unwrap();
 }

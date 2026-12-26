@@ -10,8 +10,7 @@ use emupilot_core::host::Accel;
 use emupilot_core::iso;
 use emupilot_core::library::{NewDisk, NewVm, free_name};
 use emupilot_core::model::{
-    AccelChoice, Arch, Disk, DriveKind, Media, MediaDrive, Network, NicModel, PortForward, SharedFolder,
-    validate_name,
+    AccelChoice, Arch, Disk, DriveKind, Media, MediaDrive, Network, NicModel, PortForward, SharedFolder, validate_name,
 };
 use emupilot_core::remote::Reach;
 use emupilot_core::setup::{self, Account, Answers};
