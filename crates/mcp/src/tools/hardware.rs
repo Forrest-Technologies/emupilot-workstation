@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use emupilot_core::base64;
+use emupilot_core::hardware::extract::{Form as FileForm, Wanted};
 use emupilot_core::hardware::firmware::{GLOBAL, Variable};
+use emupilot_core::hardware::running::Running;
 use emupilot_core::hardware::{Hardware, Kind, Slot, Space, Trap, packets, parse_address};
 use emupilot_core::model::{Arch, IDENTITY};
 use emupilot_core::vm::{Power, Vm};
@@ -34,8 +36,10 @@ pub fn tools() -> Vec<Tool> {
             "processor",
             "Examine and control the processors",
             "Works on the virtual processors at every privilege level, kernel and firmware included, unnoticed by the \
-             guest: registers, disassemble, step, run_until an instruction is reached or memory is touched, and \
-             set_register.\n\
+             guest: registers, disassemble, step, run_until an instruction is reached or memory is touched, \
+             set_register, and backtrace, which says who called what a processor is doing, by name.\n\
+             Addresses are numbers, registers, symbols, and names that stay wherever things are loaded, such as \
+             `kernel32!CreateFileW` or `libc+0x1234`, in `program` or in what `cpu` is running.\n\
              step and a run_until that arrives leave the guest paused; go on with set_power (resume). Changing \
              registers and watching memory need a virtual machine with emulated processors (change_vm, emulate).",
             Effect::Changes,
@@ -48,7 +52,8 @@ pub fn tools() -> Vec<Tool> {
             "Works on the whole memory of the virtual machine, unnoticed by the guest: map lists what is where, read, \
              write, search for bytes or text, translate virtual addresses, and save a range to a file. Physical \
              addresses include the registers of devices. Virtual addresses are those of `program`, or of what `cpu` is \
-             running.",
+             running. search then looks through that program only and names what each place belongs to. They can be \
+             names such as `libc!malloc+0x10`; see `extract`.",
             Effect::Destroys,
             memory,
         )
@@ -191,8 +196,8 @@ struct Processor {
     /// Which processor, from 0.
     #[serde(default)]
     cpu: u32,
-    /// For disassemble and run_until: an address such as `0xffff800012340000`, `pc` or `x30+0x10`. Disassembles from
-    /// the next instruction when left out.
+    /// For disassemble and run_until: an address such as `0xffff800012340000`, `pc`, `x30+0x10` or
+    /// `kernel32!CreateFileW`. Disassembles from the next instruction when left out.
     #[serde(default, deserialize_with = "loose")]
     #[schemars(with = "Option<String>")]
     address: Option<String>,
@@ -210,11 +215,15 @@ struct Processor {
     /// For run_until: which use of the memory to stop at.
     #[serde(default)]
     watch_for: Access,
-    /// How many instructions to list or to step.
+    /// How many instructions to list or to step, or callers to name.
     count: Option<u32>,
     /// For disassemble: `address` is physical.
     #[serde(default)]
     physical: bool,
+    /// Program whose addresses and names are meant: its name, number or page table, as `extract` programs lists them.
+    #[serde(default, deserialize_with = "loose")]
+    #[schemars(with = "Option<String>")]
+    program: Option<String>,
     /// For set_register: such as `x0`, `sp`, `pc` or `rax`.
     register: Option<String>,
     /// For set_register.
@@ -234,6 +243,7 @@ enum ProcessorAction {
     Step,
     RunUntil,
     SetRegister,
+    Backtrace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize, JsonSchema)]
@@ -255,18 +265,19 @@ fn ten() -> u32 {
 
 fn processor(call: &Call, input: Processor) -> Result<Reply> {
     use ProcessorAction::*;
-    let looks = matches!(input.action, Registers | Disassemble);
+    let looks = matches!(input.action, Registers | Disassemble | Backtrace);
     let what = if looks { "Examining the processors" } else { "Controlling the processors" };
     let vm = call.board(input.vm.as_deref(), what, !looks)?;
     let hardware = vm.hardware()?.signed(&call.caller.name);
     let cpu = input.cpu;
-    let place = |text: &str| hardware.evaluate(cpu, text);
+    let seen = Seen::of(&hardware, input.program.as_deref(), input.physical, cpu)?;
+    let place = |text: &str| seen.place(text);
     match input.action {
         Registers => Ok(Reply::text(hardware.registers(cpu)?.text)),
         Disassemble => {
             let address = place(input.address.as_deref().unwrap_or("pc"))?;
-            let space = if input.physical { Space::Physical } else { Space::Virtual { cpu, table: None } };
-            Ok(Reply::text(hardware.disassemble(space, address, input.count.unwrap_or(20))?))
+            let name = seen.name(address).map(|n| format!("{n}:\n")).unwrap_or_default();
+            Ok(Reply::text(name + &hardware.disassemble(seen.space, address, input.count.unwrap_or(20))?))
         }
         Step => {
             hardware.step(cpu, input.count.unwrap_or(1))?;
@@ -289,12 +300,28 @@ fn processor(call: &Call, input: Processor) -> Result<Reply> {
             let mut text = match stop.watched {
                 Some(watched) => format!("Processor {} has touched {watched:#x}, just before:\n", stop.cpu),
                 None => {
-                    let symbol = hardware.symbol_at(stop.address).map(|s| format!(" ({s})")).unwrap_or_default();
+                    let there = Seen::of(&hardware, input.program.as_deref(), false, stop.cpu);
+                    let symbol = there.ok().and_then(|t| t.name(stop.address));
+                    let symbol = symbol.map(|s| format!(" ({s})")).unwrap_or_default();
                     format!("Processor {} has arrived at {:#x}{symbol}.\n", stop.cpu, stop.address)
                 }
             };
             text += &position(&hardware, stop.cpu)?;
             Ok(Reply::text(text + paused(&vm)))
+        }
+        Backtrace => {
+            let callers = hardware.callers(cpu, input.count.unwrap_or(32).clamp(1, 256) as usize)?;
+            let mut text = String::new();
+            for (index, caller) in callers.iter().enumerate() {
+                let name = caller.name.as_deref().unwrap_or_default();
+                let kept = caller.kept.map(|k| format!("  (kept at {k:#x})")).unwrap_or_default();
+                let _ = writeln!(text, "{index:>2}  {:#x}  {name}{kept}", caller.address);
+            }
+            if callers.iter().skip(1).any(|c| !c.is_certain) {
+                text += "This code keeps no frames, so these are the addresses of code on the stack. Some of them are \
+                         left over from calls that are done.\n";
+            }
+            Ok(Reply::text(text))
         }
         SetRegister => {
             let register = input.register.context("`register` is missing.")?;
@@ -302,6 +329,41 @@ fn processor(call: &Call, input: Processor) -> Result<Reply> {
             hardware.set_register(cpu, &register, value)?;
             Ok(Reply::text(format!("{register} is {value:#x} now.")))
         }
+    }
+}
+
+/// Whose memory is meant, and what addresses in it are called.
+pub(super) struct Seen<'a> {
+    hardware: &'a Hardware,
+    pub space: Space,
+    /// What sees memory in that way. Nothing does for physical addresses.
+    pub running: Option<Running>,
+    cpu: u32,
+}
+
+impl<'a> Seen<'a> {
+    pub fn of(hardware: &'a Hardware, program: Option<&str>, physical: bool, cpu: u32) -> Result<Self> {
+        let running = match program {
+            _ if physical => None,
+            Some(program) => Some(hardware.running_as(program, cpu)?),
+            None => Some(hardware.seen_as(Space::Virtual { cpu, table: None })),
+        };
+        let space = running.as_ref().map_or(Space::Physical, |r| r.space);
+        Ok(Self { hardware, space, running, cpu })
+    }
+
+    /// An address from numbers, registers, symbols and the names of programs and libraries.
+    pub fn place(&self, text: &str) -> Result<u64> {
+        match &self.running {
+            Some(running) => self.hardware.address_in(running, self.cpu, text),
+            None => self.hardware.evaluate(self.cpu, text),
+        }
+    }
+
+    /// What an address belongs to, as a name that is the same the next time: `libc.so!malloc+0x10`.
+    pub fn name(&self, address: u64) -> Option<String> {
+        let running = self.running.as_ref()?;
+        self.hardware.symbol_at(address).or_else(|| self.hardware.name_of(running, address))
     }
 }
 
@@ -322,11 +384,11 @@ struct Memory {
     vm: Option<String>,
     /// What to do.
     action: MemoryAction,
-    /// Where, such as `0x40000000` or `sp+0x20`. For search and save, where to begin.
+    /// Where, such as `0x40000000`, `sp+0x20` or `libc!malloc`. For search and save, where to begin.
     #[serde(default, deserialize_with = "loose")]
     #[schemars(with = "Option<String>")]
     address: Option<String>,
-    /// Which addresses are meant. For translate always virtual, for search and save always physical.
+    /// Which addresses are meant. For translate always virtual. Virtual with `program`.
     #[serde(default)]
     space: Which,
     /// Processor whose virtual addresses are meant.
@@ -403,12 +465,10 @@ fn memory(call: &Call, input: Memory) -> Result<Reply> {
     let vm = call.board(input.vm.as_deref(), if acts { "Changing memory" } else { "Examining memory" }, acts)?;
     let hardware = vm.hardware()?.signed(&call.caller.name);
     let cpu = input.cpu;
-    let place = |text: Option<&String>| hardware.evaluate(cpu, text.context("`address` is missing.")?);
-    let space = match (&input.program, input.space) {
-        (Some(program), _) => hardware.space_of(program, cpu)?,
-        (None, Which::Physical) => Space::Physical,
-        (None, Which::Virtual) => Space::Virtual { cpu, table: None },
-    };
+    let is_physical = input.program.is_none() && input.space == Which::Physical && input.action != Translate;
+    let seen = Seen::of(&hardware, input.program.as_deref(), is_physical, cpu)?;
+    let place = |text: Option<&String>| seen.place(text.context("`address` is missing.")?);
+    let space = seen.space;
     let length = input.length.as_deref().map(|l| number(l, "length")).transpose()?;
     ensure!(matches!(input.width, 1 | 2 | 4 | 8), "`width` is 1, 2, 4 or 8.");
     match input.action {
@@ -434,9 +494,10 @@ fn memory(call: &Call, input: Memory) -> Result<Reply> {
             let length = length.unwrap_or(256);
             ensure!(length <= MOST_SHOWN, "Read at most {MOST_SHOWN} bytes at a time, or use save.");
             let bytes = hardware.read(space, address, length as usize, input.width)?;
+            let name = seen.name(address).map(|n| format!("{n}:\n")).unwrap_or_default();
             Ok(Reply::text(match input.form {
-                Form::Dump => dump(&bytes, address),
-                Form::Words => words(&bytes, address, input.width as usize),
+                Form::Dump => name + &dump(&bytes, address),
+                Form::Words => name + &words(&bytes, address, input.width as usize),
                 Form::Text if input.wide => {
                     let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
                     until_end(&String::from_utf16_lossy(&units))
@@ -452,21 +513,27 @@ fn memory(call: &Call, input: Memory) -> Result<Reply> {
             Ok(Reply::text(format!("{} written to {address:#x}.", size(bytes.len() as u64))))
         }
         Search => {
-            let start = input.address.as_ref().map(|a| place(Some(a))).transpose()?.unwrap_or(0);
-            let end = length.map_or(u64::MAX, |l| start.saturating_add(l));
+            let start = input.address.as_ref().map(|a| place(Some(a))).transpose()?;
+            let end = length.map_or(u64::MAX, |l| start.unwrap_or(0).saturating_add(l));
+            // Without a place to begin at or an end, a program is searched where it keeps what is its own.
+            let within = (start.is_some() || length.is_some()).then(|| start.unwrap_or(0)..end);
             let pattern = content(input.bytes.as_deref(), input.text.as_deref(), input.wide)?;
             let limit = input.limit.clamp(1, 1000) as usize;
             call.tell("Searching the memory");
-            let found = hardware.search(&pattern, start..end, limit)?;
+            let found = hardware.search_in(space, &pattern, within, limit)?;
             let mut text = String::new();
             for at in &found {
                 // What is around it often says what it is.
                 let from = at.saturating_sub(16) & !15;
-                let around = hardware.read(Space::Physical, from, 64, 4).map(|b| dump(&b, from)).unwrap_or_default();
-                let _ = write!(text, "{at:#x}\n{around}");
+                let around = hardware.glance(space, from, 64).map(|g| dump(&g.bytes, from)).unwrap_or_default();
+                let name = seen.name(*at).map(|n| format!("  {n}")).unwrap_or_default();
+                let _ = write!(text, "{at:#x}{name}\n{around}");
             }
             if found.is_empty() {
-                text = "It is nowhere in memory.".into();
+                text = match space {
+                    Space::Physical => "It is nowhere in memory.".into(),
+                    Space::Virtual { .. } => "It is nowhere in the memory of this program.".into(),
+                };
             } else if found.len() == limit {
                 text += "There may be more. Raise `limit`, or begin after the last one.";
             }
@@ -486,8 +553,18 @@ fn memory(call: &Call, input: Memory) -> Result<Reply> {
             let length = length.context("`length` is missing.")?;
             let name = input.name.unwrap_or_else(|| format!("memory-{start:x}.bin"));
             call.tell("Saving the memory");
-            let file = hardware.save_memory(start, length, &name)?;
-            Ok(Reply::text(format!("Saved to {} on this computer.", file.display())))
+            if space == Space::Physical {
+                let file = hardware.save_memory(start, length, &name)?;
+                return Ok(Reply::text(format!("Saved to {} on this computer.", file.display())));
+            }
+            let wanted = Wanted { space, start, length: Some(length), form: FileForm::Raw, entry: None };
+            let extracted = hardware.extract(&wanted)?;
+            let file = hardware.keep(Some(&name), &extracted)?;
+            let mut text = format!("Saved to {} on this computer.", file.display());
+            for note in &extracted.notes {
+                let _ = write!(text, "\n{note}");
+            }
+            Ok(Reply::text(text))
         }
     }
 }

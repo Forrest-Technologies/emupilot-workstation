@@ -221,3 +221,33 @@ fn hardware_of_emulated_machines() {
         vm.power_off().unwrap();
     }
 }
+
+/// Every adapter that can be chosen is one that QEMU builds into that kind of machine.
+#[test]
+fn every_network_adapter_is_plugged_in() {
+    use emupilot_core::model::NicModel;
+    for guest in ["alpine-arm64", "alpine-x64", "other-old-pc"] {
+        let Some(lab) = Lab::new(&format!("adapters-{guest}")) else { return };
+        let vm = lab.create(guest, |c| c.accel = AccelChoice::Emulated);
+        let arch = vm.status().config.arch;
+        for model in NicModel::choices(arch) {
+            vm.edit(true, |c| c.nics[0].model = *model).unwrap();
+            vm.power_on(false).unwrap_or_else(|e| panic!("{guest} with {}: {e:#}", model.id()));
+            let tree = hardware_text(&vm, "info qtree");
+            let device = format!("dev: {}, id \"", model.device());
+            assert!(tree.contains(&device), "{guest} has no {}", model.device());
+            assert!(tree.contains("netdev = \"net0\""), "{guest}: {} is not on the network", model.id());
+            if model.is_isa() {
+                assert!(tree.contains("iobase = 768 (0x300)") && tree.contains("irq = 10 (0xa)"), "{tree}");
+            } else if *model != NicModel::UsbNet {
+                let devices = vm.hardware().unwrap().pci_devices().unwrap();
+                assert!(
+                    devices.iter().any(|d| d["qdev_id"] == "net0-dev"),
+                    "{guest}: {} is not on the PCI bus",
+                    model.id()
+                );
+            }
+            vm.power_off().unwrap();
+        }
+    }
+}

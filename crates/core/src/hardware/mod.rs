@@ -55,6 +55,8 @@ pub struct Bench {
     /// Numbers of the system registers of an ARM processor.
     system: Mutex<HashMap<String, u32>>,
     journal: Mutex<Vec<atlas::Change>>,
+    /// What programs have in memory, from the last look.
+    known: running::Known,
 }
 
 impl Bench {

@@ -573,9 +573,18 @@ pub fn write(config: &VmConfig, disks: &[(String, u64, u64)]) -> String {
         ]);
     }
     let adapter = match config.nics.first().map(|nic| nic.model) {
-        Some(NicModel::E1000) => "E1000",
-        Some(NicModel::Pcnet | NicModel::Rtl8139) => "PCNet32",
-        _ => "E1000e",
+        Some(NicModel::E1000 | NicModel::I82545em) => "E1000",
+        Some(NicModel::Vmxnet3) => "VmxNet3",
+        // Other programs have only this one for systems that old.
+        Some(
+            NicModel::Pcnet
+            | NicModel::Rtl8139
+            | NicModel::I82559er
+            | NicModel::Tulip
+            | NicModel::Ne2kPci
+            | NicModel::Ne2kIsa,
+        ) => "PCNet32",
+        Some(NicModel::Virtio | NicModel::E1000e | NicModel::UsbNet | NicModel::Igb) | None => "E1000e",
     };
     for i in 0..config.nics.len() {
         item(&[

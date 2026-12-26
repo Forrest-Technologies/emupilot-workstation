@@ -236,19 +236,36 @@ pub fn evaluate(text: &str, mut known: impl FnMut(&str) -> Result<Option<u64>>) 
     ensure!(!rest.is_empty(), "An address is missing.");
     let mut minus = false;
     loop {
-        let end = rest.find(['+', '-']).unwrap_or(rest.len());
-        let term = rest[..end].trim();
-        let value = match term.starts_with(|c: char| c.is_ascii_digit()) {
-            true => super::super::parse_address(term)?,
-            false => match known(term)? {
-                Some(value) => value,
-                None => super::super::parse_address(term)?,
-            },
+        let ends: Vec<usize> = rest.match_indices(['+', '-']).map(|m| m.0).chain([rest.len()]).collect();
+        let number = super::super::parse_address(rest[..ends[0]].trim());
+        let (value, end) = match number {
+            Ok(value) if rest.starts_with(|c: char| c.is_ascii_digit()) => (value, ends[0]),
+            number => {
+                // Names have signs in them, as `libstdc++.so.6` and `ld-musl-x86_64.so.1` do, so the longest one
+                // that is known counts. Of what is wrong with them, the shortest says the most.
+                let mut wrong = None;
+                let mut found = None;
+                for &end in ends.iter().rev().filter(|end| !rest[..**end].trim().is_empty()) {
+                    match known(rest[..end].trim()) {
+                        Ok(Some(value)) => found = Some((value, end)),
+                        Ok(None) => continue,
+                        Err(e) => wrong = Some(e),
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                match (found, wrong) {
+                    (Some(found), _) => found,
+                    (None, Some(wrong)) => return Err(wrong),
+                    (None, None) => (number?, ends[0]),
+                }
+            }
         };
         sum = if minus { sum.wrapping_sub(value) } else { sum.wrapping_add(value) };
         let Some(sign) = rest[end..].chars().next() else { return Ok(sum) };
         minus = sign == '-';
-        rest = &rest[end + 1..];
+        rest = rest[end + 1..].trim_start();
     }
 }
 
@@ -347,6 +364,20 @@ pub(super) mod tests {
         assert_eq!(value("init_task+8").unwrap(), 0xFFFF_FFFF_8200_0008);
         assert_eq!(value("ffff800012340000").unwrap(), 0xFFFF_8000_1234_0000);
         assert!(value("").is_err() && value("r99").is_err() && value("x0+").is_err());
+        let named = |text: &str| {
+            evaluate(text, |name| match name {
+                "libstdc++.so.6" => Ok(Some(0x7000)),
+                "ld-musl-x86_64.so.1!malloc" => Ok(Some(0x8000)),
+                "7z.dll" => Ok(Some(0x9000)),
+                "ld" => Ok(Some(1)),
+                name if name.starts_with("libc!") => bail!("libc offers nothing called '{}'.", &name[5..]),
+                _ => Ok(None),
+            })
+        };
+        assert_eq!(named("libstdc++.so.6 + 0x10").unwrap(), 0x7010);
+        assert_eq!(named("ld-musl-x86_64.so.1!malloc+4-1").unwrap(), 0x8003, "the longest name, and not `ld`");
+        assert_eq!(named("0x10 + 7z.dll").unwrap(), 0x9010, "a name can begin like a number");
+        assert_eq!(named("libc!mallok+8").unwrap_err().to_string(), "libc offers nothing called 'mallok'.");
         asked = 0;
         assert!(evaluate("0x10+1", |_| bail!("not needed")).is_ok());
         assert_eq!(asked, 0);

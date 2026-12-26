@@ -26,13 +26,14 @@ use dos::Segments;
 pub use dos::with_large_part;
 pub use forms::{FORMS, Form, dump, written};
 pub use fresh::{Chase, Fresh};
-use imports::Exports;
+pub use imports::Exports;
 pub use programs::Program;
-pub(super) use programs::{from_file, recognize as recognize_quickly, start_of};
+pub(super) use programs::{from_file, offered, recognize as recognize_quickly, start_of};
 #[cfg(test)]
 pub(super) use source::tests::of as memory_of;
 pub(super) use source::{Hole, Source, get as number};
 pub use streams::Packing;
+pub(super) use things::recognize as recognize_thing;
 pub use things::{Nature, Thing};
 
 /// The most that is taken out at once.
@@ -142,7 +143,7 @@ impl<'a> Eyes<'a> {
         Some((scheme.target(steps.last()?, address)?, steps))
     }
 
-    fn rights(&self, address: u64) -> Option<Rights> {
+    pub fn rights(&self, address: u64) -> Option<Rights> {
         let (_, steps) = self.way(address)?;
         Some(self.scheme.as_ref()?.rights(&steps))
     }
@@ -178,6 +179,11 @@ impl<'a> Eyes<'a> {
                 memory.map(|r| Range { start: r.start, last: r.last, rights }).collect()
             }
         }
+    }
+
+    /// Whether addresses go through page tables, which say what can be done at them.
+    pub fn has_tables(&self) -> bool {
+        self.scheme.is_some()
     }
 
     pub fn source(&self) -> Source<'_> {
