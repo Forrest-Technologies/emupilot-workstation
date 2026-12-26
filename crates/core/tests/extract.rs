@@ -77,7 +77,8 @@ fn data_is_recognized_and_unpacked(hardware: &Hardware) {
     let unknown = hardware.extract(&wanted(Space::Physical, place + 0x50, None, Form::Raw)).unwrap_err().to_string();
     assert!(unknown.contains("Say how much"), "{unknown}");
     let map = hardware.map(false).unwrap();
-    let device = map.iter().find(|r| r.kind == Kind::Device).unwrap();
+    // Flash is a device only while the firmware writes to it, and memory again a moment later.
+    let device = map.iter().find(|r| r.kind == Kind::Device && !r.name.contains("flash")).unwrap();
     let refused = hardware.examine(Space::Physical, device.start).unwrap_err().to_string();
     assert!(refused.contains("device"), "{refused}");
 }
