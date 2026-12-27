@@ -4,6 +4,7 @@
 //! runs on, and commands that would open files or start programs there are not passed on.
 
 pub mod atlas;
+mod code;
 mod cpu;
 pub mod extract;
 pub mod firmware;
@@ -27,6 +28,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use atlas::Home;
+pub use code::Instruction;
 pub use cpu::{Registers, Stop, can_change_register};
 pub use gdb::Trap;
 pub use memory::{Glance, Kind, MAX_READ, Region, Space, View};

@@ -295,6 +295,9 @@ impl<'a> Canvas<'a> {
 
     /// One sign of a terminal in the middle of its cell.
     pub fn cell(&mut self, sign: char, r: Rect, size: i32, color: u32) {
+        if crate::signs::draw(self, sign, r, color) {
+            return;
+        }
         let base = r.y + self.fonts.baseline(true, size, r.h);
         let width = self.fonts.glyph(true, sign, size).map_or(0, |(m, _)| m.advance_width.round() as i32);
         self.letter(true, sign, size, r.x + (r.w - width) / 2, base, pixel(color));

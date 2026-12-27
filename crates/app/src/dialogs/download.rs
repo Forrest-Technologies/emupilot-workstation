@@ -1,8 +1,9 @@
-//! The Windows driver disc, downloaded once and kept.
+//! What is downloaded once and kept: the Windows driver disc, and systems that need no installation.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use emupilot_core::cloud::Ready;
 use emupilot_core::iso;
 use emupilot_core::setup::VIRTIO_ISO_URL;
 use windows::Win32::Foundation::HWND;
@@ -31,6 +32,30 @@ pub fn drivers(app: &App, owner: HWND) -> bool {
             false
         }
         None => false,
+    }
+}
+
+/// Downloads a system unless the current one is there, and returns its image.
+pub fn system(app: &App, owner: HWND, ready: &'static Ready) -> Option<PathBuf> {
+    let title = format!("Downloading {}", ready.name);
+    let (folder, label) = (app.env.images(), title.clone());
+    let work = move |progress: &Progress| {
+        ready.get(&folder, &emupilot_core::download::resume, &|bytes| {
+            let megabytes = bytes / 1_000_000;
+            progress.set((megabytes as f32 / ready.megabytes as f32 * 100.0).min(99.0));
+            // Once more it is asked after cancelling, and must not say that it goes on.
+            if !progress.is_cancelled() {
+                progress.label(&format!("{label}: {megabytes} of about {} MB", ready.megabytes));
+            }
+            !progress.is_cancelled()
+        })
+    };
+    match with_progress(owner, &title, true, work)? {
+        Ok(image) => Some(image),
+        Err(e) => {
+            show_error(owner, "The system could not be downloaded", &format!("{e:#}"));
+            None
+        }
     }
 }
 

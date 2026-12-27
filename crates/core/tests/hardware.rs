@@ -101,7 +101,9 @@ fn processors_stop(vm: &Arc<Vm>) {
     let here = *seen.last().unwrap();
     let virtually = Space::Virtual { cpu: 0, table: None };
     let listing = hardware.disassemble(virtually, here, 4).unwrap();
-    assert!(listing.starts_with(&format!("{here:#x}:")) || listing.contains(&format!("{here:x}:")), "{listing}");
+    assert!(listing.starts_with(&format!("{here:#x}:")), "{listing}");
+    let earlier = hardware.instructions_before(virtually, here, 4);
+    assert_eq!(earlier.last().map(|i| i.end()), Some(here), "{earlier:x?}");
     let before = hardware.read(virtually, here, 16, 4).unwrap();
 
     let stop = hardware.run_until(&[here], &[], Duration::from_secs(20)).unwrap().expect("a stop");

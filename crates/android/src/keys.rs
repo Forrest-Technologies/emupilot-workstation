@@ -12,6 +12,9 @@ pub struct Press {
     pub scan: u32,
     /// The character Android makes of it with the modifiers that are held, if it writes one.
     pub letter: Option<char>,
+    /// It is one that only the right Alt key gives, as on many keyboards outside of the US. That key then means nothing
+    /// else.
+    pub third: bool,
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
@@ -127,31 +130,52 @@ pub fn stroke(letter: char) -> Option<(Key, bool)> {
     Some((Key { scancode: stroke.scancode, extended: stroke.extended }, stroke.shift))
 }
 
-/// What a terminal receives for a key that has a name.
-pub fn bytes_of(name: &str) -> Option<Vec<u8>> {
-    let plain: &[u8] = match name {
-        "enter" | "kpenter" => b"\r",
-        "tab" => b"\t",
-        "esc" => b"\x1b",
-        "backspace" => b"\x7f",
-        "space" => b" ",
-        "up" => b"\x1b[A",
-        "down" => b"\x1b[B",
-        "right" => b"\x1b[C",
-        "left" => b"\x1b[D",
-        "home" => b"\x1b[H",
-        "end" => b"\x1b[F",
-        "insert" => b"\x1b[2~",
-        "delete" => b"\x1b[3~",
-        "pageup" => b"\x1b[5~",
-        "pagedown" => b"\x1b[6~",
-        _ => {
-            let number: usize = name.strip_prefix('f')?.parse().ok()?;
-            let code = [11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24].get(number.checked_sub(1)?)?;
-            return Some(format!("\x1b[{code}~").into_bytes());
-        }
+/// The keys that change what others mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Held {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+/// What a terminal receives for a key that has a name, as xterm has it. `own_arrows` is a mode that full screen programs
+/// turn on.
+pub fn bytes_of(name: &str, held: Held, own_arrows: bool) -> Option<Vec<u8>> {
+    let with = 1 + held.shift as u8 + 2 * held.alt as u8 + 4 * held.ctrl as u8;
+    let sign = |sign: char, lead: &str| match with {
+        1 => format!("\x1b{lead}{sign}"),
+        _ => format!("\x1b[1;{with}{sign}"),
     };
-    Some(plain.to_vec())
+    let arrow = |letter: char| sign(letter, if own_arrows { "O" } else { "[" });
+    let number = |code: u8| match with {
+        1 => format!("\x1b[{code}~"),
+        _ => format!("\x1b[{code};{with}~"),
+    };
+    let text = |text: &str| if held.alt { format!("\x1b{text}") } else { text.to_owned() };
+    let bytes = match name {
+        "enter" | "kpenter" => text("\r"),
+        "tab" if held.shift => "\x1b[Z".into(),
+        "tab" => text("\t"),
+        "esc" => text("\x1b"),
+        "backspace" => text(if held.ctrl { "\x08" } else { "\x7f" }),
+        "space" => text(if held.ctrl { "\0" } else { " " }),
+        "up" => arrow('A'),
+        "down" => arrow('B'),
+        "right" => arrow('C'),
+        "left" => arrow('D'),
+        "home" => arrow('H'),
+        "end" => arrow('F'),
+        "insert" => number(2),
+        "delete" => number(3),
+        "pageup" => number(5),
+        "pagedown" => number(6),
+        _ => match name.strip_prefix('f')?.parse::<usize>().ok()? {
+            n @ 1..=4 => sign(['P', 'Q', 'R', 'S'][n - 1], "O"),
+            n @ 5..=12 => number([15, 17, 18, 19, 20, 21, 23, 24][n - 5]),
+            _ => return None,
+        },
+    };
+    Some(bytes.into_bytes())
 }
 
 /// What a terminal receives for a character while Ctrl or Alt is held.
@@ -207,8 +231,14 @@ mod tests {
         assert_eq!(bytes_for('c', true, false), [3]);
         assert_eq!(bytes_for('x', false, true), [0x1b, b'x']);
         assert_eq!(bytes_for('é', false, false), "é".as_bytes());
-        assert_eq!(bytes_of("f5").unwrap(), b"\x1b[15~");
-        assert_eq!(bytes_of("up").unwrap(), b"\x1b[A");
-        assert_eq!(bytes_of("f13"), None);
+        let bytes = |name: &str, held| String::from_utf8(bytes_of(name, held, false).unwrap()).unwrap();
+        let (none, ctrl) = (Held::default(), Held { ctrl: true, ..Held::default() });
+        assert_eq!((bytes("f5", none), bytes("f1", none)), ("\x1b[15~".into(), "\x1bOP".into()));
+        assert_eq!((bytes("up", none), bytes("left", ctrl)), ("\x1b[A".into(), "\x1b[1;5D".into()));
+        assert_eq!(bytes_of("up", none, true).unwrap(), b"\x1bOA");
+        assert_eq!(bytes("tab", Held { shift: true, ..none }), "\x1b[Z");
+        assert_eq!(bytes("backspace", Held { alt: true, ..none }), "\x1b\x7f");
+        assert_eq!(bytes("delete", Held { shift: true, alt: true, ctrl: true }), "\x1b[3;8~");
+        assert_eq!(bytes_of("f13", none, false), None);
     }
 }

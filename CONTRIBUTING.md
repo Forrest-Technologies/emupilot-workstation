@@ -1,6 +1,6 @@
 # Contributing
 
-Use stable Rust with the MSVC toolchain for the Windows workspace. See [the Android preview](crates/android/README.md) for the shared engine checks and ARM64 build. Keep Cargo.lock committed, and include tests with behavior changes.
+Use stable Rust with the MSVC toolchain for the Windows workspace. See [the Android app](crates/android/README.md) for the shared engine checks and ARM64 build. Keep Cargo.lock committed, and include tests with behavior changes.
 
 ~~~powershell
 cargo fmt --all --check
@@ -36,7 +36,7 @@ cargo test --locked -p emupilot-machine -p emupilot-tools-proto
 cargo test --locked -p emupilot-core --lib --test local_host
 cargo test --locked -p emupilot-core --test compressed -- --test-threads=1
 cargo test --locked -p emupilot-core --test hardware --test atlas --test extract -- --test-threads=1
-cargo test --locked -p emupilot-mcp --lib
+cargo test --locked -p emupilot-mcp --lib --test http
 cargo run --locked -p emupilot-core --example emupilot-console -- --help
 ~~~
 
@@ -44,7 +44,19 @@ The hardware, atlas and extract tests require QEMU for x86_64 and ARM64 together
 
 The compressed tests require qemu-img and qemu-io, and skip without them. Set EMUPILOT_DISK_SERVER to the absolute path of the built console to run them with the disk server as a process of its own, as the app does.
 
-The local_host boot tests require QEMU and verified guest media. See the [integration instructions](crates/android/README.md) for the environment variables. CI exercises BIOS boot on Linux x86_64. Android CI builds a package signed with a throwaway key and verifies the signature, alignment, and emulator entries. Releases sign it with the release key instead. Testing the touch interface still requires a device.
+The local_host boot tests require QEMU and verified guest media. See the [integration instructions](crates/android/README.md) for the environment variables. CI exercises BIOS boot on Linux x86_64. Android CI builds a package signed with a throwaway key and verifies the signature, alignment, and the programs in it. Releases sign it with the release key instead. Testing the touch interface still requires a device.
+
+## Android
+
+The spaces of the Android app run on any ARM64 Linux, so they are tested there: on a computer or a board, in a virtual machine, or in WSL on Windows for ARM64. The tests of the app start the helper, so build it first.
+
+~~~sh
+cargo clippy --locked -p emupilot-space -p emupilot-android --all-targets -- -D warnings
+cargo build --locked -p emupilot-space
+cargo test --locked -p emupilot-space -p emupilot-android
+~~~
+
+Everywhere else, `cargo test -p emupilot-android` runs what does not need them. The helper is also useful by itself: `emupilot-space --shelf FOLDER new alpine`, then `emupilot-space --shelf FOLDER run alpine`. Code that is only for Android is checked with its target and the NDK, as the job android-native in [ci.yml](.github/workflows/ci.yml) does. The [Android README](crates/android/README.md) says how to make the package, and [docs/ANDROID.md](docs/ANDROID.md) how the parts work together.
 
 ## Releases
 
@@ -66,8 +78,9 @@ Releases also contain the Android APK, signed with the release key in the secret
 | app | Desktop, console, native dialogs, approval prompts and stdio entry point |
 | core | Shared VM lifecycle, storage orchestration, host adapters and Windows hardware services |
 | machine | Shared VM model, QEMU command planning, local protocols, display, image tools and permissions |
-| android | Experimental ARM64 NativeActivity and local VM console |
-| mcp | Protocol negotiation and tools |
+| android | Android app: terminals, spaces, rights, the hardware of the device, and the console of machines |
+| space | Linux systems next to Android, and the helper that starts and follows their programs |
+| mcp | Protocol negotiation, tools, and the transports over stdio and HTTP |
 | tools | Windows guest companion |
 | tools-proto | Guest communication contract |
 | winkit | Windows integration utilities |

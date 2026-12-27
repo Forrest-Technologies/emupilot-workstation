@@ -1,0 +1,34 @@
+[package]
+name = "emupilot-space"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Runs Linux systems next to Android without root: paths, programs and users of a space, and its images"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "emupilot-space"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+flate2.workspace = true
+libc = "0.2"
+lzma-rust2.workspace = true
+# ring needs nothing but a C compiler, which matters when this is built for Android.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ruzstd.workspace = true
+sha2.workspace = true
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[dev-dependencies]
+uuid.workspace = true

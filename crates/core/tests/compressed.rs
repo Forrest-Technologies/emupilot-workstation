@@ -55,8 +55,6 @@ impl Lab {
             run_dir: dir.join("run"),
             #[cfg(windows)]
             switch_exe: PathBuf::from("unused"),
-            #[cfg(unix)]
-            direct_linux: false,
             prefs: Mutex::new(Prefs { qemu_dir: Some(qemu.dir.clone()), ..Default::default() }),
             sink: Box::new(move |event| {
                 if let Event::Problem { title, detail, .. } = event {

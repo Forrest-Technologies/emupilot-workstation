@@ -325,7 +325,8 @@ impl Relay {
                 self.desk().remote.follow(&message, payload);
             }
             HostMessage::FilesResult { request, result } => {
-                if let Some(waiting) = self.calls.lock().unwrap().remove(&request) {
+                let waiting = self.calls.lock().unwrap().remove(&request);
+                if let Some(waiting) = waiting {
                     let _ = waiting.send((result, payload));
                 }
             }

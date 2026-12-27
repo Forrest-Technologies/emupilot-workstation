@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use emupilot_core::agents::Right;
 use emupilot_core::catalog::{self, EasyInstall, Family, GUESTS, Guest};
+use emupilot_core::cloud;
 use emupilot_core::host::Accel;
 use emupilot_core::iso;
 use emupilot_core::library::{NewDisk, NewVm, free_name};
@@ -21,7 +22,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Call, Effect, Reply, Tool, tool, visible, when, yes};
+use super::{Call, Effect, Reply, Tool, sources, tool, visible, when, yes};
 use crate::Host;
 
 pub fn tools() -> Vec<Tool> {
@@ -30,7 +31,7 @@ pub fn tools() -> Vec<Tool> {
             "list_vms",
             "List virtual machines",
             "Lists the virtual machines with their state, their addresses, and whether commands can be run inside \
-             them (`commands`). Also describes this computer.",
+             them (`commands`). Also describes this computer, where new ones can be made.",
             Effect::Looks,
             list,
         ),
@@ -45,13 +46,16 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "create_vm",
             "Create a virtual machine",
-            "Creates a virtual machine and starts it. Three ways to get a system into it:\n\
-             - `iso` with `user`: installs Windows, Ubuntu, Fedora or RHEL without questions, which takes a while. \
-             Wait with set_power (action wait) until the guest is ready.\n\
-             - `disk_image` with `user`: copies an installed system. Best with the cloud images of Linux \
-             distributions, which are ready within minutes.\n\
+            "Creates a virtual machine and starts it. Four ways to get a system into it:\n\
+             - `guest` with `user`: downloads the official image of a Linux distribution, checks it, and is ready \
+             within minutes. The best way to a Linux. There are debian, ubuntu, fedora, rhel (AlmaLinux), opensuse \
+             and alpine, each with -arm64 or -x64, and arch-x64.\n\
+             - `iso` with `user`: installs Windows, Ubuntu, Fedora or RHEL without questions, which takes a while.\n\
+             - `disk_image`: copies an installed system. `user` works with the cloud images of Linux distributions.\n\
              - `iso` alone: starts from the disc, to be installed or used by hand.\n\
-             Guests for the processor of this computer run at full speed. Others are emulated, which is slow.",
+             Wait with set_power (action wait) until the guest is ready for commands. Files can be https links, which \
+             are downloaded once and kept. Guests for the processor of this computer run at full speed where it has a \
+             hypervisor. Others are emulated, which is slow.",
             Effect::Changes,
             create,
         ),
@@ -153,16 +157,17 @@ pub fn summary(vm: &Vm) -> Value {
 fn list(call: &Call, _: Nothing) -> Result<Reply> {
     let env = call.host().env();
     let vms: Vec<_> = visible(call.host()).iter().map(|vm| summary(vm)).collect();
-    let qemu = env.qemu().map_or_else(|e| format!("{e:#}"), |q| q.version_text());
-    Reply::json(&json!({
-        "virtual_machines": vms,
-        "this_computer": {
+    let mut all = json!({ "virtual_machines": vms });
+    // Of use to those who can make new ones. An app that brings its own QEMU would also say that there is none.
+    if call.host().offers("create_vm") {
+        all["this_computer"] = json!({
             "processor": Arch::HOST.label(),
             "logical_processors": env.host.cpus(),
             "most_memory_for_a_guest_mb": env.host.max_guest_memory_mib(),
-            "qemu": qemu,
-        },
-    }))
+            "qemu": env.qemu().map_or_else(|e| format!("{e:#}"), |q| q.version_text()),
+        });
+    }
+    Reply::json(&all)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -259,11 +264,11 @@ struct Create {
     /// other-old-pc for any system that expects IDE disks and a PS/2 mouse. A wrong name lists all of them.
     /// Recognized by the label of `iso` when left out.
     guest: Option<String>,
-    /// Full path of a disc image on this computer.
+    /// Full path of a disc image on this computer, or an https link to one.
     iso: Option<String>,
-    /// Full path of a floppy image on this computer. The guest starts from it before anything else.
+    /// The same for a floppy. The guest starts from it before anything else.
     floppy: Option<String>,
-    /// Full path of a disk image on this computer, such as qcow2, vmdk, vhdx, brimg or raw. It is copied.
+    /// The same for a disk image, such as qcow2, vmdk, vhdx, brimg or raw. It is copied.
     disk_image: Option<String>,
     /// Size of the disk. With `disk_image`, at least this.
     disk_gb: Option<u64>,
@@ -300,7 +305,7 @@ struct User {
     /// Password. Linux needs one.
     #[serde(default)]
     password: String,
-    /// Public SSH key that may sign in. Only with `disk_image`.
+    /// Public SSH key that may sign in. Not with `iso`.
     #[serde(default)]
     ssh_key: String,
     /// Windows edition: Pro (default), Home, Education or Enterprise.
@@ -364,31 +369,48 @@ fn create(call: &Call, input: Create) -> Result<Reply> {
     let name = input.name.trim();
     validate_name(name)?;
     check_size(&env.host, input.memory_mb, input.cpus)?;
-    let iso = input.iso.as_deref().map(|p| call.local(p, false)).transpose()?;
-    let image = input.disk_image.as_deref().map(|p| call.local(p, false)).transpose()?;
-    let floppy = input.floppy.as_deref().map(|p| call.local(p, true)).transpose()?;
-    for file in iso.iter().chain(&image).chain(&floppy) {
-        ensure!(file.is_file(), "'{}' does not exist on this computer.", file.display());
+    // Whatever is wrong with the rest is said before anything is downloaded.
+    if let Some(id) = &input.guest {
+        find_guest(Some(id), None, false)?;
     }
-    let label = iso.as_deref().and_then(iso::volume_label);
-    let guest = find_guest(input.guest.as_deref(), label.as_deref(), image.is_some())?;
-    let easy = input.user.is_some() && image.is_none();
-    if easy {
-        ensure!(iso.is_some(), "`user` needs a system to install (`iso`) or one that is installed (`disk_image`).");
-        ensure!(
-            guest.easy_install != EasyInstall::None,
-            "{} cannot be installed without questions. Use its cloud image as `disk_image`, or leave out `user`.",
-            guest.name
-        );
+    if let Some(user) = input.user.as_ref().filter(|_| input.iso.is_none()) {
+        let account = Account { user: user.name.clone(), password: user.password.clone(), ..Account::default() };
+        account.check(EasyInstall::Ubuntu)?;
     }
-
+    input.network.as_deref().map(network).transpose()?;
+    check_disk(input.disk_gb.unwrap_or(1))?;
     let parent = env.prefs.lock().unwrap().vm_folder();
     if parent.join(name).exists() {
         let free = free_name(&parent, name);
         bail!("There is already a folder '{name}' in {}. '{free}' is free.", parent.display());
     }
+    let iso = input.iso.as_deref().map(|p| sources::file(call, p, false)).transpose()?;
+    let floppy = input.floppy.as_deref().map(|p| sources::file(call, p, true)).transpose()?;
+    let label = iso.as_deref().and_then(iso::volume_label);
+    let image = input.disk_image.as_deref().map(|p| sources::file(call, p, false)).transpose()?;
+    let guest = find_guest(input.guest.as_deref(), label.as_deref(), image.is_some())?;
+    let image = match (image, cloud::of(guest.id)) {
+        (None, Some(ready)) if input.user.is_some() && iso.is_none() => Some(sources::ready(call, ready)?),
+        (image, _) => image,
+    };
+    let easy = input.user.is_some() && image.is_none();
+    if easy {
+        ensure!(
+            iso.is_some(),
+            "There is no image of {} to download, so `user` needs a disc to install from (`iso`) or an installed \
+             system (`disk_image`).",
+            guest.name
+        );
+        ensure!(
+            guest.easy_install != EasyInstall::None,
+            "{} cannot be installed without questions. {}, or leave out `user`.",
+            guest.name,
+            if cloud::of(guest.id).is_some() { "Leave out `iso`" } else { "Use its cloud image as `disk_image`" }
+        );
+    }
+
     let mut vm = NewVm::recommended(guest, name, parent.join(name), env.host.cpus());
-    vm.memory_mib = input.memory_mb.unwrap_or(vm.memory_mib);
+    vm.memory_mib = input.memory_mb.unwrap_or_else(|| env.host.suits(guest));
     vm.cpu.cores = input.cpus.unwrap_or(vm.cpu.cores);
     let gib = check_disk(input.disk_gb.unwrap_or(guest.disk_gib))?;
     vm.disk = match image {
@@ -419,7 +441,7 @@ fn create(call: &Call, input: Create) -> Result<Reply> {
         insert(&vm, DriveKind::Floppy, Media::Image(floppy.to_string_lossy().into_owned()))?;
     }
     if input.start {
-        vm.power_on(false).with_context(|| format!("'{name}' was created, but could not be powered on"))?;
+        call.host().start(&vm, false).with_context(|| format!("'{name}' was created, but could not be powered on"))?;
     }
     Reply::json(&summary(&vm))
 }
@@ -463,7 +485,7 @@ fn clone(call: &Call, input: Clone) -> Result<Reply> {
     let file = vm.clone_to(snapshot.map(|s| s.id), linked, input.name.trim(), &parent)?;
     let copy = call.host().add(&call.caller, &file)?;
     if input.start {
-        copy.power_on(false)?;
+        call.host().start(&copy, false)?;
     }
     Reply::json(&summary(&copy))
 }
@@ -502,7 +524,7 @@ struct Change {
     memory_mb: Option<u64>,
     /// Number of processors.
     cpus: Option<u32>,
-    /// Full path on this computer of the disc image to insert. An empty text ejects the disc.
+    /// Full path on this computer of the disc image to insert, or an https link to one. An empty text ejects the disc.
     iso: Option<String>,
     /// The same for a floppy.
     floppy: Option<String>,
@@ -567,8 +589,7 @@ fn change(call: &Call, input: Change) -> Result<Reply> {
         let media = match image.trim() {
             "" => Media::None,
             path => {
-                let path = call.local(path, kind == DriveKind::Floppy)?;
-                ensure!(path.is_file(), "'{}' does not exist on this computer.", path.display());
+                let path = sources::file(call, path, kind == DriveKind::Floppy)?;
                 Media::Image(path.to_string_lossy().into_owned())
             }
         };
@@ -755,14 +776,14 @@ fn set_power(call: &Call, input: SetPower) -> Result<Reply> {
     let before = vm.session();
     match input.action {
         Start if vm.power() == Power::Paused => vm.resume()?,
-        Start => vm.power_on(false)?,
-        StartToFirmwareSetup => vm.power_on(true)?,
+        Start => call.host().start(&vm, false)?,
+        StartToFirmwareSetup => call.host().start(&vm, true)?,
         ShutDown => vm.shut_down_guest(false)?,
         Restart => vm.shut_down_guest(true)?,
         PowerOff => vm.power_off()?,
         Reset => vm.reset()?,
         Pause => vm.pause()?,
-        Resume if vm.power() == Power::Suspended => vm.power_on(false)?,
+        Resume if vm.power() == Power::Suspended => call.host().start(&vm, false)?,
         Resume => vm.resume()?,
         Suspend => vm.suspend()?,
         Wait => ensure!(vm.power().is_live(), "The virtual machine is not powered on."),
@@ -876,9 +897,9 @@ fn snapshots(call: &Call, input: Snapshots) -> Result<Reply> {
             vm.take_snapshot(name.trim(), input.description.as_deref().unwrap_or_default(), false)?;
         }
         Revert => {
-            vm.go_to_snapshot(chosen()?.id)?;
+            call.host().revert(&vm, chosen()?.id)?;
             if input.start && !vm.power().is_live() {
-                vm.power_on(false)?;
+                call.host().start(&vm, false)?;
             }
         }
         Delete => vm.delete_snapshot(chosen()?.id)?,

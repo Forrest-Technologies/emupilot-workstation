@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
+use crate::catalog::Guest;
 use crate::model::{AccelChoice, Arch};
 
 /// Oldest release whose ARM64 Windows build has WHPX.
@@ -39,6 +40,11 @@ impl Host {
     /// Largest guest that still leaves Windows room to work.
     pub fn max_guest_memory_mib(&self) -> u64 {
         self.memory_mib.saturating_sub(4096).max(self.memory_mib / 2)
+    }
+
+    /// Memory for a new machine with this guest, in MiB.
+    pub fn suits(&self, guest: &Guest) -> u64 {
+        guest.memory_mib.min(self.max_guest_memory_mib())
     }
 
     /// An explicit choice is never silently downgraded.

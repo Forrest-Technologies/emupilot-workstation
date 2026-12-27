@@ -40,8 +40,6 @@ impl Lab {
             run_dir: dir.join("run"),
             #[cfg(windows)]
             switch_exe: PathBuf::from("unused"),
-            #[cfg(unix)]
-            direct_linux: false,
             prefs: Mutex::new(Prefs::default()),
             sink: Box::new(move |event| {
                 if let Event::Problem { title, detail, .. } = event {

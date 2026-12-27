@@ -1,9 +1,39 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.forresttechnologies.emupilot.preview" android:versionCode="3" android:versionName="0.1.0-preview.3">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.forresttechnologies.emupilot.preview" android:versionCode="4" android:versionName="0.2.0-preview.1">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The servers that know the addresses of names, for the programs in spaces. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Programs go on when nobody looks at them, and a notification says so. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- /sdcard in spaces. All of these are only given when somebody asks for it in the app. -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- What agents and 'on phone' do with the hardware. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <!-- The apps that can be opened, and the voices that can speak. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
-    <application android:label="EmuPilot Preview" android:hasCode="false" android:extractNativeLibs="true" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
-        <activity android:windowSoftInputMode="adjustResize" android:name="android.app.NativeActivity" android:exported="true" android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|density|uiMode|smallestScreenSize">
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+    <uses-feature android:name="android.hardware.location.network" android:required="false" />
+    <application android:label="EmuPilot Preview" android:icon="@mipmap/icon" android:extractNativeLibs="true" android:allowBackup="false" android:requestLegacyExternalStorage="true" android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name="com.forresttechnologies.emupilot.Main" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|density|uiMode|smallestScreenSize|navigation|fontScale|locale|layoutDirection">
             <meta-data android:name="android.app.lib_name" android:value="emupilot_android" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -14,6 +44,42 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/*" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-iso9660-image" />
+                <data android:mimeType="application/x-cd-image" />
+                <data android:mimeType="application/x-qemu-disk" />
+                <data android:mimeType="application/x-raw-disk-image" />
+                <data android:mimeType="application/x-virtualbox-vdi" />
+                <data android:mimeType="application/x-vmdk" />
+            </intent-filter>
         </activity>
+        <service android:name="com.forresttechnologies.emupilot.Keep" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Runs the shells, servers and virtual machines that the user started in a terminal." />
+        </service>
+        <!-- The buttons of notifications about agents. -->
+        <receiver android:name="com.forresttechnologies.emupilot.Notices" android:exported="false" />
+        <service android:name="com.forresttechnologies.emupilot.Hands" android:exported="false" android:label="EmuPilot" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/hands" />
+        </service>
+        <!-- Only the file manager of Android has the permission, and it asks whoever holds the device. -->
+        <provider android:name="com.forresttechnologies.emupilot.Files" android:authorities="com.forresttechnologies.emupilot.preview.files" android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+        <!-- A class of Android itself, because the app decides nothing when it becomes an administrator. -->
+        <receiver android:name="android.app.admin.DeviceAdminReceiver" android:exported="true" android:label="EmuPilot" android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data android:name="android.app.device_admin" android:resource="@xml/admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

@@ -1,0 +1,3 @@
+<resources>
+    <string name="hands">Lets the agents that you connect to EmuPilot see what is on the screen, and use it for you: touch, swipe and type. Programs that you start in a space can do so as well. Other agents cannot before you turn them on in the app and give them the token from there.</string>
+</resources>

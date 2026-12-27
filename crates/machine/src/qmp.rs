@@ -137,7 +137,8 @@ impl Qmp {
 
         let mut bytes = serde_json::to_vec(&request)?;
         bytes.push(b'\n');
-        if let Err(e) = self.writer.lock().unwrap().write_all(&bytes) {
+        let sent = self.writer.lock().unwrap().write_all(&bytes);
+        if let Err(e) = sent {
             self.pending.lock().unwrap().remove(&id);
             return Err(e).context("writing to the QEMU monitor");
         }

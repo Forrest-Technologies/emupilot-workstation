@@ -7,6 +7,9 @@ publish.workspace = true
 repository.workspace = true
 description = "Shared QEMU machine model, storage, permissions and local protocols"
 
+[lints]
+workspace = true
+
 [features]
 test-fixtures = []
 
@@ -21,6 +24,7 @@ time.workspace = true
 sha2.workspace = true
 brotli.workspace = true
 crc32fast.workspace = true
+flate2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = {version="0.101",features=["Win32_Globalization","Win32_Media_Audio","Win32_Networking_WinSock","Win32_System_Memory","Win32_System_Registry"]}

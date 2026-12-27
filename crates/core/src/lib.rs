@@ -1,5 +1,6 @@
 //! Everything EmuPilot Workstation does that is not drawing windows.
 
+pub mod cloud;
 pub mod compress;
 pub mod download;
 pub mod forward;

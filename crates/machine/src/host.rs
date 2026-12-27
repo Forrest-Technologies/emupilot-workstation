@@ -131,8 +131,9 @@ pub fn audio(binary: &Path) -> &'static str {
     }
     #[cfg(target_os = "android")]
     {
+        // The one in the package has no way to a speaker, and would not start with one that it does not know.
         let _ = binary;
-        "sdl"
+        "none"
     }
     #[cfg(all(unix, not(target_os = "android")))]
     {

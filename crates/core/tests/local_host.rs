@@ -4,7 +4,7 @@ use emupilot_core::{
     image::Images,
     model::{DiskBus, Media, fixtures::sample},
     prefs::Prefs,
-    vm::{Env, Power, Vm},
+    vm::{Env, Power, Vm, WAY_TO_START},
 };
 use std::{
     fs,
@@ -27,6 +27,7 @@ fn local_workstation() -> anyhow::Result<()> {
     config.guest = "alpine-arm64".into();
     config.sound = false;
     config.nics.clear();
+    config.unknown.insert(WAY_TO_START.into(), 0.into());
     config.disks[0].bus = DiskBus::Virtio;
     config.drives[0].media = Media::Image(assets.join("alpine.iso").to_string_lossy().into_owned());
     for f in ["vmlinuz-lts", "initramfs-lts"] {
@@ -39,7 +40,6 @@ fn local_workstation() -> anyhow::Result<()> {
     let env = Arc::new(Env {
         host: Host,
         run_dir: dir.clone(),
-        direct_linux: true,
         prefs: Mutex::new(Prefs { qemu_dir: Some(qemu.dir.clone()), ..Default::default() }),
         sink: Box::new(|_| {}),
     });
@@ -113,7 +113,6 @@ fn x64_iso() -> anyhow::Result<()> {
         Arc::new(Env {
             host: Host,
             run_dir: dir.clone(),
-            direct_linux: false,
             prefs: Mutex::new(Prefs { qemu_dir: Some(qemu.dir), ..Default::default() }),
             sink: Box::new(|_| {}),
         }),

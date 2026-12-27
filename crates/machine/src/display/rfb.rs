@@ -1,6 +1,6 @@
-//! Client for QEMU's built-in VNC server. Speaks RFB 3.8 with the extensions that make a console feel local: raw
-//! scancodes (independent of host and guest keyboard layouts), relative pointer motion, guest cursor shapes and
-//! guest resizing.
+//! Client for QEMU's built-in VNC server, and for the TigerVNC of a desktop. Speaks RFB 3.8 with the extensions that make
+//! a console feel local: raw scancodes (independent of host and guest keyboard layouts), relative pointer motion, guest
+//! cursor shapes and guest resizing.
 
 use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use super::{
-    Area, CursorShape, Display, DisplayEvent, Frame, Link, MAX_DIMENSION, OnEvent, Outbox, Outgoing, Shared, deliver,
+    Area, CursorShape, Display, DisplayEvent, Frame, Link, MAX_DIMENSION, OnEvent, Outbox, Outgoing, Shared, clipboard,
+    deliver,
 };
 use crate::net::Stream;
 
@@ -25,6 +26,7 @@ const ENC_EXTENDED_KEY: i32 = -258;
 const ENC_LED_STATE: i32 = -261;
 const ENC_EXTENDED_DESKTOP_SIZE: i32 = -308;
 const ENC_ALPHA_CURSOR: i32 = -314;
+const ENC_CLIPBOARD: i32 = 0xC0A1_E5CE_u32 as i32;
 
 /// How often a console nobody is looking at is refreshed; enough for a live thumbnail.
 const HIDDEN_REFRESH: Duration = Duration::from_secs(2);
@@ -34,15 +36,23 @@ const NUDGE: Duration = Duration::from_millis(500);
 /// Offers an empty text for the clipboard, which nothing in our virtual machines takes.
 const NOTHING: [u8; 8] = [6, 0, 0, 0, 0, 0, 0, 0];
 
+/// Whose server it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Peer {
+    Machine,
+    Desktop,
+}
+
 struct Vnc {
     stream: Stream,
     outbox: Outbox,
+    peer: Peer,
 }
 
-pub fn connect(path: &Path, on_event: OnEvent) -> Result<Display> {
-    let mut stream = Stream::connect(path).context("connecting to the virtual machine's display")?;
+pub fn connect(path: &Path, peer: Peer, on_event: OnEvent) -> Result<Display> {
+    let mut stream = Stream::connect(path).context("connecting to the display")?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let (width, height) = handshake(&mut stream)?;
+    let (width, height) = handshake(&mut stream, peer)?;
     stream.set_read_timeout(None)?;
 
     let shared = Arc::new(Shared::new(Frame::blank(width, height)));
@@ -50,21 +60,24 @@ pub fn connect(path: &Path, on_event: OnEvent) -> Result<Display> {
     let writer = stream.clone();
     let (outbox, waiting) = channel();
     std::thread::Builder::new().name("display input".into()).spawn(move || deliver(writer, &waiting))?;
-    let requests = outbox.clone();
-    let request = move |incremental, w, h| {
-        let _ = requests.send(Outgoing::Other(update_request(incremental, w, h).into()));
+    let answers = outbox.clone();
+    let answer = move |message| {
+        let _ = answers.send(Outgoing::Other(message));
     };
-    request(false, width, height);
-    let (watched, nudges) = (shared.clone(), outbox.clone());
-    std::thread::Builder::new().name("display nudge".into()).spawn(move || keep_awake(&watched, &nudges))?;
+    answer(update_request(false, width, height).into());
+    // A desktop tells about changes when they happen, and would take an empty text for one.
+    if peer == Peer::Machine {
+        let (watched, nudges) = (shared.clone(), outbox.clone());
+        std::thread::Builder::new().name("display nudge".into()).spawn(move || keep_awake(&watched, &nudges))?;
+    }
 
     let thread_shared = shared.clone();
     std::thread::Builder::new().name("display".into()).spawn(move || {
-        let _ = pump(reader, &thread_shared, &request, &*on_event);
+        let _ = pump(reader, &thread_shared, peer, &answer, &*on_event);
         thread_shared.closed.store(true, Ordering::SeqCst);
         on_event(DisplayEvent::Closed);
     })?;
-    Ok(Display { shared, detour: None, link: Box::new(Vnc { stream, outbox }) })
+    Ok(Display { shared, detour: None, link: Box::new(Vnc { stream, outbox, peer }) })
 }
 
 impl Vnc {
@@ -80,7 +93,22 @@ impl Link for Vnc {
         m.extend_from_slice(&(down as u16).to_be_bytes());
         m.extend_from_slice(&0u32.to_be_bytes());
         m.extend_from_slice(&code.to_be_bytes());
-        let _ = self.outbox.send(Outgoing::Key(m));
+        let _ = self.outbox.send(match self.peer {
+            Peer::Machine => Outgoing::Key(m),
+            Peer::Desktop => Outgoing::Other(m),
+        });
+    }
+
+    fn symbol(&self, symbol: u32, down: bool) {
+        if self.peer == Peer::Desktop {
+            self.send([&[4, down as u8, 0, 0], &symbol.to_be_bytes()[..]].concat());
+        }
+    }
+
+    fn tell(&self, word: &clipboard::Word) {
+        if self.peer == Peer::Desktop {
+            self.send(clipboard::message(word));
+        }
     }
 
     fn pointer(&self, x: usize, y: usize, buttons: u8) {
@@ -102,9 +130,12 @@ impl Link for Vnc {
         self.send(m);
     }
 
-    /// The server works in blocks of this size.
+    /// QEMU's server works in blocks of this size.
     fn width_step(&self) -> usize {
-        16
+        match self.peer {
+            Peer::Machine => 16,
+            Peer::Desktop => 1,
+        }
     }
 
     /// The protocol has no words for them.
@@ -127,7 +158,7 @@ fn update_request(incremental: bool, width: usize, height: usize) -> [u8; 10] {
     [3, incremental as u8, 0, 0, 0, 0, w[0], w[1], h[0], h[1]]
 }
 
-fn handshake(s: &mut Stream) -> Result<(usize, usize)> {
+fn handshake(s: &mut Stream, peer: Peer) -> Result<(usize, usize)> {
     let mut version = [0u8; 12];
     s.read_exact(&mut version).context("the display did not answer")?;
     if !version.starts_with(b"RFB 003.") {
@@ -161,7 +192,10 @@ fn handshake(s: &mut Stream) -> Result<(usize, usize)> {
         ENC_DESKTOP_SIZE,
         ENC_ALPHA_CURSOR,
         ENC_RICH_CURSOR,
-        ENC_POINTER_MODE,
+        match peer {
+            Peer::Machine => ENC_POINTER_MODE,
+            Peer::Desktop => ENC_CLIPBOARD,
+        },
         ENC_EXTENDED_KEY,
         ENC_LED_STATE,
     ];
@@ -175,7 +209,8 @@ fn handshake(s: &mut Stream) -> Result<(usize, usize)> {
 fn pump(
     mut r: impl Read,
     shared: &Shared,
-    request: &impl Fn(bool, usize, usize),
+    peer: Peer,
+    answer: &impl Fn(Vec<u8>),
     on_event: &(dyn Fn(DisplayEvent) + Send + Sync),
 ) -> io::Result<()> {
     let mut scratch = Vec::new();
@@ -184,14 +219,14 @@ fn pump(
             0 => {
                 discard(&mut r, 1)?;
                 let rects = read_u16(&mut r)?;
-                let events = read_update(&mut r, rects, shared, &mut scratch)?;
+                let events = read_update(&mut r, rects, shared, peer, &mut scratch)?;
                 events.into_iter().for_each(on_event);
                 wait_until_wanted(shared);
                 let (w, h) = {
                     let frame = shared.frame.lock().unwrap();
                     (frame.width, frame.height)
                 };
-                request(true, w, h);
+                answer(update_request(true, w, h).into());
             }
             1 => {
                 discard(&mut r, 3)?;
@@ -202,7 +237,25 @@ fn pump(
             3 => {
                 discard(&mut r, 3)?;
                 let length = read_u32(&mut r)? as i32;
-                discard(&mut r, length.unsigned_abs() as u64)?;
+                if peer == Peer::Machine || length >= 0 || length.unsigned_abs() as usize > clipboard::MOST * 2 {
+                    discard(&mut r, length.unsigned_abs() as u64)?;
+                    continue;
+                }
+                fill(&mut r, &mut scratch, length.unsigned_abs() as usize)?;
+                match clipboard::read(&scratch) {
+                    Some(clipboard::Word::Hello) => answer(clipboard::message(&clipboard::Word::Hello)),
+                    // It is taken at once, because the program that has it may be gone later.
+                    Some(clipboard::Word::Has(true)) => answer(clipboard::message(&clipboard::Word::Asks)),
+                    Some(clipboard::Word::Has(false)) | None => {}
+                    Some(clipboard::Word::Asks) => {
+                        shared.is_asked.store(true, Ordering::SeqCst);
+                        on_event(DisplayEvent::Clipboard);
+                    }
+                    Some(clipboard::Word::Text(text)) => {
+                        *shared.copied.lock().unwrap() = Some(text);
+                        on_event(DisplayEvent::Clipboard);
+                    }
+                }
             }
             other => return Err(protocol_error(format!("unexpected display message {other}"))),
         }
@@ -246,7 +299,13 @@ fn wait_until_wanted(shared: &Shared) {
     }
 }
 
-fn read_update(r: &mut impl Read, rects: u16, shared: &Shared, scratch: &mut Vec<u8>) -> io::Result<Vec<DisplayEvent>> {
+fn read_update(
+    r: &mut impl Read,
+    rects: u16,
+    shared: &Shared,
+    peer: Peer,
+    scratch: &mut Vec<u8>,
+) -> io::Result<Vec<DisplayEvent>> {
     let mut events = Vec::new();
     let mut dirty: Option<Area> = None;
     for _ in 0..rects {
@@ -301,7 +360,12 @@ fn read_update(r: &mut impl Read, rects: u16, shared: &Shared, scratch: &mut Vec
             ENC_ALPHA_CURSOR => {
                 discard(r, 4)?;
                 fill(r, scratch, area.w * area.h * 4)?;
-                let pixels = scratch.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+                // They do not agree about the order of the colours.
+                let colour = |&[a, b, c, alpha]: &[u8; 4]| match peer {
+                    Peer::Machine => u32::from_le_bytes([a, b, c, alpha]),
+                    Peer::Desktop => u32::from_le_bytes([c, b, a, alpha]),
+                };
+                let pixels = scratch.as_chunks().0.iter().map(colour).collect();
                 set_cursor(shared, &area, pixels);
                 events.push(DisplayEvent::Cursor);
             }
@@ -424,7 +488,7 @@ mod tests {
     }
 
     fn update(shared: &Shared, rects: &[Vec<u8>]) -> io::Result<Vec<DisplayEvent>> {
-        read_update(&mut rects.concat().as_slice(), rects.len() as u16, shared, &mut Vec::new())
+        read_update(&mut rects.concat().as_slice(), rects.len() as u16, shared, Peer::Machine, &mut Vec::new())
     }
 
     #[test]

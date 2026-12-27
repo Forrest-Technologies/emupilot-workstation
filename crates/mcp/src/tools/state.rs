@@ -2,22 +2,24 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use emupilot_core::remote::Run;
 use emupilot_core::vm::Vm;
 use uuid::Uuid;
 
+use super::seat::Seat;
+
 /// Finished programs whose output can still be read.
 const KEPT_RUNS: usize = 30;
 /// More than EmuPilot Tools remembers.
 const KEPT_DESCRIPTIONS: usize = 8;
 
-/// One agent at the screen of one virtual machine.
+/// One agent at one screen, such as that of a virtual machine.
 #[derive(Default)]
 pub struct Desk {
-    pub vm: Weak<Vm>,
+    let_go: Option<Box<dyn Fn(usize, usize) + Send>>,
     /// Resolution of the guest in the last picture the agent got.
     pub seen: Option<(usize, usize)>,
     /// Where the agent has put the pointer, in pixels of the guest.
@@ -60,23 +62,23 @@ pub struct Started {
 
 #[derive(Default)]
 pub struct State {
-    /// By connection and virtual machine.
+    /// By connection and screen.
     desks: Mutex<HashMap<(u64, Uuid), SharedDesk>>,
-    /// Mouse and keyboard of a virtual machine are used by one agent at a time.
+    /// The mouse and the keyboard of a screen are used by one agent at a time.
     hands: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     runs: Mutex<BTreeMap<u32, Arc<Started>>>,
     last_run: AtomicU32,
 }
 
 impl State {
-    pub fn desk(&self, connection: u64, vm: &Arc<Vm>) -> SharedDesk {
+    pub fn desk(&self, connection: u64, seat: &dyn Seat) -> SharedDesk {
         let mut desks = self.desks.lock().unwrap();
-        let new = || Arc::new(Mutex::new(Desk { vm: Arc::downgrade(vm), ..Desk::default() }));
-        desks.entry((connection, vm.id)).or_insert_with(new).clone()
+        let new = || Arc::new(Mutex::new(Desk { let_go: Some(seat.letting_go()), ..Desk::default() }));
+        desks.entry((connection, seat.id())).or_insert_with(new).clone()
     }
 
-    pub fn hands(&self, vm: Uuid) -> Arc<Mutex<()>> {
-        self.hands.lock().unwrap().entry(vm).or_default().clone()
+    pub fn hands(&self, seat: Uuid) -> Arc<Mutex<()>> {
+        self.hands.lock().unwrap().entry(seat).or_default().clone()
     }
 
     /// Lets go of whatever an agent held when it left.
@@ -84,11 +86,9 @@ impl State {
         let gone: Vec<_> = self.desks.lock().unwrap().extract_if(|(c, _), _| *c == connection).collect();
         for (_, desk) in gone {
             let desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
-            if desk.buttons != 0
-                && let Some(session) = desk.vm.upgrade().and_then(|vm| vm.session())
-            {
+            if let Some(let_go) = desk.let_go.as_ref().filter(|_| desk.buttons != 0) {
                 let (x, y) = desk.pointer.unwrap_or_default();
-                session.display.pointer(x, y, 0);
+                let_go(x, y);
             }
         }
     }

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/android", "crates/machine", "crates/app", "crates/core", "crates/mcp", "crates/tools", "crates/tools-proto", "crates/winkit"]
+members = ["crates/android", "crates/space", "crates/machine", "crates/app", "crates/core", "crates/mcp", "crates/tools", "crates/tools-proto", "crates/winkit"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -15,6 +15,7 @@ emupilot-core = { path = "crates/core" }
 emupilot-mcp = { path = "crates/mcp" }
 emupilot-tools-proto = { path = "crates/tools-proto" }
 emupilot-winkit = { path = "crates/winkit" }
+emupilot-space = { path = "crates/space" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -32,7 +33,14 @@ flate2 = "1"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame", "safe-decode"] }
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
-iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "gas"] }
+yaxpeax-arm = { version = "0.5", default-features = false, features = ["std", "alloc", "fmt"] }
+yaxpeax-arch = { version = "0.3.1", default-features = false, features = ["std"] }
+disarm64 = { version = "0.2", default-features = false, features = ["system"] }
+
+# A lock in the head of a match is held until its end, and whoever takes it again in there waits forever.
+[workspace.lints.clippy]
+significant_drop_in_scrutinee = "warn"
 
 [profile.dev]
 opt-level = 1

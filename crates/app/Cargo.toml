@@ -7,6 +7,9 @@ publish.workspace = true
 repository.workspace = true
 description = "QEMU desktop and MCP server for Windows"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "emupilot-workstation"
 path = "src/main.rs"

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 
 use super::super::atlas::size;
+use super::super::cpu::without_signature;
 use super::super::extract::{Exports, Eyes, Image, Nature, offered, recognize_thing};
 use super::super::{Hardware, Space};
 use super::Running;
@@ -441,6 +442,8 @@ impl Hardware {
         let source = eyes.source();
         let name = |address: u64| self.symbol_at(address).or_else(|| self.name_of(&running, address));
         let is_arm = self.arch == Arch::Aarch64;
+        // Systems for ARM sign where a function goes back to, so that nobody can put something else there.
+        let plain = |address: u64| if is_arm { without_signature(address) } else { address };
         let width = if is_arm || registers.get("RIP").is_some_and(|_| registers.get("EFER").unwrap_or(0) >> 10 & 1 == 1)
         {
             8
@@ -455,7 +458,7 @@ impl Hardware {
         while let Some(here) = frame
             && found.len() < most
             && let Some(before) = source.number(here, width)
-            && let Some(back) = source.number(here + width as u64, width).filter(|back| *back != 0)
+            && let Some(back) = source.number(here + width as u64, width).filter(|back| *back != 0).map(plain)
         {
             found.push(Caller { address: back, name: name(back), kept: Some(here + width as u64), is_certain: true });
             frame = Some(before).filter(|b| *b > here && *b - here < FAR && b.is_multiple_of(width as u64));
@@ -467,7 +470,7 @@ impl Hardware {
         found.truncate(1);
         let first = stack & !(width as u64 - 1);
         for kept in (first..first.saturating_add(LOOKED * width as u64)).step_by(width) {
-            let Some(back) = source.number(kept, width) else { break };
+            let Some(back) = source.number(kept, width).map(plain) else { break };
             // What leads to the stack itself is a variable of a function, also where a system lets all memory run.
             let is_code = back >= 0x1000 && !(stack..stack.saturating_add(FAR)).contains(&back);
             if found.len() < most && is_code && eyes.rights(back).is_some_and(|rights| rights.run) {
