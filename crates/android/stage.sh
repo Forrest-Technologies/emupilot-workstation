@@ -41,6 +41,7 @@ for file in "$prefix"/share/doc/*/copyright; do
     fi
 done
 cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "$assets/fallback.ttf"
+cp /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf "$assets/mono.ttf"
 cp /usr/share/doc/fonts-dejavu-core/copyright "$assets/font-license.txt"
 cp /usr/share/common-licenses/GPL-2 "$assets/QEMU-COPYING"
 echo "Stage ready in $stage"
