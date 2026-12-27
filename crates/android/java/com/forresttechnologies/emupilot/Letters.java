@@ -14,6 +14,7 @@ import android.view.inputmethod.InputMethodManager;
  * Takes what a keyboard on the screen writes. A window without such a view only hears of keys, and so of no accents, no
  * emoji and none of the letters that are put together from several keys.
  */
+@SuppressWarnings("restricted") // What newer versions of Java say about loading a library.
 final class Letters extends View {
     static {
         // Android opened this library already, but does not look for the methods below in it unless it is asked to.

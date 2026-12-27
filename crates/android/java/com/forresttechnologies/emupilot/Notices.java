@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.Looper;
 
 /** What agents do and ask, among the notifications of Android, for when nobody looks at the app. */
+@SuppressWarnings("restricted") // What newer versions of Java say about loading a library.
 public class Notices extends BroadcastReceiver {
     private static final String TAG = "agents";
     private static final int QUESTION = 1, WORK = 2;

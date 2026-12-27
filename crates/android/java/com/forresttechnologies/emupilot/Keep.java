@@ -12,6 +12,7 @@ import android.os.IBinder;
 import android.os.PowerManager;
 
 /** Tells Android, and whoever holds the device, that programs are running, so that they are left alone. */
+@SuppressWarnings("restricted") // What newer versions of Java say about loading a library.
 public class Keep extends Service {
     private static final String AWAKE = "awake", STOP = "stop";
     private static String text = "";
