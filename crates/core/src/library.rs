@@ -352,8 +352,8 @@ impl Vm {
         files.extend(config.setup_volume.clone());
         files.extend(config.options.board.files().cloned());
         files.extend(self.nvram_names());
-        files
-            .extend(["emupilot-workstation.log", "emupilot-workstation-previous.log", LOG, OLD_LOG].map(str::to_owned));
+        files.extend(self.log_names());
+        files.extend([LOG, OLD_LOG].map(str::to_owned));
         files.sort();
         files.dedup();
         // A compressed disk goes after the overlays that depend on it.
@@ -411,6 +411,23 @@ impl Vm {
         }
         std::fs::write(&ovf, crate::ovf::write(&config, &disks))?;
         Ok(ovf)
+    }
+
+    /// Writes a copy of a disk that needs no other file, whatever snapshots and linked clones it is made of.
+    pub fn export_disk(&self, disk: &str, target: &Path) -> Result<()> {
+        let _operation = self.begin("Copying the disk")?;
+        if self.power() != Power::Off {
+            bail!("Power off the virtual machine before exporting its disk.");
+        }
+        let config = self.status().config;
+        let disk = config.disks.iter().find(|d| d.id == disk).context("This disk is not there any more.")?;
+        let qemu = self.env.qemu()?;
+        let images = Images { qemu: &qemu, folder: self.folder() };
+        let done = images.convert(&disk.file, &target.to_string_lossy(), "qcow2", "", &|p| self.report_progress(p));
+        if done.is_err() {
+            let _ = std::fs::remove_file(target);
+        }
+        done
     }
 
     /// Creates an empty virtual disk in the VM's folder and returns its file name. It only becomes part of the

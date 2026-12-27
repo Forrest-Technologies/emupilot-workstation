@@ -22,14 +22,26 @@ New-Item -ItemType Directory $temp | Out-Null
 $unsigned = "$temp\unsigned.apk"
 $aligned = "$temp\aligned.apk"
 $keystore = "$env:USERPROFILE\.android\emupilot-preview.p12"
+$platform = "$Sdk\platforms\android-36\android.jar"
 function Test-ExitCode { if ($LASTEXITCODE -ne 0) { throw "External tool exited with $LASTEXITCODE" } }
 Push-Location $repo
 try {
-    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$Ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android28-clang.cmd"
+    $clang = "$Ndk\toolchains\llvm\prebuilt\windows-x86_64\bin"
+    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$clang\aarch64-linux-android28-clang.cmd"
+    $env:CC_aarch64_linux_android = $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
+    $env:AR_aarch64_linux_android = "$clang\llvm-ar.exe"
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = '-C link-arg=-Wl,-z,max-page-size=16384'
-    cargo build --locked --target aarch64-linux-android -p emupilot-android --release
+    cargo build --locked --target aarch64-linux-android -p emupilot-android -p emupilot-space --release
     Test-ExitCode
-    & "$tools\aapt2.exe" link -I "$Sdk\platforms\android-36\android.jar" --manifest "$PSScriptRoot\AndroidManifest.xml" -o $unsigned
+    & "$tools\aapt2.exe" compile --dir "$PSScriptRoot\res" -o "$temp\res.zip"
+    Test-ExitCode
+    & "$tools\aapt2.exe" link -I $platform --manifest "$PSScriptRoot\AndroidManifest.xml" -o $unsigned "$temp\res.zip"
+    Test-ExitCode
+    $java = (Get-ChildItem "$PSScriptRoot\java\com\forresttechnologies\emupilot\*.java").FullName
+    javac -encoding UTF-8 '-Xlint:all,-options' -Werror -source 11 -target 11 -classpath $platform -d "$temp\classes" $java
+    Test-ExitCode
+    $classes = (Get-ChildItem "$temp\classes" -Recurse -Filter *.class).FullName
+    & "$tools\d8.bat" --release --min-api 28 --lib $platform --output $temp $classes
     Test-ExitCode
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::Open($unsigned, 'Update')
@@ -40,7 +52,11 @@ try {
             if ($name -notmatch '^(assets/|lib/arm64-v8a/lib[^/]+\.so$)') { throw "Unexpected staged file $name" }
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$f.FullName,$name,'Optimal') | Out-Null
         }
-        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$repo\target\aarch64-linux-android\release\libemupilot_android.so",'lib/arm64-v8a/libemupilot_android.so','Optimal') | Out-Null
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$temp\classes.dex",'classes.dex','Optimal') | Out-Null
+        $built = "$repo\target\aarch64-linux-android\release"
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$built\libemupilot_android.so",'lib/arm64-v8a/libemupilot_android.so','Optimal') | Out-Null
+        # Android only lets apps start programs that came as libraries.
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$built\emupilot-space",'lib/arm64-v8a/libemupilot_space.so','Optimal') | Out-Null
         & tar.exe -xf $Iso -C $temp boot/vmlinuz-lts boot/initramfs-lts
         Test-ExitCode
         foreach ($name in 'vmlinuz-lts','initramfs-lts') {
@@ -68,6 +84,7 @@ try {
     Get-FileHash $out
 } finally {
     Pop-Location
-    foreach ($path in $unsigned,$aligned) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }
+    foreach ($path in $unsigned,$aligned,"$temp\res.zip","$temp\classes.dex") { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }
+    if (Test-Path -LiteralPath "$temp\classes") { Remove-Item -LiteralPath "$temp\classes" -Recurse }
     if (!(Get-ChildItem -LiteralPath $temp -Force)) { Remove-Item -LiteralPath $temp }
 }

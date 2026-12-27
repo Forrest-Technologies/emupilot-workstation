@@ -134,7 +134,8 @@ fn first<'a>(hardware: &Hardware, parts: &Parts, all: &'a [Eyes<'a>]) -> Result<
     let sources: Vec<_> = all.iter().map(Eyes::source).collect();
     let knowledge = &hardware.vm.knowledge;
     let taught = hardware.atlas(false)?.taught.address("init_task");
-    for task in [*knowledge.first_task.lock().unwrap(), taught].into_iter().flatten() {
+    let known = *knowledge.first_task.lock().unwrap();
+    for task in [known, taught].into_iter().flatten() {
         let name = task.wrapping_add(parts.name);
         if let Some(i) = sources.iter().position(|s| s.bytes(name, 7).is_some_and(|b| b == b"swapper")) {
             return Ok((task, &all[i]));

@@ -5,13 +5,13 @@
 
 EmuPilot Workstation is a cross-platform virtual machine manager, written in Rust on top of QEMU. It has a built-in MCP server, so Claude Code, Cursor, Codex and other MCP clients can use the same VMs you do.
 
-It runs on Windows, Linux, macOS and Android. The desktop app with its windows is for Windows so far. On Linux and macOS, the console runs the machines and serves AI agents, Hardware Inspector tools included. Android has an app that runs machines on the device. It is version 0.1 and still young.
+It runs on Windows, Linux, macOS and Android. The desktop app with its windows is for Windows so far. On Linux and macOS, the console runs the machines and serves AI agents, Hardware Inspector tools included. On Android it is also a terminal that runs [whole Linux systems without root](#android), next to Android's own commands and the hardware of the device. It is version 0.1 and still young.
 
 ![The home screen, with buttons to create, open or import a machine and connect an AI agent](docs/screenshots/workspace.png)
 
 ## Features
 
-- Creates ARM64 and x86_64 guests from an ISO.
+- Creates ARM64 and x86_64 guests from an ISO, or downloads a Linux system that is installed already, such as Debian, Ubuntu, Fedora, Alpine or Arch, and sets it up with your user.
 - Imports VMX, OVF and OVA machines, and VMDK, VHD, VHDX, VDI, qcow2 and raw disks.
 - Keeps disks compressed with Brotli and runs guests straight from them.
 - Takes snapshots, and makes full or linked clones.
@@ -66,7 +66,7 @@ For clients that use an `mcpServers` block:
 }
 ~~~
 
-An agent can create VMs, see the screen, use the keyboard and mouse, and manage snapshots. Running commands and copying files requires a guest agent inside the VM. With EmuPilot Tools an agent can also read and set the guest's clipboard: text, pictures and files. There are also low-level tools for guest memory, CPU registers, devices and firmware. `explore` looks at the machine by names such as `cpu0/cr0`. `extract` lists the guest's programs, maps the memory of one, lists what its libraries offer, saves any of it as a file, and unpacks a packed program in a single call. `processor` and `memory` take a `program`, so an agent can search one program's memory, stop where it calls `kernel32!CreateFileW`, and ask who called what a processor is doing. `create_vm` and `change_vm` choose the network adapter.
+An agent can create VMs, see the screen, use the keyboard and mouse, and manage snapshots. Running commands and copying files requires a guest agent inside the VM. With EmuPilot Tools an agent can also read and set the guest's clipboard: text, pictures and files. There are also low-level tools for guest memory, CPU registers, devices and firmware. `explore` looks at the machine by names such as `cpu0/cr0`. `extract` lists the guest's programs, maps the memory of one, lists what its libraries offer, saves any of it as a file, and unpacks a packed program in a single call. `processor` and `memory` take a `program`, so an agent can search one program's memory, stop where it calls `kernel32!CreateFileW`, and ask who called what a processor is doing. `create_vm` and `change_vm` choose the network adapter. `create_vm` makes a VM from an ISO, from an installed disk, or from the image that a Linux distribution offers, which is ready within minutes, and it takes https links as well as files.
 
 By default, the app asks you before an agent first uses a VM, creates or deletes one, reaches its hardware, or touches files on your computer. It can use a VM it created without asking again. You can change the defaults in Preferences and override them for each VM. While an agent is working, a bar over the VM's screen shows what it is doing. **Take Control** on that bar stops it from changing anything until you hand the VM back. Each VM's folder has an `agents.log` of what agents did.
 
@@ -159,11 +159,25 @@ The original is saved in the machine's folder, with its headers, imports and ent
 
 This knows the programs of DOS, Windows, ReactOS, Linux and TempleOS. In other systems it looks at which address spaces are in use, and names what it can recognize in them. Protectors that translate code into their own instructions, or that never have all of it in memory at once, can't be undone this way. Run software you don't trust only in a machine without networking and shared folders.
 
-## Linux, macOS and Android
+## Android
+
+![The library, a terminal in Debian, and what agents can reach](docs/screenshots/android.png)
+
+On a phone or tablet, EmuPilot is a terminal for whole Linux systems. They run directly on the kernel of the device, without root and without emulation:
+
+- Debian, Ubuntu, Alpine, Arch, Fedora, Kali, openSUSE, Void, Termux, or any container image for ARM64, each with its own package manager. They are side by side, and `on arch COMMAND` runs something in another one from the same prompt.
+- `on android`, `on adb` and `on root` run the commands of Android. The rights of adb come from wireless debugging on the device itself, a computer, or Shizuku.
+- `on phone` uses the device: the screen, notifications, clipboard, sensors, location, speech, torch and more.
+- Programs with windows, from a single one to a whole desktop, in the same app.
+- An MCP server lets agents do all of that, those on the device and, if you allow it, those elsewhere. You see each step, are asked before something changes, and can take control at any moment.
+- Virtual machines with their own kernel for the rest, with the Hardware Inspector. One ARM64 or x86_64 guest runs at a time, emulated.
+
+It needs an ARM64 device with Android 9 or later. Download the APK from the [latest release](https://github.com/Forrest-Technologies/emupilot-workstation/releases/latest). The [Android README](crates/android/README.md) says how to use it and what it cannot do, and [docs/ANDROID.md](docs/ANDROID.md) how it works.
+
+## Linux and macOS
 
 | Host | Status |
 | --- | --- |
-| Android, ARM64 | App with a library of machines, their settings, snapshots and a touch console. One ARM64 or x86_64 guest runs at a time, emulated. Download the APK from the [latest release](https://github.com/Forrest-Technologies/emupilot-workstation/releases/latest). See the [Android README](crates/android/README.md). |
 | Linux, x86_64 and ARM64 | Console for the machines and for AI agents (`emupilot-console mcp`), emulated. The builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. |
 | macOS, Intel and Apple Silicon | Console for the machines and for AI agents (`emupilot-console mcp`), emulated |
 

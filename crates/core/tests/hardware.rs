@@ -7,17 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use emupilot_core::hardware::firmware::{GLOBAL, Variable};
-use emupilot_core::hardware::{Hardware, Kind, Slot, Space, Trap};
+use emupilot_core::hardware::{Kind, Slot, Space, Trap};
 use emupilot_core::model::{AccelChoice, Arch};
 use emupilot_core::vm::{Power, Vm};
-use lab::{Lab, until};
-
-/// Memory that the firmware leaves alone.
-fn free_place(hardware: &Hardware) -> u64 {
-    let map = hardware.map(false).unwrap();
-    let ram = map.iter().filter(|r| r.kind == Kind::Ram).max_by_key(|r| r.last - r.start).unwrap();
-    ram.start + (64 << 20)
-}
+use lab::{Lab, free_place, until};
 
 fn memory_and_devices_work(vm: &Arc<Vm>) {
     let hardware = vm.hardware().unwrap();
@@ -34,9 +27,10 @@ fn memory_and_devices_work(vm: &Arc<Vm>) {
     // Watching stops where a device begins, and says so instead of reading it.
     let seen = hardware.glance(Space::Physical, across, text.len()).unwrap();
     assert_eq!((seen.physical, seen.kind, seen.bytes.as_slice()), (across, Kind::Ram, text.as_slice()));
+    // Flash and the memory of the display turn from devices into memory and back while the firmware uses them.
+    vm.pause().unwrap();
     let map = hardware.map(false).unwrap();
-    // Flash counts as a device for as long as the firmware writes to it.
-    let device = map.iter().find(|r| r.kind == Kind::Device && !r.name.contains("flash")).unwrap();
+    let device = map.iter().find(|r| r.kind == Kind::Device).unwrap();
     let seen = hardware.glance(Space::Physical, device.start, 16).unwrap();
     assert_eq!((seen.kind, seen.name.as_str(), seen.bytes.len()), (Kind::Device, device.name.as_str(), 0));
     // The memory of the machine itself, because the firmware may still be moving that of its devices.
@@ -44,8 +38,7 @@ fn memory_and_devices_work(vm: &Arc<Vm>) {
     assert_eq!(hardware.glance(Space::Physical, ram.last - 7, 64).unwrap().bytes.len(), 8);
     assert!(hardware.glance(Space::Physical, 0x7F_FFFF_0000, 4).is_err());
 
-    // The firmware could still be setting up the same devices.
-    vm.pause().unwrap();
+    // Still paused, because the firmware could be setting up the same devices.
     // The first device on the first bus is the host bridge, and the network adapter is somewhere behind it.
     let bridge = hardware.read_config(Slot { bus: 0, device: 0, function: 0 }, 0, 4).unwrap();
     assert!([0x1B36, 0x8086].contains(&u16::from_le_bytes([bridge[0], bridge[1]])), "{bridge:x?}");
@@ -101,7 +94,9 @@ fn processors_stop(vm: &Arc<Vm>) {
     let here = *seen.last().unwrap();
     let virtually = Space::Virtual { cpu: 0, table: None };
     let listing = hardware.disassemble(virtually, here, 4).unwrap();
-    assert!(listing.starts_with(&format!("{here:#x}:")) || listing.contains(&format!("{here:x}:")), "{listing}");
+    assert!(listing.starts_with(&format!("{here:#x}:")), "{listing}");
+    let earlier = hardware.instructions_before(virtually, here, 4);
+    assert_eq!(earlier.last().map(|i| i.end()), Some(here), "{earlier:x?}");
     let before = hardware.read(virtually, here, 16, 4).unwrap();
 
     let stop = hardware.run_until(&[here], &[], Duration::from_secs(20)).unwrap().expect("a stop");
@@ -122,6 +117,40 @@ fn processors_stop(vm: &Arc<Vm>) {
     let never = hardware.run_until(&[free_place(&hardware)], &[], Duration::from_millis(500));
     assert!(matches!(never, Ok(None) | Err(_)), "{never:?}");
     until("still running", || vm.power() == Power::Running);
+}
+
+/// A small program that does nothing but write to one place is caught when it does. What the firmware itself writes
+/// next cannot be told: once it only waits, it does not come back to most of its stack.
+fn a_write_is_caught(vm: &Arc<Vm>, is_pc: bool) {
+    let hardware = vm.hardware().unwrap().signed("Tester");
+    vm.pause().unwrap();
+    let place = free_place(&hardware) + (32 << 20);
+    let written = place + 0x2000;
+    let (code, page, target, position) = if is_pc {
+        // mov [rbx], rax; jmp back
+        (vec![0x48, 0x89, 0x03, 0xEB, 0xFB], ("no_execute", "code here can run"), "rbx", "rip")
+    } else {
+        // str x20, [x21]; b back
+        let code = [0xF900_02B4u32, 0x17FF_FFFF].iter().flat_map(|i| i.to_le_bytes()).collect();
+        (code, ("no_kernel_execute", "off"), "x21", "pc")
+    };
+    hardware.write(Space::Physical, place, &code, 1).unwrap();
+    for change in [
+        (format!("pages/{place:#x}/{}", page.0), page.1.to_owned()),
+        (format!("registers/{target}"), format!("{written:#x}")),
+        (format!("registers/{position}"), format!("{place:#x}")),
+    ] {
+        match hardware.change(std::slice::from_ref(&change), "for the test") {
+            Err(e) if !e.to_string().contains("already") => panic!("{change:?}: {e:#}"),
+            _ => {}
+        }
+    }
+    let beside = hardware.run_until(&[], &[(Trap::Write(8), written + 8)], Duration::from_millis(500)).unwrap();
+    assert_eq!(beside, None, "nothing is written there");
+    let watch = [(Trap::Write(8), written)];
+    let stop = hardware.run_until(&[], &watch, Duration::from_secs(20)).unwrap().expect("a write");
+    assert_eq!((stop.cpu, stop.watched), (0, Some(written)), "{stop:x?}");
+    assert!((place..place + code.len() as u64).contains(&stop.address), "{stop:x?}");
 }
 
 /// The variables of a running machine are those that can be edited when it is off.
@@ -212,12 +241,7 @@ fn hardware_of_emulated_machines() {
         hardware.set_register(0, name, value).unwrap();
         assert!(hardware.set_register(0, "cr99", 0).is_err());
 
-        // Whatever the stack holds next is about to be written.
-        let stack = hardware.registers(0).unwrap();
-        let stack = stack.get("RSP").or_else(|| stack.get("SP")).unwrap();
-        let watch: Vec<_> = (1..=4).map(|n| (Trap::Write(8), stack - 8 * n)).collect();
-        let stop = hardware.run_until(&[], &watch, Duration::from_secs(20)).unwrap().expect("a write to the stack");
-        assert!(stop.watched.is_some(), "{stop:?}");
+        a_write_is_caught(&vm, guest == "alpine-x64");
         vm.power_off().unwrap();
     }
 }

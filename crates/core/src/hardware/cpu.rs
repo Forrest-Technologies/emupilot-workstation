@@ -314,26 +314,6 @@ impl Hardware {
         result
     }
 
-    /// Does something while a processor of a PC sees the memory of another program.
-    fn with_table<T>(&self, cpu: u32, table: u64, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.held(|| {
-            let own = self.registers(cpu)?.get("CR3").context("QEMU does not show CR3.")?;
-            if own == table {
-                return work();
-            }
-            ensure!(
-                self.has_debugger(),
-                "Code of another program can only be shown on an emulated processor. In the virtual machine's \
-                 settings, set hardware acceleration to emulation."
-            );
-            // Where it is matters even if nothing was mapped there: the guest is held, and it is put back at once.
-            self.put_register(cpu, "CR3", table)?;
-            let result = work();
-            self.put_register(cpu, "CR3", own).context("The page table of the guest could not be put back.")?;
-            result
-        })
-    }
-
     /// The system registers of an emulated ARM processor, only while the guest is held.
     pub(super) fn system_register(&self, cpu: u32, name: &str) -> Result<u64> {
         let mut debugger = self.debugger()?;
@@ -352,40 +332,6 @@ impl Hardware {
         let mut debugger = self.debugger()?;
         debugger.set_trap(watch, across, self.instruction_length())?;
         debugger.clear_trap(watch, across, self.instruction_length())
-    }
-
-    /// `count` instructions in the notation of QEMU's disassembler.
-    pub fn disassemble(&self, space: Space, address: u64, count: u32) -> Result<String> {
-        ensure!((1..=2000).contains(&count), "List between 1 and 2000 instructions.");
-        let (cpu, table) = match space {
-            Space::Physical => {
-                return self.monitor(None, &format!("xp /{count}i {address:#x}"));
-            }
-            Space::Virtual { cpu, table } => (cpu, table),
-        };
-        self.check_cpu(cpu)?;
-        let listing = || self.monitor(Some(cpu), &format!("x /{count}i {address:#x}"));
-        if table.is_none() && (self.has_debugger() || self.arch == Arch::X86_64) {
-            return listing();
-        }
-        if self.arch == Arch::X86_64 {
-            // Instructions have any length there, so it is the disassembler that has to see them in one piece.
-            return self.with_table(cpu, table.unwrap_or(0), listing);
-        }
-        let view = self.view()?;
-        let mut text = String::new();
-        let (mut at, end) = (address & !3, (address & !3) + count as u64 * 4);
-        while at < end {
-            let physical = self.translate(&view, cpu, table, at)?.physical;
-            let here = ((PAGE - at % PAGE).min(end - at)) / 4;
-            let listing = self.monitor(None, &format!("xp /{here}i {physical:#x}"))?;
-            for line in listing.lines() {
-                text += &moved(line, at.wrapping_sub(physical));
-                text.push('\n');
-            }
-            at += here * 4;
-        }
-        Ok(text)
     }
 }
 
@@ -527,29 +473,8 @@ fn successors(instruction: u32, at: u64, registers: &Registers) -> Option<Vec<u6
 }
 
 /// Bit 55 says which half of the address space it is, and so what the bits above 47 were.
-fn without_signature(address: u64) -> u64 {
+pub(super) fn without_signature(address: u64) -> u64 {
     if address >> 55 & 1 == 1 { address | 0xFFFF_0000_0000_0000 } else { address & 0x0000_FFFF_FFFF_FFFF }
-}
-
-/// A line of the disassembler as it would be if the code were `offset` further on.
-fn moved(line: &str, offset: u64) -> String {
-    let shift = |digits: &str| u64::from_str_radix(digits, 16).ok().map(|a| a.wrapping_add(offset));
-    let parse = || {
-        let (address, rest) = line.strip_prefix("0x")?.split_once(':')?;
-        let address = shift(address)?;
-        let mut words = rest.split_whitespace();
-        let mnemonic = words.nth(1).unwrap_or("");
-        let jumps = matches!(mnemonic, "b" | "bl" | "cbz" | "cbnz" | "tbz" | "tbnz" | "adr" | "adrp")
-            || mnemonic.starts_with("b.")
-            || mnemonic.starts_with("bc.");
-        let target = jumps.then(|| rest.rfind("0x")).flatten();
-        let rest = match target.and_then(|at| Some((at, shift(rest[at + 2..].trim_end())?))) {
-            Some((at, target)) => format!("{}{target:#x}", &rest[..at]),
-            None => rest.to_owned(),
-        };
-        Some(format!("{address:#x}:{rest}"))
-    };
-    parse().unwrap_or_else(|| line.to_owned())
 }
 
 #[cfg(test)]
@@ -606,20 +531,5 @@ mod tests {
         assert_eq!(to(0xD69F_03E0), None); // eret
         assert_eq!(without_signature(0x0080_8000_1234_5678), 0xFFFF_8000_1234_5678);
         assert_eq!(without_signature(0x1234_7FFF_1234_5678), 0x0000_7FFF_1234_5678);
-    }
-
-    #[test]
-    fn listings_show_the_addresses_the_guest_uses() {
-        let offset = 0xffff_8000_4000_0000;
-        let at = |line| moved(line, offset);
-        assert_eq!(
-            at("0x41000000:  f9400a62  ldr      x2, [x19, #0x10]"),
-            "0xffff800081000000:  f9400a62  ldr      x2, [x19, #0x10]"
-        );
-        assert_eq!(
-            at("0x41000004:  54000041  b.ne     #0x4100000c"),
-            "0xffff800081000004:  54000041  b.ne     #0xffff80008100000c"
-        );
-        assert_eq!(at("no address"), "no address");
     }
 }

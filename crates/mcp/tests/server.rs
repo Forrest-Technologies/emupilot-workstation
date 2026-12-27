@@ -3,13 +3,13 @@
 #[path = "../../core/tests/lab/mod.rs"]
 mod lab;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use emupilot_core::agents::Right;
 use emupilot_core::base64;
 use emupilot_core::model::AccelChoice;
@@ -27,6 +27,8 @@ struct Site {
     denied: Mutex<HashSet<&'static str>>,
     asked: Mutex<Vec<String>>,
     noticed: Mutex<Vec<String>>,
+    /// What there is on the internet. Without anything, it is the real one.
+    web: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl Site {
@@ -37,6 +39,7 @@ impl Site {
             denied: Mutex::default(),
             asked: Mutex::default(),
             noticed: Mutex::default(),
+            web: Mutex::default(),
         })
     }
 }
@@ -65,6 +68,16 @@ impl Host for Site {
     fn delete(&self, vm: &Arc<Vm>) -> Result<()> {
         self.vms.lock().unwrap().retain(|v| v.id != vm.id);
         vm.delete_from_disk()
+    }
+
+    fn download(&self, link: &str, target: &Path, goes_on: &dyn Fn(u64) -> bool) -> Result<()> {
+        let web = self.web.lock().unwrap();
+        if web.is_empty() {
+            return emupilot_core::download::resume(link, target, goes_on);
+        }
+        let bytes = web.get(link).context("404")?;
+        assert!(goes_on(bytes.len() as u64));
+        Ok(std::fs::write(target, bytes)?)
     }
 
     fn software(&self) -> Result<Software> {
@@ -477,10 +490,80 @@ fn hardware_from_the_outside() {
 /// Makes a machine from a cloud image and works in it. `EMUPILOT_MCP_IMAGE` names the image and
 /// `EMUPILOT_MCP_GUEST` the guest, such as `debian-arm64`. The machine downloads the guest agent. With
 /// `EMUPILOT_MCP_EMULATE` it does without the hypervisor of this computer, which takes several times as long.
+/// The internet has a small image of Debian, a disc that was made smaller, and a page.
 #[test]
-#[ignore = "needs an image and the internet"]
+fn systems_come_from_distributions_and_from_links() {
+    use sha2::Digest;
+    let Some(lab) = Lab::new("mcp-web") else { return };
+    lab.env.prefs.lock().unwrap().vm_folder = Some(lab.dir.clone());
+    let site = Site::new(lab.env.clone());
+    let server = Server::new(site.clone());
+    let mut agent = Agent::connect(&server);
+
+    let images = emupilot_core::image::Images { qemu: &lab.qemu, folder: &lab.dir };
+    images.create("small.qcow2", 64 << 20, false).unwrap();
+    let image = std::fs::read(lab.dir.join("small.qcow2")).unwrap();
+    let sum: String = sha2::Sha512::digest(&image).iter().map(|b| format!("{b:02x}")).collect();
+    let debian = "https://cloud.debian.org/images/cloud/trixie/latest";
+    let mut disc = vec![0u8; 40 << 10];
+    disc[32768..32774].copy_from_slice(b"CD001");
+    disc[32808..32818].copy_from_slice(b"FREEDOS_14");
+    let mut smaller = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    smaller.write_all(&disc).unwrap();
+    *site.web.lock().unwrap() = [
+        (
+            format!("{debian}/SHA512SUMS"),
+            format!(
+                "{sum}  debian-13-generic-arm64.qcow2
+"
+            )
+            .into_bytes(),
+        ),
+        (format!("{debian}/debian-13-generic-arm64.qcow2"), image),
+        ("https://x.org/dos.iso.gz".into(), smaller.finish().unwrap()),
+        ("https://x.org/page".into(), b"<!DOCTYPE html><html>".to_vec()),
+    ]
+    .into();
+
+    let user = json!({ "name": "sam", "password": "secret" });
+    let new = |name: &str, more: Value| {
+        let mut all = json!({ "name": name, "start": false });
+        all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        all
+    };
+    let made = agent.data("create_vm", new("Debian", json!({ "guest": "debian-arm64", "user": user, "disk_gb": 3 })));
+    assert_eq!((&made["guest"], &made["power"]), (&json!("Debian 64-bit ARM"), &json!("Powered off")));
+    let details = agent.data("get_vm", json!({ "vm": "Debian" }));
+    assert_eq!(details["disks"][0]["size_gb"], 3, "{details}");
+    assert!(site.vms()[0].status().config.setup_volume.is_some(), "it is told about its user");
+
+    agent.data("create_vm", new("Dos", json!({ "iso": "https://x.org/dos.iso.gz" })));
+    let details = agent.data("get_vm", json!({ "vm": "Dos" }));
+    assert_eq!(details["guest"], "MS-DOS and FreeDOS", "the label of the disc says it: {details}");
+    let file = details["drives"][0]["media"]["path"].as_str().unwrap_or_else(|| panic!("{details}")).to_owned();
+    assert!(std::fs::read(&file).unwrap() == disc && file.ends_with("-dos.iso"), "{file}");
+    // It is kept, so nobody asks for it again.
+    site.web.lock().unwrap().remove("https://x.org/dos.iso.gz");
+    agent.data("change_vm", json!({ "vm": "Debian", "iso": "https://x.org/dos.iso.gz" }));
+
+    for (name, more, why) in [
+        ("A", json!({ "iso": "https://x.org/page" }), "web page"),
+        ("B", json!({ "iso": "https://x.org/gone.iso" }), "404"),
+        ("C", json!({ "iso": "http://x.org/dos.iso" }), "Only https"),
+        ("D", json!({ "guest": "windows11-arm64", "user": user }), "no image of Windows"),
+        ("E", json!({ "guest": "debian-arm64", "user": { "name": "root", "password": "x" } }), "other than root"),
+    ] {
+        let refusal = agent.refusal("create_vm", new(name, more));
+        assert!(refusal.contains(why), "{name}: {refusal}");
+        assert!(!lab.dir.join(name).exists(), "{name} left something behind");
+    }
+}
+
+/// With `EMUPILOT_MCP_GUEST` alone it is the official one of the distribution.
+#[test]
+#[ignore = "needs the internet and time"]
 fn a_cloud_image_becomes_a_machine() {
-    let Some(image) = std::env::var_os("EMUPILOT_MCP_IMAGE").map(PathBuf::from) else { return };
+    let image = std::env::var_os("EMUPILOT_MCP_IMAGE").map(PathBuf::from);
     let guest = std::env::var("EMUPILOT_MCP_GUEST").unwrap();
     let Some(lab) = Lab::new("mcp-cloud") else { return };
     lab.env.prefs.lock().unwrap().vm_folder = Some(lab.dir.clone());
@@ -488,14 +571,20 @@ fn a_cloud_image_becomes_a_machine() {
     let server = Server::new(site.clone());
     let mut agent = Agent::connect(&server);
     let start = Instant::now();
-    agent.tool(
-        "create_vm",
-        json!({
-            "name": "Cloud", "guest": guest, "disk_image": image, "disk_gb": 6,
-            "emulate": std::env::var_os("EMUPILOT_MCP_EMULATE").is_some(),
-            "user": { "name": "tester", "password": "secret-123" },
-        }),
-    );
+    let mut new = json!({
+        "name": "Cloud", "guest": guest, "disk_gb": 6,
+        "emulate": std::env::var_os("EMUPILOT_MCP_EMULATE").is_some(),
+        "user": { "name": "tester", "password": "secret-123" },
+    });
+    if let Some(image) = image {
+        new["disk_image"] = json!(image);
+    }
+    while let outcome = agent.try_tool("create_vm", new.clone())
+        && outcome.failed
+    {
+        assert!(outcome.text.contains("goes on by itself"), "{}", outcome.text);
+        println!("{}", outcome.text);
+    }
     println!("created after {:?}", start.elapsed());
     let mut state = Value::Null;
     for _ in 0..8 {
@@ -570,7 +659,8 @@ fn a_cloud_image_becomes_a_machine() {
     agent.tool("run_command", json!({ "command": "su tester -c 'mkdir ~/Desktop'" }));
     vm.send_files(&[to.join("a")]).unwrap();
     vm.send_files(&[to.join("a"), big.clone()]).unwrap();
-    let find = r"cd /home/tester && find . -name '[aDb]*' ! -path './.*' -printf '%p %u:%g\n'";
+    // The find of Alpine knows less than others, so somebody else says whose they are.
+    let find = r"cd /home/tester && find . -name '[aDb]*' ! -path './.*' -exec stat -c '%n %U:%G' {} \;";
     let found = agent.tool("run_command", json!({ "command": find })).text;
     let names = found.lines().filter(|l| l.starts_with("./"));
     let mut names: Vec<&str> = names.map(|l| l.strip_suffix(" tester:tester").expect(l)).collect();
@@ -594,7 +684,7 @@ fn a_cloud_image_becomes_a_machine() {
 
     let _ = std::fs::remove_dir_all(&to);
     let who = agent.tool("run_command", json!({ "command": "su tester -c 'sudo -n id -un'" })).text;
-    println!("sudo: {who}");
+    assert!(who.starts_with("root\n"), "{who}");
     let off = agent.data("set_power", json!({ "action": "shut_down", "wait_seconds": 90 }));
     assert_eq!(off["power"], "Powered off", "{off}");
 }

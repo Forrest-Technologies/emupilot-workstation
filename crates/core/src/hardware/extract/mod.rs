@@ -7,7 +7,7 @@ mod forms;
 mod fresh;
 mod imports;
 mod macho;
-mod programs;
+pub(super) mod programs;
 mod source;
 mod streams;
 mod things;
@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use super::atlas::{Atlas, Range, Rights, Scheme, Step, size};
 use super::memory::Region;
 use super::paging::PAGE;
-use super::{Hardware, Kind, Registers, Space, is_plain_name};
+use super::{Hardware, Instruction, Kind, Registers, Space, is_plain_name};
 use crate::model::Arch;
 use dos::Segments;
 pub use dos::with_large_part;
@@ -360,23 +360,18 @@ impl Hardware {
 
     /// Instructions up to the end of a range.
     fn code(&self, space: Space, start: u64, length: u64) -> Result<String> {
-        const AT_ONCE: u32 = 1000;
+        const AT_ONCE: u32 = 2000;
         let end = start + length;
         let (mut text, mut at) = (String::new(), start);
         while at < end {
-            let listing = self.disassemble(space, at, AT_ONCE)?;
-            let address = |line: &str| u64::from_str_radix(line.trim().strip_prefix("0x")?.split(':').next()?, 16).ok();
-            let lines: Vec<(u64, &str)> = listing.lines().filter_map(|l| Some((address(l)?, l))).collect();
-            // Where the last one ends is not said, so it is left for the next round.
-            let next = lines.last().map_or(end, |l| l.0);
-            for (_, line) in lines.iter().filter(|(a, _)| *a < end && (*a < next || lines.len() == 1)) {
-                text += line.trim();
-                text.push('\n');
-            }
-            if next <= at {
-                break;
-            }
-            at = next;
+            let Ok(mut all) = self.instructions(space, at, AT_ONCE) else {
+                // The notes say which pages are missing.
+                at = (at | (PAGE - 1)).saturating_add(1);
+                continue;
+            };
+            at = all.last().map_or(end, Instruction::end);
+            all.retain(|instruction| instruction.address < end);
+            text += &self.listing(&all);
         }
         ensure!(!text.is_empty(), "There are no instructions to show.");
         Ok(text)

@@ -2,10 +2,12 @@
 //!
 //! There are two ways to QEMU. [`bus`] shares the memory of a virtio GPU's screen and hears about every change at
 //! once. [`rfb`] is the VNC server, which looks for changes 30 times a second and sends them as pixels. It serves
-//! the simple adapters, whose memory cannot be shared, and steps in whenever the other one is not available.
+//! the simple adapters, whose memory cannot be shared, and steps in whenever the other one is not available. Desktops of
+//! spaces come the same way, from another server.
 
 #[cfg(windows)]
 mod bus;
+mod clipboard;
 mod rfb;
 
 #[cfg(windows)]
@@ -76,6 +78,8 @@ pub enum DisplayEvent {
     Cursor,
     /// The guest switched between positions and relative motion.
     Pointer,
+    /// A program on a desktop copied something, or wants to have what we offered.
+    Clipboard,
     Closed,
 }
 
@@ -241,6 +245,8 @@ struct Shared {
     visibility: Condvar,
     /// Changes the guest made, for measurements.
     updates: AtomicU32,
+    copied: Mutex<Option<String>>,
+    is_asked: AtomicBool,
 }
 
 impl Shared {
@@ -258,6 +264,8 @@ impl Shared {
             viewers: Mutex::new(Viewers { window: true, others: 0 }),
             visibility: Condvar::new(),
             updates: AtomicU32::new(0),
+            copied: Mutex::new(None),
+            is_asked: AtomicBool::new(false),
         }
     }
 
@@ -292,6 +300,9 @@ trait Link: Send + Sync {
     fn width_step(&self) -> usize;
     /// Whether [`button::SIDE`] and [`button::EXTRA`] arrive.
     fn has_side_buttons(&self) -> bool;
+    /// A key by what it means, which only desktops understand.
+    fn symbol(&self, _symbol: u32, _down: bool) {}
+    fn tell(&self, _word: &clipboard::Word) {}
     fn close(&self);
 }
 
@@ -358,9 +369,14 @@ impl Display {
         };
         #[cfg(unix)]
         let detour = None;
-        let mut display = rfb::connect(route.vnc, on_event)?;
+        let mut display = rfb::connect(route.vnc, rfb::Peer::Machine, on_event)?;
         display.detour = detour;
         Ok(display)
+    }
+
+    /// Shows what an X server for programs draws. `path` is its socket.
+    pub fn connect_desktop(path: &Path, on_event: impl Fn(DisplayEvent) + Send + Sync + 'static) -> Result<Self> {
+        rfb::connect(path, rfb::Peer::Desktop, Arc::new(on_event))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -441,6 +457,41 @@ impl Display {
     /// `scancode` is a PC set 1 make code; `extended` marks keys with an `E0` prefix.
     pub fn key(&self, scancode: u8, extended: bool, down: bool) {
         self.link.key(scancode, extended, down);
+    }
+
+    /// Presses or releases a letter on a desktop, whether or not a keyboard has it.
+    pub fn letter(&self, letter: char, down: bool) {
+        let symbol = match letter {
+            '\n' | '\r' => 0xFF0D,
+            '\t' => 0xFF09,
+            '\u{8}' => 0xFF08,
+            '\u{1b}' => 0xFF1B,
+            ' '..='~' | '\u{a0}'..='\u{ff}' => letter as u32,
+            other if other.is_control() => return,
+            other => 0x0100_0000 | other as u32,
+        };
+        self.link.symbol(symbol, down);
+    }
+
+    /// Tells the programs of a desktop that they could have a text. They ask for it when somebody pastes.
+    pub fn offer(&self) {
+        self.link.tell(&clipboard::Word::Has(true));
+    }
+
+    /// Whether a program asked since the last call.
+    pub fn take_question(&self) -> bool {
+        self.shared.is_asked.swap(false, Ordering::SeqCst)
+    }
+
+    /// What to answer to that.
+    pub fn provide(&self, text: &str) {
+        let is_short = text.len() < clipboard::MOST / 2;
+        self.link.tell(&clipboard::Word::Text(if is_short { text.into() } else { String::new() }));
+    }
+
+    /// What a program of a desktop copied since the last call.
+    pub fn take_copied(&self) -> Option<String> {
+        self.shared.copied.lock().unwrap().take()
     }
 
     pub fn pointer(&self, x: usize, y: usize, buttons: u8) {

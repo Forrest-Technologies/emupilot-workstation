@@ -279,9 +279,12 @@ impl Vm {
     }
 }
 
-/// Prints the desktop, or the home folder without one: of whoever has a session on the screen, else the first account of a person, else root.
+/// Prints the desktop, or the home folder without one: of whoever has a session on the screen, else the first account of a
+/// person, else root. The images of some distributions bring an account that nobody can sign in to, like Alpine's.
 const FIND_DESKTOP: &str = r#"
 user=$(loginctl list-sessions --no-legend 2>/dev/null | awk '$2 >= 1000 && $2 < 60000 { print $3; exit }')
+[ -n "$user" ] || user=$(awk -F: 'FNR == NR { if ($2 !~ /^[!*]/) opens[$1]; next }
+    $3 >= 1000 && $3 < 60000 && $1 in opens { print $1; exit }' /etc/shadow /etc/passwd 2>/dev/null)
 [ -n "$user" ] || user=$(awk -F: '$3 >= 1000 && $3 < 60000 { print $1; exit }' /etc/passwd)
 [ -n "$user" ] || user=root
 home=$(awk -F: -v user="$user" '$1 == user { print $6; exit }' /etc/passwd)

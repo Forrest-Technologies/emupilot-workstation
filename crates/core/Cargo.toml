@@ -7,6 +7,9 @@ publish.workspace = true
 repository.workspace = true
 description = "UI-free engine for EmuPilot Workstation: VM model, QEMU control, snapshots, display protocol"
 
+[lints]
+workspace = true
+
 [dependencies]
 emupilot-machine.workspace = true
 anyhow.workspace = true
@@ -27,6 +30,9 @@ lz4_flex.workspace = true
 lzma-rust2.workspace = true
 ruzstd.workspace = true
 iced-x86.workspace = true
+yaxpeax-arm.workspace = true
+yaxpeax-arch.workspace = true
+disarm64.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [

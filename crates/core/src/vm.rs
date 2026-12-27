@@ -111,8 +111,6 @@ pub struct Env {
     /// Executable started with `--lan-switch <socket>` for LAN segments.
     #[cfg(windows)]
     pub switch_exe: PathBuf,
-    #[cfg(unix)]
-    pub direct_linux: bool,
     pub prefs: Mutex<Prefs>,
     pub sink: Box<dyn Fn(Event) + Send + Sync>,
 }
@@ -121,6 +119,11 @@ impl Env {
     pub fn qemu(&self) -> Result<Qemu> {
         let configured = self.prefs.lock().unwrap().qemu_dir.clone();
         Qemu::locate(configured.as_deref())
+    }
+
+    /// Where images are kept that were downloaded.
+    pub fn images(&self) -> PathBuf {
+        self.run_dir.parent().unwrap_or(&self.run_dir).join("images")
     }
 
     fn ensure_switch(&self, segment: &str) -> Result<()> {
@@ -250,6 +253,15 @@ pub struct Vm {
     pub(crate) knowledge: crate::hardware::atlas::Knowledge,
 }
 
+/// How a machine starts that was made for Android, where the app brings a kernel with it.
+pub const WAY_TO_START: &str = "emupilotMobileBoot";
+
+/// Whether it is that kernel, which starts without firmware.
+#[cfg(unix)]
+fn starts_kernel(config: &VmConfig) -> bool {
+    config.unknown.get(WAY_TO_START).is_some_and(|way| *way == 0)
+}
+
 #[derive(Serialize, Deserialize)]
 struct RunRecord {
     pid: u32,
@@ -305,7 +317,14 @@ impl Vm {
     }
 
     pub fn log_file(&self) -> PathBuf {
-        self.folder().join("emupilot-workstation.log")
+        self.folder().join(&self.log_names()[0])
+    }
+
+    /// The log, and the one of the time before.
+    pub(crate) fn log_names(&self) -> [String; 2] {
+        // There, all machines that were made in the app share a folder.
+        let start = if cfg!(target_os = "android") { self.stem() } else { "emupilot-workstation".into() };
+        [format!("{start}.log"), format!("{start}-previous.log")]
     }
 
     pub fn status(&self) -> Status {
@@ -551,19 +570,17 @@ impl Vm {
         #[cfg(unix)]
         let persistent_config = config.clone();
         #[cfg(unix)]
-        if self.env.direct_linux {
+        if starts_kernel(&config) {
             config.firmware = crate::model::Firmware::Bios;
-            config.options.extra_args.extend(
-                [
-                    "-kernel",
-                    "vmlinuz-lts",
-                    "-initrd",
-                    "initramfs-lts",
-                    "-append",
-                    "modules=loop,squashfs,sd-mod,usb-storage console=tty0 console=ttyAMA0,115200",
-                ]
-                .map(String::from),
-            );
+            // It may be next to the machine, or where the firmware is.
+            let file = |name: &str| match self.folder().join(name).is_file() {
+                true => name.to_owned(),
+                false => qemu.share(name).to_string_lossy().into_owned(),
+            };
+            let words = "modules=loop,squashfs,sd-mod,usb-storage console=tty0 console=ttyAMA0,115200";
+            let (kernel, initrd) = (file("vmlinuz-lts"), file("initramfs-lts"));
+            let all = ["-kernel", &kernel, "-initrd", &initrd, "-append", words];
+            config.options.extra_args.extend(all.map(String::from));
         }
         let nvram = self.prepare_nvram(&config, &qemu)?;
         for nic in &config.nics {
@@ -606,18 +623,16 @@ impl Vm {
         #[cfg(unix)]
         let child = {
             let mut command = Command::new(&binary);
-            crate::host::configure(&mut command)?;
             #[cfg(target_os = "android")]
-            command.args(["-L", "."]);
+            command.arg("-L").arg(qemu.share(""));
             command
                 .args(&arguments)
                 .args(["-serial", "stdio"])
                 .current_dir(self.folder())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(log)
-                .spawn()
-                .context("Starting local QEMU")?
+                .stderr(log);
+            crate::host::spawn(command).context("Starting local QEMU")?
         };
         let process = Process::from_child(child);
         let record = RunRecord { pid: process.pid, created: process.created(), whpx: accel == Accel::Whpx };
@@ -1125,7 +1140,8 @@ impl Vm {
     pub fn suspend(&self) -> Result<()> {
         let session = self.live()?;
         let _operation = self.begin("Suspending")?;
-        if let Some(blocker) = self.lock().state_blocker.clone() {
+        let blocker = self.lock().state_blocker.clone();
+        if let Some(blocker) = blocker {
             bail!("{}", explain_blocker(&blocker));
         }
         let was = self.power();
@@ -1661,7 +1677,7 @@ impl Vm {
     fn start_log(&self, binary: &Path, arguments: &[String]) -> Result<File> {
         let path = self.log_file();
         if path.exists() {
-            let _ = std::fs::rename(&path, self.folder().join("emupilot-workstation-previous.log"));
+            let _ = std::fs::rename(&path, self.folder().join(&self.log_names()[1]));
         }
         let mut log = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
         let quoted: Vec<_> =

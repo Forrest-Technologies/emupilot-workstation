@@ -11,7 +11,7 @@ use emupilot_core::hardware::extract::{Form, Nature, Wanted};
 use emupilot_core::hardware::{Hardware, Kind, Space};
 use emupilot_core::model::AccelChoice;
 use emupilot_core::vm::{Power, Vm};
-use lab::{Lab, until};
+use lab::{Lab, free_place, until};
 
 const HERE: Space = Space::Virtual { cpu: 0, table: None };
 
@@ -20,13 +20,6 @@ fn start(lab: &Lab, guest: &str) -> Arc<Vm> {
     vm.power_on(false).unwrap();
     until("variables", || vm.firmware_variables().is_ok_and(|v| v.iter().any(|v| v.name == "BootOrder")));
     vm
-}
-
-/// Memory that the firmware leaves alone.
-fn free_place(hardware: &Hardware) -> u64 {
-    let map = hardware.map(false).unwrap();
-    let ram = map.iter().filter(|r| r.kind == Kind::Ram).max_by_key(|r| r.last - r.start).unwrap();
-    ram.start + (80 << 20)
 }
 
 fn wanted(space: Space, start: u64, length: Option<u64>, form: Form) -> Wanted {
@@ -49,7 +42,7 @@ fn programs_become_files(hardware: &Hardware) {
     assert!(made.bytes.windows(32).any(|w| w == code), "the code is in the file");
 }
 
-fn data_is_recognized_and_unpacked(hardware: &Hardware) {
+fn data_is_recognized_and_unpacked(vm: &Vm, hardware: &Hardware) {
     let place = free_place(hardware);
     let text: Vec<u8> = (0..9000u32).flat_map(|i| format!("{i} bottles\n").into_bytes()).collect();
     let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
@@ -76,11 +69,13 @@ fn data_is_recognized_and_unpacked(hardware: &Hardware) {
 
     let unknown = hardware.extract(&wanted(Space::Physical, place + 0x50, None, Form::Raw)).unwrap_err().to_string();
     assert!(unknown.contains("Say how much"), "{unknown}");
+    // Flash and the memory of the display turn from devices into memory and back while the firmware uses them.
+    vm.pause().unwrap();
     let map = hardware.map(false).unwrap();
-    // Flash is a device only while the firmware writes to it, and memory again a moment later.
-    let device = map.iter().find(|r| r.kind == Kind::Device && !r.name.contains("flash")).unwrap();
+    let device = map.iter().find(|r| r.kind == Kind::Device).unwrap();
     let refused = hardware.examine(Space::Physical, device.start).unwrap_err().to_string();
     assert!(refused.contains("device"), "{refused}");
+    vm.resume().unwrap();
 }
 
 /// The code of the first program, what it decodes, with which key, and what the registers hold at first.
@@ -281,7 +276,7 @@ fn everything(name: &str, guest: &str, is_pc: bool) {
     let vm = start(&lab, guest);
     let hardware = vm.hardware().unwrap().signed("Tester");
     programs_become_files(&hardware);
-    data_is_recognized_and_unpacked(&hardware);
+    data_is_recognized_and_unpacked(&vm, &hardware);
     names_stay_while_addresses_change(&hardware);
     code_that_was_just_made_is_caught(&vm, is_pc);
     callers_are_found_on_the_stack(&vm, is_pc);

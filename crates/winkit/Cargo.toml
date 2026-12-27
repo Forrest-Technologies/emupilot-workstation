@@ -7,6 +7,9 @@ publish.workspace = true
 repository.workspace = true
 description = "Clipboard and image helpers shared by the app and the guest tools"
 
+[lints]
+workspace = true
+
 [dependencies]
 windows = { version = "0.101", features = [
   "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Storage_FileSystem", "Win32_System_Com",

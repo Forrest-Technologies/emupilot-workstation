@@ -198,6 +198,8 @@ pub const GUESTS: &[Guest] = &[
     linux("linux-arm64", "Other Linux 64-bit ARM", A64),
     Guest { easy_install: EasyInstall::Ubuntu, ..linux("ubuntu-x64", "Ubuntu 64-bit", X64) },
     linux("debian-x64", "Debian 64-bit", X64),
+    linux("arch-x64", "Arch Linux 64-bit", X64),
+    linux("opensuse-x64", "openSUSE 64-bit", X64),
     Guest { easy_install: EasyInstall::Kickstart, ..linux("fedora-x64", "Fedora 64-bit", X64) },
     Guest { easy_install: EasyInstall::Kickstart, ..linux("rhel-x64", "Red Hat Enterprise Linux 64-bit", X64) },
     Guest { memory_mib: 1024, min_memory_mib: 256, disk_gib: 8, cores: 2, ..linux("alpine-x64", "Alpine Linux", X64) },
@@ -313,7 +315,10 @@ pub fn detect(volume_label: &str) -> Option<&'static Guest> {
         return pick("rhel-arm64", "rhel-x64");
     }
     if has("OPENSUSE") || has("SUSE") {
-        return pick("opensuse-arm64", "linux-x64");
+        return pick("opensuse-arm64", "opensuse-x64");
+    }
+    if label.starts_with("ARCH_2") {
+        return pick("", "arch-x64");
     }
     if has("ALPINE") {
         return pick("alpine-arm64", "alpine-x64");
@@ -364,6 +369,7 @@ mod tests {
         assert_eq!(id("GRTMPVOL_EN"), Some("windows-xp"));
         assert_eq!(id("WIN98 SE"), Some("windows-98"));
         assert_eq!(id("OpenBSD/arm64   7.8 Install CD"), Some("openbsd-arm64"));
+        assert_eq!(id("ARCH_202612"), Some("arch-x64"));
         assert_eq!(id("MY_BACKUP"), None);
     }
 

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use emupilot_core::catalog::GUESTS;
+use emupilot_core::hardware::{Hardware, Kind};
 use emupilot_core::host::{Host, Qemu};
 use emupilot_core::library::{NewDisk, NewVm};
 use emupilot_core::model::VmConfig;
@@ -40,8 +41,6 @@ impl Lab {
             run_dir: dir.join("run"),
             #[cfg(windows)]
             switch_exe: PathBuf::from("unused"),
-            #[cfg(unix)]
-            direct_linux: false,
             prefs: Mutex::new(Prefs::default()),
             sink: Box::new(move |event| {
                 if let Event::Problem { title, detail, .. } = event {
@@ -94,4 +93,12 @@ pub fn until(what: &str, mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Memory that the firmware leaves alone, with at least 64 MB behind it. The firmware is at both ends of the memory,
+/// and how far it reaches differs between versions: in QEMU 11.2 it takes up to 128 MB at the start on ARM.
+pub fn free_place(hardware: &Hardware) -> u64 {
+    let map = hardware.map(false).unwrap();
+    let ram = map.iter().filter(|r| r.kind == Kind::Ram).max_by_key(|r| r.last - r.start).unwrap();
+    ram.start + (192 << 20)
 }

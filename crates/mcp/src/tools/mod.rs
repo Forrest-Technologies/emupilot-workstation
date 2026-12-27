@@ -8,6 +8,8 @@ mod hardware;
 mod machines;
 pub mod resources;
 mod screen;
+pub mod seat;
+mod sources;
 pub mod state;
 
 use std::sync::Arc;
@@ -144,6 +146,11 @@ impl Call<'_> {
 
     /// A file or folder of this computer that the agent may use.
     pub fn local(&self, path: &str, write: bool) -> Result<std::path::PathBuf> {
+        if let Some(place) = self.host().place(path) {
+            let path = place?;
+            self.host().allow(&self.caller, &Right::Files { path: path.clone(), write })?;
+            return Ok(path);
+        }
         let path = real_path(path)?;
         let env = self.host().env();
         // Whoever can write there decides what QEMU does, and could leave the virtual machine.
@@ -177,31 +184,46 @@ pub fn may_reach_hardware(host: &dyn Host) -> bool {
 
 /// What a tool does to the world, for programs that ask their user before some uses.
 #[derive(Clone, Copy, PartialEq)]
-enum Effect {
+pub enum Effect {
     Looks,
     Changes,
     /// Something can be lost.
     Destroys,
 }
 
+/// Whose business one use of a tool is, for a host that asks its user before some of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stakes {
+    /// It only looks, or leaves nothing behind.
+    Looks,
+    /// It looks at something that belongs to a person, such as where they are.
+    Private,
+    Acts,
+    /// Nothing brings back what it takes away.
+    Final,
+}
+
 type Work = Box<dyn Fn(&Call, Value) -> Result<Reply> + Send + Sync>;
 
 pub struct Tool {
     pub name: &'static str,
-    title: &'static str,
+    pub title: &'static str,
     description: &'static str,
     input: Value,
     effect: Effect,
+    /// Set where that says more than the effect.
+    stakes: Option<fn(&Value) -> Stakes>,
     pub hardware: bool,
     work: Work,
 }
 
-fn tool<I: DeserializeOwned + JsonSchema + 'static>(
+/// Makes a tool. The comments of `I` are what agents read about its input.
+pub fn tool<I: DeserializeOwned + JsonSchema + 'static>(
     name: &'static str,
     title: &'static str,
     description: &'static str,
     effect: Effect,
-    work: fn(&Call, I) -> Result<Reply>,
+    work: impl Fn(&Call, I) -> Result<Reply> + Send + Sync + 'static,
 ) -> Tool {
     let settings = SchemaSettings::draft2020_12().with(|s| {
         s.meta_schema = None;
@@ -210,21 +232,102 @@ fn tool<I: DeserializeOwned + JsonSchema + 'static>(
     let mut input = settings.into_generator().into_root_schema_for::<I>().to_value();
     simplify(&mut input);
     input.as_object_mut().unwrap().remove("description");
-    let work = move |call: &Call, input: Value| match serde_json::from_value::<I>(input) {
+    let schema = input.clone();
+    let work = move |call: &Call, given: Value| match I::deserialize(&given) {
         Ok(input) => work(call, input),
-        Err(e) => bail!("The input of {name} is not right: {e}."),
+        Err(e) => match misfit("", &schema, &given) {
+            Some(what) => bail!("The input of {name} is not right: {what}."),
+            None => bail!("The input of {name} is not right: {e}."),
+        },
     };
-    Tool { name, title, description, input, effect, hardware: false, work: Box::new(work) }
+    Tool { name, title, description, input, effect, stakes: None, hardware: false, work: Box::new(work) }
+}
+
+/// The first part of some input that is of another kind than the schema wants, in words that say what to give instead.
+fn misfit(place: &str, schema: &Value, given: &Value) -> Option<String> {
+    let kind = match given {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_f64() => "number",
+        Value::Number(_) => "integer",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let fits = |wanted: &str| wanted == kind || wanted == "number" && kind == "integer";
+    let is_fine = match &schema["type"] {
+        Value::String(wanted) => fits(wanted),
+        Value::Array(all) => all.iter().filter_map(Value::as_str).any(fits),
+        // Something that has several forms explains itself.
+        _ => return None,
+    };
+    if !is_fine {
+        let place = if place.is_empty() { "it" } else { &format!("`{place}`") };
+        return Some(format!("{place} has to be {}, not {}", shape(schema, true), brief(&given.to_string(), 60)));
+    }
+    let inside = |name: &str| if place.is_empty() { name.to_owned() } else { format!("{place}.{name}") };
+    match given {
+        Value::Object(given) => {
+            let known =
+                |(name, value): (&String, &Value)| misfit(&inside(name), schema["properties"].get(name)?, value);
+            given.iter().find_map(known)
+        }
+        Value::Array(given) => {
+            given.iter().enumerate().find_map(|(at, value)| misfit(&format!("{place}[{at}]"), &schema["items"], value))
+        }
+        _ => None,
+    }
+}
+
+/// What a schema wants, such as `{name: string, password?: string}`.
+fn shape(schema: &Value, is_open: bool) -> String {
+    let kind = match &schema["type"] {
+        Value::Array(all) => all.iter().filter_map(Value::as_str).find(|kind| *kind != "null").unwrap_or_default(),
+        kind => kind.as_str().unwrap_or("something else"),
+    };
+    match (kind, schema["properties"].as_object()) {
+        ("object", Some(properties)) if is_open => {
+            let needed = |name: &str| schema["required"].as_array().is_some_and(|all| all.iter().any(|n| n == name));
+            let part = |(name, schema): (&String, &Value)| {
+                format!("{name}{}: {}", if needed(name) { "" } else { "?" }, shape(schema, false))
+            };
+            format!("{{{}}}", properties.iter().map(part).collect::<Vec<_>>().join(", "))
+        }
+        ("array", _) => format!("[{}, ...]", shape(&schema["items"], is_open)),
+        _ => kind.into(),
+    }
+}
+
+/// The beginning of a text that may be long.
+fn brief(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((at, _)) => format!("{}...", &text[..at]),
+        None => text.into(),
+    }
 }
 
 impl Tool {
+    /// Says whose business it is to use this with some input.
+    pub fn weighed(mut self, stakes: fn(&Value) -> Stakes) -> Self {
+        self.stakes = Some(stakes);
+        self
+    }
+
+    pub fn stakes(&self, input: &Value) -> Stakes {
+        match (self.stakes, self.effect) {
+            (Some(stakes), _) => stakes(input),
+            (None, Effect::Looks) => Stakes::Looks,
+            (None, _) => Stakes::Acts,
+        }
+    }
+
     fn below(mut self) -> Self {
         self.hardware = true;
         self
     }
 
     /// Changes the input before it is read, to take what models are used to from elsewhere.
-    fn adapting(mut self, adapt: fn(&mut Value)) -> Self {
+    pub fn adapting(mut self, adapt: fn(&mut Value)) -> Self {
         let work = self.work;
         self.work = Box::new(move |call, mut input| {
             adapt(&mut input);
@@ -249,6 +352,35 @@ impl Tool {
 
     pub fn run(&self, call: &Call, input: Value) -> Result<Reply> {
         (self.work)(call, input)
+    }
+
+    /// What some programs would not understand about it, for tests.
+    pub fn faults(&self) -> Vec<String> {
+        let mut faults = Vec::new();
+        let mut fault = |what: String| faults.push(format!("{}: {what}", self.name));
+        if self.input["type"] != "object" || self.input["additionalProperties"] != false {
+            fault(format!("the input is no closed object: {}", self.input));
+        }
+        for word in ["anyOf", "oneOf", "allOf", "$defs", "$schema"] {
+            if self.input.get(word).is_some() {
+                fault(format!("has {word}"));
+            }
+        }
+        let text = self.input.to_string();
+        for word in ["\"null\"", "$ref"] {
+            if text.contains(word) {
+                fault(format!("has {word}"));
+            }
+        }
+        for (property, schema) in self.input["properties"].as_object().into_iter().flatten() {
+            if !schema["description"].is_string() {
+                fault(format!("{property} is not explained: {schema}"));
+            }
+        }
+        if self.description.len() >= 1600 {
+            fault("takes too much space".into());
+        }
+        faults
     }
 }
 
@@ -339,6 +471,12 @@ impl Reply {
         self
     }
 
+    /// What it says, if that is about something that did not work.
+    pub fn failure(&self) -> Option<String> {
+        let text = self.content.iter().find_map(|part| part["text"].as_str());
+        self.failed.then(|| text.unwrap_or("It did not work.").to_owned())
+    }
+
     pub fn into_result(self) -> Value {
         json!({ "content": self.content, "isError": self.failed })
     }
@@ -351,7 +489,7 @@ pub fn all() -> Vec<Tool> {
 }
 
 /// Shortens a text in the middle, where it hurts least, and says so.
-fn shortened(text: &str, limit: usize) -> String {
+pub fn shortened(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
@@ -361,7 +499,7 @@ fn shortened(text: &str, limit: usize) -> String {
 }
 
 /// `1.5 GB`
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     match bytes {
         0..1024 => format!("{bytes} bytes"),
         1024..0x10_0000 => format!("{:.0} KB", bytes as f64 / 1024.0),
@@ -386,20 +524,35 @@ mod tests {
 
     #[test]
     fn schemas_are_ones_every_program_understands() {
-        for tool in all() {
-            let name = tool.name;
-            assert_eq!(tool.input["type"], "object", "{name}");
-            for word in ["anyOf", "oneOf", "allOf", "$ref", "$defs", "$schema"] {
-                assert!(tool.input.get(word).is_none(), "{name} has {word}: {}", tool.input);
-            }
-            let text = tool.input.to_string();
-            assert!(!text.contains("\"null\"") && !text.contains("$ref"), "{name}: {text}");
-            assert_eq!(tool.input["additionalProperties"], false, "{name}");
-            for (property, schema) in tool.input["properties"].as_object().into_iter().flatten() {
-                assert!(schema["description"].is_string(), "{name}.{property} is not explained: {schema}");
-            }
-            assert!(tool.description.len() < 1600, "{name} takes too much space");
-        }
+        let faults: Vec<String> = all().iter().flat_map(Tool::faults).collect();
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    #[test]
+    fn wrong_input_is_answered_with_what_is_right() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "size": { "type": ["number", "null"] },
+                "user": {
+                    "type": "object",
+                    "properties": { "name": { "type": "string" }, "keys": { "type": "array", "items": { "type": "string" } } },
+                    "required": ["name"],
+                },
+            },
+        });
+        let misfit = |given: Value| misfit("", &schema, &given).unwrap_or_default();
+        assert_eq!(
+            misfit(json!({ "name": "a", "user": "dev" })),
+            "`user` has to be {name: string, keys?: [string, ...]}, not \"dev\""
+        );
+        assert_eq!(misfit(json!({ "user": { "keys": ["a", 5] } })), "`user.keys[1]` has to be string, not 5");
+        assert_eq!(misfit(json!({ "size": "5" })), "`size` has to be number, not \"5\"");
+        assert_eq!(misfit(json!([])), "it has to be {name?: string, size?: number, user?: object}, not []");
+        // What it does not find is left to those who read the input.
+        assert_eq!(misfit(json!({ "size": 5, "other": true })), "");
+        assert_eq!(brief("äöü", 2), "äö...");
     }
 
     #[test]

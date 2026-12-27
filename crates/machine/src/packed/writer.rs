@@ -93,7 +93,8 @@ impl Writer {
             let stored = worker.join().map_err(|_| anyhow!("compressing failed unexpectedly"))?;
             stored.into_iter().for_each(|(block, entry)| self.index.set(block, entry));
         }
-        if let Some(problem) = self.shared.problem.lock().unwrap().take() {
+        let problem = self.shared.problem.lock().unwrap().take();
+        if let Some(problem) = problem {
             return Err(problem).context("writing the compressed disk");
         }
         let bytes = self.index.encode();

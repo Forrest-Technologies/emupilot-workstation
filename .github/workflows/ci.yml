@@ -236,7 +236,7 @@ jobs:
       - run: cargo clippy --locked -p emupilot-machine -p emupilot-tools-proto -p emupilot-core -p emupilot-mcp --all-targets -- -D warnings
       - run: cargo test --locked -p emupilot-machine -p emupilot-tools-proto
       - run: cargo test --locked -p emupilot-core --lib --test local_host
-      - run: cargo test --locked -p emupilot-mcp --lib
+      - run: cargo test --locked -p emupilot-mcp --lib --test http
       - name: Build the native Rust console
         run: |
           cargo build --locked --release -p emupilot-core --example emupilot-console
@@ -272,6 +272,17 @@ jobs:
           name: console-${{ matrix.os }}
           path: emupilot-console.tar.gz
           if-no-files-found: error
+  # The part of the Android app that runs Linux systems next to Android. It works the same on any ARM64 Linux.
+  spaces:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo clippy --locked -p emupilot-space -p emupilot-android --all-targets -- -D warnings
+      # The tests of the app use this program.
+      - run: cargo build --locked -p emupilot-space
+      - run: cargo test --locked -p emupilot-space -p emupilot-android
   # Memory, processors and devices of a guest on hosts other than Windows. The QEMU of Ubuntu comes without the firmware
   # these tests start, and the one of Homebrew has it.
   unix-hardware:
@@ -301,16 +312,19 @@ jobs:
       - run: rustup target add aarch64-linux-android
       - name: Link ARM64 NativeActivity
         run: |
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          clang="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang/aarch64-linux-android28-clang"
+          export CC_aarch64_linux_android="$clang/aarch64-linux-android28-clang" AR_aarch64_linux_android="$clang/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-          cargo clippy --locked -p emupilot-android --target aarch64-linux-android -- -D warnings
-          cargo build --locked -p emupilot-android --target aarch64-linux-android --release
+          cargo clippy --locked -p emupilot-android -p emupilot-space --target aarch64-linux-android -- -D warnings
+          cargo build --locked -p emupilot-android -p emupilot-space --target aarch64-linux-android --release
           cargo test --locked -p emupilot-machine -p emupilot-tools-proto --target aarch64-linux-android --no-run
 
       - name: Assemble, sign and verify the APK
         env:
           VERSION: ${{ inputs.version }}
           OUT: ${{ runner.temp }}/apk
+          LICENSES: ${{ runner.temp }}/rust-libraries.txt
           # Only releases are signed with the release key, so that every one of them installs over the last.
           KEYSTORE_BASE64: ${{ inputs.version && secrets.ANDROID_RELEASE_KEYSTORE || '' }}
           KEYSTORE_PASSWORD: ${{ inputs.version && secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD || '' }}
@@ -326,6 +340,7 @@ jobs:
               export KEYSTORE="$RUNNER_TEMP/release.p12"
               base64 -d <<< "$KEYSTORE_BASE64" > "$KEYSTORE"
           fi
+          bash .github/licenses.sh "$LICENSES" --manifest-path crates/android/Cargo.toml --target aarch64-linux-android
           bash crates/android/ci-package.sh
           rm -f "$RUNNER_TEMP/release.p12"
       - uses: actions/upload-artifact@v4

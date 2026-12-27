@@ -22,6 +22,14 @@ while read -r path hash rest; do
     dpkg-deb -x "$deb" "$work/out"
 done < "$here/packages.txt"
 cp "$here/packages.txt" "$assets/packages.txt"
+# Android has no /etc/resolv.conf, and this one belongs to another app. Guests find no names without it, so QEMU gets to
+# look for the file that EmuPilot puts into the folder of each machine. The text keeps its length.
+theirs=/data/data/com.termux/files/usr/etc/resolv.conf
+ours=.resolv.conf
+slirp=$(readlink -f "$prefix/lib/libslirp.so")
+test "$(grep -aoF "$theirs" "$slirp" | wc -l)" = 1
+LC_ALL=C sed -i "s|$theirs|$ours$(printf '\\x00%.0s' $(seq $((${#theirs} - ${#ours}))))|" "$slirp"
+test "$(grep -aoF "$theirs" "$slirp" | wc -l)" = 0
 while read -r name; do
     case "$name" in
         qemu-*) cp "$prefix/bin/$name" "$libs/lib$name.so" ;;
@@ -32,7 +40,7 @@ while read -r name; do
         *) echo "Unknown library name $name" >&2; exit 1 ;;
     esac
 done < "$here/libraries.txt"
-for file in edk2-x86_64-code.fd edk2-i386-vars.fd bios-256k.bin vgabios-stdvga.bin kvmvapic.bin linuxboot_dma.bin efi-e1000e.rom edk2-aarch64-code.fd edk2-arm-vars.fd edk2-licenses.txt keymaps/en-us vgabios-virtio.bin efi-virtio.rom; do
+for file in edk2-x86_64-code.fd edk2-x86_64-secure-code.fd edk2-i386-vars.fd edk2-aarch64-code.fd edk2-arm-vars.fd edk2-licenses.txt bios-256k.bin kvmvapic.bin linuxboot_dma.bin vgabios-stdvga.bin vgabios-virtio.bin vgabios-vmware.bin vgabios-cirrus.bin vgabios-ramfb.bin efi-virtio.rom efi-e1000.rom efi-e1000e.rom efi-rtl8139.rom efi-pcnet.rom efi-ne2k_pci.rom efi-vmxnet3.rom pxe-eepro100.rom keymaps/en-us; do
     cp "$prefix/share/qemu/$file" "$assets/$file"
 done
 for file in "$prefix"/share/doc/*/copyright; do

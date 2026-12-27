@@ -28,7 +28,8 @@ pub struct Fetches {
 
 impl Fetches {
     pub fn finish(&self, request: u64, part: Part) {
-        if let Some(waiting) = self.waiting.lock().unwrap().remove(&request) {
+        let waiting = self.waiting.lock().unwrap().remove(&request);
+        if let Some(waiting) = waiting {
             let _ = waiting.send(part);
         }
     }

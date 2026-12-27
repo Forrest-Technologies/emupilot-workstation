@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use emupilot_core::catalog::{self, EasyInstall, Family, Guest};
+use emupilot_core::cloud::{READY, Ready};
 use emupilot_core::host::tap_adapters;
 use emupilot_core::iso;
 use emupilot_core::library::{NewDisk, NewVm, free_name, inspect_disk};
@@ -37,6 +38,9 @@ const BROWSE: Id = 24;
 const DETECTED: Id = 25;
 const EASY: Id = 26;
 const LATER: Id = 27;
+const READY_MADE: Id = 28;
+const READY_SYSTEM: Id = 29;
+const SOURCES: [Id; 4] = [READY_MADE, DISC, IMAGE, LATER];
 
 const EDITION_LABEL: Id = 30;
 const EDITION: Id = 31;
@@ -48,6 +52,7 @@ const PASSWORD: Id = 36;
 const CONFIRM: Id = 37;
 const AUTO_LOGON: Id = 38;
 const ACCOUNT_NOTE: Id = 39;
+const READY_NOTE: Id = 45;
 
 const FAMILIES: [Id; 3] = [40, 41, 42];
 const VERSION: Id = 43;
@@ -106,8 +111,8 @@ impl Page {
     fn heading(self) -> (&'static str, &'static str) {
         match self {
             Page::Start => ("Choose a setup path", "Start with a guest profile or select hardware yourself."),
-            Page::Source => ("Installation media", "Choose a disc or ISO, or attach one later."),
-            Page::Account => ("Guest account", "This is used to install the guest without any questions."),
+            Page::Source => ("Operating system", "Download a system, choose a disc or ISO, or attach one later."),
+            Page::Account => ("Guest account", "This is used to set up the guest without any questions."),
             Page::System => ("Guest profile", "Which operating system will run in this virtual machine?"),
             Page::Name => ("Machine name and location", "What name do you want to use for this virtual machine?"),
             Page::Hardware => ("Processors and Memory", "How much of this computer should the virtual machine use?"),
@@ -124,6 +129,8 @@ struct Wizard<'a> {
     media: Media,
     media_label: String,
     detected: Option<&'static Guest>,
+    /// The system to download, which then needs no installation.
+    ready: Option<&'static Ready>,
     easy: bool,
     account: Account,
     edition: usize,
@@ -152,6 +159,7 @@ pub fn show(app: &App) {
         media: Media::None,
         media_label: String::new(),
         detected: None,
+        ready: None,
         easy: true,
         account: Account { user: std::env::var("USERNAME").unwrap_or_default(), ..Default::default() },
         edition: 0,
@@ -216,16 +224,18 @@ fn form() -> Form {
         );
 
     f.page(Page::Source as u16)
-        .label("Install from:", X, 44, W, 9)
-        .radio(DISC, "Installer &disc:", true, X, 58, 80)
-        .combo(DRIVE, X + 12, 70, 220)
-        .radio(IMAGE, "Installer disc i&mage file (ISO):", false, X, 92, 200)
-        .edit(PATH, X + 12, 104, 220)
-        .button(BROWSE, "B&rowse...", X + 238, 103, 52)
-        .text(DETECTED, "", X + 12, 121, W - 12, 10)
-        .check(EASY, "&Automate installation and add drivers and EmuPilot Tools", X + 12, 135, W - 12)
-        .radio(LATER, "I will install the operating system &later.", false, X, 156, 200)
-        .label("The virtual machine will be created with an empty hard disk.", X + 12, 168, W - 12, 9);
+        .radio(READY_MADE, "Download a ready-made Linux s&ystem:", true, X, 42, 200)
+        .combo(READY_SYSTEM, X + 12, 54, 220)
+        .text(READY_NOTE, "", X + 12, 70, W - 12, 10)
+        .radio(DISC, "Installer &disc:", false, X, 88, 80)
+        .combo(DRIVE, X + 12, 100, 220)
+        .radio(IMAGE, "Installer disc i&mage file (ISO):", false, X, 122, 200)
+        .edit(PATH, X + 12, 134, 220)
+        .button(BROWSE, "B&rowse...", X + 238, 133, 52)
+        .text(DETECTED, "", X + 12, 151, W - 12, 10)
+        .check(EASY, "&Automate installation and add drivers and EmuPilot Tools", X + 12, 163, W - 12)
+        .radio(LATER, "I will install the operating system &later.", false, X, 184, 200)
+        .label("The virtual machine will be created with an empty hard disk.", X + 12, 196, W - 12, 9);
 
     f.page(Page::Account as u16)
         .text(EDITION_LABEL, "Version of Windows to install:", X, 48, 104, 9)
@@ -322,7 +332,15 @@ impl Wizard<'_> {
     }
 
     fn easy_install(&self) -> bool {
-        self.easy && self.media != Media::None && self.detected.is_some_and(|g| g.easy_install != EasyInstall::None)
+        let from_media = self.easy && self.media != Media::None;
+        self.ready.is_some() || from_media && self.detected.is_some_and(|g| g.easy_install != EasyInstall::None)
+    }
+
+    /// Systems to download, those that run at full speed first.
+    fn ready_made() -> Vec<&'static Ready> {
+        let mut list: Vec<_> = READY.iter().collect();
+        list.sort_by_key(|ready| ready.system().arch != Arch::HOST);
+        list
     }
 
     /// Another guest brings its own recommendations, but keeps the name and place.
@@ -379,7 +397,10 @@ impl Wizard<'_> {
                 d.set_text(CONFIRM, &self.account.password);
                 d.set_checked(AUTO_LOGON, self.account.auto_logon);
                 d.show(AUTO_LOGON, windows);
-                let note = if windows {
+                let note = if self.ready.is_some() {
+                    "The system sets itself up with this account when it starts for the first time. The password is \
+                     stored in the setup files next to the virtual machine until it shuts down after that."
+                } else if windows {
                     "The password is optional. It is stored in the setup files next to the virtual machine until the \
                      installation has finished."
                 } else {
@@ -443,11 +464,14 @@ impl Wizard<'_> {
             }
             Page::Disk => {
                 let extra = [DISK_NEW, DISK_EXISTING, DISK_PATH, DISK_BROWSE, DISK_NONE, DISK_BUS_LABEL, DISK_BUS];
-                extra.iter().for_each(|id| d.show(*id, self.custom));
+                let has_choice = |id| self.custom && (self.ready.is_none() || [DISK_BUS_LABEL, DISK_BUS].contains(&id));
+                extra.iter().for_each(|id| d.show(*id, has_choice(*id)));
+                // What a downloaded system does not use yet has no place in the disk file.
+                d.show(DISK_FULL, self.ready.is_none());
                 let kind = match &self.vm.disk {
                     NewDisk::Create { gib, preallocate } => {
                         d.set_text(DISK_SIZE, &gib.to_string());
-                        d.set_checked(DISK_FULL, *preallocate);
+                        d.set_checked(DISK_FULL, *preallocate && self.ready.is_none());
                         d.set_checked(DISK_COMPRESS, self.vm.compressed);
                         0
                     }
@@ -480,6 +504,18 @@ impl Wizard<'_> {
 
     /// Looks at the chosen disc and offers what fits it.
     fn detect(&mut self, d: &Dlg) {
+        d.enable(READY_SYSTEM, d.checked(READY_MADE));
+        let chosen = d.selected(READY_SYSTEM).map(|i| Self::ready_made()[i]);
+        self.ready = chosen.filter(|_| d.checked(READY_MADE));
+        let note = chosen.map_or(String::new(), |ready| {
+            let speed = if ready.system().arch == Arch::HOST {
+                "Nothing has to be installed."
+            } else {
+                "It has to be emulated on this computer, which is slow."
+            };
+            format!("About {} MB, from the distribution itself. {speed}", ready.megabytes)
+        });
+        d.set_text(READY_NOTE, &note);
         d.enable(DRIVE, d.checked(DISC));
         d.enable(PATH, d.checked(IMAGE));
         d.enable(BROWSE, d.checked(IMAGE));
@@ -492,7 +528,7 @@ impl Wizard<'_> {
             None
         };
         self.detected = label.as_deref().and_then(catalog::detect);
-        let empty = d.checked(LATER) || (d.checked(IMAGE) && d.text(PATH).trim().is_empty());
+        let empty = !d.checked(IMAGE) || d.text(PATH).trim().is_empty();
         let text = match (&label, self.detected) {
             (_, Some(guest)) if guest.arch != Arch::HOST => {
                 format!("{} detected. It has to be emulated on this computer, which is slow.", guest.name)
@@ -507,6 +543,7 @@ impl Wizard<'_> {
         let easy = self.detected.is_some_and(|g| g.easy_install != EasyInstall::None);
         d.show(EASY, easy);
         d.set_checked(EASY, self.easy);
+        self.detected = self.ready.map(Ready::system).or(self.detected);
     }
 
     fn fill_versions(&self, d: &Dlg, selected: &Guest) {
@@ -568,7 +605,10 @@ impl Wizard<'_> {
                     (_, true) => ", allocated now",
                     _ => "",
                 };
-                format!("{gib} GB{how}")
+                let what = self.ready.map_or(String::new(), |ready| {
+                    format!(" with {}, about {} MB to download", ready.name, ready.megabytes)
+                });
+                format!("{gib} GB{how}{what}")
             }
             NewDisk::Existing(path) | NewDisk::Copy { from: path, .. } => path.display().to_string(),
         };
@@ -599,7 +639,12 @@ impl Wizard<'_> {
                     None => format!("{letter} (no disc)"),
                 };
                 d.fill_combo(DRIVE, self.drives.iter().map(label), (!self.drives.is_empty()).then_some(0));
-                d.set_radio(&[DISC, IMAGE, LATER], 1);
+                let systems = Self::ready_made().into_iter().map(|ready| match ready.system().arch {
+                    Arch::HOST => ready.name.to_owned(),
+                    arch => format!("{} for {}", ready.name, arch.label()),
+                });
+                d.fill_combo(READY_SYSTEM, systems, Some(0));
+                d.set_radio(&SOURCES, 2);
                 self.enter(d);
             }
             Event::Click(BACK) => {
@@ -610,7 +655,9 @@ impl Wizard<'_> {
                     self.enter(d);
                 }
             }
-            Event::Click(DISC | IMAGE | LATER) | Event::Change(DRIVE | PATH) => self.detect(d),
+            Event::Click(READY_MADE | DISC | IMAGE | LATER) | Event::Change(READY_SYSTEM | DRIVE | PATH) => {
+                self.detect(d);
+            }
             Event::Click(EASY) => self.easy = d.checked(EASY),
             Event::Click(BROWSE) => {
                 let start = path_from(&d.text(PATH)).ok().and_then(|p| p.parent().map(Path::to_owned));
@@ -652,16 +699,16 @@ impl Wizard<'_> {
             Page::Start => self.custom = d.checked(CUSTOM),
             Page::Source => {
                 self.easy = d.checked(EASY);
-                self.media = match d.radio(&[DISC, IMAGE, LATER]) {
-                    0 => d.selected(DRIVE).map_or(Media::None, |i| Media::HostDrive(self.drives[i].clone())),
-                    1 => match path_from(&d.text(PATH)) {
+                self.media = match d.radio(&SOURCES) {
+                    1 => d.selected(DRIVE).map_or(Media::None, |i| Media::HostDrive(self.drives[i].clone())),
+                    2 => match path_from(&d.text(PATH)) {
                         Ok(path) if path.is_file() => Media::Image(path.to_string_lossy().into_owned()),
                         Ok(_) => return refuse(PATH, "This disc image could not be found."),
                         Err(_) => return refuse(PATH, "Choose a disc image, or install the operating system later."),
                     },
                     _ => Media::None,
                 };
-                if self.media == Media::None {
+                if self.media == Media::None && self.ready.is_none() {
                     self.detected = None;
                 }
                 if let Some(guest) = self.detected {
@@ -689,7 +736,8 @@ impl Wizard<'_> {
                 if self.account.password != d.text(CONFIRM) {
                     return refuse(CONFIRM, "The passwords do not match.");
                 }
-                if let Err(e) = self.account.check(guest.easy_install) {
+                let rules = if self.ready.is_some() { EasyInstall::Ubuntu } else { guest.easy_install };
+                if let Err(e) = self.account.check(rules) {
                     let id = if e.to_string().contains("password") { PASSWORD } else { USER };
                     return Err((id, e.to_string()));
                 }
@@ -747,7 +795,8 @@ impl Wizard<'_> {
                 let buses = DiskBus::choices(self.vm.guest.arch);
                 self.vm.disk_bus = d.selected(DISK_BUS).map_or(self.vm.disk_bus, |i| buses[i]);
                 self.vm.compressed = d.checked(DISK_COMPRESS);
-                self.vm.disk = match d.radio(&DISKS) {
+                let kind = if self.ready.is_some() { 0 } else { d.radio(&DISKS) };
+                self.vm.disk = match kind {
                     0 => match d.number(DISK_SIZE).filter(|g| (1..=32 * 1024).contains(g)) {
                         Some(gib) => NewDisk::Create { gib, preallocate: d.checked(DISK_FULL) },
                         None => return refuse(DISK_SIZE, "Enter a size between 1 and 32768 GB."),
@@ -805,7 +854,10 @@ impl Wizard<'_> {
                 }
             }
         }
-        let (vm, env) = (self.vm.clone(), self.app.env.clone());
+        let (mut vm, env) = (self.vm.clone(), self.app.env.clone());
+        if let (Some(ready), NewDisk::Create { gib, .. }) = (self.ready, &self.vm.disk) {
+            vm.disk = NewDisk::Copy { from: download::system(self.app, d.hwnd, ready)?, min_gib: *gib };
+        }
         let work = move |_: &super::Progress| setup::build(vm, &env.qemu()?, easy.as_ref(), software.as_ref());
         match with_progress(d.hwnd, "Creating the virtual machine", false, work) {
             Some(Ok(file)) => Some(file),

@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
         ovf::Import,
         packed::server,
         prefs::Prefs,
-        vm::{Env, Power, Vm},
+        vm::{Env, Power, Vm, WAY_TO_START},
     };
     use std::{
         fs,
@@ -93,7 +93,7 @@ fn main() -> anyhow::Result<()> {
         println!("{}", path.display());
         return Ok(());
     }
-    let (path, direct_linux) = match args.as_slice() {
+    let (path, starts_kernel) = match args.as_slice() {
         [cmd, path] if cmd == "compress" || cmd == "decompress" => (path, false),
         [cmd, path] if cmd == "run" => (path, false),
         [cmd, path, flag] if cmd == "run" && flag == "--direct-linux" => (path, true),
@@ -104,11 +104,13 @@ fn main() -> anyhow::Result<()> {
     let env = Arc::new(Env {
         host: Host,
         run_dir: run_dir.clone(),
-        direct_linux,
         prefs: Mutex::new(Prefs { qemu_dir: Some(qemu.dir), ..Default::default() }),
         sink: Box::new(|_| {}),
     });
     let vm = Vm::open(env, &fs::canonicalize(path)?)?;
+    if starts_kernel {
+        vm.edit(false, |c| drop(c.unknown.insert(WAY_TO_START.into(), 0.into())))?;
+    }
     if args[0] != "run" {
         let done = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
@@ -207,6 +209,7 @@ mod agents {
     struct Console {
         env: Arc<Env>,
         vms: Mutex<Vec<Arc<Vm>>>,
+        images: PathBuf,
         /// Nobody is there to ask, so whatever would be asked is allowed.
         allow: bool,
     }
@@ -215,12 +218,15 @@ mod agents {
     pub fn serve(qemu_dir: Option<PathBuf>, folder: &Path, allow: bool) -> Result<()> {
         std::fs::create_dir_all(folder)?;
         let folder = std::fs::canonicalize(folder)?;
-        let run_dir = std::env::temp_dir().join(format!("ep-{}", uuid::Uuid::new_v4().simple()));
+        // Agents may use the files next to it, so it gets a folder around it. Paths of sockets have to be short.
+        let own = std::env::temp_dir().join(format!("ep-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let run_dir = own.join("r");
         let mut private = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
         #[cfg(windows)]
         let _ = &mut private;
+        private.create(&own)?;
         private.create(&run_dir)?;
         let prefs = Prefs { qemu_dir, vm_folder: Some(folder.clone()), ..Default::default() };
         let env = Arc::new(Env {
@@ -229,8 +235,6 @@ mod agents {
             #[cfg(windows)]
             host: Computer::probe(),
             run_dir: run_dir.clone(),
-            #[cfg(unix)]
-            direct_linux: false,
             #[cfg(windows)]
             switch_exe: std::env::current_exe()?,
             prefs: Mutex::new(prefs),
@@ -244,14 +248,14 @@ mod agents {
             }
         });
         let vms = Mutex::new(vms.collect());
-        let console = Arc::new(Console { env, vms, allow });
+        let console = Arc::new(Console { env, vms, images: folder.join(".images"), allow });
         let server = Server::new(console.clone());
         transport::serve(&server, io::stdin().lock(), io::stdout());
         // The machines go on running only as long as the console does.
         for vm in console.vms.lock().unwrap().iter() {
             let _ = vm.power_off();
         }
-        let _ = std::fs::remove_dir_all(run_dir);
+        let _ = std::fs::remove_dir_all(own);
         Ok(())
     }
 
@@ -289,6 +293,10 @@ mod agents {
             vm.delete_from_disk()?;
             self.vms.lock().unwrap().retain(|v| v.id != vm.id);
             Ok(())
+        }
+
+        fn images(&self) -> PathBuf {
+            self.images.clone()
         }
 
         fn software(&self) -> Result<Software> {

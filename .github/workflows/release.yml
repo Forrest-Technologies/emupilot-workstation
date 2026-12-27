@@ -79,12 +79,7 @@ jobs:
         with:
           path: builds
       - name: Collect the licenses of the libraries inside
-        run: |
-          name=cargo-about-0.9.3-x86_64-unknown-linux-musl
-          curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$name.tar.gz" -o "$RUNNER_TEMP/about.tar.gz"
-          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  $RUNNER_TEMP/about.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/about.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/$name/cargo-about" generate --locked --workspace --fail -c .github/licenses.toml -o LICENSES.txt .github/licenses.hbs
+        run: bash .github/licenses.sh LICENSES.txt --workspace
       - name: Make the downloads
         env:
           VERSION: ${{ needs.version.outputs.version }}

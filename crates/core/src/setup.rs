@@ -444,7 +444,8 @@ impl Unattended<'_> {
             }],
             "ssh_pwauth": true,
             "package_update": true,
-            "packages": ["qemu-guest-agent"],
+            // Alpine comes without `sudo`, and nobody could become root.
+            "packages": ["qemu-guest-agent", "sudo"],
             "runcmd": [
                 AGENT_MAY_RUN_PROGRAMS,
                 "systemctl enable qemu-guest-agent; systemctl restart qemu-guest-agent \

@@ -773,6 +773,40 @@ fn ui_new_vm_wizard() {
     f.wait("the new machine", 20, &|| app.vms.borrow().len() == 1);
     capture(app.hwnd.get(), "main-created");
 
+    // A system that is downloaded is not installed, but gets its user. Only its last step needs a connection.
+    f.with(
+        |d| {
+            let w = d.dialog("Create machine");
+            d.click(w, 11);
+            d.click(w, OK);
+            d.click(w, 28);
+            d.shot(w, "wizard-ready-1-system");
+            d.click(w, OK);
+            for (id, text) in [(34, "Test User"), (35, "tester"), (36, "secret"), (37, "secret")] {
+                d.set(w, id, text);
+            }
+            d.shot(w, "wizard-ready-2-account");
+            (0..4).for_each(|_| d.click(w, OK));
+            d.shot(w, "wizard-ready-3-disk");
+            d.click(w, OK);
+            d.shot(w, "wizard-ready-4-finish");
+            if std::env::var_os("EMUPILOT_UI_DOWNLOAD").is_none() {
+                return d.click(w, CANCEL);
+            }
+            d.click(w, 96);
+            d.click(w, OK);
+            let progress = d.dialog("Downloading");
+            std::thread::sleep(Duration::from_secs(3));
+            d.shot(progress, "wizard-ready-5-download");
+        },
+        dialogs::new_vm::show,
+    );
+    if std::env::var_os("EMUPILOT_UI_DOWNLOAD").is_some() {
+        f.wait("the downloaded machine", 1200, &|| app.vms.borrow().len() == 2);
+        let config = app.vms.borrow().last().unwrap().status().config.clone();
+        assert!(config.disks.len() == 1 && config.setup_volume.is_some());
+    }
+
     // With a disc that is recognized, and Automated setup.
     if let Some(iso) = std::env::var_os("EMUPILOT_UI_ISO") {
         let iso = iso.to_string_lossy().into_owned();
