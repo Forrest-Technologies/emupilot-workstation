@@ -8,6 +8,9 @@ assets="$stage/assets"
 libs="$stage/lib/arm64-v8a"
 prefix="$work/out/data/data/com.termux/files/usr"
 mkdir -p "$assets/keymaps" "$assets/licenses" "$libs"
+if [[ -n "${TERMUX_CACHE:-}" ]]; then
+    mkdir -p "$TERMUX_CACHE"
+fi
 echo "Building private device staging tree in $work"
 while read -r path hash rest; do
     [[ "$path" == pool/main/* ]] || continue
@@ -15,10 +18,15 @@ while read -r path hash rest; do
     deb="$work/package.deb"
     if [[ -n "${TERMUX_DEBS:-}" && -f "$TERMUX_DEBS/$(basename "$(dirname "$path")").deb" ]]; then
         cp "$TERMUX_DEBS/$(basename "$(dirname "$path")").deb" "$deb"
+    elif [[ -n "${TERMUX_CACHE:-}" && -f "$TERMUX_CACHE/$hash.deb" ]]; then
+        cp "$TERMUX_CACHE/$hash.deb" "$deb"
     else
         curl -fsSL --retry 2 "https://packages.termux.dev/apt/termux-main/$path" -o "$deb"
     fi
-    echo "$hash  $deb" | sha256sum --check --status
+    echo "$hash  $deb" | sha256sum --check --status || { echo "Checksum mismatch for $path" >&2; exit 1; }
+    if [[ -n "${TERMUX_CACHE:-}" && ! -f "$TERMUX_CACHE/$hash.deb" ]]; then
+        cp "$deb" "$TERMUX_CACHE/$hash.deb"
+    fi
     dpkg-deb -x "$deb" "$work/out"
 done < "$here/packages.txt"
 cp "$here/packages.txt" "$assets/packages.txt"
