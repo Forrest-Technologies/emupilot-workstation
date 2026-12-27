@@ -7,17 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use emupilot_core::hardware::firmware::{GLOBAL, Variable};
-use emupilot_core::hardware::{Hardware, Kind, Slot, Space, Trap};
+use emupilot_core::hardware::{Kind, Slot, Space, Trap};
 use emupilot_core::model::{AccelChoice, Arch};
 use emupilot_core::vm::{Power, Vm};
-use lab::{Lab, until};
-
-/// Memory that the firmware leaves alone.
-fn free_place(hardware: &Hardware) -> u64 {
-    let map = hardware.map(false).unwrap();
-    let ram = map.iter().filter(|r| r.kind == Kind::Ram).max_by_key(|r| r.last - r.start).unwrap();
-    ram.start + (64 << 20)
-}
+use lab::{Lab, free_place, until};
 
 fn memory_and_devices_work(vm: &Arc<Vm>) {
     let hardware = vm.hardware().unwrap();

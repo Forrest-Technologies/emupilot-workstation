@@ -11,7 +11,7 @@ use emupilot_core::hardware::extract::{Form, Nature, Wanted};
 use emupilot_core::hardware::{Hardware, Kind, Space};
 use emupilot_core::model::AccelChoice;
 use emupilot_core::vm::{Power, Vm};
-use lab::{Lab, until};
+use lab::{Lab, free_place, until};
 
 const HERE: Space = Space::Virtual { cpu: 0, table: None };
 
@@ -20,13 +20,6 @@ fn start(lab: &Lab, guest: &str) -> Arc<Vm> {
     vm.power_on(false).unwrap();
     until("variables", || vm.firmware_variables().is_ok_and(|v| v.iter().any(|v| v.name == "BootOrder")));
     vm
-}
-
-/// Memory that the firmware leaves alone.
-fn free_place(hardware: &Hardware) -> u64 {
-    let map = hardware.map(false).unwrap();
-    let ram = map.iter().filter(|r| r.kind == Kind::Ram).max_by_key(|r| r.last - r.start).unwrap();
-    ram.start + (80 << 20)
 }
 
 fn wanted(space: Space, start: u64, length: Option<u64>, form: Form) -> Wanted {

@@ -6,17 +6,10 @@ mod lab;
 use std::sync::Arc;
 
 use emupilot_core::hardware::atlas::{Place, Slide};
-use emupilot_core::hardware::{Hardware, Kind, Space};
+use emupilot_core::hardware::{Hardware, Space};
 use emupilot_core::model::{AccelChoice, SerialPort, SerialTarget};
 use emupilot_core::vm::{Power, Vm};
-use lab::{Lab, until};
-
-/// Memory that the firmware leaves alone, with room behind it.
-fn free_place(hardware: &Hardware) -> u64 {
-    let map = hardware.map(false).unwrap();
-    let ram = map.iter().filter(|r| r.kind == Kind::Ram).max_by_key(|r| r.last - r.start).unwrap();
-    ram.start + (64 << 20)
-}
+use lab::{Lab, free_place, until};
 
 fn value<'a>(place: &'a Place, name: &str) -> &'a str {
     let field = place.fields.iter().find(|f| f.name == name);
