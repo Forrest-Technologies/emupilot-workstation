@@ -26,7 +26,7 @@ cp "$here/packages.txt" "$assets/packages.txt"
 # look for the file that EmuPilot puts into the folder of each machine. The text keeps its length.
 theirs=/data/data/com.termux/files/usr/etc/resolv.conf
 ours=.resolv.conf
-slirp=$(readlink -f "$prefix/lib/libslirp.so.0")
+slirp=$(readlink -f "$prefix/lib/libslirp.so")
 test "$(grep -aoF "$theirs" "$slirp" | wc -l)" = 1
 LC_ALL=C sed -i "s|$theirs|$ours$(printf '\\x00%.0s' $(seq $((${#theirs} - ${#ours}))))|" "$slirp"
 test "$(grep -aoF "$theirs" "$slirp" | wc -l)" = 0
