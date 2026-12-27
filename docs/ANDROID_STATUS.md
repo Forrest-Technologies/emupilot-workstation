@@ -15,7 +15,7 @@ Where the work on pull request #22 stands, for whoever continues it. Delete this
 
 ## Open before the merge
 
-- [x] Every check of pull request #22 is green (25 of 25 on f98328c)
+- [ ] Every check of pull request #22 is green, in the runs for the push and for the pull request. The summary of the pull request shows only one of them.
 - [ ] Tried on a phone: install, make a space, open a desktop, let an agent in
 - [ ] On that phone, what the container does not have: SELinux, wireless debugging and pairing, Shizuku, camera light, vibration, sensors, location, battery
 - [ ] An Android version other than 15
