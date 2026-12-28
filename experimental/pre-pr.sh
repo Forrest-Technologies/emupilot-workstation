@@ -21,9 +21,13 @@ from pathlib import Path
 results = json.loads(Path("target/experimental/results.json").read_text())
 print(f"Passed on this host for {results['guest_profiles']} guest profiles, diskless configuration creation and Rust loading, library discovery, media detection, hardware defaults, VM names, filenames, MAC validation, VM startup checks, "
       "ISO and Joliet files, Base64, keyboard input, firmware settings and home data.")
-for case in ["vm-arm64", "vm-x64", "disk", "create-disks"]:
+for case in ["vm-arm64", "vm-x64", "disk", "create-disks", "storage"]:
     status = "passed" if case in results["live_qemu"] else "skipped, QEMU unavailable"
     print(f"- {case} {status}")
+if "preallocation" in results["live_qemu"]:
+    print("- Full disk preallocation verified on this host.")
+elif "preallocation-unsupported" in results["live_qemu"]:
+    print("- QEMU rejects falloc here. Both implementations reported it and removed incomplete disks.")
 PYTHON
     if [[ $(uname -s) == Darwin && -z ${CI:-} ]]; then
         if python3 -W error experimental/check-window.py; then

@@ -33,6 +33,16 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
         return
     }
     match mode {
+        "attach" | "import" | "import-grow" | "preallocate" => {
+            let source = input.to_str()?
+            let disk: NewDisk = match mode {
+                "attach" => .Existing { path: source.clone() },
+                "preallocate" => .Create { gib: 1, preallocate: true },
+                _ => .Copy { from: source.clone(), min_gib: if mode == "import-grow" { 1 } else { 0 } },
+            }
+            let result = create_recommended(catalog()[1], "Storage test", 4, disk, .None)?
+            if !result.is_empty() { std.sys.Stdio.write_out("$result\n")? }
+        },
         "library" => {
             let paths = Vec.new<str>()
             for raw in configurations("machines", input.len()) { paths.push(std.text.to_hex(raw)) }
@@ -78,6 +88,6 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
             std.sys.Stdio.write_out(result)?
         },
         "type" => std.sys.Stdio.write_out(codes(us_layout(input.to_str()?)))?,
-        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|media|hardware|vm-arm64|vm-x64|iso|disk|model|problems|library|create|create-disks"),
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|media|hardware|vm-arm64|vm-x64|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
     }
 }

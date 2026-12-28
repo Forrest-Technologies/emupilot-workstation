@@ -67,7 +67,7 @@ def report(base):
     for crate, count in sorted(counts.items()):
         paired = sum(p.split("/")[1] == crate for p in mapped)
         print(f"| {code(crate)} | {paired} | {count - paired} |")
-    print("\nPartial mappings include configuration discovery, diskless and recommended disk creation in library, selected VM startup and filename checks in model, USB and display defaults in plan, disk operations in image, and serial QMP commands. "
+    print("\nPartial mappings include configuration discovery, diskless and recommended disk creation in library, selected VM startup and filename checks in model, USB and display defaults in plan, standalone raw and QCOW2 imports, existing disk attachment, preallocation and disk operations in image, and serial QMP commands. "
           "The complete saved machine schema, booting installed guests, full launch plans, snapshots, compressed storage, display transport, guest tools, MCP, Spaces and complete native apps remain unverified. The Blood-themed macOS browser reads saved settings and guest defaults. Editing and launching from the window remain open. "
           "The benchmark cannot replace the application.\n")
 

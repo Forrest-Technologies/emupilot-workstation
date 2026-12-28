@@ -55,6 +55,15 @@ sparse QCOW2 disk, verifies its format, integrity and virtual size, and checks
 the setup image bytes. A failing image tool tests partial disk cleanup. Run
 creation modes only in private, empty temporary folders.
 
+The storage comparison exercises existing files inside and outside the VM
+folder, standalone raw and QCOW2 imports, expansion without shrinking, rejection
+of dependent images and collisions. It checks guest data with QEMU and verifies
+that the inputs stay unchanged. The preallocation check probes the host first.
+If QEMU rejects falloc, the report distinguishes cleanup from successful allocation.
+Use only trusted standalone images. The current importer treats non-QCOW2
+`.raw` and `.img` inputs as raw data. Other disk formats, multipart images,
+external data files and packed storage still need separate support.
+
 Install QEMU including `qemu-img` and `qemu-io`, then pass `--require-qemu` to include mandatory live comparisons.
 The runner uses temporary directories for `disk`, `vm-arm64` and `vm-x64`.
 Without that flag, missing tools are reported as skipped. CI requires all three.
@@ -104,7 +113,7 @@ Each CI host publishes its own gap analysis in the job summary.
 1. Fetch the current integration branch and run the pre-PR check above with
    `--require-qemu`. Check the toolchain identities, the branch delta and
    skipped cases in the generated report before interpreting any timings.
-2. Extend creation to existing disks, import, compression and preallocation.
+2. Extend imports to other image formats, multipart images and compressed storage.
    Verify name collisions and round trips with unknown JSON fields.
 3. Add a folder picker and creation flow to the read-only library browser. Preserve the Blood header and window title. Verify keyboard access,
    resizing and selections in running windows.

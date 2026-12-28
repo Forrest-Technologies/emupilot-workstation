@@ -150,6 +150,104 @@ def compare_creation(ids, sizes=None):
             raise ValueError(f"Creation mismatch for {path} in {fields}")
 
 
+def compare_storage():
+    """Compare real wizard disk operations, including bytes independent of the VM metadata."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        raw = root / "source ü.raw"
+        payload = bytes(range(256)) * 16384
+        raw.write_bytes(payload)
+        qcow = root / "source.qcow2"
+        overlay = root / "changes.qcow2"
+
+        def image(*args):
+            return subprocess.check_output(["qemu-img", *args], timeout=60)
+
+        image("convert", "-f", "raw", "-O", "qcow2", raw, qcow)
+        image("create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", qcow, overlay)
+        originals = {p: p.read_bytes() for p in [raw, qcow, overlay]}
+        probe = root / "allocation-probe.qcow2"
+        result = subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-o", "preallocation=falloc",
+                                 probe, "4M"], capture_output=True, timeout=30)
+        unsupported = b"Unsupported preallocation mode: falloc" in result.stderr
+        if not unsupported:
+            result.check_returncode()
+        for mode, source, expected in [
+            ("attach", raw, ""), ("attach", qcow, ""), ("attach", "local", ""),
+            ("attach", "local-dot", ""), ("attach", "local-absolute-dot", ""),
+            ("attach", root / "missing.img", "missing"), ("attach", root, "missing"),
+            ("import", raw, ""), ("import", qcow, ""), ("import-grow", qcow, ""),
+            ("import", overlay, "dependent"), ("preallocate", None, "unsupported-preallocation" if unsupported else ""),
+            ("import", raw, "occupied"),
+        ]:
+            documents = []
+            for program in PROGRAMS:
+                with tempfile.TemporaryDirectory(dir=root) as work:
+                    folder = Path(work)
+                    target = folder / "Storage test.qcow2"
+                    config = folder / "Storage test.ftvm"
+                    path = source
+                    local = isinstance(source, str) and source.startswith("local")
+                    if local:
+                        path = folder / "local drive.img"
+                        path.write_bytes(payload)
+                    if expected == "occupied":
+                        target.write_bytes(b"keep")
+                    before = {p: p.read_bytes() for p in folder.iterdir()}
+                    data = os.fsencode(path) if path else b""
+                    if source == "local-dot":
+                        data = b"././local drive.img"
+                    elif source == "local-absolute-dot":
+                        data = os.fsencode(folder) + b"//./local drive.img"
+                    logs, _ = run(program, mode, data, folder)
+                    if logs != ((expected + "\n").encode() if expected else b"", b""):
+                        raise ValueError(f"{program.name} {mode} {source} unexpected response {logs}")
+                    if expected:
+                        if before != {p: p.read_bytes() for p in folder.iterdir()}:
+                            raise ValueError(f"{program.name} {mode} left files after {expected}")
+                        continue
+                    document = json.loads(config.read_bytes())
+                    if uuid.UUID(document.pop("id")).version != 4:
+                        raise ValueError("Invalid VM identifier")
+                    document["nics"][0].pop("mac")
+                    documents.append(document)
+                    files = {config, *before}
+                    if mode == "attach":
+                        disk = path.name if local else str(path)
+                        if document["disks"][0]["file"] != disk or path.read_bytes() != (payload if local else originals[path]):
+                            raise ValueError(f"{program.name} attachment path or source changed")
+                    else:
+                        files.add(target)
+                        image("check", "-q", target)
+                        info = json.loads(image("info", "--output=json", target))
+                        size = len(payload) if mode == "import" else 1 << 30
+                        if info["format"] != "qcow2" or "backing-filename" in info or info["virtual-size"] != size:
+                            raise ValueError(f"{program.name} {mode} incorrect image properties")
+                        if source:
+                            # Non-strict comparison permits an all-zero extension and checks all other bytes.
+                            image("compare", "-q", "-f", "raw", "-F", "qcow2", raw, target)
+                        elif info["actual-size"] < size or target.stat().st_blocks * 512 < size:
+                            raise ValueError(f"{program.name} preallocation left a sparse-sized header")
+                    if set(folder.iterdir()) != files:
+                        raise ValueError(f"{program.name} {mode} unexpected files")
+                    if any(p.read_bytes() != content for p, content in originals.items()):
+                        raise ValueError(f"{program.name} {mode} modified an input disk")
+            if documents and documents[0] != documents[1]:
+                raise ValueError(f"Storage settings differ for {mode} {source}")
+        # Short or externally stored QCOW2 inputs must fail before conversion.
+        external = bytearray(originals[qcow][:104])
+        external[79] |= 4
+        for content in [b"QFI\xfb", external]:
+            source = root / "invalid.qcow2"
+            source.write_bytes(content)
+            with tempfile.TemporaryDirectory(dir=root) as work:
+                result = subprocess.run([PROGRAMS[1], "import"], input=os.fsencode(source),
+                                        cwd=work, capture_output=True, timeout=30)
+                if not result.returncode or list(Path(work).iterdir()) or source.read_bytes() != content:
+                    raise ValueError("Invalid import left an output file or altered its source")
+        return "preallocation-unsupported" if unsupported else "preallocation"
+
+
 def check_creation_failure():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "vm"
@@ -297,6 +395,8 @@ def main():
     if shutil.which("qemu-img") and shutil.which("qemu-io"):
         compare_creation(ids, {row.split("|")[0]: int(row.split("|")[6]) << 30 for row in rows})
         live.append("create-disks")
+        live.append(compare_storage())
+        live.append("storage")
         results = []
         for program in PROGRAMS:
             with tempfile.TemporaryDirectory() as tmp:

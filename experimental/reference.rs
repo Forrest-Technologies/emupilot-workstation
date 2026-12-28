@@ -30,6 +30,32 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "attach" | "import" | "import-grow" | "preallocate" => {
+            use emupilot_core::library::{NewDisk, NewVm};
+            use emupilot_machine::{catalog::GUESTS, host::Qemu};
+            let folder = std::env::current_dir().unwrap();
+            let qemu = Qemu::locate(None).unwrap();
+            let mut new = NewVm::recommended(&GUESTS[1], "Storage test", folder, 4);
+            new.disk = match mode.as_str() {
+                "attach" => NewDisk::Existing(text().into()),
+                "preallocate" => NewDisk::Create { gib: 1, preallocate: true },
+                _ => NewDisk::Copy { from: text().into(), min_gib: u64::from(mode == "import-grow") },
+            };
+            if let Err(error) = new.create(&qemu) {
+                let message = error.to_string();
+                if message.contains("Unsupported preallocation mode: falloc") {
+                    println!("unsupported-preallocation");
+                } else if message.contains("only holds the differences") {
+                    println!("dependent");
+                } else if message.contains("could not be found") {
+                    println!("missing");
+                } else if message.contains("already exists") {
+                    println!("occupied");
+                } else {
+                    panic!("{error:#}");
+                }
+            }
+        }
         "create" | "create-disks" => {
             use emupilot_core::library::{NewDisk, NewVm};
             use emupilot_machine::{catalog::GUESTS, host::Qemu};
