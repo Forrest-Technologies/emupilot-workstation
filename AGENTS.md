@@ -14,3 +14,9 @@ installers, signing, update discovery and production dependencies.
 
 Use rolling stable Rust and latest Blood. Keep every repository check free of
 diagnostics, including warnings and advice. Fix findings without suppressions.
+
+Match each platform’s Rust workstation layout in Blood. Keep the same tool
+positions, pane sizes, spacing, visibility, navigation and resize behavior.
+Confine Blood identity to color, icon artwork and text in existing controls
+and the window title. Do not add branding rows, rails or overlays. Report
+any remaining layout or interaction differences in the pre-PR gap analysis.

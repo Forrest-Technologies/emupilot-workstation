@@ -7,15 +7,18 @@ benchmark tool. It launches disposable, diskless QEMU machines for testing. It c
 
 In an extracted benchmark archive run `python3 compare.py` with Python 3.10 or newer.
 The macOS ARM64 archive also includes `./emupilot-blood`, a native Blood
-profile browser. Select a guest to inspect its machine defaults. To inspect a
+workstation preview. Choose Create a machine and select a guest to inspect defaults. To inspect a
 saved library, launch with `EMUPILOT_BLOOD_LIBRARY="/path/to/folder" ./emupilot-blood`.
 This scans six levels deep on startup and opens regular configuration files up
 to 16 MiB read-only. It does not launch or edit the selected VM. Validation is
 partial. Only open trusted folders. File links can point outside the folder.
 On a Mac with Metal, run `python3 experimental/check-window.py` after the build
-to verify native renders of empty, broken, linked and regular configurations. The crimson
-header, drop with a pulse line, window title and experimental label identify
-the build. Keep these visible as new screens are added. Linux archives currently
+to verify native renders of empty, broken, linked and regular configurations. The preview checks the
+toolbar, right Machines pane, bottom tabs, status strip and Home cards against
+the geometry in the Rust desktop test at 1180×780 and 680×460. The centered
+600-point cards clip at the minimum width in both builds. Preserve Rust’s
+layout on each platform. Use the crimson palette, pulse drop in the Home
+control, native title and existing status area for experimental branding. Linux archives currently
 contain the command-line tools only. Run `./blood-bench` without arguments for
 the build identity. Terminal comparisons respect `NO_COLOR`.
 
@@ -115,7 +118,7 @@ Each CI host publishes its own gap analysis in the job summary.
    skipped cases in the generated report before interpreting any timings.
 2. Extend imports to other image formats, multipart images and compressed storage.
    Verify name collisions and round trips with unknown JSON fields.
-3. Add a folder picker and creation flow to the read-only library browser. Preserve the Blood header and window title. Verify keyboard access,
+3. Add a folder picker and creation flow to the read-only library browser. Verify keyboard access,
    resizing and selections in running windows.
 4. Compare real launch plans and installed guest sessions before measuring
    startup, responsiveness, CPU and memory on each supported platform.

@@ -59,21 +59,23 @@ fn load_library(folder: str) -> Vec<Machine> needs { std.sys.Fs, std.os.Libc } {
 }
 
 fn machine_details(mut v: ui.View<Msg>, m: Machine) {
-    v.col("machine", ui.Box { pad: ui.Insets.all(32.0), gap: 16.0 }) { mut v =>
-        text(mut v, "LIBRARY  /  READ ONLY", 12.0, 0xff8095, ui.FACE_BOLD)
-        text(mut v, m.name, 26.0, 0xfff7f9, ui.FACE_BOLD)
-        text(mut v, m.status, 15.0, 0xffaaba, ui.FACE_MEDIUM)
-        if !m.guest.is_empty() {
-            let labels: Vec<str> = ["Guest", "Architecture", "Memory (MiB)", "CPU sockets", "Cores per socket", "Firmware"]
-            let values: Vec<str> = [m.guest.clone(), m.arch.clone(), "${m.memory}", "${m.sockets}", "${m.cores}", m.firmware.clone()]
-            for i in 0..labels.len() {
-                v.row(labels[i], ui.Box { gap: 12.0 }) { mut v =>
-                    text(mut v, labels[i], 15.0, 0xd2b8c1, ui.FACE_REGULAR)
-                    v.space()
-                    text(mut v, values[i], 15.0, 0xfff7f9, ui.FACE_MEDIUM)
-                }
+    text(mut v, m.name, 20.0, TEXT, ui.FACE_BOLD)
+    if !m.guest.is_empty() {
+        v.row("controls", ui.Box { gap: 8.0 }) { mut v =>
+            let controls: Vec<str> = ["Power on", "Machine", "Snapshots", "Hardware Inspector", "Settings"]
+            for name in controls {
+                if name == "Machine" { button(mut v, name, true, .Dismiss) }
+                else { button(mut v, name, false, .Pending { name: name.clone() }) }
             }
         }
-        text(mut v, m.path, 12.0, 0xd2b8c1, ui.FACE_REGULAR)
+        v.rect("rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
+        let cpus = m.sockets * m.cores
+        text(mut v, "${m.guest}    ${m.arch}    $cpus CPUs    ${m.memory} MiB", 15.0, TEXT, ui.FACE_REGULAR)
+    }
+    text(mut v, m.path, 12.0, DIM, ui.FACE_REGULAR)
+    text(mut v, "${m.status}  /  Read only", 15.0, RED, ui.FACE_REGULAR)
+    if !m.guest.is_empty() {
+        text(mut v, "Firmware    ${m.firmware}", 15.0, TEXT, ui.FACE_REGULAR)
+        text(mut v, "CPU sockets    ${m.sockets}    Cores per socket    ${m.cores}", 15.0, TEXT, ui.FACE_REGULAR)
     }
 }

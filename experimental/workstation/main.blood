@@ -1,144 +1,353 @@
 namespace workstation
 
-@derive(Copy, Eq) pub enum Msg { Select { index: u64 }, Open { index: u64 } }
+pub enum Msg {
+    Home, Create, Agents, Settings, Open { index: u64 }, Close { index: u64 },
+    Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
+    Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
+}
+@derive(Copy, Eq) pub enum Page { Home, Create, Machine, Agents, Settings }
 pub struct State {
+    page: Page = .Home,
     selected: u64 = 0,
     machines: Vec<Machine> = [],
     viewing: Option<u64> = .None,
-    library: bool = false,
+    tabs: Vec<u64> = [],
+    panel: f32 = 230.0,
+    sidebar: bool = true,
+    show_tabs: bool = true,
+    show_status: bool = true,
+    search: str = "",
+    menu: Option<u64> = .None,
+    status: str = "",
+    host: str = "",
+    qemu: str = "",
 }
+
+const PANEL: u32 = 0x32151f
+const BG: u32 = 0x170f14
+const TEXT: u32 = 0xfff5f7
+const DIM: u32 = 0xd2b8c1
+const RED: u32 = 0xff617d
+const ACTIVE: u32 = 0x85203a
 
 fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
 fn drop_mark(mut c: ui.canvas.Ctx, _time: ui.Time) {
-    let top = ui.canvas.Pt.new(19.0, 1.0)
-    let left = ui.canvas.Pt.new(5.0, 23.0)
-    let right = ui.canvas.Pt.new(33.0, 23.0)
     let red = ink(0xff3653)
-    c.tri(top, left, right, ink(0xff96a6), red, red, 0)
-    c.arc(ui.canvas.Pt.new(19.0, 23.0), 7.0, 0.0, 3.141593, ui.canvas.StrokeStyle { width: 14.0, ink: red })
-    let white = ui.canvas.StrokeStyle { width: 2.5, ink: ink(0xffffff) }
-    c.line(ui.canvas.Pt.new(12.0, 23.0), ui.canvas.Pt.new(18.0, 23.0), white)
-    c.line(ui.canvas.Pt.new(18.0, 23.0), ui.canvas.Pt.new(20.0, 18.0), white)
-    c.line(ui.canvas.Pt.new(20.0, 18.0), ui.canvas.Pt.new(22.0, 26.0), white)
-    c.line(ui.canvas.Pt.new(22.0, 26.0), ui.canvas.Pt.new(25.0, 23.0), white)
+    c.tri(ui.canvas.Pt.new(14.0, 2.0), ui.canvas.Pt.new(5.0, 16.0), ui.canvas.Pt.new(23.0, 16.0),
+          ink(0xff96a6), red, red, 0)
+    c.arc(ui.canvas.Pt.new(14.0, 16.0), 4.5, 0.0, 3.141593, ui.canvas.StrokeStyle { width: 9.0, ink: red })
+    let white = ui.canvas.StrokeStyle { width: 1.8, ink: ink(0xffffff) }
+    c.line(ui.canvas.Pt.new(8.0, 16.0), ui.canvas.Pt.new(12.0, 16.0), white)
+    c.line(ui.canvas.Pt.new(12.0, 16.0), ui.canvas.Pt.new(14.0, 12.0), white)
+    c.line(ui.canvas.Pt.new(14.0, 12.0), ui.canvas.Pt.new(16.0, 18.0), white)
+    c.line(ui.canvas.Pt.new(16.0, 18.0), ui.canvas.Pt.new(19.0, 16.0), white)
 }
 
 fn text(mut v: ui.View<Msg>, value: str, size: f32, color: u32, face: u8) {
     v.label_styled(value, v.style(ui.Style { color: .Some(ink(color)), font: ui.Font.sized(size, face) }))
 }
 
-fn header(mut v: ui.View<Msg>) {
-    let bar = v.style(ui.Style { bg: .Some(ink(0x420d1b)) })
-    v.row("blood", ui.Box { style: bar, pad: ui.Insets.xy(24.0, 14.0), gap: 12.0, align: .Center }) { mut v =>
-        v.canvas("drop", ui.Size { w: 38.0, h: 40.0 }, drop_mark)
-        text(mut v, "EmuPilot", 21.0, 0xfff7f8, ui.FACE_BOLD)
-        text(mut v, "BLOOD", 21.0, 0xff869a, ui.FACE_BOLD)
-        v.space()
-        let tag = v.style(ui.Style { bg: .Some(ink(0xb70b33)), radius: 6.0 })
-        v.row("tag", ui.Box { style: tag, w: .Hug, pad: ui.Insets.xy(12.0, 6.0) }) { mut v =>
-            text(mut v, "EXPERIMENTAL", 12.0, 0xffffff, ui.FACE_BOLD)
+fn fill(mut v: ui.View<Msg>, color: u32) -> ui.StyleId { v.style(ui.Style { bg: .Some(ink(color)) }) }
+
+fn button(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ink(if selected { ACTIVE } else { PANEL })),
+        color: .Some(ink(TEXT)), hover_bg: .Some(ink(0x6e2035)), radius: 3.0,
+        pad: ui.Insets.xy(5.0, 1.0), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+    v.button_box(label, label, .Hug, .Fixed(28.0), style, move msg)
+}
+
+fn symbol(mut v: ui.View<Msg>, name: str, size: f32, color: u32) {
+    v.system_symbol(name, name, size, size - 4.0, 1, .Color { color: ink(color) })
+}
+
+priv fn tool(mut v: ui.View<Msg>, name: str, selected: bool, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ink(if selected { ACTIVE } else { PANEL })),
+        hover_bg: .Some(ink(0x6e2035)), radius: 3.0 })
+    v.row(name, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style, pad: ui.Insets.all(2.0) }) { mut v =>
+        symbol(mut v, name, 24.0, TEXT)
+    }
+    v.on_click(move msg)
+}
+
+priv fn toolbar(mut v: ui.View<Msg>, s: State) {
+    v.row("bar", ui.Box { style: fill(mut v, PANEL), h: .Fixed(34.0), pad: ui.Insets.all(3.0), gap: 8.0, align: .Center }) { mut v =>
+        v.canvas("home", ui.Size { w: 28.0, h: 28.0 }, drop_mark)
+        v.on_click(.Home)
+        let menus: Vec<str> = ["File", "Edit", "View", "VM", "Tabs", "Help"]
+        let widths: Vec<f32> = [28.3, 30.9, 36.7, 26.2, 35.5, 34.8]
+        for i in 0..menus.len() {
+            let style = v.style(ui.Style { bg: .Some(ink(if s.menu == .Some(i) { ACTIVE } else { PANEL })),
+                color: .Some(ink(TEXT)), hover_bg: .Some(ink(0x6e2035)), pad: ui.Insets.zero(),
+                font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+            v.button_box(menus[i], menus[i], .Fixed(widths[i]), .Fixed(28.0), style, .Menu { index: i })
+        }
+        v.rect("divider", ui.Box { w: .Fixed(6.0), h: .Fixed(20.0), style: fill(mut v, 0x673741) })
+        tool(mut v, "person.crop.circle", s.page == .Agents, .Agents)
+        tool(mut v, "sidebar.right", s.sidebar, .Sidebar)
+        tool(mut v, "rectangle.bottomthird.inset.filled", false, .Tabs)
+        tool(mut v, "gearshape", s.page == .Settings, .Settings)
+    }
+}
+
+priv fn machines(mut v: ui.View<Msg>, s: State) {
+    let width = v.width()
+    v.col("resize", ui.Box { w: .Fixed(4.0), h: .Fill }) { mut v =>
+        v.spacer("header", .Fill, .Fixed(80.0))
+        v.rect("list-edge", ui.Box { h: .Fill, style: fill(mut v, 0x000000) })
+    }
+    v.on_drag({ ev => .Some(Msg.Resize { width: width - ev.rect.x - ev.dx }) })
+    v.col("machines", ui.Box { w: .Fixed(s.panel - 4.0), h: .Fill, style: fill(mut v, BG), gap: 6.0 }) { mut v =>
+        v.row("heading", ui.Box { pad: ui.Insets { left: 4.0, right: 8.0, top: 2.0 }, align: .Center }) { mut v =>
+            text(mut v, "MACHINES", 15.0, TEXT, ui.FACE_BOLD)
+            v.space()
+            button(mut v, "×", false, .Sidebar)
+        }
+        v.row("filter", ui.Box { pad: ui.Insets { left: 4.0, right: 8.0 }, gap: 6.0, align: .Center }) { mut v =>
+            symbol(mut v, "magnifyingglass", 18.0, DIM)
+            v.field("search", "Type here to search", s.search, ui.FieldSpec { h: .Fixed(38.0) }) { move value => Msg.Search { value: move value } }
+        }
+        v.scroll("list", ui.Box { style: fill(mut v, 0x000000), h: .Fill, pad: ui.Insets.xy(8.0, 1.0), gap: 6.0 }) { mut v =>
+            let query = std.text.lower(s.search)
+            for i in 0..s.machines.len() {
+                let m = s.machines[i]
+                if !std.text.lower(m.name).contains(query) { continue }
+                let bg = if s.viewing == .Some(i) { ACTIVE } else { 0u32 }
+                let style = v.style(ui.Style { bg: .Some(ink(bg)), hover_bg: .Some(ink(0x6e2035)), radius: 3.0 })
+                v.col(m.path, ui.Box { style, pad: ui.Insets.xy(5.0, 2.0) }) { mut v =>
+                    text(mut v, m.name, 15.0, TEXT, ui.FACE_REGULAR)
+                    text(mut v, if m.guest.is_empty() { m.status } else { "Powered off" }, 15.0, DIM, ui.FACE_REGULAR)
+                }
+                v.on_click(.Open { index: i })
+            }
         }
     }
 }
+
+priv fn tabs(mut v: ui.View<Msg>, s: State) {
+    v.row("tabs", ui.Box { h: .Fixed(32.0), pad: ui.Insets.all(2.0), gap: 8.0, style: fill(mut v, 0x10090e) }) { mut v =>
+        v.col("home-tab", ui.Box { w: .Fixed(72.5) }) { mut v =>
+            v.row("home", ui.Box { h: .Fixed(27.0), gap: 4.0, align: .Center }) { mut v =>
+                symbol(mut v, "house", 20.0, RED)
+                text(mut v, "Home", 15.0, TEXT, ui.FACE_REGULAR)
+            }
+            if s.page == .Home { v.rect("active", ui.Box { h: .Fixed(2.0), style: fill(mut v, RED) }) }
+        }
+        v.on_click(.Home)
+        for i in s.tabs {
+            v.row("tab$i", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                button(mut v, s.machines[i].name, s.viewing == .Some(i), .Open { index: i })
+                button(mut v, "×", false, .Close { index: i })
+            }
+        }
+    }
+}
+
+fn State.status_visible(s: State) -> bool { s.show_status || !s.status.is_empty() }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
-    let base = v.style(ui.Style { bg: .Some(ink(0x170f14)) })
-    let panel = v.style(ui.Style { bg: .Some(ink(0x25171d)) })
-    v.col("workspace", ui.Box { style: base, h: .Fill }) { mut v =>
-        header(mut v)
-        v.row("split", ui.Box { h: .Fill }) { mut v =>
-            v.col("library", ui.Box { w: .Fixed(290.0), h: .Fill, style: panel, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
-                if s.library {
-                    text(mut v, "Saved machines", 18.0, 0xfff5f7, ui.FACE_BOLD)
-                    if s.machines.is_empty() { text(mut v, "No machines found", 14.0, 0xd2b8c1, ui.FACE_REGULAR) }
-                    else {
-                        v.scroll("saved", ui.Box { h: .Fixed(150.0), gap: 4.0 }) { mut v =>
-                            for i in 0..s.machines.len() {
-                                let m = s.machines[i]
-                                let bg = if s.viewing == .Some(i) { 0xa81132u32 } else { 0x25171du32 }
-                                let style = v.style(ui.Style { bg: .Some(ink(bg)), hover_bg: .Some(ink(0x6e2035)),
-                                    color: .Some(ink(0xfff4f6)), radius: 7.0, font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
-                                v.button_box(m.path, m.name, .Fill, .Fixed(36.0), style, .Open { index: i })
-                            }
+    v.key(.F { n: 9 }, ui.Mods {}, .Sidebar)
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+    v.key(.Char { ch: 110 }, ui.Mods { ctrl: true }, .Create)
+    v.key(.Char { ch: 111 }, ui.Mods { ctrl: true }, .Pending { name: "Open a machine" })
+    v.key(.Char { ch: 112 }, ui.Mods { ctrl: true }, .Settings)
+    v.key(.Tab, ui.Mods { ctrl: true }, .Cycle { reverse: false })
+    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Cycle { reverse: true })
+    if s.viewing is .Some(i) { v.key(.Char { ch: 119 }, ui.Mods { ctrl: true }, .Close { index: i }) }
+    v.stack("desktop", ui.Box { h: .Fill, style: fill(mut v, BG) }) { mut v =>
+        v.col("chrome", ui.Box { h: .Fill }) { mut v =>
+            toolbar(mut v, s)
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                v.col("work", ui.Box { h: .Fill }) { mut v =>
+                    v.scroll("surface", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
+                        match s.page {
+                            .Home => workspace(mut v, s),
+                            .Machine => { if s.viewing is .Some(i) { machine_details(mut v, s.machines[i]) } },
+                            .Create => create_page(mut v, s),
+                            .Agents => agents_page(mut v),
+                            .Settings => preferences(mut v, s),
                         }
                     }
+                    if s.show_tabs { tabs(mut v, s) }
                 }
-                text(mut v, "Guest profiles", 18.0, 0xfff5f7, ui.FACE_BOLD)
-                v.scroll("profiles", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
-                    let rows = emupilot.catalog()
-                    for i in 0..rows.len() {
-                        let fields = rows[i].split("|")
-                        let bg = if i == s.selected && s.viewing == .None { 0xa81132u32 } else { 0x25171du32 }
-                        let style = v.style(ui.Style { bg: .Some(ink(bg)), hover_bg: .Some(ink(0x6e2035)),
-                            color: .Some(ink(0xfff4f6)), radius: 7.0, font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
-                        v.button_box(fields[0], fields[1], .Fill, .Fixed(36.0), style, .Select { index: i })
-                    }
+                if s.sidebar { machines(mut v, s) }
+            }
+            if s.status_visible() {
+                v.row("status", ui.Box { style: fill(mut v, PANEL), h: .Fixed(34.0), pad: ui.Insets.all(3.0), gap: 8.0, align: .Center }) { mut v =>
+                    if s.viewing.is_some() { text(mut v, "Powered off", 15.0, RED, ui.FACE_REGULAR) }
+                    text(mut v, s.status, 15.0, TEXT, ui.FACE_REGULAR)
+                    v.space()
+                    text(mut v, "BLOOD  /  EXPERIMENTAL", 12.0, 0xff8ca1, ui.FACE_BOLD)
                 }
             }
-            if s.viewing is .Some(i) { machine_details(mut v, s.machines[i]) }
-            else { details(mut v, s.selected) }
         }
+        if s.menu is .Some(index) { menu(mut v, s, index) }
     }
 }
 
-fn details(mut v: ui.View<Msg>, index: u64) {
-    let row = emupilot.catalog()[index].split("|")
-    let buses = emupilot.query_catalog("hardware", row[0]).split("\n")
-    let devices = buses[if row[3] == "Aarch64" { 1 } else { 0 }].split("|")
-    v.col("details", ui.Box { pad: ui.Insets.all(32.0), gap: 16.0 }) { mut v =>
-        text(mut v, "BENCHMARK  /  MACHINE DEFAULTS", 12.0, 0xff8095, ui.FACE_BOLD)
-        text(mut v, row[1], 28.0, 0xfff7f9, ui.FACE_BOLD)
-        let labels: Vec<str> = ["Architecture", "Memory (MiB)", "Disk (GiB)", "Processor cores", "Firmware", "Disk bus", "Network", "Display"]
-        let offsets: Vec<u64> = [3, 4, 6, 7, 8, 9, 10, 11]
-        for i in 0..labels.len() {
-            v.row(labels[i], ui.Box { gap: 12.0 }) { mut v =>
-                text(mut v, labels[i], 15.0, 0xd2b8c1, ui.FACE_REGULAR)
-                v.space()
-                text(mut v, row[offsets[i]], 15.0, 0xfff7f9, ui.FACE_MEDIUM)
-            }
-        }
-        v.row("keyboard", ui.Box { gap: 12.0 }) { mut v =>
-            text(mut v, "Keyboard bus", 15.0, 0xd2b8c1, ui.FACE_REGULAR)
-            v.space()
-            text(mut v, devices[1], 15.0, 0xfff7f9, ui.FACE_MEDIUM)
-        }
-    }
+priv fn select(mut s: State, next: Option<u64>) {
+    if next is .Some(i) {
+        if i >= s.machines.len() { return }
+        if !s.tabs.contains(i) { s.tabs.push(i) }
+        s.page = .Machine
+    } else { s.page = .Home }
+    s.viewing = next
 }
 
 fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    let old = s.menu
+    s.menu = .None
+    s.status = ""
     match move msg {
-        .Select { index } => { s.selected = index; s.viewing = .None },
-        .Open { index } => { if index < s.machines.len() { s.viewing = .Some(index) } },
+        .Home => select(mut s, .None),
+        .Open { index } => select(mut s, .Some(index)),
+        .Create => s.page = .Create,
+        .Settings => s.page = .Settings,
+        .Agents => s.page = .Agents,
+        .Select { index } => s.selected = index,
+        .Resize { width } => s.panel = if width < 150.0 { 150.0 } else if width > 350.0 { 350.0 } else { width },
+        .Sidebar => s.sidebar = !s.sidebar,
+        .Status => s.show_status = !s.show_status,
+        .Tabs => s.show_tabs = !s.show_tabs,
+        .Search { value } => s.search = move value,
+        .Dismiss => {},
+        .Menu { index } => { if old != .Some(index) { s.menu = .Some(index) } },
+        .Pending { name } => s.status = "$name is unavailable in this experimental build.",
+        .Close { index } => {
+            let keep = Vec.new<u64>()
+            for i in s.tabs { if i != index { keep.push(i) } }
+            s.tabs = move keep
+            if s.viewing == .Some(index) { select(mut s, .None) }
+        },
+        .Cycle { reverse } => {
+            let current: u64 = 0
+            for i in 0..s.tabs.len() { if s.viewing == .Some(s.tabs[i]) { current = i + 1 } }
+            let n = s.tabs.len() + 1
+            let next = (current + (if reverse { n - 1 } else { 1 })) % n
+            let target: Option<u64> = if next == 0 { .None } else { .Some(s.tabs[next - 1]) }
+            select(mut s, target)
+        },
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+priv fn probe(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 3000000000
+    let output = std.sys.Process.run(cmd) ?? { return "" }
+    std.text.trim(output.stdout)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
     let state = State {}
     if std.sys.Env.var("EMUPILOT_BLOOD_LIBRARY") is .Some(folder) && !folder.is_empty() {
-        state.library = true
         state.machines = load_library(folder)
-        if !state.machines.is_empty() { state.viewing = .Some(0) }
     }
-    provide { ui.WindowHost } { ui.app.run("EmuPilot Blood  •  Experimental benchmarks", 880.0, 620.0, move state, draw, on) }
+    let profiles = emupilot.catalog()
+    for i in 0..profiles.len() { if profiles[i].starts_with("alpine-arm64|") { state.selected = i } }
+    let cpus = std.os.cpu_count()
+    let bytes = std.text.parse_u64(probe("/usr/sbin/sysctl", ["-n", "hw.memsize"])) ?? 0
+    let gb = (bytes + 1073741823) >> 30
+    state.host = if gb == 0 { "$cpus CPUs" } else { "$cpus CPUs    /    $gb GB RAM" }
+    let version = probe("qemu-system-aarch64", ["--version"]).split("\n")[0].split(" ")
+    state.qemu = "QEMU not found."
+    if version.len() >= 4 {
+        let number = version[3].clone()
+        state.qemu = "QEMU $number is installed."
+        if probe("/usr/sbin/sysctl", ["-n", "kern.hv_support"]) == "1" &&
+           probe("qemu-system-aarch64", ["-accel", "help"]).split("\n").contains("hvf") {
+            state.qemu.push("\nARM64 acceleration available")
+        }
+    }
+    let small = std.sys.Env.var("EMUPILOT_BLOOD_MINIMUM") == .Some("1")
+    provide { ui.WindowHost } {
+        ui.app.run("EmuPilot Workstation • BLOOD EXPERIMENTAL", if small { 680.0 } else { 1180.0 }, if small { 460.0 } else { 780.0 }, move state, draw, on)
+    }
 }
 
-test "selecting a profile changes the machine defaults" {
-    let state = State {}
+test "Home and open tabs cycle in desktop order" {
+    let state = State { machines: [Machine { name: "Bench", path: "Bench.ftvm", status: "Read only" }] }
     let commands = ui.Cmds.new<Msg>()
-    on(mut state, .Select { index: 1 }, mut commands)
-    let profile = emupilot.catalog()[state.selected].split("|")
-    assert profile[0] == "windows11-x64"
-}
-
-test "library selection and guest defaults stay separate" {
-    let state = State { library: true, machines: [Machine { name: "Bench", path: "Bench.ftvm", status: "Read only" }] }
-    let commands = ui.Cmds.new<Msg>()
-    on(mut state, .Open { index: 1 }, mut commands)
-    assert state.viewing == .None
     on(mut state, .Open { index: 0 }, mut commands)
+    on(mut state, .Open { index: 0 }, mut commands)
+    assert state.tabs.len() == 1
+    on(mut state, .Cycle { reverse: false }, mut commands)
+    assert state.page == .Home
+    on(mut state, .Cycle { reverse: true }, mut commands)
     assert state.viewing == .Some(0)
+    on(mut state, .Close { index: 0 }, mut commands)
+    assert state.tabs.is_empty() && state.viewing == .None
+    assert state.machines.len() == 1
+    assert emupilot.workspace().starts_with("EMUPILOT")
+}
+
+test "Workstation controls preserve pane sizes and selection" {
+    let state = State { machines: [Machine { name: "Test", path: "Test.ftvm", status: "Read only" }] }
+    let commands = ui.Cmds.new<Msg>()
+    assert state.sidebar && state.show_tabs && state.status_visible() && state.panel == 230.0
+    on(mut state, .Resize { width: 115.0 }, mut commands)
+    assert state.panel == 150.0
+    on(mut state, .Resize { width: 400.0 }, mut commands)
+    assert state.panel == 350.0
+    on(mut state, .Open { index: 0 }, mut commands)
+    on(mut state, .Sidebar, mut commands)
+    on(mut state, .Tabs, mut commands)
+    on(mut state, .Status, mut commands)
+    assert !state.sidebar && !state.show_tabs && !state.status_visible()
+    on(mut state, .Create, mut commands)
     on(mut state, .Select { index: 1 }, mut commands)
-    assert state.viewing == .None
-    assert state.machines[0].name == "Bench"
+    assert state.page == .Create && state.selected == 1
+    on(mut state, .Agents, mut commands)
+    assert state.page == .Agents
+    on(mut state, .Settings, mut commands)
+    assert state.page == .Settings && state.viewing == .Some(0)
+    on(mut state, .Home, mut commands)
+    assert state.page == .Home && state.viewing == .None && state.tabs.len() == 1
+    on(mut state, .Sidebar, mut commands)
+    assert state.sidebar && state.panel == 350.0
+}
+
+test "Desktop pointer and keyboard input reach the rendered workstation controls" {
+    let scene = ui.Scene.open<Msg>(512, 1180.0, 780.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let state = State { machines: [
+        Machine { name: "Alpine", path: "Alpine.ftvm", status: "Read only" },
+        Machine { name: "Windows", path: "Windows.ftvm", status: "Read only" },
+    ] }
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 370.0, y: 210.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 370.0, y: 210.0 }, draw, dispatch)
+    assert state.page == .Create
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 17.0, y: 17.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 17.0, y: 17.0 }, draw, dispatch)
+    assert state.page == .Home
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 370.0, y: 450.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 370.0, y: 450.0 }, draw, dispatch)
+    assert state.page == .Agents
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 952.0, y: 240.0 }, draw, dispatch)
+    scene.input_with(mut state, .Move { x: 900.0, y: 240.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 900.0, y: 240.0 }, draw, dispatch)
+    assert state.panel == 282.0
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 985.0, y: 88.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 985.0, y: 88.0 }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'w' } }, draw, dispatch)
+    assert state.search == "w"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 985.0, y: 130.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 985.0, y: 130.0 }, draw, dispatch)
+    assert state.viewing == .Some(1)
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Key { key: .Tab, mods: ui.Mods { ctrl: true } }, draw, dispatch)
+    assert state.page == .Home
+}
+
+priv fn dispatch(mut state: State, move msg: Msg, move commands: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut state, move msg, mut commands)
+    move commands
 }

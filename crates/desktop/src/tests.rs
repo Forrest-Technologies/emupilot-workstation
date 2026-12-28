@@ -304,3 +304,38 @@ fn import_can_be_cancelled_without_copying_the_disk() -> Result<()> {
     fs::remove_dir_all(&app.root)?;
     Ok(())
 }
+
+#[test]
+fn workspace_geometry() {
+    let (mut app, ctx) = desktop();
+    for size in [vec2(1180., 780.), vec2(680., 460.)] {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+        let output = ctx.run(input, |ctx| app.draw(ctx));
+        let rects: Vec<_> = output
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                Shape::Rect(r) => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        let panel = size.x - 230.;
+        let bottom = size.y - 34.;
+        let check = |x, y, w, h| {
+            let expected = Rect::from_min_size(pos2(x, y), vec2(w, h));
+            assert!(
+                rects.iter().any(|r| r.min.distance(expected.min) < 1. && r.max.distance(expected.max) < 1.),
+                "Missing {expected:?}"
+            );
+        };
+        check(0., 0., size.x, 34.);
+        check(0., bottom, size.x, 34.);
+        check(panel, 34., 230., bottom - 34.);
+        check(0., bottom - 32., panel, 32.);
+        let top = 115. + (size.y - 116.) * 0.08;
+        for i in 0..4 {
+            check((panel - 600.) / 2., top + 78. * i as f32, 600., 73.);
+        }
+    }
+    fs::remove_dir(&app.root).unwrap();
+}
