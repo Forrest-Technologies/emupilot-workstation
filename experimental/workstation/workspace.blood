@@ -3,7 +3,7 @@ namespace workstation
 priv fn action(index: u64) -> Msg {
     match index {
         0 => .Create,
-        1 => .Pending { name: "Open a machine" },
+        1 => .Choose { folder: false },
         2 => .Pending { name: "Import a machine" },
         _ => .Agents,
     }
@@ -88,7 +88,7 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                 0 => {
                     button(mut v, "Create a machine    Ctrl+N", false, .Create)
                     button(mut v, "Open a machine      Ctrl+O", false, action(1))
-                    button(mut v, "Scan for Virtual Machines...", false, .Pending { name: "Scan" })
+                    button(mut v, "Scan for Virtual Machines...", false, .Choose { folder: true })
                     button(mut v, "Import a machine", false, action(2))
                     button(mut v, "Connect an AI agent...", false, .Agents)
                     if s.viewing is .Some(i) { button(mut v, "Close Tab    Ctrl+W", false, .Close { index: i }) }

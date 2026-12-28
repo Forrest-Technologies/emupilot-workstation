@@ -7,8 +7,10 @@ benchmark tool. It launches disposable, diskless QEMU machines for testing. It c
 
 In an extracted benchmark archive run `python3 compare.py` with Python 3.10 or newer.
 The macOS ARM64 archive also includes `./emupilot-blood`, a native Blood
-workstation preview. Choose Create a machine and select a guest to inspect defaults. To inspect a
-saved library, launch with `EMUPILOT_BLOOD_LIBRARY="/path/to/folder" ./emupilot-blood`.
+workstation preview. Choose Create a machine and select a guest to inspect defaults.
+Open a machine (Ctrl+O) selects a saved configuration. File → Scan for Virtual
+Machines adds configurations from a folder to the current session. Both use
+the macOS chooser through osascript. To inspect a library at startup, launch with `EMUPILOT_BLOOD_LIBRARY="/path/to/folder" ./emupilot-blood`.
 This scans six levels deep on startup and opens regular configuration files up
 to 16 MiB read-only. It does not launch or edit the selected VM. Validation is
 partial. Only open trusted folders. File links can point outside the folder.
@@ -118,8 +120,8 @@ Each CI host publishes its own gap analysis in the job summary.
    skipped cases in the generated report before interpreting any timings.
 2. Extend imports to other image formats, multipart images and compressed storage.
    Verify name collisions and round trips with unknown JSON fields.
-3. Add a folder picker and creation flow to the read-only library browser. Verify keyboard access,
-   resizing and selections in running windows.
+3. Verify native chooser, cancellation, resizing and keyboard focus in a
+   running window. Implement creation, editing and workspace persistence.
 4. Compare real launch plans and installed guest sessions before measuring
    startup, responsiveness, CPU and memory on each supported platform.
 5. Keep platform results separate. A native macOS render and an emulated

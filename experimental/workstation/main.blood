@@ -1,12 +1,14 @@
 namespace workstation
 
 pub enum Msg {
+    PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
     Home, Create, Agents, Settings, Open { index: u64 }, Close { index: u64 },
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
 }
 @derive(Copy, Eq) pub enum Page { Home, Create, Machine, Agents, Settings }
 pub struct State {
+    chooser: Option<bool> = .None,
     page: Page = .Home,
     selected: u64 = 0,
     machines: Vec<Machine> = [],
@@ -149,7 +151,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.F { n: 9 }, ui.Mods {}, .Sidebar)
     v.key(.Escape, ui.Mods {}, .Dismiss)
     v.key(.Char { ch: 110 }, ui.Mods { ctrl: true }, .Create)
-    v.key(.Char { ch: 111 }, ui.Mods { ctrl: true }, .Pending { name: "Open a machine" })
+    v.key(.Char { ch: 111 }, ui.Mods { ctrl: true }, .Choose { folder: false })
     v.key(.Char { ch: 112 }, ui.Mods { ctrl: true }, .Settings)
     v.key(.Tab, ui.Mods { ctrl: true }, .Cycle { reverse: false })
     v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Cycle { reverse: true })
@@ -185,7 +187,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn select(mut s: State, next: Option<u64>) {
+fn select(mut s: State, next: Option<u64>) {
     if next is .Some(i) {
         if i >= s.machines.len() { return }
         if !s.tabs.contains(i) { s.tabs.push(i) }
@@ -199,6 +201,9 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     s.menu = .None
     s.status = ""
     match move msg {
+        .PickerFailed => s.status = "Could not open the macOS selection dialog. Check permissions and try again.",
+        .Choose { folder } => s.chooser = .Some(folder),
+        .Chosen { folder, items } => accept(mut s, folder, items),
         .Home => select(mut s, .None),
         .Open { index } => select(mut s, .Some(index)),
         .Create => s.page = .Create,
@@ -261,7 +266,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Proces
     }
     let small = std.sys.Env.var("EMUPILOT_BLOOD_MINIMUM") == .Some("1")
     provide { ui.WindowHost } {
-        ui.app.run("EmuPilot Workstation • BLOOD EXPERIMENTAL", if small { 680.0 } else { 1180.0 }, if small { 460.0 } else { 780.0 }, move state, draw, on)
+        let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer runner.close()
+        while runner.next(mut state, { _s, mut shell =>
+            let minimum = ui.Size { w: 680.0, h: 460.0 }
+            let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
+            shell.window_with(ui.app.MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
+                ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(minimum) } })
+        }, { _id, s, mut v => draw(s, mut v) }, on) {
+            if state.chooser is .Some(folder) {
+                state.chooser = .None
+                let result = choose(folder)
+                let _ = runner.send(mut state, ui.app.MAIN, move result, on)
+            }
+        }
+        0u8
     }
 }
 
