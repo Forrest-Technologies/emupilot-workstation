@@ -1,6 +1,8 @@
 namespace workstation
 
 pub enum Msg {
+    DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
+    Install, Media { path: str, suggestion: Option<u64> }, Submit, Failed { reason: str },
     Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
     Home, Create, Agents, Settings, Open { index: u64 }, Close { index: u64 },
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
@@ -8,6 +10,12 @@ pub enum Msg {
 }
 @derive(Copy, Eq) pub enum Page { Home, Create, Machine, Agents, Settings }
 pub struct State {
+    draft: emupilot.Draft = emupilot.Draft {},
+    cpus: u64 = 1,
+    max_memory: u64 = 512,
+    submitting: bool = false,
+    installing: bool = false,
+    suggestion: Option<u64> = .None,
     refreshing: bool = false,
     closing: bool = false,
     reopen: bool = true,
@@ -217,10 +225,26 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .Chosen { folder, items } => accept(mut s, folder, items),
         .Home => select(mut s, .None),
         .Open { index } => select(mut s, .Some(index)),
-        .Create => s.page = .Create,
+        .Create => {
+            if s.draft.profile.is_empty() { change_guest(mut s, s.selected) }
+            s.page = .Create
+        },
+        .DraftName { value } => s.draft.name = move value,
+        .Change { control, value } => edit(mut s, control, value),
+        .Compressed { value } => s.draft.compressed = value,
+        .Install => s.installing = true,
+        .Media { path, suggestion } => {
+            s.draft.iso = move path
+            s.suggestion = suggestion
+        },
+        .Submit => {
+            s.status = emupilot.name_problem(s.draft.name)
+            s.submitting = s.status.is_empty()
+        },
+        .Failed { reason } => s.status = move reason,
         .Settings => s.page = .Settings,
         .Agents => s.page = .Agents,
-        .Select { index } => s.selected = index,
+        .Select { index } => change_guest(mut s, index),
         .Resize { width } => s.panel = if width < 150.0 { 150.0 } else if width > 350.0 { 350.0 } else { width },
         .Sidebar => s.sidebar = !s.sidebar,
         .Status => s.show_status = !s.show_status,
@@ -254,7 +278,7 @@ priv fn probe(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
     std.text.trim(output.stdout)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
     let state = State {}
     let folder = session_root()
     if (try restore(mut state, folder)) is .Err(_) {
@@ -271,6 +295,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Proces
     for i in 0..profiles.len() { if profiles[i].starts_with("alpine-arm64|") { state.selected = i } }
     let cpus = std.os.cpu_count()
     let bytes = std.text.parse_u64(probe("/usr/sbin/sysctl", ["-n", "hw.memsize"])) ?? 0
+    state.cpus = cpus
+    let mib = bytes >> 20
+    state.max_memory = if mib > 8192 { mib - 4096 } else if mib < 1024 { 512 } else { mib / 2 }
+    change_guest(mut state, state.selected)
+    if std.sys.Env.var("EMUPILOT_BLOOD_CREATE") == .Some("1") { state.page = .Create }
     let gb = (bytes + 1073741823) >> 30
     state.host = if gb == 0 { "$cpus CPUs" } else { "$cpus CPUs    /    $gb GB RAM" }
     let version = probe("qemu-system-aarch64", ["--version"]).split("\n")[0].split(" ")
@@ -299,6 +328,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Proces
                 state.closing = false
                 if save(state, folder) { return 0u8 }
                 let _ = runner.send(mut state, ui.app.MAIN, .SaveFailed, on)
+            }
+            if state.submitting {
+                state.submitting = false
+                let result = submit(folder, state.draft)
+                let _ = runner.send(mut state, ui.app.MAIN, move result, on)
+            }
+            if state.installing {
+                state.installing = false
+                let result = pick_iso()
+                let _ = runner.send(mut state, ui.app.MAIN, move result, on)
             }
             if state.refreshing {
                 state.refreshing = false

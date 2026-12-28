@@ -9,7 +9,25 @@ import tempfile
 BUILD = Path(__file__).resolve().parents[1] / "target/experimental"
 
 
-def check_geometry(preview, width, height):
+def fits_control(sample, background, x, y, span, depth):
+    mid = y + depth // 2
+    return not (sample(x + 6, y + 1) == background or sample(x + 6, y + depth - 2) == background
+            or sample(x + 6, y - 2) != background or sample(x + 6, y + depth + 1) != background
+            or sample(x - 3, mid) != background or sample(x + 2, mid) == background
+            or sample(x + span - 4, mid) == background or sample(x + span + 3, mid) != background)
+
+
+def check_control_fixture():
+    def rectangle(top, bottom):
+        return lambda x, y: 8 <= x < 108 and top <= y < bottom
+
+    for top, bottom in [(239, 267), (236, 267), (239, 270)]:
+        expected = (top, bottom) == (239, 267)
+        if fits_control(rectangle(top, bottom), False, 8, 239, 100, 28) != expected:
+            raise ValueError(f"Unexpected controller bounds verdict for {top} to {bottom}")
+
+
+def check_geometry(preview, width, height, create=False):
     """Match desktop workspace_geometry in logical points, ignoring glyph rasterization."""
     bitmap = preview.with_suffix(".bmp")
     subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", preview, "--out", bitmap],
@@ -46,6 +64,19 @@ def check_geometry(preview, width, height):
 
     if sample(panel - 6, tabs - 1) == strip:
         raise ValueError("Tab strip extends into the workspace")
+    if create:
+        # See creation_geometry in crates/desktop/src/tests.rs. Test both
+        # edges of controls while allowing for font metrics and corner radii.
+        for x, y, span, depth in [(8, 69, 224, 28), (56, 106, 288, 21),
+                                  (8, 147, 100, 8), (8, 181, 100, 8), (8, 215, 100, 8),
+                                  (8, 239, 100, 28), (8, 280, 14, 14), (129, 307, 37, 28),
+                                  (8, 361, 303, 28), (8, 402, 14, 14),
+                                  (8, 429, 165, 28), (8, 463, 114, 28)]:
+            if y + depth >= tabs:
+                continue
+            if not fits_control(sample, background, x, y, span, depth):
+                raise ValueError(f"Creation control shifted at {x},{y} in {width}x{height}")
+        return
     left = (panel - 600) // 2
     for index in range(4):
         top = round(115 + (height - 116) * 0.08) + index * 78
@@ -70,15 +101,19 @@ def check_window():
         subprocess.run([BUILD / "blood-bench", "create"], cwd=source, check=True, timeout=30)
         preview = root / "window.png"
 
-        def render(minimum=False, home="", scan=library, args=()):
+        def render(minimum=False, home="", scan=library, args=(), create=False):
             preview.unlink(missing_ok=True)
             subprocess.run([BUILD / "emupilot-blood", *args, "--headless-render", preview, "--frames", "3"],
                            cwd=root, env={**os.environ, "EMUPILOT_BLOOD_LIBRARY": str(scan),
                                           "EMUPILOT_BLOOD_HOME": str(home),
+                                          "EMUPILOT_BLOOD_CREATE": "1" if create else "0",
                                           "EMUPILOT_BLOOD_MINIMUM": "1" if minimum else "0"},
                            check=True, timeout=30)
             return preview.read_bytes()
 
+        for minimum, width, height in [(False, 1180, 780), (True, 680, 460)]:
+            render(minimum, create=True)
+            check_geometry(preview, width, height, create=True)
         render(True)
         check_geometry(preview, 680, 460)
         empty = render()
@@ -151,5 +186,6 @@ def check_window():
 
 
 if __name__ == "__main__":
+    check_control_fixture()
     check_window()
-    print("Blood workspace geometry, library and restart checks passed")
+    print("Blood Home and Create geometry, library and restart checks passed")

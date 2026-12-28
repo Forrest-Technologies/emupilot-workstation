@@ -99,6 +99,58 @@ def compare_discs():
             compare("iso", b"drivers", cwd=tmp)
 
 
+def compare_drafts():
+    for mode in ("draft", "packed"):
+        configs = []
+        for program in PROGRAMS:
+            with tempfile.TemporaryDirectory() as directory:
+                if run(program, mode, b"", directory)[0] != (b"", b""):
+                    raise ValueError(f"{program.name} emitted diagnostics for {mode}")
+                vm = Path(directory) / "Custom VM"
+                raw = (vm / "Custom VM.ftvm").read_bytes()
+                if run(PROGRAMS[0], "problems", raw, vm)[0] != (b"", b""):
+                    raise ValueError(f"Rust rejected {mode} configuration")
+                config = json.loads(raw)
+                if uuid.UUID(config.pop("id")).version != 4:
+                    raise ValueError("Invalid draft machine ID")
+                for nic in config["nics"]:
+                    if not re.fullmatch("52:54:00(:[0-9a-f]{2}){3}", nic.pop("mac")):
+                        raise ValueError("Invalid draft MAC")
+                configs.append(config)
+                if mode == "packed":
+                    if run(PROGRAMS[0], "read-packed", b"", vm)[0] != (b"", b""):
+                        raise ValueError("Packed disk failed the Rust server and QEMU read check")
+                else:
+                    subprocess.run(["qemu-img", "check", "-q", "Custom VM.qcow2"],
+                                   cwd=vm, check=True, timeout=30)
+                if program == PROGRAMS[1]:
+                    before = {p.name: p.read_bytes() for p in vm.iterdir() if p.is_file()}
+                    if run(program, mode, b"", directory)[0] != (b"Choose a new name. That folder already exists.", b""):
+                        raise ValueError("Creation allowed an occupied folder")
+                    if before != {p.name: p.read_bytes() for p in vm.iterdir() if p.is_file()}:
+                        raise ValueError("Creation modified an occupied folder")
+        if configs[0] != configs[1]:
+            raise ValueError(f"Edited draft differed for {mode}: {configs}")
+        with tempfile.TemporaryDirectory() as directory:
+            failed = subprocess.run([PROGRAMS[1], mode], cwd=directory, env={**os.environ, "PATH": directory},
+                                    capture_output=True, timeout=30)
+            if not failed.returncode or os.listdir(directory):
+                raise ValueError(f"{mode} did not roll back after qemu-img failure")
+
+
+        if os.name == "posix":
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp) / "machines"
+                folder.mkdir()
+                tool = Path(tmp) / "qemu-img"
+                tool.write_text('#!/bin/sh\nset -eu\nfor arg do case "$arg" in *.qcow2) printf partial > "$arg" && printf attempted > ../attempted;; esac; done\nexit 1\n')
+                tool.chmod(0o700)
+                failed = subprocess.run([PROGRAMS[1], mode], cwd=folder, env={**os.environ, "PATH": tmp},
+                                        capture_output=True, timeout=30)
+                if not failed.returncode or not (Path(tmp) / "attempted").exists() or os.listdir(folder):
+                    raise ValueError(f"{mode} left files after a partial qemu-img write")
+
+
 def compare_creation(ids, sizes=None):
     outputs = []
     for program in PROGRAMS:
@@ -366,6 +418,7 @@ def main():
     compare_discs()
     compare("workspace", b"")
     compare("catalog", b"")
+    compare("cloud", b"")
     rows = run(PROGRAMS[0], "catalog", b"", None)[0][0].decode().splitlines()
     ids = [row.split("|")[0] for row in rows]
     compare_creation(ids)
@@ -395,6 +448,8 @@ def main():
     if shutil.which("qemu-img") and shutil.which("qemu-io"):
         compare_creation(ids, {row.split("|")[0]: int(row.split("|")[6]) << 30 for row in rows})
         live.append("create-disks")
+        compare_drafts()
+        live.extend(["draft", "packed"])
         live.append(compare_storage())
         live.append("storage")
         results = []

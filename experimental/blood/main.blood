@@ -27,6 +27,27 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
         std.sys.Stdio.write_out(workspace())?
         return
     }
+    if mode == "cloud" {
+        for image in cloud_images() { std.sys.Stdio.write_out("$image\n")? }
+        return
+    }
+    if mode == "draft" || mode == "packed" {
+        let draft = recommended(catalog()[1], 4)
+        draft.name = "Custom VM"
+        draft.firmware = "uefi-secure"
+        draft.bus = "scsi"
+        draft.cores = 3
+        draft.memory = 3072
+        draft.gib = 2
+        draft.compressed = mode == "packed"
+        draft.network = if draft.compressed { "none" } else { "lan-segment" }
+        draft.segment = "Lab \"A\""
+        draft.nic = "usb-net"
+        draft.iso = "/Volumes/Guest 雪.iso"
+        let problem = create_machine(".", draft)?
+        if !problem.is_empty() { std.sys.Stdio.write_out(problem)? }
+        return
+    }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
     if mode == "catalog" || mode == "media" || mode == "hardware" {
         std.sys.Stdio.write_out(query_catalog(mode, input.to_str()?))?
@@ -88,6 +109,6 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
             std.sys.Stdio.write_out(result)?
         },
         "type" => std.sys.Stdio.write_out(codes(us_layout(input.to_str()?)))?,
-        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|media|hardware|vm-arm64|vm-x64|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|cloud|draft|packed|media|hardware|vm-arm64|vm-x64|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
     }
 }

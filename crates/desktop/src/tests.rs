@@ -339,3 +339,44 @@ fn workspace_geometry() {
     }
     fs::remove_dir(&app.root).unwrap();
 }
+
+#[test]
+fn creation_geometry() {
+    let (mut app, ctx) = desktop();
+    let guest = GUESTS.iter().find(|g| g.id == "alpine-arm64").unwrap();
+    app.draft = NewVm::recommended(guest, guest.name, app.root.clone(), 2);
+    app.page = Page::Create;
+    let input =
+        RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 780.))), ..Default::default() };
+    let output = ctx.run(input, |ctx| app.draw(ctx));
+    let rects: Vec<_> = output
+        .shapes
+        .into_iter()
+        .filter_map(|item| match item.shape {
+            Shape::Rect(r) => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    // Anchor the default Alpine form in logical points for both workstation implementations.
+    for (x, y, width, height) in [
+        (8., 69., 223.6, 28.),
+        (56.3, 106.4, 288., 21.2),
+        (8., 147., 100., 8.),
+        (8., 181., 100., 8.),
+        (8., 215., 100., 8.),
+        (8., 239., 100., 28.),
+        (8., 280., 14., 14.),
+        (128.8, 307., 37.3, 28.),
+        (8., 361., 302.7, 28.),
+        (8., 402., 14., 14.),
+        (8., 429., 164.8, 28.),
+        (8., 463., 114.3, 28.),
+    ] {
+        let expected = Rect::from_min_size(pos2(x, y), vec2(width, height));
+        assert!(
+            rects.iter().any(|r| r.min.distance(expected.min) < 1. && r.max.distance(expected.max) < 1.),
+            "Missing {expected:?}"
+        );
+    }
+    fs::remove_dir(&app.root).unwrap();
+}

@@ -78,11 +78,11 @@ priv fn workspace_content(mut v: ui.View<Msg>, s: State) {
 }
 
 fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
-    let positions: Vec<f32> = [39.0, 75.0, 114.0, 159.0, 193.0, 237.0, 12.0]
+    let positions: Vec<f32> = [39.0, 75.0, 114.0, 159.0, 193.0, 237.0, 12.0, 12.0, 12.0]
     let style = v.style(ui.Style { bg: .Some(ink(PANEL)), radius: 5.0 })
     v.rect("dismiss", ui.Box { h: .Fill })
     v.on_click(.Dismiss)
-    v.col("placement", ui.Box { w: .Hug, pad: ui.Insets { left: positions[index], top: if index == 6 { 102.0 } else { 32.0 } } }) { mut v =>
+    v.col("placement", ui.Box { w: .Hug, pad: ui.Insets { left: positions[index], top: menu_top(index, v.height(), s) } }) { mut v =>
         v.col("menu", ui.Box { w: .Hug, style, gap: 3.0, pad: ui.Insets.all(6.0) }) { mut v =>
             match index {
                 0 => {
@@ -115,32 +115,14 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                     let profiles = emupilot.catalog()
                     v.scroll("guests", ui.Box { w: .Fixed(290.0), h: .Fixed(320.0) }) { mut v =>
                         for i in 0..profiles.len() {
-                            button(mut v, profiles[i].split("|")[1], i == s.selected, .Select { index: i })
+                            button(mut v, guest_name(profiles[i]), i == s.selected, .Select { index: i })
                         }
                     }
                 },
+                7 => choices(mut v, s, false),
+                8 => choices(mut v, s, true),
                 _ => text(mut v, "EmuPilot Workstation • Blood Experimental", 15.0, TEXT, ui.FACE_REGULAR),
             }
-        }
-    }
-}
-
-fn create_page(mut v: ui.View<Msg>, s: State) {
-    text(mut v, "Create a machine", 20.0, TEXT, ui.FACE_BOLD)
-    let profiles = emupilot.catalog()
-    let fields = profiles[s.selected].split("|")
-    let buses = emupilot.query_catalog("hardware", fields[0]).split("\n")
-    let devices = buses[if fields[3] == "Aarch64" { 1 } else { 0 }].split("|")
-    v.row("guest", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        button(mut v, fields[1], false, .Menu { index: 6 })
-        text(mut v, "Guest OS", 15.0, TEXT, ui.FACE_REGULAR)
-    }
-    let labels: Vec<str> = ["Name", "CPU cores", "Memory (MiB)", "Disk (GiB)", "Firmware", "Disk controller", "Network", "Network adapter", "Keyboard bus", "Drive bus"]
-    let values: Vec<str> = [fields[1].clone(), fields[7].clone(), fields[4].clone(), fields[6].clone(), fields[8].clone(), fields[9].clone(), "NAT", fields[10].clone(), devices[1].clone(), devices[2].clone()]
-    for i in 0..labels.len() {
-        v.row(labels[i], ui.Box { gap: 8.0 }) { mut v =>
-            text(mut v, labels[i], 15.0, TEXT, ui.FACE_REGULAR)
-            text(mut v, values[i], 15.0, DIM, ui.FACE_REGULAR)
         }
     }
 }

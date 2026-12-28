@@ -1,0 +1,195 @@
+namespace emupilot
+
+fn new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(16)?
+    bytes[6] = (bytes[6] & 15) | 64
+    bytes[8] = (bytes[8] & 63) | 128
+    let id = ""
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { id.push("-") }
+        std.text.push_hex_u64(mut id, bytes[i].to_u64(), 2)
+    }
+    id
+}
+
+fn new_mac() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let mac = "52:54:00"
+    for byte in std.sys.Random.bytes(3)? {
+        mac.push(":")
+        std.text.push_hex_u64(mut mac, byte.to_u64(), 2)
+    }
+    mac
+}
+
+pub struct Draft {
+    profile: str = "",
+    name: str = "",
+    cores: u64 = 1,
+    memory: u64 = 512,
+    gib: u64 = 1,
+    firmware: str = "uefi",
+    bus: str = "nvme",
+    network: str = "nat",
+    segment: str = "Private",
+    nic: str = "virtio",
+    iso: str = "",
+    compressed: bool = false,
+}
+
+pub fn recommended(profile: str, host_cpus: u64) -> Draft {
+    let fields = profile.split("|")
+    let cores = std.text.parse_u64(fields[7]) ?? 1
+    if host_cpus == 0 { cores = 1 } else if host_cpus < cores { cores = host_cpus }
+    Draft {
+        profile: profile.clone(), name: fields[1].clone(), cores,
+        memory: std.text.parse_u64(fields[4]) ?? 512,
+        gib: std.text.parse_u64(fields[6]) ?? 1,
+        firmware: lower_ascii(fields[8], false),
+        bus: lower_ascii(fields[9], false),
+        nic: lower_ascii(fields[10], false),
+    }
+}
+
+pub fn machine_config(draft: Draft, disk: str, setup: bool) -> str
+    needs { std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let fields = draft.profile.split("|")
+    let name = draft.name
+    if fields.len() != 16 || !name_problem(name).is_empty() { fail std.Malformed { at: 0 } }
+    let id = new_uuid()?
+    let mac = new_mac()?
+    let title = std.json.encode(name)
+    let guest = std.json.encode(fields[0])
+    let arch = if fields[3] == "Aarch64" { "aarch64" } else { "x86_64" }
+    let firmware = std.json.encode(draft.firmware)
+    let ram = draft.memory
+    let cores = draft.cores
+    let nic = std.json.encode(draft.nic)
+    let usb = fields[12] != "None"
+    let old = fields[13] == "true"
+    let doc = "{\"format\":1,\"id\":\"$id\",\"name\":$title,\"description\":\"\",\"guest\":$guest,"
+    doc.push("\"arch\":\"$arch\",\"firmware\":$firmware,\"accel\":\"auto\",")
+    doc.push("\"cpu\":{\"sockets\":1,\"cores\":$cores},\"memory_mib\":$ram,\"disks\":[")
+    if !disk.is_empty() {
+        let bus = std.json.encode(draft.bus)
+        let file = std.json.encode(disk)
+        doc.push("{\"id\":\"disk0\",\"file\":$file,\"bus\":$bus,\"independent\":false")
+        if draft.compressed {
+            let packed = std.json.encode("$name.brimg")
+            doc.push(",\"compressed\":$packed")
+        }
+        doc.push("}")
+    }
+    doc.push("],")
+    if setup {
+        let volume = std.json.encode("$name-setup.img")
+        doc.push("\"setup_volume\":$volume,")
+    }
+    let media = "{\"kind\":\"none\"}"
+    if !draft.iso.is_empty() {
+        let path = std.json.encode(draft.iso)
+        media = "{\"kind\":\"image\",\"path\":$path}"
+    }
+    doc.push("\"drives\":[{\"id\":\"cd0\",\"media\":$media,\"connect_at_power_on\":true}")
+    if old { doc.push(",{\"id\":\"floppy0\",\"kind\":\"floppy\",\"media\":{\"kind\":\"none\"},\"connect_at_power_on\":true}") }
+    doc.push("],\"nics\":[")
+    if draft.network != "none" {
+        let kind = std.json.encode(draft.network)
+        let network = "{\"kind\":$kind}"
+        if draft.network == "lan-segment" {
+            let segment = std.json.encode(draft.segment)
+            network = "{\"kind\":$kind,\"name\":$segment}"
+        }
+        doc.push("{\"id\":\"net0\",\"network\":$network,\"model\":$nic,")
+        doc.push("\"mac\":\"$mac\",\"connect_at_power_on\":true,\"forwards\":[]}")
+    }
+    doc.push("],")
+    doc.push("\"display\":{\"adapter\":\"auto\",\"width\":1280,\"height\":800},\"sound\":true,\"usb\":$usb,")
+    doc.push("\"serial_ports\":[],\"options\":{\"full_screen_on_power_on\":false,\"close_tab_on_power_off\":false,")
+    doc.push("\"on_power_off\":\"nothing\",\"auto_protect\":{\"enabled\":false,\"interval_minutes\":1440,\"keep\":3},")
+    doc.push("\"autofit_guest\":true,\"match_scaling\":true,\"copy_paste\":true,")
+    doc.push("\"shared_folders\":{\"enabled\":false,\"map_drive\":true,\"folders\":[]},")
+    if old {
+        doc.push("\"board\":{\"firmware\":null,\"identity\":{},\"acpi_tables\":[],\"config_files\":{},\"all_levels\":false,\"old_pc\":true},")
+    }
+    doc.push("\"extra_args\":[]}}")
+    doc
+}
+
+pub fn create_image(path: str, gib: u64, preallocate: bool) -> bool needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let bytes = gib << 30
+    let option = if preallocate { "preallocation=falloc" } else { "preallocation=off" }
+    let cmd = std.sys.command("qemu-img")
+    cmd.args = ["create", "-q", "-f", "qcow2", "-o", option, path.clone(), "$bytes"]
+    let output = std.sys.Process.run_status(cmd)?
+    if output.status == (.Code { code: 0 }) { return true }
+    if preallocate && output.stderr.contains("Unsupported preallocation mode: falloc") { return false }
+    fail std.sys.Nonzero { output }
+}
+
+// A new packed disk has generation one in the first 4096-byte slot and an empty
+// index after the two slots. Unallocated blocks read as zero.
+priv fn blank_base(path: str, bytes: u64) -> str needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno } {
+    let id = std.sys.Random.bytes(16)?
+    id[6] = (id[6] & 15) | 64
+    id[8] = (id[8] & 63) | 128
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(0x4b53494452425045)
+    data.push_u32_le(1)
+    data.push_u32_le(131072)
+    for i in 0..16 { data.push_byte(id[i]) }
+    data.push_u64_le(1)
+    data.push_u64_le(bytes)
+    data.push_u64_le(8192)
+    data.resize(76, 0)
+    let checksum = std.hash.crc32(data.view_of())
+    data.push_u32_le(checksum)
+    data.resize(8192, 0)
+    std.sys.Fs.write(path, data.into_vec())?
+    let key = std.text.to_hex(id)
+    "nbd+unix:///$key?socket=emupilot.sock"
+}
+
+fn cleanup(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if std.sys.Fs.exists(path) ?? true {
+        if (try std.sys.Fs.remove(path)) is .Err(_) { std.sys.Stdio.eprintln("Could not remove $path") }
+    }
+}
+
+pub fn create_machine(root: str, draft: Draft) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.json.Bad } {
+    let name = draft.name
+    let problem = name_problem(name)
+    if !problem.is_empty() { return problem }
+    if root.is_empty() { return "No machine folder is available." }
+    if draft.gib == 0 || draft.gib > 2048 { return "Choose a disk size from 1 to 2048 GiB." }
+    let parent = std.sys.Fs.resolve(root)?
+    let folder = "$parent/$name"
+    if std.sys.Fs.exists(folder)? { return "Choose a new name. That folder already exists." }
+    let config = machine_config(draft, "$name.qcow2", false)?
+    let issues = problems(config)?
+    if !issues.is_empty() { return issues }
+    let disk = "$folder/$name.qcow2"
+    let packed = "$folder/$name.brimg"
+    let path = "$folder/$name.ftvm"
+    std.sys.Fs.create_dir_mode(folder, 448)?
+    errdefer {
+        cleanup(path)
+        cleanup(disk)
+        if draft.compressed { cleanup(packed) }
+        if (try std.os.rmdir(folder)) is .Err(_) { std.sys.Stdio.eprintln("Could not remove $folder") }
+    }
+    if draft.compressed {
+        let size = draft.gib << 30
+        let backing = blank_base(packed, size)?
+        let cmd = std.sys.command("qemu-img")
+        cmd.args = ["create", "-q", "-u", "-f", "qcow2", "-b", backing.clone(), "-F", "raw", disk.clone(), "$size"]
+        let _ = std.sys.Process.run(cmd)?
+    } else {
+        let _ = create_image(disk, draft.gib, false)?
+    }
+    std.sys.Fs.write_atomic(path, config)?
+    ""
+}

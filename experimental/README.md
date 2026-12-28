@@ -7,7 +7,11 @@ benchmark tool. It launches disposable, diskless QEMU machines for testing. It c
 
 In an extracted benchmark archive run `python3 compare.py` with Python 3.10 or newer.
 The macOS ARM64 archive also includes `./emupilot-blood`, a native Blood
-workstation preview. Choose Create a machine and select a guest to inspect defaults.
+workstation preview. Choose Create a machine (Ctrl+N) to select a guest, adjust
+CPU, memory, storage and networking, and optionally attach an installation ISO.
+Create machine saves a new folder in the Blood workspace and opens the configuration.
+Creation requires qemu-img on PATH and currently blocks the window while it runs.
+Saved LAN segments, cloud downloads and account setup are still missing.
 Open a machine (Ctrl+O) selects a saved configuration. File → Scan for Virtual
 Machines adds configurations from a folder. Both use the macOS chooser
 through osascript. You can also pass a single configuration path to the window.
@@ -24,8 +28,8 @@ to 16 MiB read-only. It does not launch or edit the selected VM. Validation is
 partial. Only open trusted folders. File links can point outside the folder.
 On a Mac with Metal, run `python3 experimental/check-window.py` after the build
 to check native renders, restart behavior and preference isolation. The preview checks the
-toolbar, right Machines pane, bottom tabs, status strip and Home cards against
-the geometry in the Rust desktop test at 1180×780 and 680×460. The centered
+toolbar, right Machines pane, bottom tabs, status strip, Home cards and visible Alpine Create controls against
+Rust desktop measurements. Blood renders at 1180×780 and 680×460. The centered
 600-point cards clip at the minimum width in both builds. Preserve Rust’s
 layout on each platform. Use the crimson palette, pulse drop in the Home
 control, native title and existing status area for experimental branding. Linux archives currently
@@ -54,6 +58,7 @@ unicast MAC addresses against Rust. The problems mode reads VM JSON from stdin
 and compares startup checks for CPU, memory, firmware, storage, device IDs,
 network adapters and board options. It does not implement the full saved VM schema.
 
+The `cloud` mode compares the names and sizes of the 13 available installed images.
 The `catalog`, `media` and `hardware` modes compare guest defaults, label detection,
 filename suggestions, USB ports and automatic display selection. The `iso` mode
 lists files from the requested directory in a `media.iso` fixture. The reader uses
@@ -65,7 +70,10 @@ disposable directories for every guest. Rust loads the Blood files. The runner
 compares the JSON fields after validating and removing generated UUIDs and MAC
 addresses. With QEMU present, the comparison also creates each recommended
 sparse QCOW2 disk, verifies its format, integrity and virtual size, and checks
-the setup image bytes. A failing image tool tests partial disk cleanup. Run
+the setup image bytes. The draft and packed cases compare customized settings
+and check occupied folders and partial disk cleanup. Rust opens the Blood
+packed base and serves it to QEMU for zero reads at both ends of the overlay.
+Blood still needs its own packed disk server. Run
 creation modes only in private, empty temporary folders.
 
 The storage comparison exercises existing files inside and outside the VM
@@ -129,7 +137,7 @@ Each CI host publishes its own gap analysis in the job summary.
 2. Extend imports to other image formats, multipart images and compressed storage.
    Verify name collisions and round trips with unknown JSON fields.
 3. Verify native chooser, cancellation, resizing and keyboard focus in a
-   running window. Implement creation and editing. Verify native close and save failures.
+   running window. Verify creation end to end and implement editing. Verify native close and save failures.
 4. Compare real launch plans and installed guest sessions before measuring
    startup, responsiveness, CPU and memory on each supported platform.
 5. Keep platform results separate. A native macOS render and an emulated

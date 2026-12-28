@@ -56,6 +56,49 @@ fn main() {
                 }
             }
         }
+        "draft" | "packed" => {
+            use emupilot_core::library::{NewDisk, NewVm};
+            use emupilot_machine::{
+                catalog::GUESTS,
+                host::Qemu,
+                model::{DiskBus, Firmware, Media, Network, NicModel},
+            };
+            let folder = std::env::current_dir().unwrap().join("Custom VM");
+            assert!(!folder.exists());
+            let mut spec = NewVm::recommended(&GUESTS[1], "Custom VM", folder, 4);
+            spec.cpu.cores = 3;
+            spec.memory_mib = 3072;
+            spec.firmware = Firmware::UefiSecure;
+            spec.disk_bus = DiskBus::Scsi;
+            spec.disk = NewDisk::Create { gib: 2, preallocate: false };
+            spec.compressed = mode == "packed";
+            spec.network = (!spec.compressed).then(|| Network::LanSegment("Lab \"A\"".into()));
+            spec.nic_model = NicModel::UsbNet;
+            spec.media = Media::Image("/Volumes/Guest 雪.iso".into());
+            spec.create(&Qemu::locate(None).unwrap()).unwrap();
+        }
+        "read-packed" => {
+            use emupilot_machine::packed::{Image, server};
+            let folder = std::env::current_dir().unwrap();
+            let image = Image::open(&folder.join("Custom VM.brimg")).unwrap();
+            assert_eq!(image.size(), 2 << 30);
+            assert!(image.is_zero(0));
+            server::ensure(&folder).unwrap();
+            let output = std::process::Command::new("qemu-io")
+                .args([
+                    "-r",
+                    "-f",
+                    "qcow2",
+                    "-c",
+                    "read -P 0 0 4096",
+                    "-c",
+                    "read -P 0 2147479552 4096",
+                    "Custom VM.qcow2",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
         "create" | "create-disks" => {
             use emupilot_core::library::{NewDisk, NewVm};
             use emupilot_machine::{catalog::GUESTS, host::Qemu};
@@ -115,6 +158,11 @@ fn main() {
         }
         "disk" => disk_cycle(),
         "vm-arm64" | "vm-x64" => lifecycle(mode == "vm-arm64"),
+        "cloud" => {
+            for image in emupilot_core::cloud::READY {
+                println!("{}|{}|{}", image.guest, image.name, image.megabytes);
+            }
+        }
         "catalog" | "media" | "hardware" => catalog_query(&mode, text()),
         "iso" => {
             use emupilot_machine::iso::Iso;

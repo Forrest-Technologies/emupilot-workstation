@@ -1,0 +1,313 @@
+namespace workstation
+
+fn guest_name(profile: str) -> str {
+    let fields = profile.split("|")
+    let arch = if fields[3] == "Aarch64" { "ARM64" } else { "x64" }
+    let title = fields[1].clone()
+    "$title · $arch"
+}
+
+fn change_guest(mut s: State, index: u64) {
+    let profiles = emupilot.catalog()
+    if index >= profiles.len() { return }
+    let next = emupilot.recommended(profiles[index], s.cpus)
+    if !s.draft.profile.is_empty() && s.draft.name != s.draft.profile.split("|")[1] {
+        next.name = s.draft.name.clone()
+    }
+    next.iso = s.draft.iso.clone()
+    s.draft = move next
+    s.selected = index
+}
+
+fn edit(mut s: State, control: u64, value: str) {
+    match control {
+        0 => s.draft.cores = std.text.parse_u64(value) ?? s.draft.cores,
+        1 => s.draft.memory = std.text.parse_u64(value) ?? s.draft.memory,
+        2 => s.draft.gib = std.text.parse_u64(value) ?? s.draft.gib,
+        3 => s.draft.firmware = value.clone(),
+        4 => s.draft.bus = value.clone(),
+        5 => {
+            s.draft.network = value.clone()
+            if value == "lan-segment" { s.draft.segment = "Private" }
+        },
+        6 => s.draft.nic = value.clone(),
+        _ => s.draft.segment = value.clone(),
+    }
+}
+
+priv fn read_label(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (label, _, _) = emupilot.volume(fd)?
+    label
+}
+
+priv fn suggestion(path: str, label: str) -> Option<u64> {
+    let id = emupilot.detect(label)
+    if id.is_empty() {
+        let parts = path.split("/")
+        id = emupilot.query_catalog("media", parts[parts.len() - 1]).split("\n")[0].split("|")[1].clone()
+    }
+    let profiles = emupilot.catalog()
+    for i in 0..profiles.len() { if profiles[i].split("|")[0] == id { return .Some(i) } }
+    .None
+}
+
+fn pick_iso() -> Msg needs { std.sys.Fs, std.sys.Process } {
+    let .Some(path) = picker("POSIX path of (choose file of type {\"iso\"})") else { return .PickerFailed }
+    if path.is_empty() { return .Dismiss }
+    let index = suggestion(path, read_label(path) ?? "")
+    .Media { path: move path, suggestion: index }
+}
+
+fn submit(folder: str, draft: emupilot.Draft) -> Msg
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let error = emupilot.create_machine(folder, draft) ?? {
+        return .Failed { reason: "Cannot create the machine. Check QEMU, disk space and folder permissions." }
+    }
+    if !error.is_empty() { return .Failed { reason: move error } }
+    let name = draft.name
+    let machine = read_machine("$folder/$name/$name.ftvm") ?? {
+        return .Failed { reason: "The machine was created but could not be opened." }
+    }
+    .Chosen { folder: false, items: [move machine] }
+}
+
+priv fn options(nic: bool, arm: bool) -> Vec<str> {
+    if !nic {
+        let buses: Vec<str> = ["nvme|NVMe", "sata|SATA", "scsi|SCSI", "virtio|VirtIO", "usb|USB"]
+        if !arm { buses.push("ide|IDE") }
+        return move buses
+    }
+    let list: Vec<str> = [
+        "virtio|VirtIO (fastest, needs driver on Windows)", "e1000e|Intel e1000e",
+        "usb-net|USB Ethernet", "vmxnet3|vmxnet3", "igb|Intel 82576 (igb, as in servers)",
+        "e1000|Intel e1000 (Windows Vista and 7)",
+    ]
+    if !arm {
+        list.push("e1000-82545em|Intel e1000 82545EM (macOS and Darwin)")
+        list.push("i82559er|Intel PRO/100 (i82559)")
+    }
+    list.push("rtl8139|Realtek RTL8139 (Windows 2000 and XP)")
+    if !arm {
+        list.push("pcnet|AMD PCnet (DOS, Windows 98 and TempleOS)")
+        list.push("tulip|DEC 21143 Tulip (systems of the nineties)")
+        list.push("ne2k-pci|NE2000 on PCI (small and self-made systems)")
+        list.push("ne2k-isa|NE2000 on ISA, port 0x300 and IRQ 10 (DOS)")
+    }
+    list
+}
+
+fn menu_top(index: u64, height: f32, s: State) -> f32 {
+    if index < 6 { return 32.0 }
+    if index == 6 { return 97.0 }
+    let arm = s.draft.profile.split("|")[3] == "Aarch64"
+    let top = if arm { 267.0 } else { 301.0 }
+    if index == 8 {
+        top += 122.0
+        if s.draft.network == "lan-segment" { top += 34.0 }
+    }
+    if top + 240.0 > height { return height - 240.0 }
+    top
+}
+
+fn choices(mut v: ui.View<Msg>, s: State, nic: bool) {
+    let arm = s.draft.profile.split("|")[3] == "Aarch64"
+    let current = if nic { s.draft.nic } else { s.draft.bus }
+    let items = options(nic, arm)
+    v.scroll("choices", ui.Box { w: .Fixed(if nic { 376.0 } else { 140.0 }), h: .Fixed(if nic { 216.0 } else { 168.0 }) }) { mut v =>
+        for item in items {
+            let fields = item.split("|")
+            button(mut v, fields[1], current == fields[0], .Change { control: if nic { 6 } else { 4 }, value: fields[0].clone() })
+        }
+    }
+}
+
+priv fn selector(mut v: ui.View<Msg>, title: str, index: u64) {
+    let style = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(0x6e2035)), radius: 3.0 })
+    v.row(title, ui.Box { w: if index == 7 { .Fixed(100.0) } else { .Hug }, h: .Fixed(28.0), align: .Center, gap: if index == 8 { 1.0 } else { 2.0 }, style, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        text(mut v, title, 15.0, TEXT, ui.FACE_REGULAR)
+        if index == 7 { v.space() }
+        symbol(mut v, "chevron.down", 12.0, TEXT)
+    }
+    v.on_click(.Menu { index })
+}
+
+priv fn checkbox(mut v: ui.View<Msg>, title: str, checked: bool, enabled: bool) {
+    let color = if enabled { TEXT } else { 0x99838bu32 }
+    v.row(title, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 4.0 }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: fill(mut v, if checked { ACTIVE } else { 0x50323d }) }) { mut v =>
+            if checked { symbol(mut v, "checkmark", 14.0, TEXT) }
+        }
+        text(mut v, title, 15.0, color, ui.FACE_REGULAR)
+    }
+    if enabled { v.on_click(.Compressed { value: !checked }) }
+}
+
+priv fn combo(mut v: ui.View<Msg>, d: emupilot.Draft, arm: bool, nic: bool) {
+    let current = if nic { d.nic } else { d.bus }
+    let label = if nic { "Network adapter" } else { "Disk controller" }
+    v.row(label, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        for item in options(nic, arm) {
+            let fields = item.split("|")
+            if fields[0] == current {
+                selector(mut v, fields[1], if nic { 8 } else { 7 })
+                break
+            }
+        }
+        text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR)
+    }
+}
+
+priv fn slider(mut v: ui.View<Msg>, label: str, control: u64, value: u64, low: u64, high: u64) {
+    let log = control != 0
+    let start = if log { std.f32.log2(low.to_f32()) } else { low.to_f32() }
+    let end = if log { std.f32.log2(high.to_f32()) } else { high.to_f32() }
+    let current = if log { std.f32.log2(value.to_f32()) } else { value.to_f32() }
+    let pos = if end > start { ui.clamp01((current - start) / (end - start)) } else { 0.0 }
+    v.row(label, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("slider", ui.Box { w: .Fixed(100.0), h: .Fixed(28.0), align: .Center }) { mut v =>
+            v.rect("filled", ui.Box { w: .Fixed(90.0 * pos), h: .Fixed(8.0), style: fill(mut v, RED) })
+            v.rect("handle", ui.Box { w: .Fixed(10.0), h: .Fixed(16.0), style: fill(mut v, TEXT) })
+            v.rect("rail", ui.Box { h: .Fixed(8.0), style: fill(mut v, ACTIVE) })
+        }
+        v.on_drag({ ev =>
+            let x = start + ev.ratio_x() * (end - start)
+            let n = ((if log { std.f32.exp2(x) } else { x }) + 0.5).to_u64()
+            .Some(Msg.Change { control, value: "$n" })
+        })
+        v.describe_range(value.to_f32(), low.to_f32(), high.to_f32(), true, true)
+        v.row("value", ui.Box { w: .Fixed(if value < 1000 { 40.0 } else if value < 10000 { 44.0 } else { 54.0 }), h: .Fixed(28.0), align: .Center, justify: .Center, style: fill(mut v, PANEL) }) { mut v =>
+            text(mut v, "$value", 15.0, TEXT, ui.FACE_REGULAR)
+        }
+        text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR)
+    }
+}
+
+priv fn buttons(mut v: ui.View<Msg>, label: str, current: str, control: u64, choices: Vec<str>) {
+    v.row(label, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR)
+        for item in choices {
+            let fields = item.split("|")
+            button(mut v, fields[1], current == fields[0], .Change { control, value: fields[0].clone() })
+        }
+    }
+}
+
+priv fn form_button(mut v: ui.View<Msg>, title: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ink(PANEL)), color: .Some(ink(TEXT)),
+        hover_bg: .Some(ink(0x6e2035)), radius: 3.0, pad: ui.Insets.xy(4.0, 1.0),
+        font: ui.Font.sized(14.8, ui.FACE_REGULAR) })
+    v.button_box(title, title, .Hug, .Fixed(28.0), style, move msg)
+}
+
+fn create_page(mut v: ui.View<Msg>, s: State) {
+    let d = s.draft
+    let arm = d.profile.split("|")[3] == "Aarch64"
+    v.row("heading", ui.Box { h: .Fixed(21.0) }) { mut v =>
+        text(mut v, "Create a machine", 18.0, TEXT, ui.FACE_BOLD)
+    }
+    v.row("guest", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        selector(mut v, guest_name(d.profile), 6)
+        text(mut v, "Guest OS", 15.0, TEXT, ui.FACE_REGULAR)
+    }
+    v.row("name", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        text(mut v, "Name", 15.0, TEXT, ui.FACE_REGULAR)
+        v.field("input", "Name", d.name, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value => Msg.DraftName { value: move value } }
+    }
+    slider(mut v, "CPU cores", 0, d.cores, 1, s.cpus)
+    slider(mut v, "Memory (MiB)", 1, d.memory, 64, s.max_memory)
+    slider(mut v, "Disk (GiB)", 2, d.gib, 1, 2048)
+    if !arm { buttons(mut v, "Firmware", d.firmware, 3, ["bios|BIOS", "uefi|UEFI", "uefi-secure|Secure Boot"]) }
+    combo(mut v, d, arm, false)
+    checkbox(mut v, "Compress disk", d.compressed, true)
+    buttons(mut v, "Network", d.network, 5, ["none|None", "nat|NAT", "host-only|Host-only", "lan-segment|LAN segment"])
+    if d.network != "lan-segment" { v.spacer("empty segment row", .Fill, .Fixed(14.0)) }
+    if d.network == "lan-segment" {
+        v.row("segment", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            text(mut v, "Segment name", 15.0, TEXT, ui.FACE_REGULAR)
+            v.field("input", "Segment name", d.segment, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value =>
+                Msg.Change { control: 7, value: move value }
+            }
+        }
+    }
+    if d.network != "none" { combo(mut v, d, arm, true) }
+    for image in emupilot.cloud_images() {
+        let fields = image.split("|")
+        if fields[0] == d.profile.split("|")[0] {
+            let name = fields[1].clone()
+            let size = fields[2].clone()
+            checkbox(mut v, "Download installed $name ($size MB)", false, false)
+            break
+        }
+    }
+    form_button(mut v, "Choose installation ISO", .Install)
+    if !d.iso.is_empty() {
+        text(mut v, d.iso, 15.0, TEXT, ui.FACE_REGULAR)
+        if s.suggestion is .Some(index) {
+            if index != s.selected {
+                let name = emupilot.catalog()[index].split("|")[1].clone()
+                button(mut v, "Use $name defaults", false, .Select { index })
+            }
+        } else { text(mut v, "Unknown disc. Choose a guest OS or a generic profile above.", 15.0, TEXT, ui.FACE_REGULAR) }
+        button(mut v, "Remove ISO", false, .Media { path: "", suggestion: .None })
+    }
+    form_button(mut v, "Create machine", .Submit)
+}
+
+test "Guest change keeps custom names and media, resets the machine choices" {
+    let state = State { cpus: 2 }
+    change_guest(mut state, 0)
+    let first = state.draft.name.clone()
+    change_guest(mut state, 1)
+    assert state.draft.name != first
+    state.draft.name = "Keep this"
+    state.draft.iso = "/guest.iso"
+    let rows = emupilot.catalog()
+    for i in 0..rows.len() {
+        state.draft.network = "none"
+        state.draft.compressed = true
+        change_guest(mut state, i)
+        assert state.draft.name == "Keep this" && state.draft.iso == "/guest.iso"
+        assert state.draft.network == "nat" && !state.draft.compressed
+        assert state.draft.cores <= 2 && state.draft.cores > 0
+        assert state.draft.profile == rows[i]
+    }
+    assert suggestion("/unknown.iso", "A64FRE") == .Some(0)
+    assert suggestion("/Windows 11 x64.iso", "") == .Some(1)
+    assert suggestion("/unrecognized.iso", "").is_none()
+}
+
+test "Create controls respond in workstation order and reject invalid names" {
+    let scene = ui.Scene.open<Msg>(512, 1180.0, 780.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let state = State { cpus: 8, max_memory: 8192 }
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'n' }, mods: ui.Mods { ctrl: true } }, draw, dispatch)
+    assert state.page == .Create
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 50.0, y: 154.0 }, draw, dispatch)
+    scene.input_with(mut state, .Move { x: 107.0, y: 154.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 107.0, y: 154.0 }, draw, dispatch)
+    assert state.draft.cores == 8
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 30.0, y: 288.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 30.0, y: 288.0 }, draw, dispatch)
+    assert state.draft.compressed
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 100.0, y: 320.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 100.0, y: 320.0 }, draw, dispatch)
+    assert state.draft.network == "none"
+    state.draft.name = "../bad"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 56.0, y: 406.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 56.0, y: 406.0 }, draw, dispatch)
+    assert !state.submitting && !state.status.is_empty()
+    state.draft.name = "New machine"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 56.0, y: 406.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 56.0, y: 406.0 }, draw, dispatch)
+    assert state.submitting
+}

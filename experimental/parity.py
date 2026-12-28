@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "experimental/parity.json"
 PORTS = {
+    "crates/core/src/cloud.rs": "cloud.blood",
     "crates/core/src/library.rs": "library.blood",
     "crates/machine/src/model.rs": "model.blood",
     "crates/machine/src/catalog.rs": "catalog.blood",
@@ -20,6 +21,15 @@ PORTS = {
     "crates/machine/src/keys.rs": "keys.blood",
     "crates/workspace-ui/src/lib.rs": "home.blood",
 }
+
+
+def port_units(port):
+    shared = {
+        "iso.blood": ["volume.blood"],
+        "library.blood": ["discovery.blood", "configuration.blood"],
+        "image.blood": ["configuration.blood"],
+    }
+    return [port, *shared.get(port, [])]
 
 
 def inventory():
@@ -39,9 +49,7 @@ def inventory():
         digest.update(name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
     paired = {}
     for source, port in PORTS.items():
-        units = [port]
-        if port == "library.blood":
-            units.append("discovery.blood")
+        units = port_units(port)
         paired[source] = {
             "rust": hashlib.sha256((ROOT / source).read_bytes()).hexdigest(),
             "blood": hashlib.sha256(b"".join((ROOT / "experimental/blood" / unit).read_bytes() for unit in units)).hexdigest(),

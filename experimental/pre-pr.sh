@@ -21,7 +21,7 @@ from pathlib import Path
 results = json.loads(Path("target/experimental/results.json").read_text())
 print(f"Passed on this host for {results['guest_profiles']} guest profiles, diskless configuration creation and Rust loading, library discovery, media detection, hardware defaults, VM names, filenames, MAC validation, VM startup checks, "
       "ISO and Joliet files, Base64, keyboard input, firmware settings and home data.")
-for case in ["vm-arm64", "vm-x64", "disk", "create-disks", "storage"]:
+for case in ["vm-arm64", "vm-x64", "disk", "create-disks", "draft", "packed", "storage"]:
     status = "passed" if case in results["live_qemu"] else "skipped, QEMU unavailable"
     print(f"- {case} {status}")
 if "preallocation" in results["live_qemu"]:
@@ -31,9 +31,9 @@ elif "preallocation-unsupported" in results["live_qemu"]:
 PYTHON
     if [[ $(uname -s) == Darwin && -z ${CI:-} ]]; then
         if python3 -W error experimental/check-window.py; then
-            echo 'Native workspace geometry, library render and restart checks passed.' | tee -a "$report"
+            echo 'Home and Create geometry, library render and restart checks passed.' | tee -a "$report"
         else
-            echo 'Native workspace geometry, library render and restart checks failed.' | tee -a "$report"
+            echo 'Home and Create geometry, library render and restart checks failed.' | tee -a "$report"
             outcome=1
         fi
     else

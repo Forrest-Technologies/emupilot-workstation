@@ -1,0 +1,43 @@
+namespace emupilot
+
+pub struct Entry {
+    name: str,
+    directory: bool,
+    offset: u64,
+    size: u64,
+}
+
+fn le32(data: [u8], pos: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..4 { value |= data[pos + i].to_u64() << (8 * i) }
+    value
+}
+
+fn entry(data: [u8], pos: u64, name: str) -> Entry from {} {
+    Entry { name: name.clone(), directory: (data[pos + 25] & 2) != 0,
+            offset: le32(data, pos + 2) * 2048, size: le32(data, pos + 10) }
+}
+
+pub fn volume(fd: std.os.Fd) -> (str, Entry, bool) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let label = ""
+    let root: Option<Entry> = .None
+    let joliet = false
+    for i in 16..64 {
+        let block = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd, i * 2048, 2048, mut block)? != 2048 { break }
+        let data = block.view_of()
+        if std.text.from_utf8_lossy(data[1..6]) != "CD001" || data[0] == 255 { break }
+        if data[0] == 1 {
+            label = std.text.from_utf8_lossy(data[40..72]).trim()
+            root = .Some(entry(data, 156, ""))
+        }
+        if data[0] == 2 && data[88] == 37 && data[89] == 47 {
+            root = .Some(entry(data, 156, ""))
+            joliet = true
+            break
+        }
+    }
+    let .Some(current) = root else { fail std.Malformed { at: 0 } }
+    (move label, move current, joliet)
+}

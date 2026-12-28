@@ -101,13 +101,17 @@ priv fn selected_path(out: str) -> Option<str> {
     .Some(out[0..out.len() - 1].clone())
 }
 
-fn choose(folder: bool) -> Msg needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+fn picker(script: str) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/osascript")
+    cmd.args = ["-e", "try", "-e", script.clone(), "-e", "on error number -128", "-e", "return \"\"", "-e", "end try"]
+    let result = std.sys.Process.run(cmd) ?? { return .None }
+    selected_path(result.stdout)
+}
+
+fn choose(folder: bool) -> Msg needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let script = if folder { "POSIX path of (choose folder)" }
                  else { "POSIX path of (choose file of type {\"ftvm\"})" }
-    cmd.args = ["-e", "try", "-e", script.clone(), "-e", "on error number -128", "-e", "return \"\"", "-e", "end try"]
-    let result = std.sys.Process.run(cmd) ?? { return .PickerFailed }
-    let .Some(path) = selected_path(result.stdout) else { return .PickerFailed }
+    let .Some(path) = picker(script) else { return .PickerFailed }
     if path.is_empty() { return .Dismiss }
     if folder { return .Chosen { folder, items: load_library(path, true) } }
     let machine = read_machine(path) ?? { return .Chosen { folder, items: [] } }

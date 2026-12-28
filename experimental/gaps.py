@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from parity import PORTS, ROOT
+from parity import PORTS, ROOT, port_units
 
 
 def git(*args):
@@ -48,27 +48,28 @@ def report(base):
         print("No Rust crate or Cargo inputs changed.")
     for path in sorted(changed):
         if path in PORTS:
-            port = "experimental/blood/" + PORTS[path]
-            note = "changed together" if port in delta else "Blood unchanged, review behavior"
-            print(f"- {code(path)} paired with {code(port)} ({note})")
+            ports = ["experimental/blood/" + unit for unit in port_units(PORTS[path])]
+            note = "changed together" if delta.intersection(ports) else "Blood unchanged, review behavior"
+            print(f"- {code(path)} paired with {', '.join(map(code, ports))} ({note})")
         elif path.endswith(".rs"):
             print(f"- {code(path)} has no Blood comparison. Port or document the gap.")
         else:
             print(f"- {code(path)} needs build or resource review.")
     print("\n### Compared behavior\n")
     for path, port in sorted(PORTS.items()):
-        if path not in rust or not (ROOT / "experimental/blood" / port).is_file():
+        units = port_units(port)
+        if path not in rust or any(not (ROOT / "experimental/blood" / unit).is_file() for unit in units):
             print(f"- Missing source or port for {code(path)}. Repair the mapping.")
             continue
-        changed_port = " (Blood changed)" if "experimental/blood/" + port in delta else ""
-        print(f"- {code(path)} — {code(port)}{changed_port}")
+        changed_port = " (Blood changed)" if any("experimental/blood/" + unit in delta for unit in units) else ""
+        print(f"- {code(path)} — {', '.join(map(code, units))}{changed_port}")
     print("\n### Remaining gaps\n")
     print("| Crate | Mapped files | Unmapped files |\n|---|---:|---:|")
     for crate, count in sorted(counts.items()):
         paired = sum(p.split("/")[1] == crate for p in mapped)
         print(f"| {code(crate)} | {paired} | {count - paired} |")
-    print("\nPartial mappings include configuration discovery, diskless and recommended disk creation in library, selected VM startup and filename checks in model, USB and display defaults in plan, standalone raw and QCOW2 imports, existing disk attachment, preallocation and disk operations in image, and serial QMP commands. "
-          "The complete saved machine schema, booting installed guests, full launch plans, snapshots, compressed storage, display transport, guest tools, MCP, Spaces and complete native apps remain unverified. The macOS preview implements the Home layout, Machines search, tabs, file open, folder scan and saved configuration summaries. Automated checks cover pointer and keyboard events in a headless scene. Restart checks cover library and tab restoration, pane visibility, damaged preference recovery and opening a configuration argument. Native chooser and close handling still need live verification. The minimum-width Home view clips card text in both builds. Full menu, dialog, settings and machine page layout, interactive resizing, editing and launching remain unverified. "
+    print("\nPartial mappings include cloud image names and sizes, configuration discovery, diskless, recommended and edited machine creation in library, selected VM startup and filename checks in model, USB and display defaults in plan, standalone raw and QCOW2 imports, existing disk attachment, preallocation and disk operations in image, and serial QMP commands. "
+          "The complete saved machine schema, booting installed guests, full launch plans, snapshots, compressed storage, display transport, guest tools, MCP, Spaces and complete native apps remain unverified. The macOS preview implements the Home layout, Machines search, tabs, file open, folder scan, saved configuration summaries and a Create form. Creation runs synchronously. The default Alpine form has geometry checks, but numeric keyboard input and scrolled menu placement remain gaps. Saved segments, installed downloads and account setup are missing. Packed creation checks use Rust’s server to read the overlay. Blood has no independent packed server yet. Automated checks cover pointer and keyboard events in a headless scene. Restart checks cover library and tab restoration, pane visibility, damaged preference recovery and opening a configuration argument. Native chooser and close handling still need live verification. The minimum-width Home view clips card text in both builds. Full menu, dialog, settings and machine page layout, interactive resizing, editing and launching remain unverified. "
           "The benchmark cannot replace the application.\n")
 
 

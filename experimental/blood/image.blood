@@ -94,15 +94,3 @@ fn import_image(source: str, destination: str, min_gib: u64) -> bool needs { std
     }
     true
 }
-
-fn create_image(path: str, gib: u64, preallocate: bool) -> bool needs { std.sys.Process }
-    fails { std.sys.IoError, std.sys.Nonzero } {
-    let bytes = gib << 30
-    let option = if preallocate { "preallocation=falloc" } else { "preallocation=off" }
-    let cmd = std.sys.command("qemu-img")
-    cmd.args = ["create", "-q", "-f", "qcow2", "-o", option, path.clone(), "$bytes"]
-    let output = std.sys.Process.run_status(cmd)?
-    if output.status == (.Code { code: 0 }) { return true }
-    if preallocate && output.stderr.contains("Unsupported preallocation mode: falloc") { return false }
-    fail std.sys.Nonzero { output }
-}
