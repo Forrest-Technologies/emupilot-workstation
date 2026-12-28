@@ -579,7 +579,7 @@ impl Desktop {
             .show_ui(ui, |ui| {
                 for g in GUESTS {
                     if ui.selectable_label(g.id == vm.guest.id, format!("{} · {}", g.name, g.arch.label())).clicked() {
-                        *vm = NewVm::recommended(g, g.name, root.clone(), self.env.host.cpus());
+                        change_guest(vm, g, self.env.host.cpus());
                         self.ready = false;
                     }
                 }
@@ -606,6 +606,11 @@ impl Desktop {
                 ui.selectable_value(&mut vm.firmware, Firmware::UefiSecure, "Secure Boot");
             });
         }
+        egui::ComboBox::from_label("Disk controller").selected_text(vm.disk_bus.label()).show_ui(ui, |ui| {
+            for &bus in emupilot_core::model::DiskBus::choices(vm.guest.arch) {
+                ui.selectable_value(&mut vm.disk_bus, bus, bus.label());
+            }
+        });
         ui.checkbox(&mut vm.compressed, "Compress disk");
         ui.horizontal(|ui| {
             ui.label("Network");
@@ -657,11 +662,23 @@ impl Desktop {
             if ui.button("Choose installation ISO").clicked()
                 && let Some(path) = FileDialog::new().add_filter("ISO", &["iso"]).pick_file()
             {
+                self.suggested = emupilot_core::iso::volume_label(&path)
+                    .as_deref()
+                    .and_then(emupilot_core::catalog::detect)
+                    .or_else(|| path.file_name()?.to_str().and_then(emupilot_core::catalog::suggest));
                 vm.media = Media::Image(path.display().to_string());
             }
             if let Media::Image(path) = &vm.media {
                 ui.label(path);
+                if let Some(guest) = self.suggested {
+                    if guest.id != vm.guest.id && ui.button(format!("Use {} defaults", guest.name)).clicked() {
+                        change_guest(vm, guest, self.env.host.cpus());
+                    }
+                } else {
+                    ui.label("Unknown disc. Choose a guest OS or a generic profile above.");
+                }
                 if ui.button("Remove ISO").clicked() {
+                    self.suggested = None;
                     vm.media = Media::None;
                 }
             }
@@ -696,5 +713,25 @@ impl Desktop {
                 Ok(Reply::Open(setup::build(spec, &qemu, answers.as_ref(), None)?))
             });
         }
+    }
+}
+
+fn change_guest(vm: &mut NewVm, guest: &'static emupilot_core::catalog::Guest, cores: u32) {
+    let name = if vm.name == vm.guest.name { guest.name } else { &vm.name };
+    let mut next = NewVm::recommended(guest, name, vm.folder.clone(), cores);
+    next.media = vm.media.clone();
+    *vm = next;
+}
+
+#[test]
+fn guest_defaults_keep_the_selected_disc_and_custom_name() {
+    let mut vm = NewVm::recommended(&GUESTS[0], "My machine", PathBuf::new(), 4);
+    vm.media = Media::Image("setup.iso".into());
+    for guest in GUESTS {
+        change_guest(&mut vm, guest, 4);
+        assert_eq!(vm.media, Media::Image("setup.iso".into()));
+        assert_eq!(vm.name, "My machine");
+        assert_eq!(vm.disk_bus, guest.disk_bus);
+        assert_eq!(vm.guest.id, guest.id);
     }
 }

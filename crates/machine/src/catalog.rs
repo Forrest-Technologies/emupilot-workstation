@@ -335,9 +335,46 @@ pub fn detect(volume_label: &str) -> Option<&'static Guest> {
     None
 }
 
+/// A suggestion for manual setup when the ISO label is missing or ambiguous.
+/// Never use filenames to enable unattended installation.
+pub fn suggest(filename: &str) -> Option<&'static Guest> {
+    let name = filename.to_ascii_lowercase();
+    let words: Vec<_> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    let has = |tokens: &[&str]| words.iter().any(|word| tokens.contains(word));
+    let arm = has(&["aarch64", "arm64"]);
+    let x64 = has(&["amd64", "x64"]) || name.contains("x86_64");
+    let x86 = !x64 && has(&["x86", "i386", "i686", "32bit"]);
+    let title = format!(" {} ", words.join(" "));
+    let guest = detect(&name).or_else(|| {
+        GUESTS.iter().find(|g| {
+            let base = g.name.to_ascii_lowercase();
+            let base = base.trim_end_matches(" x64").trim_end_matches(" 32-bit");
+            if g.id.ends_with("-x86") && !x86 || g.id.ends_with("-x64") && x86 {
+                return false;
+            }
+            title.contains(&format!(" {base} ")) || words.contains(&g.id)
+        })
+    })?;
+    if arm && guest.arch != A64 || (x64 || x86) && guest.arch != X64 || x64 && guest.processor == Some("qemu32") {
+        return None;
+    }
+    Some(guest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filename_suggestions_respect_architecture() {
+        let id = |name| suggest(name).map(|g| g.id);
+        assert_eq!(id("windows_7_x86.iso"), Some("windows7-x86"));
+        assert_eq!(id("windows_7_x64.iso"), Some("windows7-x64"));
+        assert_eq!(id("Windows XP Professional x64.iso"), None);
+        assert_eq!(id("en_windows_xp_professional_sp3.iso"), Some("windows-xp"));
+        assert_eq!(id("debian-13-arm64.iso"), Some("debian-arm64"));
+        assert_eq!(id("custom.iso"), None);
+    }
 
     #[test]
     fn ids_are_unique_and_firmware_is_bootable() {

@@ -32,6 +32,8 @@ final class Letters extends View {
     /** Something else happened that the app should look at. */
     static native void look();
 
+    static native void back();
+
     void keyboard(boolean show) {
         InputMethodManager keyboards = getContext().getSystemService(InputMethodManager.class);
         if (show) {

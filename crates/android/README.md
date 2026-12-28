@@ -151,6 +151,12 @@ Machines are in the library below the spaces. Tap one to see and change it, **Ne
 
 Select **New → Choose ISO** to browse Android files and choose ARM64 or x86_64. EmuPilot copies the ISO and creates a machine that boots from it. For an existing powered-off machine, open **Installation media → Choose ISO** and select **Use in** with the machine’s name. To keep a copy without creating a machine, choose the ISO from the Installation media library. Opening or sharing an ISO from Files also works. The disk of a machine from elsewhere (.qcow2, .vmdk, .vhdx, .vdi) can be opened the same way. Images can be renamed and deleted there. One that a machine still uses is not deleted.
 
+EmuPilot checks the ISO label and filename for a guest profile when creating a machine. Under **Type**, choose any guest for the selected architecture, including the generic PC, older PC and ARM64 profiles. Unrecognized images are still usable. Attaching an ISO to a machine with an existing disk keeps its hardware.
+
+Changing **Type** applies the guest's hardware defaults. It keeps an existing disk and its contents. For example, to retry a 32-bit XP installation, power off the PC and select **Type > Windows XP**. Use **Boot** to change the startup source without changing the hardware. **Disk controller** and **Display adapter** let you override the defaults. An installed system needs drivers for the hardware you select.
+
+Android Back follows the same path as the arrow in the app. Leaving a console keeps the machine running.
+
 ### Settings of a machine
 
 | Setting | What can be changed |
@@ -161,7 +167,7 @@ Select **New → Choose ISO** to browse Android files and choose ARM64 or x86_64
 | Disk | Its size before the first start. Afterwards **Grow disk** makes it larger. |
 | Starts from | The built-in Linux kernel (ARM64), installation media, or the disk, with UEFI or legacy BIOS for a PC. |
 | Media | Which image is in the drive. |
-| Network | Off, or NAT with a VirtIO or Intel e1000e adapter. |
+| Network | Off, or NAT with a selectable network adapter. |
 | Forwarded ports | Ports of the device that lead to ports of the guest, such as 2222 to 22. |
 | Screen | Fitted to the window of the device, or a fixed resolution. |
 
