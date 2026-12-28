@@ -92,8 +92,7 @@ fn devices(devices: &[Value]) -> String {
         .iter()
         .map(|device| {
             let number = |name: &str| device[name].as_u64().unwrap_or(0);
-            let class = number("class_info");
-            let class = device["class_info"]["class"].as_u64().unwrap_or(class);
+            let class = device["class_info"]["class"].as_u64().unwrap_or(0);
             let name = device["class_info"]["desc"].as_str().map_or_else(|| class_name(class), str::to_owned);
             let id = |name: &str| device["id"][name].as_u64().unwrap_or(0);
             let qdev = device["qdev_id"].as_str().filter(|id| !id.is_empty()).unwrap_or("unnamed");
