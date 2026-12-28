@@ -5,7 +5,7 @@
 
 EmuPilot Workstation is a cross-platform virtual machine manager, written in Rust on top of QEMU. It has a built-in MCP server, so Claude Code, Cursor, Codex and other MCP clients can use the same VMs you do.
 
-It runs on Windows, Linux, macOS and Android. The desktop app with its windows is for Windows so far. On Linux and macOS, the console runs the machines and serves AI agents, Hardware Inspector tools included. On Android it is also a terminal that runs [whole Linux systems without root](#android), next to Android's own commands and the hardware of the device. It is version 0.1 and still young.
+It runs on Windows, Linux, macOS and Android. Linux and macOS have a desktop preview and a serial console that also serves AI agents. On Android it is also a terminal that runs [whole Linux systems without root](#android), next to Android's own commands and the hardware of the device. It is version 0.1 and still young.
 
 ![The home screen, with buttons to create, open or import a machine and connect an AI agent](docs/screenshots/workspace.png)
 
@@ -178,8 +178,24 @@ It needs an ARM64 device with Android 9 or later. Download the APK from the [lat
 
 | Host | Status |
 | --- | --- |
-| Linux, x86_64 and ARM64 | Console for the machines and for AI agents (`emupilot-console mcp`), emulated. The builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. |
-| macOS, Intel and Apple Silicon | Console for the machines and for AI agents (`emupilot-console mcp`), emulated |
+| Linux, x86_64 and ARM64 | Desktop preview, serial console and MCP server. Optional KVM. The builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. |
+| macOS, Intel and Apple Silicon | Desktop preview, serial console and MCP server. Optional Hypervisor.framework. |
+
+The Linux and macOS archives include both programs. Install QEMU, unpack the archive, and run `./emupilot-workstation`. On macOS you can also open **EmuPilot Workstation.app** in Finder. To build the desktop from source, run `cargo run --locked -p emupilot-desktop`. Open accepts a saved `.ftvm` anywhere.
+
+New machines, imports and clones default to `~/EmuPilot`. Change the default in **Edit → Preferences**. To import a machine, choose **Import a machine** or drop a VMX, OVF, OVA or disk image on Home. Review the guest OS, firmware, location and disk compression before starting the copy.
+
+Click a running guest or press **Ctrl+G** to capture input. Press **Ctrl+Alt** to release it. **Edit → Preferences** controls whether clicks, pointer movement and key presses capture input automatically. When closing a running guest, choose **Run in Background** to keep it running or **Cancel** to return to it. Closing the whole app in background mode minimizes its window. **Power Off** cuts power immediately and can lose unsaved work. Set the default under **Edit → Preferences**. Machines default to software emulation. For a matching guest CPU, choose **Hardware acceleration only** under **Virtualization engine** while powered off to request KVM on Linux or Hypervisor.framework on macOS. This requires a compatible QEMU build.
+
+Use **File → Scan for Virtual Machines** to add existing machines and **Edit → Virtual Network Editor** to change the NAT and host-only networks or name LAN segments. The **View** menu controls display fitting, stretching and Seamless mode. With a guest that advertises Seamless support, open its applications from the launcher. Returning to Console View or changing tabs ends Seamless mode.
+
+**Ctrl+B** powers on the selected VM. **Ctrl+Shift+P** pauses or resumes it. **Ctrl+I** opens Hardware Inspector, where you can view the memory map, firmware variables and hardware change history. Pause before single-stepping, running to a program counter, writing memory or editing a register. Register editing requires software emulation. **Ctrl+M** opens snapshot history.
+
+The preview includes snapshots, clones, disk compression and live console controls. With EmuPilot Tools running, paste text into the captured guest and copy text or images back. Use **Devices → Send clipboard image to guest** to put an image on the guest clipboard. To disable sharing, turn off **Share text and images with EmuPilot Tools** in the machine’s settings. Use **Connect an AI agent** to copy the MCP configuration for the running workstation. **Review permissions** controls which requests require your approval. Windows still has additional inspector views and guest integration features.
+
+User-owned Linux and macOS release builds check for updates and stage the desktop and console executables for the next start. Use **Edit → Preferences** to change automatic updates and preview selection. Managed installations and development builds can open release downloads from Help. Android release builds show a download button when a newer APK is available. Android handles installation.
+
+The separate serial console has its own MCP mode for headless use. Avoid managing the same VM in two processes.
 
 For the serial console, download `emupilot-console` for your system from the same release. You need `qemu-img` and `qemu-system-x86_64` on your PATH, and an x86_64 ISO that boots from BIOS and has a serial login. Alpine Virt works:
 

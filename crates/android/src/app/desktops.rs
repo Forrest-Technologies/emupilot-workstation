@@ -274,8 +274,8 @@ impl App {
         self.sheet = Some(super::Sheet::Choice { title: format!("Programs in {space}"), options: options.collect() });
     }
 
-    /// The buttons above a display. Gives where the picture begins.
-    pub(super) fn paint_display_bar(p: &mut Painter, console: &Console, bar: Rect, typing: bool, keys: bool) {
+    /// The buttons above a display. Gives their place, which may use several rows on a narrow screen.
+    pub(super) fn paint_display_bar(p: &mut Painter, console: &Console, area: Rect, typing: bool, keys: bool) -> Rect {
         let on = |on: bool| if on { Look::On } else { Look::Flat };
         let buttons: [(&str, Look, Action); 7] = [
             ("Apps", Look::Flat, Action::Pick(Pick::Panes)),
@@ -286,18 +286,19 @@ impl App {
             (&console.zoom_label(), Look::Flat, Action::NextZoom),
             ("Hide", Look::Flat, Action::ToggleBars),
         ];
-        let inner = bar.inset(p.u(4.0));
-        for (i, (label, look, action)) in buttons.into_iter().enumerate() {
-            let is_there = match action {
-                Action::TogglePad | Action::NextZoom => console.graphics,
-                // Until there is a picture, there is nothing to go to.
-                Action::ToggleMode => console.guest.has_display(),
-                _ => true,
-            };
-            if is_there {
-                p.button(inner.column(i as i32, 7).inset(p.u(2.0)), label, look, action);
-            }
-        }
+        let slots = buttons
+            .into_iter()
+            .map(|(label, look, action)| {
+                let is_there = match action {
+                    Action::TogglePad | Action::NextZoom => console.graphics,
+                    // Until there is a picture, there is nothing to go to.
+                    Action::ToggleMode => console.guest.has_display(),
+                    _ => true,
+                };
+                if is_there { Some((label, look, action)) } else { None }
+            })
+            .collect();
+        p.toolbar(area, slots)
     }
 
     /// Whether the picture follows the screen, for which more room can be chosen.

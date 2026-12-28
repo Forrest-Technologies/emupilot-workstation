@@ -689,15 +689,15 @@ impl Shell {
     fn paint_home(&self, c: &Canvas, app: &App, r: Rect) {
         let s = &self.surface;
         c.fill(r, color::PAGE);
-        let width = (r.w - 2.0 * c.u(48.0).min(r.w * 0.06)).min(c.u(600.0));
+        let width = (r.w - 2.0 * c.u(48.0).min(r.w * 0.06)).min(c.u(emupilot_workspace_ui::WIDTH));
         let left = r.x + ((r.w - width) / 2.0).floor();
         let compact = r.h < c.u(340.0);
         let spacious = r.h >= c.u(480.0) && width >= c.u(370.0);
         let top = r.y + if compact { c.u(6.0) } else { (r.h * 0.08).min(c.u(72.0)) };
         let line = |dy, h| Rect::new(left, top + c.u(dy), width, c.u(h));
-        c.text("EMUPILOT   /   WORKSTATION", line(0.0, 20.0), Font::Bold, color::ACCENT, Align::Left);
+        c.text(emupilot_workspace_ui::BRAND, line(0.0, 20.0), Font::Bold, color::ACCENT, Align::Left);
         if !compact {
-            c.text("Workspace", line(22.0, 42.0), Font::Banner, color::HEADING, Align::Left);
+            c.text(emupilot_workspace_ui::TITLE, line(22.0, 42.0), Font::Banner, color::HEADING, Align::Left);
             if spacious {
                 let host = &app.env.host;
                 let spec = format!("{} CPUs   /   {} GB RAM", host.cpus, host.memory_mib.div_ceil(1024));
@@ -710,24 +710,20 @@ impl Shell {
                 );
             }
         }
-        let actions = [
-            (Icon::NewVm, "Create a machine", "Choose a guest OS, memory, disk and network", Cmd::NewVm),
-            (Icon::Open, "Open a machine", "Load a saved configuration", Cmd::OpenVm),
-            (Icon::Import, "Import a machine", "Use a VMX, OVF, OVA or virtual disk", Cmd::Import),
-            (Icon::Agent, "Connect an AI agent", "Get the MCP configuration for your client", Cmd::ConnectAgent),
-        ];
         let mut y = top + c.u(if compact { 26.0 } else { 78.0 });
         let footer = if spacious { 116.0 } else { 58.0 };
         let h = ((r.bottom() - y - c.u(footer)) / 4.0).clamp(c.u(32.0), c.u(78.0));
-        for (icon, title, detail, cmd) in actions {
-            let area = Rect::new(left, y, width, h - c.u(5.0));
-            let primary = cmd == Cmd::NewVm;
-            let agent = cmd == Cmd::ConnectAgent;
-            let key = match cmd {
-                Cmd::NewVm => "Ctrl + N",
-                Cmd::OpenVm => "Ctrl + O",
-                _ => "",
+        for action in emupilot_workspace_ui::HOME {
+            use emupilot_workspace_ui::Action;
+            let (icon, cmd) = match action {
+                Action::Create => (Icon::NewVm, Cmd::NewVm),
+                Action::Open => (Icon::Open, Cmd::OpenVm),
+                Action::Import => (Icon::Import, Cmd::Import),
+                Action::Agent => (Icon::Agent, Cmd::ConnectAgent),
             };
+            let (title, detail, key) = (action.title(), action.detail(), action.shortcut());
+            let (fill, ink) = action.colors();
+            let area = Rect::new(left, y, width, h - c.u(5.0));
             let target = Target::Cmd(cmd);
             let hot = s.is_hot(&target);
             c.round(
@@ -737,12 +733,8 @@ impl Shell {
                     color::PRESSED
                 } else if hot {
                     color::HOVER
-                } else if primary {
-                    0x153638
-                } else if agent {
-                    0x242943
                 } else {
-                    color::BAR
+                    fill
                 },
             );
             let mid = area.y + area.h * 0.5;
@@ -750,19 +742,7 @@ impl Shell {
             let desc = area.h >= c.u(48.0) && width >= c.u(320.0);
             let label =
                 Rect::new(left + c.u(52.0), mid - c.u(if desc { 20.0 } else { 10.0 }), width - c.u(84.0), c.u(20.0));
-            c.text(
-                title,
-                label,
-                Font::Heading,
-                if primary || hot {
-                    color::ACCENT
-                } else if agent {
-                    0xC2C9FF
-                } else {
-                    color::HEADING
-                },
-                Align::Left,
-            );
+            c.text(title, label, Font::Heading, if hot { color::ACCENT } else { ink }, Align::Left);
             if width > c.u(400.0) && !key.is_empty() {
                 let badge = Rect::new(area.right() - c.u(100.0), mid - c.u(11.0), c.u(58.0), c.u(22.0));
                 c.round(badge, 4.0, color::PAGE);

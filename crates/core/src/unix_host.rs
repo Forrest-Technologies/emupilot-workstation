@@ -16,11 +16,15 @@ impl Host {
         std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
     }
 
-    /// Largest guest that still leaves the system room to work.
-    pub fn max_guest_memory_mib(&self) -> u64 {
+    pub fn memory_mib(&self) -> u64 {
         // SAFETY: these only answer questions.
         let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
-        let memory_mib = (pages.max(0) as u64).saturating_mul(size.max(0) as u64) >> 20;
+        (pages.max(0) as u64).saturating_mul(size.max(0) as u64) >> 20
+    }
+
+    /// Largest guest that still leaves the system room to work.
+    pub fn max_guest_memory_mib(&self) -> u64 {
+        let memory_mib = self.memory_mib();
         // Android ends whoever takes too much, and that is the app with everything in it.
         let rest = if cfg!(target_os = "android") { 0 } else { memory_mib.saturating_sub(4096) };
         rest.max(memory_mib / 2)
@@ -34,9 +38,27 @@ impl Host {
         guest.memory_mib.min(usual.max(guest.min_memory_mib)).min(most)
     }
 
-    pub fn resolve_accel(&self, choice: AccelChoice, _arch: Arch, _qemu: &Qemu) -> Result<Accel> {
-        ensure!(choice != AccelChoice::Hardware, "This host preview requires software emulation");
-        Ok(Accel::Tcg)
+    pub fn resolve_accel(&self, choice: AccelChoice, arch: Arch, _qemu: &Qemu) -> Result<Accel> {
+        // Existing Auto machines can have saved CPU state made with TCG. Only change
+        // the CPU model when the owner explicitly switches a powered-off machine.
+        if choice != AccelChoice::Hardware {
+            return Ok(Accel::Tcg);
+        }
+        ensure!(arch == Arch::HOST, "Hardware virtualization requires a matching guest architecture.");
+        #[cfg(target_os = "linux")]
+        {
+            use anyhow::Context;
+            std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").context(
+                "KVM is not accessible. Check virtualization and /dev/kvm permissions or select software emulation.",
+            )?;
+            Ok(Accel::Kvm)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Accel::Hvf)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        anyhow::bail!("Hardware virtualization is unavailable on this host.")
     }
 }
 
@@ -87,6 +109,15 @@ fn prepare(cmd: &mut Command) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn saved_machines_keep_their_cpu_and_foreign_guests_require_emulation() {
+        let qemu = Qemu { dir: Default::default(), version: (11, 0, 0) };
+        let other = if Arch::HOST == Arch::Aarch64 { Arch::X86_64 } else { Arch::Aarch64 };
+        assert_eq!(Host.resolve_accel(AccelChoice::Auto, Arch::HOST, &qemu).unwrap(), Accel::Tcg);
+        assert_eq!(Host.resolve_accel(AccelChoice::Emulated, other, &qemu).unwrap(), Accel::Tcg);
+        assert!(Host.resolve_accel(AccelChoice::Hardware, other, &qemu).is_err());
+    }
 
     #[test]
     fn a_program_outlives_the_thread_that_asked_for_it() {

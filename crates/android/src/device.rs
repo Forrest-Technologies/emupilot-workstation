@@ -50,6 +50,7 @@ use std::{
 
 /// What a thread that worked, or Java, has to say.
 enum News {
+    Release(emupilot_core::update::Update),
     Report(Report),
     Typed(String),
     /// Something was shared with the app that is open already.
@@ -261,19 +262,29 @@ fn shared(app: &AndroidApp) -> Result<Option<String>> {
             "android.intent.action.SEND" => {
                 let key = env.new_string("android.intent.extra.STREAM")?;
                 let got = "(Ljava/lang/String;)Landroid/os/Parcelable;";
-                env.call_method(intent, "getParcelableExtra", got, &[JValue::Object(&key)])?.l()?
+                env.call_method(&intent, "getParcelableExtra", got, &[JValue::Object(&key)])?.l()?
             }
-            "android.intent.action.VIEW" => env.call_method(intent, "getData", "()Landroid/net/Uri;", &[])?.l()?,
+            "android.intent.action.VIEW" => env.call_method(&intent, "getData", "()Landroid/net/Uri;", &[])?.l()?,
             _ => return Ok(None),
         };
         ensure!(!uri.is_null() && env.is_instance_of(&uri, "android/net/Uri")?, "Share one image at a time.");
         let text = env.call_method(&uri, "toString", "()Ljava/lang/String;", &[])?.l()?;
         let text = String::from(env.get_string(&JString::from(text))?);
+        // Picking the same image twice is intentional. Resuming the same activity is not a new pick.
+        let key = env.new_string("emupilot.pick")?;
+        let pick = env
+            .call_method(&intent, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&key)])?
+            .l()?;
+        let identity = if pick.is_null() {
+            text.clone()
+        } else {
+            format!("{}:{}", text, String::from(env.get_string(&JString::from(pick))?))
+        };
         let mut asked = lock(&ASKED);
-        if *asked == text {
+        if *asked == identity {
             return Ok(None);
         }
-        asked.clone_from(&text);
+        *asked = identity;
         ensure!(
             text.starts_with("content:"),
             "This app cannot read what was shared. Share the file from a file manager."
@@ -804,6 +815,30 @@ impl Device {
         }
         for command in self.app.take_commands() {
             match command {
+                Command::Release => {
+                    if let Some(new) = &self.app.release
+                        && let Err(e) = on(&self.android, |env, activity| {
+                            let url = env.new_string(new.url())?;
+                            env.call_method(
+                                activity,
+                                "downloadRelease",
+                                "(Ljava/lang/String;)V",
+                                &[JValue::Object(&url)],
+                            )?;
+                            Ok(())
+                        })
+                    {
+                        self.fail(format!("{e:#}"));
+                    }
+                }
+                Command::PickImage => {
+                    if let Err(e) = on(&self.android, |env, activity| {
+                        env.call_method(activity, "pickImage", "()V", &[])?;
+                        Ok(())
+                    }) {
+                        self.fail(format!("{e:#}"));
+                    }
+                }
                 Command::Keyboard(true) => {
                     self.keyboard_seen = false;
                     let _ = java::keyboard(&self.android, true);
@@ -813,11 +848,18 @@ impl Device {
                     let _ = java::keyboard(&self.android, false);
                 }
                 Command::Decline => self.shared = None,
-                Command::Import { name, x64 } => {
+                Command::Import { name, x64, target } => {
                     let Some(shared) = self.shared() else { continue };
                     let dir = self.app.library.dir.clone();
                     self.work(move || match host::import(shared.file, &dir, name, x64) {
-                        Ok(image) => Report::Imported(image),
+                        Ok(image) => Report::Imported(image, target),
+                        Err(e) => Report::Failed(format!("{e:#}")),
+                    });
+                }
+                Command::ImportAppliance => {
+                    let Some(shared) = self.shared() else { continue };
+                    self.with_home(move |home| match home.import_appliance(shared.file) {
+                        Ok(id) => Report::Arrived(id),
                         Err(e) => Report::Failed(format!("{e:#}")),
                     });
                 }
@@ -921,6 +963,7 @@ impl Device {
                     }
                     self.app.report(report);
                 }
+                News::Release(update) => self.app.release = Some(update),
                 News::Machines => {
                     look_at_machines(&mut self.app);
                     self.counted = None;
@@ -1038,6 +1081,17 @@ pub fn run(android: AndroidApp) {
     let is_first = left.is_none();
     let Left { app, news, since, kept } = left.unwrap_or_else(|| begin(&android));
     *lock(&LISTENER) = Some((news.0.clone(), android.create_waker()));
+    if is_first && emupilot_core::update::IS_RELEASE && !app.library.dir.as_os_str().is_empty() {
+        let dir = app.library.dir.clone();
+        std::thread::spawn(move || {
+            use emupilot_core::update;
+            if let Ok(Some(new)) = update::find_in(&dir, update::is_preview(), &|url, path| {
+                emupilot_space::images::download(url, path, &|_| true)
+            }) {
+                tell(News::Release(new));
+            }
+        });
+    }
     let helper = java::libraries().unwrap_or_default().join("libemupilot_space.so");
     let desk = Desk { app: android.clone(), shelf: app.library.shelf.clone(), helper };
     let mut device = Device {

@@ -9,6 +9,39 @@ import android.view.WindowManager.LayoutParams;
 /** The window of the app. Everything in it is drawn and decided in Rust. */
 public class Main extends NativeActivity {
     private Letters letters;
+    private static final int PICK_IMAGE = 17;
+
+    public void downloadRelease(String url) {
+        runOnUiThread(() -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+            } catch (android.content.ActivityNotFoundException missing) {
+                android.widget.Toast.makeText(this, "Open EmuPilot releases in a browser.", android.widget.Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    public void pickImage() {
+        runOnUiThread(() -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+            try {
+                startActivityForResult(pick, PICK_IMAGE);
+            } catch (android.content.ActivityNotFoundException missing) {
+                android.widget.Toast.makeText(this, "Share a disk or ISO from Files.", android.widget.Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == PICK_IMAGE && result == RESULT_OK && data != null && data.getData() != null) {
+            setIntent(new Intent(Intent.ACTION_VIEW, data.getData())
+                    .putExtra("emupilot.pick", java.util.UUID.randomUUID().toString()));
+            Letters.look();
+        }
+    }
 
     @Override
     @SuppressWarnings("deprecation")
