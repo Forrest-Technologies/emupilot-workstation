@@ -37,7 +37,7 @@ pool/main/libn/libnettle/libnettle_4.0+really3.10.2_aarch64.deb f2d2a84083e66bea
 pool/main/libn/libnfs/libnfs_8.1.0_aarch64.deb f64bf90ea073cd0beb8edca970e0af327821d2c206fb984cbe706e2f59743580 https://github.com/sahlberg/libnfs
 pool/main/libn/libnghttp2/libnghttp2_1.72.0_aarch64.deb 59107923beae72abd5f11fed7172b427e107aa9bff83e9a484ce68a49a1e1043 https://nghttp2.org/
 pool/main/libn/libnghttp3/libnghttp3_1.20.0_aarch64.deb 92a887d0df5ad3a725dd79d6c7c24319ca47b8e1c3d33539136bccaac17b4cfa https://nghttp2.org/nghttp3/
-pool/main/libn/libngtcp2/libngtcp2_1.27.0_aarch64.deb 30a30e1ad4d539fb9c2d9885bb22577c10014b9feceff8d3068e1641fb2bf5fd https://github.com/ngtcp2/ngtcp2
+pool/main/libn/libngtcp2/libngtcp2_1.27.1_aarch64.deb a5a6697fb3c4f7b69fd56f389f7a833ded929fffd49f28552c9564e7d735c493 https://github.com/ngtcp2/ngtcp2
 pool/main/libo/libogg/libogg_1.3.6-1_aarch64.deb 4f1700a532f251ad3600f44f88cd764f1f6b0542d3343391117944b47a92802d https://xiph.org/ogg/
 pool/main/libo/libopus/libopus_1.6.1_aarch64.deb 005a9335ce0ec0f510bbe6e0229c901d6f920cc375fcda56461e96cef70f8ff0 https://www.opus-codec.org/
 pool/main/libo/liborc/liborc_0.4.44_aarch64.deb dee3318c3ad68cc437d6808c3f88ae89b381f4dc3b81f818f5066274924e02d3 https://gstreamer.freedesktop.org/projects/orc.html
