@@ -1,0 +1,237 @@
+namespace workstation
+
+@derive(Copy, Eq)
+pub enum GuestInput {
+    Key { symbol: u32, down: bool },
+    Pointer { x: u64, y: u64, buttons: u8 },
+}
+
+pub struct Console {
+    image: ui.ImageId = ui.ImageId.none(),
+    width: u64 = 0,
+    height: u64 = 0,
+    grab: bool = false,
+    inputs: Vec<GuestInput> = [],
+    held: Vec<u32> = [],
+    buttons: u8 = 0,
+    x: u64 = 0,
+    y: u64 = 0,
+}
+
+pub struct ConsoleEvent { input: ui.InputEvent }
+
+priv fn rgba_frame(pixels: [u8]) -> Vec<u8> {
+    let rgba = Vec.with_capacity<u8>(pixels.len())
+    for i in 0..(pixels.len() / 4) {
+        let at = i * 4
+        rgba.push(pixels[at + 2])
+        rgba.push(pixels[at + 1])
+        rgba.push(pixels[at])
+        // RFB's unused high byte is not a reliable alpha channel.
+        rgba.push(255)
+    }
+    move rgba
+}
+
+fn upload_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut c: Console, pixels: [u8], width: u64, height: u64)
+    needs { ui.WindowHost } {
+    if width == 0 || height == 0 || pixels.len() % 4 != 0 ||
+        pixels.len() / 4 / width != height || pixels.len() / 4 % width != 0 { return }
+    let _ = runner.with_window(ui.app.MAIN) { mut window =>
+        let rgba = rgba_frame(pixels)
+        let image = if c.image.is_none() { window.upload_image(rgba, width, height) }
+            else { window.replace_image(c.image, rgba, width, height) }
+        if !image.is_none() {
+            c.image = image
+            c.width = width
+            c.height = height
+        }
+    }
+}
+
+fn clear_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut c: Console) needs { ui.WindowHost } {
+    if !c.image.is_none() {
+        let _ = runner.with_window(ui.app.MAIN) { mut window => window.release_image(c.image) }
+    }
+    c = Console {}
+}
+
+priv fn guest_size(w: f32, h: f32, width: u64, height: u64) -> ui.Size {
+    let sx = w / width.to_f32()
+    let sy = h / height.to_f32()
+    let scale = if sx < sy { sx } else { sy }
+    ui.Size { w: width.to_f32() * scale, h: height.to_f32() * scale }
+}
+
+fn console_view(mut v: ui.View<Msg>, s: State, controls_height: f32) {
+    let w = v.width() - (if s.sidebar { s.panel } else { 0.0 }) - 16.0
+    let h = v.height() - 50.0 - controls_height - (if s.show_tabs { 32.0 } else { 0.0 }) -
+        (if s.status_visible() { 34.0 } else { 0.0 })
+    v.col("console", ui.Box { h: .Fill, align: .Center, justify: .Center, style: fill(mut v, 0) }) { mut v =>
+        if !s.console.image.is_none() && w > 0.0 && h > 0.0 {
+            let size = guest_size(w, h, s.console.width, s.console.height)
+            v.image("guest", size, s.console.image)
+            v.on_input({ move input =>
+                if s.console.grab || input.kind is .Down { .. } {
+                    .Send(Msg.Console { event: ConsoleEvent { input: move input } })
+                } else { .Pass }
+            })
+        }
+    }
+}
+
+priv fn guest_key(mut c: Console, symbol: u32, down: bool) {
+    if symbol == 0 || c.held.contains(symbol) == down { return }
+    if down { c.held.push(symbol) }
+    else {
+        for i in 0..c.held.len() {
+            if c.held[i] == symbol {
+                let .Ok(last) = try c.held.pop() else { return }
+                if i < c.held.len() { c.held[i] = last }
+                break
+            }
+        }
+    }
+    c.inputs.push(.Key { symbol, down })
+}
+
+priv fn pointer(mut c: Console, buttons: u8) {
+    c.inputs.push(.Pointer { x: c.x, y: c.y, buttons })
+}
+
+fn ungrab(mut c: Console) {
+    while !c.held.is_empty() {
+        let .Ok(symbol) = try c.held.pop() else { return }
+        c.inputs.push(.Key { symbol, down: false })
+    }
+    if c.buttons != 0 { pointer(mut c, 0) }
+    c.buttons = 0
+    c.grab = false
+}
+
+priv fn keysym(ch: u32) -> u32 {
+    if ch <= 255 { ch } else { 0x01000000u32 | ch }
+}
+
+priv fn named_key(key: ui.KeyIn) -> u32 {
+    match key {
+        .Tab => 0xff09, .Enter => 0xff0d, .Escape => 0xff1b, .Backspace => 0xff08,
+        .Space => 32, .Insert => 0xff63, .Delete => 0xffff, .Home => 0xff50, .End => 0xff57,
+        .PageUp => 0xff55, .PageDown => 0xff56, .Left => 0xff51, .Right => 0xff53,
+        .Up => 0xff52, .Down => 0xff54, .F { n } => 0xffbdu32 + n.to_u32(),
+        .Char { ch } => keysym(ch), .Hotkey { .. } => 0,
+    }
+}
+
+priv fn guest_coord(pos: f32, span: f32, extent: u64) -> u64 {
+    if pos <= 0.0 || span <= 0.0 { return 0 }
+    let pixel = (pos / span * extent.to_f32()).to_u64()
+    if pixel >= extent { extent - 1 } else { pixel }
+}
+
+priv fn button_mask(button: ui.Button) -> u8 {
+    match button { .Left => 1, .Middle => 2, .Right => 4 }
+}
+
+fn console_event(mut c: Console, move event: ConsoleEvent) {
+    let e = move event.input
+    if c.width == 0 || c.height == 0 { return }
+    if e.kind is .Down { .. } { c.grab = true }
+    if !c.grab { return }
+    if e.mods.ctrl && e.mods.opt || e.kind is .Blur || e.kind is .Cancel {
+        ungrab(mut c)
+        return
+    }
+    guest_key(mut c, 0xffe1, e.mods.shift)
+    guest_key(mut c, 0xffe3, e.mods.ctrl)
+    guest_key(mut c, 0xffe9, e.mods.opt)
+    guest_key(mut c, 0xffeb, e.mods.cmd)
+    match e.kind {
+        .Key { key, repeat } => {
+            let sym = named_key(key)
+            if repeat { guest_key(mut c, sym, false) }
+            guest_key(mut c, sym, true)
+        },
+        .KeyUp { key } => guest_key(mut c, named_key(key), false),
+        .Text { text } => {
+            for ch in text.chars() {
+                guest_key(mut c, keysym(ch), true)
+                guest_key(mut c, keysym(ch), false)
+            }
+        },
+        .Down { button, .. } => c.buttons = c.buttons | button_mask(button),
+        .Up { button } => c.buttons = c.buttons & (255u8 ^ button_mask(button)),
+        .Move => {},
+        .Wheel { dy, .. } => {
+            if dy != 0.0 {
+                c.x = guest_coord(e.x, e.rect.w, c.width)
+                c.y = guest_coord(e.y, e.rect.h, c.height)
+                pointer(mut c, c.buttons | (if dy < 0.0 { 8u8 } else { 16u8 }))
+                pointer(mut c, c.buttons)
+            }
+        },
+        _ => {},
+    }
+    if e.kind is .Down { .. } || e.kind is .Up { .. } || e.kind is .Move {
+        c.x = guest_coord(e.x, e.rect.w, c.width)
+        c.y = guest_coord(e.y, e.rect.h, c.height)
+        pointer(mut c, c.buttons)
+    }
+}
+
+test "Guest frame is opaque RGBA and fits both wide and tall containers" {
+    assert rgba_frame([1u8, 2, 3, 0, 4, 5, 6, 255]) == [3u8, 2, 1, 255, 6, 5, 4, 255]
+    let wide = guest_size(800.0, 300.0, 640, 480)
+    let tall = guest_size(400.0, 800.0, 640, 480)
+    assert wide.w == 400.0 && wide.h == 300.0
+    assert tall.w == wide.w && tall.h == wide.h
+}
+
+priv fn sample_input(move kind: ui.InputKind, mods: ui.Mods) -> ConsoleEvent {
+    ConsoleEvent { input: ui.InputEvent { kind: move kind, mods, x: 100.0, y: 75.0,
+        rect: ui.Rect { x: 10.0, y: 20.0, w: 400.0, h: 300.0 }, time_ns: 1 } }
+}
+
+test "Guest captures pointer, forwards text and releases held inputs on Ctrl Alt" {
+    let c = Console { width: 640, height: 480 }
+    let plain = ui.Mods {}
+    console_event(mut c, sample_input(.Move, plain))
+    assert c.inputs.is_empty()
+    console_event(mut c, sample_input(.Down { button: .Right, clicks: 1 }, plain))
+    assert c.grab && c.inputs[0] == GuestInput.Pointer { x: 160, y: 120, buttons: 4 }
+    console_event(mut c, sample_input(.Text { text: "a" }, plain))
+    assert c.inputs[1] == GuestInput.Key { symbol: 97, down: true }
+    assert c.inputs[2] == GuestInput.Key { symbol: 97, down: false }
+    console_event(mut c, sample_input(.Key { key: .Left, repeat: false }, plain))
+    console_event(mut c, sample_input(.Mods, ui.Mods { ctrl: true }))
+    console_event(mut c, sample_input(.Mods, ui.Mods { ctrl: true, opt: true }))
+    assert !c.grab && c.held.is_empty() && c.buttons == 0
+    assert c.inputs[5] == GuestInput.Key { symbol: 0xffe3, down: false }
+    assert c.inputs[6] == GuestInput.Key { symbol: 0xff51, down: false }
+    assert c.inputs[7] == GuestInput.Pointer { x: 160, y: 120, buttons: 0 }
+}
+
+priv fn guest_draw(s: State, mut v: ui.View<Msg>) {
+    console_view(mut v, s, 40.0)
+}
+
+priv fn guest_dispatch(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if move msg is .Console { event } { console_event(mut s.console, move event) }
+    move cmds
+}
+
+test "Guest image receives focused keyboard and pointer events in a Blood scene" {
+    let scene = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let state = State { sidebar: false, show_tabs: false, show_status: false,
+        console: Console { image: ui.ImageId { raw: 1 }, width: 640, height: 480 } }
+    let _ = scene.step_with(state, mut window, font, guest_draw)
+    scene.input_with(mut state, .Down { x: 400.0, y: 300.0 }, guest_draw, guest_dispatch)
+    scene.input_with(mut state, .Up { x: 400.0, y: 300.0 }, guest_draw, guest_dispatch)
+    assert state.console.grab && state.console.inputs.len() == 2
+    assert state.console.inputs[0] == GuestInput.Pointer { x: 320, y: 240, buttons: 1 }
+    scene.input_with(mut state, .Key { key: .Enter }, guest_draw, guest_dispatch)
+    assert state.console.inputs[2] == GuestInput.Key { symbol: 0xff0d, down: true }
+}

@@ -1,0 +1,489 @@
+namespace emupilot
+
+priv fn pair(mut args: Vec<str>, flag: str, value: str) {
+    args.push(flag.clone())
+    args.push(value.clone())
+}
+
+priv fn device(mut args: Vec<str>, value: str) {
+    pair(mut args, "-device", value)
+}
+
+// A drive filename must not select a QEMU protocol. Double literal option separators.
+priv fn local_path(path: str) -> bool {
+    if path.is_empty() || path.contains(":") { return false }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 { return false }
+    }
+    true
+}
+
+priv fn escaped_path(path: str) -> str {
+    path.replace(",", ",,")
+}
+
+priv fn disk_format(path: str) -> str {
+    let name = lower_ascii(path, false)
+    if name.ends_with(".img") || name.ends_with(".raw") { return "raw" }
+    if name.ends_with(".vmdk") { return "vmdk" }
+    if name.ends_with(".vhdx") { return "vhdx" }
+    if name.ends_with(".vdi") { return "vdi" }
+    "qcow2"
+}
+
+priv fn guest_fields(id: str, arm: bool) -> Vec<str> {
+    let fallback = if arm { "other-arm64" } else { "other-x64" }
+    let found = Vec.new<str>()
+    for profile in catalog() {
+        let fields = profile.split("|")
+        if fields[0] == id { return fields }
+        if fields[0] == fallback { found = move fields }
+    }
+    found
+}
+
+priv fn nonempty(root: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(cursor) = root.get_field(key)? else { return false }
+    cursor.next_elem()?.is_some()
+}
+
+priv fn custom_board(board: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if board.opt_str("firmware")?.is_some() || nonempty(board, "acpi_tables")? { return true }
+    let keys: Vec<str> = ["identity", "config_files"]
+    for key in keys {
+        if board.get_field(key)? is .Some(obj) {
+            let cursor = obj
+            if cursor.next_field()?.is_some() { return true }
+        }
+    }
+    false
+}
+
+priv struct Hardware {
+    arm: bool,
+    windows: bool,
+    legacy: bool = false,
+    levels: bool = false,
+    sata: bool = false,
+    scsi: bool = false,
+    virtio: bool = false,
+    usb_disk: bool = false,
+    usb_net: bool = false,
+    input: str = "xhci.0",
+    storage: str = "xhci.0",
+}
+
+priv fn inspect_launch(mut hw: Hardware, root: std.json.Cursor) -> str fails { std.json.Bad } {
+    if root.opt_field("saved_state")?.is_some() { return "Resuming suspended machines is unsupported." }
+    if nonempty(root, "serial_ports")? { return "Serial ports are unsupported." }
+    if root.get_field("options")? is .Some(options) {
+        if nonempty(options, "extra_args")? { return "Custom QEMU arguments are unsupported." }
+        if options.get_field("board")? is .Some(board) {
+            if custom_board(board)? { return "Custom firmware, identity and board files are unsupported." }
+            hw.legacy = board.bool_or("old_pc", false)?
+            hw.levels = board.bool_or("all_levels", false)?
+        }
+    }
+    if root.get_field("disks")? is .Some(disks) {
+        let cursor = disks
+        while cursor.next_elem()? is .Some(disk) {
+            if disk.opt_field("compressed")?.is_some() { return "Compressed disks are unsupported." }
+            match disk.field("bus")?.as_str()? {
+                "sata" => hw.sata = true,
+                "scsi" => hw.scsi = true,
+                "virtio" => hw.virtio = true,
+                "ide" => hw.legacy = true,
+                "usb" => hw.usb_disk = true,
+                "nvme" => {},
+                _ => return "Unsupported disk bus.",
+            }
+        }
+    }
+    if root.get_field("drives")? is .Some(drives) {
+        let cursor = drives
+        while cursor.next_elem()? is .Some(cd) {
+            if cd.str_or("kind", "disc")? == "disc" {
+                if hw.arm { hw.scsi = true }
+                if !hw.legacy && (!hw.arm || hw.windows) { hw.sata = true }
+            }
+        }
+    }
+    if root.get_field("nics")? is .Some(nics) {
+        let cursor = nics
+        while cursor.next_elem()? is .Some(nic) {
+            if nic.field("model")?.as_str()? == "usb-net" { hw.usb_net = true }
+        }
+    }
+    ""
+}
+
+priv fn controllers(mut args: Vec<str>, hw: Hardware, usb: bool) {
+    if usb || hw.usb_disk || hw.usb_net {
+        if hw.input == "xhci.0" { device(mut args, "qemu-xhci,id=xhci,p2=15,p3=15") }
+        else { device(mut args, "piix3-usb-uhci,id=uhci") }
+    }
+    if (usb || hw.usb_disk) && hw.storage == "ehci.0" { device(mut args, "usb-ehci,id=ehci") }
+    if usb {
+        if hw.input == "xhci.0" { device(mut args, "usb-kbd,bus=xhci.0") }
+        let port = hw.input
+        device(mut args, "usb-tablet,bus=$port")
+    }
+    if hw.sata { device(mut args, "ich9-ahci,id=sata") }
+    if hw.scsi { device(mut args, "virtio-scsi-pci,id=scsi") }
+    if hw.virtio { pair(mut args, "-object", "iothread,id=disks") }
+}
+
+priv fn storage_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, serial: str,
+                     seed: str, mut boot: u64) -> str fails { std.json.Bad } {
+    let sata: u64 = 0
+    let ide: u64 = 0
+    let port = hw.storage
+    if root.get_field("disks")? is .Some(disks) {
+        let cursor = disks
+        while cursor.next_elem()? is .Some(disk) {
+            let id = disk.field("id")?.as_str()?
+            let path = disk.field("file")?.as_str()?
+            if !local_path(path) { return "Expected a local disk image." }
+            let file = escaped_path(path)
+            let format = disk_format(path)
+            pair(mut args, "-drive", "if=none,id=$id,format=$format,file=$file,discard=unmap")
+            let model = match disk.field("bus")?.as_str()? {
+                "nvme" => "nvme",
+                "virtio" => "virtio-blk-pci,iothread=disks",
+                "scsi" => "scsi-hd,bus=scsi.0",
+                "usb" => "usb-storage,bus=$port",
+                "sata" => {
+                    let value = "ide-hd,bus=sata.$sata"
+                    sata += 1
+                    value
+                },
+                _ => {
+                    let channel = ide / 2
+                    let unit = ide % 2
+                    ide += 1
+                    "ide-hd,bus=ide.$channel,unit=$unit"
+                },
+            }
+            device(mut args, "$model,drive=$id,serial=$serial$id,bootindex=$boot")
+            boot += 1
+        }
+    }
+    let floppy: u64 = 0
+    let secondary: u64 = if ide > 2 { ide } else { 2 }
+    if root.get_field("drives")? is .Some(drives) {
+        let cursor = drives
+        while cursor.next_elem()? is .Some(cd) {
+            let id = cd.field("id")?.as_str()?
+            let file = ""
+            if cd.get_field("media")? is .Some(media) {
+                let kind = media.field("kind")?.as_str()?
+                if kind == "host-drive" { return "Physical media drives are unsupported." }
+                if kind == "image" && cd.bool_or("connect_at_power_on", true)? {
+                    let path = media.field("path")?.as_str()?
+                    if !local_path(path) { return "Expected a local media image." }
+                    let path_arg = escaped_path(path)
+                    file = ",format=raw,file=$path_arg"
+                }
+            }
+            if cd.str_or("kind", "disc")? == "floppy" {
+                if floppy == 0 {
+                    if !hw.legacy { device(mut args, "isa-fdc") }
+                    pair(mut args, "-global", "isa-fdc.bootindexA=0")
+                }
+                pair(mut args, "-drive", "if=none,id=$id$file")
+                device(mut args, "floppy,unit=$floppy,drive=$id,id=$id-dev")
+                floppy += 1
+                continue
+            }
+            let medium = "media=cdrom,readonly=on$file"
+            pair(mut args, "-drive", "if=none,id=$id,$medium")
+            let tail = "drive=$id,id=$id-dev"
+            if hw.legacy {
+                let slot = if secondary < 4 { secondary } else { ide }
+                if secondary < 4 { secondary += 1 } else { ide += 1 }
+                let channel = slot / 2
+                let unit = slot % 2
+                device(mut args, "ide-cd,bus=ide.$channel,unit=$unit,$tail,bootindex=$boot")
+            } else if hw.arm && !hw.windows {
+                device(mut args, "scsi-cd,bus=scsi.0,$tail,bootindex=$boot")
+            } else {
+                if hw.arm {
+                    // Windows Setup sees SATA. The ARM firmware boots its SCSI twin.
+                    device(mut args, "ide-cd,bus=sata.$sata,$tail")
+                    pair(mut args, "-drive", "if=none,id=$id-boot,$medium")
+                    device(mut args, "scsi-cd,bus=scsi.0,drive=$id-boot,id=$id-boot-dev,bootindex=$boot")
+                } else { device(mut args, "ide-cd,bus=sata.$sata,$tail,bootindex=$boot") }
+                sata += 1
+            }
+            boot += 1
+        }
+    }
+    // Rust reserves a network boot slot for every drive, including floppies.
+    boot += floppy
+    if sata > 6 { return "The SATA controller has only six ports." }
+    if !seed.is_empty() {
+        let path = escaped_path(seed)
+        pair(mut args, "-drive", "if=none,id=seed,format=raw,file=$path")
+        if hw.windows { device(mut args, "usb-storage,bus=$port,drive=seed,removable=on") }
+        else { device(mut args, "virtio-blk-pci,drive=seed") }
+    }
+    ""
+}
+
+priv fn network_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, first: u64)
+    -> str fails { std.json.Bad } {
+    let .Some(nics) = root.get_field("nics")? else { return "" }
+    // ISA must precede PCI NE2000 devices, preserving their original boot priorities.
+    for pass in 0..2 {
+        let cursor = nics
+        let boot = first
+        while cursor.next_elem()? is .Some(nic) {
+            let index = boot
+            boot += 1
+            let model = nic.field("model")?.as_str()?
+            if (pass == 0) != (model == "ne2k-isa") { continue }
+            if !nic.bool_or("connect_at_power_on", true)? { return "Disconnected adapters are unsupported." }
+            if nonempty(nic, "forwards")? { return "Network port forwarding is unsupported." }
+            let id = nic.field("id")?.as_str()?
+            let mac = nic.field("mac")?.as_str()?
+            let kind = nic.field("network")?.field("kind")?.as_str()?
+            let net = match kind {
+                "nat" => "net=192.168.80.0/24,dhcpstart=192.168.80.128",
+                "host-only" => "net=192.168.81.0/24,dhcpstart=192.168.81.128,restrict=on",
+                _ => return "Only NAT and host-only networking are supported.",
+            }
+            pair(mut args, "-netdev", "user,id=$id,$net")
+            let port = hw.input
+            let card = match model {
+                "virtio" => "virtio-net-pci",
+                "usb-net" => "usb-net,bus=$port",
+                "ne2k-isa" => "ne2k_isa",
+                "ne2k-pci" => "ne2k_pci",
+                _ => model.clone(),
+            }
+            let extra = if model == "ne2k-isa" { ",iobase=0x300,irq=10" } else { "" }
+            if model != "usb-net" { extra.push(",bootindex=$index") }
+            device(mut args, "$card,netdev=$id,mac=$mac,id=$id-dev$extra")
+        }
+    }
+    ""
+}
+
+priv fn screen_args(mut args: Vec<str>, root: std.json.Cursor, arm: bool, default_adapter: str, display: str)
+    -> str fails { std.json.Bad } {
+    let adapter = "auto"
+    let width: u64 = 1280
+    let height: u64 = 800
+    if root.get_field("display")? is .Some(screen) {
+        adapter = screen.str_or("adapter", "auto")?
+        width = screen.u64_or("width", 1280)?
+        height = screen.u64_or("height", 800)?
+    }
+    if adapter == "auto" { adapter = lower_ascii(default_adapter, false) }
+    let size = "xres=$width,yres=$height"
+    let gpu = match adapter {
+        "virtio" => if arm { "virtio-gpu-pci,$size" } else { "virtio-vga,$size" },
+        "ramfb" => "ramfb",
+        "vga" => "VGA,vgamem_mb=64,$size",
+        "vmware-svga" => "vmware-svga,vgamem_mb=64",
+        "cirrus" => "cirrus-vga",
+        _ => return "Unsupported display adapter.",
+    }
+    device(mut args, gpu)
+    pair(mut args, "-display", "none")
+    if !display.is_empty() {
+        if !local_path(display) || display.contains(",") { return "Expected a local VNC socket path." }
+        pair(mut args, "-vnc", "unix:$display")
+    }
+    ""
+}
+
+pub struct LaunchOptions {
+    accel: str,
+    code: str,
+    nvram: str,
+    display: str = "",
+    channels: str = "",
+    audio: str = "none",
+    seed_present: bool = true,
+}
+
+// The caller validates with problems(), checks setup_volume existence and sets QEMU's working directory.
+pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails { std.json.Bad } {
+    let accel = options.accel
+    let audio = options.audio
+    let code = options.code
+    let nvram = options.nvram
+    if accel != "hvf" && accel != "tcg" { return ([], "Unsupported accelerator.") }
+    if audio != "none" && audio != "coreaudio" { return ([], "Unsupported audio backend.") }
+    let root = std.json.Cursor.new(raw)
+    let arm = root.field("arch")?.as_str()? == "aarch64"
+    let guest = guest_fields(root.field("guest")?.as_str()?, arm)
+    let windows = guest[2] == "Windows"
+    let hw = Hardware { arm, windows }
+    let issue = inspect_launch(mut hw, root)?
+    if !issue.is_empty() { return ([], issue) }
+    let seed = ""
+    if options.seed_present && root.opt_str("setup_volume")? is .Some(path) {
+        if !local_path(path) || !own_file(path, true) { return ([], "Expected a local setup volume.") }
+        seed = path.clone()
+        if windows { hw.usb_disk = true }
+    }
+    if !arm && guest[12] != "Three" { hw.input = "uhci.0" }
+    if hw.input == "uhci.0" || arm && windows { hw.storage = "ehci.0" }
+
+    let args: Vec<str> = ["-nodefaults", "-no-user-config", "-S", "-qmp", "stdio"]
+    let name = root.field("name")?.as_str()?.replace(",", ",,")
+    pair(mut args, "-name", "guest=$name,debug-threads=on")
+    let id = lower_ascii(root.field("id")?.as_str()?, false).replace("urn:uuid:", "").replace("{", "").replace("}", "").replace("-", "")
+    if id.len() != 32 || !std.text.is_ascii(id) { return ([], "Invalid machine identifier.") }
+    let serial = id[0..8]
+    let uuid = "$serial-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..32]}"
+    pair(mut args, "-uuid", uuid)
+    let firmware = root.field("firmware")?.as_str()?
+    let secure = firmware == "uefi-secure"
+    let sound = root.bool_or("sound", false)?
+    let machine = "q35,vmport=off"
+    if arm {
+        machine = "virt,gic-version=3"
+        if hw.levels && accel == "tcg" { machine.push(",virtualization=on,secure=on") }
+    } else if hw.legacy { machine = "pc,vmport=off" }
+    else if secure { machine = "q35,smm=on,vmport=off" }
+    if sound && !arm { machine.push(",pcspk-audiodev=snd0") }
+    pair(mut args, "-M", machine)
+    if accel == "hvf" {
+        pair(mut args, "-accel", "hvf")
+        pair(mut args, "-cpu", "host")
+    } else {
+        pair(mut args, "-accel", "tcg,thread=multi,tb-size=1024")
+        let processor = if arm { "max,pauth-impdef=on" } else { "max,la57=off" }
+        if !guest[14].is_empty() { processor = guest[14].clone() }
+        pair(mut args, "-cpu", processor)
+    }
+    let cpu = root.field("cpu")?
+    let cores = cpu.field("cores")?.as_u64()?
+    let sockets = cpu.field("sockets")?.as_u64()?
+    let total = cores * sockets
+    let ram = root.field("memory_mib")?.as_u64()?
+    pair(mut args, "-smp", "$total,sockets=$sockets,cores=$cores,threads=1")
+    pair(mut args, "-m", "${ram}M")
+    let rtc = "base=utc"
+    if windows && !arm { rtc = "base=localtime,driftfix=slew" }
+    else if windows || guest[13] == "true" { rtc = "base=localtime" }
+    pair(mut args, "-rtc", rtc)
+    if firmware == "bios" {
+        if !code.is_empty() || !nvram.is_empty() { return ([], "BIOS does not use UEFI flash images.") }
+    } else {
+        if !local_path(code) || !local_path(nvram) { return ([], "UEFI requires local firmware and NVRAM images.") }
+        if secure { pair(mut args, "-global", "driver=cfi.pflash01,property=secure,value=on") }
+        let rom = escaped_path(code)
+        let vars = escaped_path(nvram)
+        pair(mut args, "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=$rom")
+        pair(mut args, "-drive", "if=pflash,unit=1,format=qcow2,file=$vars")
+    }
+    controllers(mut args, hw, root.bool_or("usb", true)?)
+    let boot: u64 = 1
+    let disk_error = storage_args(mut args, root, hw, serial, seed, mut boot)?
+    if !disk_error.is_empty() { return ([], disk_error) }
+    let net_error = network_args(mut args, root, hw, boot)?
+    if !net_error.is_empty() { return ([], net_error) }
+    let display_error = screen_args(mut args, root, arm, guest[11], options.display)?
+    if !display_error.is_empty() { return ([], display_error) }
+    if sound {
+        pair(mut args, "-audiodev", "$audio,id=snd0")
+        if hw.legacy {
+            device(mut args, "AC97,audiodev=snd0")
+            device(mut args, "sb16,audiodev=snd0")
+        } else {
+            device(mut args, "intel-hda,id=hda0")
+            device(mut args, "hda-duplex,bus=hda0.0,audiodev=snd0")
+        }
+    }
+    if guest[13] != "true" {
+        let prefix = options.channels
+        if !prefix.is_empty() {
+            device(mut args, "virtio-serial-pci,id=ports")
+            pair(mut args, "-chardev", "socket,id=qga,path=$prefix.qga,server=on,wait=off")
+            device(mut args, "virtserialport,bus=ports.0,chardev=qga,id=qga-port,name=org.qemu.guest_agent.0")
+            pair(mut args, "-chardev", "socket,id=tools,path=$prefix.ftt,server=on,wait=off")
+            device(mut args, "virtserialport,bus=ports.0,chardev=tools,id=tools-port,name=com.forresttechnologies.tools.0")
+        }
+        if !windows { device(mut args, "virtio-rng-pci") }
+    }
+    (args, "")
+}
+
+priv fn launch_fixture() -> str {
+    """
+    {"format":1,"id":"01234567-89ab-4cde-8012-3456789abcde","name":"Alpine, FT",
+     "guest":"alpine-arm64","arch":"aarch64","firmware":"uefi",
+     "cpu":{"sockets":2,"cores":3},"memory_mib":1024,
+     "disks":[{"id":"disk0","bus":"virtio","file":"Alpine, FT.qcow2"}],
+     "drives":[{"id":"cd0","media":{"kind":"image","path":"setup.iso"}}],
+     "setup_volume":"CIDATA.img","sound":true,
+     "nics":[{"id":"net0","model":"virtio","mac":"52:54:00:ab:cd:ef","network":{"kind":"nat"}}]}
+    """
+}
+
+test "launch Alpine ARM64 with a local VNC socket and cloud seed" {
+    let raw = launch_fixture()
+    assert problems(raw)? == ""
+    let options = LaunchOptions { accel: "hvf", code: "code.fd", nvram: "vm.nvram", display: "/tmp/ft.vnc" }
+    let (args, error) = launch_plan(raw, options)?
+    assert error == ""
+    assert args[2] == "-S" && args[3] == "-qmp" && args[4] == "stdio"
+    assert args.contains("guest=Alpine,, FT,debug-threads=on")
+    assert args.contains("host") && args.contains("6,sockets=2,cores=3,threads=1")
+    assert args.contains("1024M") && args.contains("if=pflash,unit=1,format=qcow2,file=vm.nvram")
+    assert args.contains("if=none,id=disk0,format=qcow2,file=Alpine,, FT.qcow2,discard=unmap")
+    assert args.contains("virtio-blk-pci,iothread=disks,drive=disk0,serial=01234567disk0,bootindex=1")
+    assert args.contains("scsi-cd,bus=scsi.0,drive=cd0,id=cd0-dev,bootindex=2")
+    assert args.contains("if=none,id=seed,format=raw,file=CIDATA.img")
+    assert args.contains("virtio-blk-pci,drive=seed")
+    assert args.contains("virtio-net-pci,netdev=net0,mac=52:54:00:ab:cd:ef,id=net0-dev,bootindex=3")
+    assert args.contains("virtio-gpu-pci,xres=1280,yres=800")
+    assert args.contains("unix:/tmp/ft.vnc") && !args.contains("-chardev")
+    assert args.contains("none,id=snd0") && args.contains("virtio-rng-pci")
+}
+
+test "launch Windows on ARM with two faces of the installation disc" {
+    let raw = launch_fixture().replace("alpine-arm64", "windows11-arm64").replace(r#""bus":"virtio""#, r#""bus":"nvme""#)
+    let options = LaunchOptions { accel: "tcg", code: "code.fd", nvram: "vm.nvram", audio: "coreaudio" }
+    let (args, error) = launch_plan(raw, options)?
+    assert error == ""
+    assert args.contains("nvme,drive=disk0,serial=01234567disk0,bootindex=1")
+    assert args.contains("ide-cd,bus=sata.0,drive=cd0,id=cd0-dev")
+    assert args.contains("scsi-cd,bus=scsi.0,drive=cd0-boot,id=cd0-boot-dev,bootindex=2")
+    assert args.contains("usb-storage,bus=ehci.0,drive=seed,removable=on")
+    assert args.contains("base=localtime") && args.contains("ramfb")
+    assert args.contains("coreaudio,id=snd0") && !args.contains("-vnc")
+}
+
+test "launch x64 BIOS with IDE, a disconnected ISO and missing seed" {
+    let raw = launch_fixture().replace("alpine-arm64", "windows-xp").replace("aarch64", "x86_64")
+    let bios = raw.replace("uefi", "bios").replace(r#""bus":"virtio""#, r#""bus":"ide""#)
+    let doc = bios.replace(r#""media":"#, r#""connect_at_power_on":false,"media":"#)
+    let (args, error) = launch_plan(doc, LaunchOptions { accel: "tcg", code: "", nvram: "", seed_present: false })?
+    assert error == ""
+    assert args.contains("pc,vmport=off,pcspk-audiodev=snd0") && args.contains("qemu32")
+    assert args.contains("cirrus-vga") && args.contains("usb-tablet,bus=uhci.0")
+    assert args.contains("ide-hd,bus=ide.0,unit=0,drive=disk0,serial=01234567disk0,bootindex=1")
+    assert args.contains("if=none,id=cd0,media=cdrom,readonly=on")
+    assert args.contains("ide-cd,bus=ide.1,unit=0,drive=cd0,id=cd0-dev,bootindex=2")
+    assert !args.contains("if=none,id=seed,format=raw,file=CIDATA.img")
+}
+
+test "launch rejects unsupported host options without returning partial arguments" {
+    let raw = launch_fixture()
+    let options = LaunchOptions { accel: "hvf", code: "code.fd", nvram: "vm.nvram" }
+    let rejected: Vec<str> = [
+        raw.replace("\"file\":", "\"compressed\":\"base.brimg\",\"file\":"),
+        raw.replace("\"format\":", "\"options\":{\"extra_args\":[\"-daemonize\"]},\"format\":"),
+        raw.replace("setup.iso", "nbd:example"),
+        raw.replace("nat", "bridged"),
+    ]
+    for doc in rejected {
+        let (args, error) = launch_plan(doc, options)?
+        assert args.is_empty() && !error.is_empty()
+    }
+}

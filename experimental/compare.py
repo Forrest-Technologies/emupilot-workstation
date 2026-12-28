@@ -154,6 +154,28 @@ def compare_drafts():
                     raise ValueError(f"{mode} left files after a partial qemu-img write")
 
 
+def compare_plan(raw, directory):
+    """Compare ordered arguments, allowing only the two monitor transports and initial pause."""
+    config = json.loads(raw)
+    plans = []
+    for program in PROGRAMS:
+        (data, stderr), _ = run(program, "plan", raw, directory)
+        if stderr or not data.endswith(b"\0"):
+            raise ValueError(f"{program.name} invalid plan output")
+        plans.append(data[:-1].decode().split("\0"))
+    rust, blood = plans
+    prefix = uuid.UUID(config["id"]).hex[:12]
+    if rust[-2:] != ["-qmp", f"unix:/run/{prefix}.qmp,server=on,wait=off"]:
+        raise ValueError("Unexpected Rust monitor")
+    if blood[2:5] != ["-S", "-qmp", "stdio"]:
+        raise ValueError("Unexpected Blood startup or monitor")
+    expected, actual = rust[:-2], blood[:2] + blood[5:]
+    if actual != expected:
+        pos = next((i for i, pair in enumerate(zip(expected, actual)) if pair[0] != pair[1]),
+                   min(len(expected), len(actual)))
+        raise ValueError(f"{config['guest']} plan argument {pos}: {expected[pos:pos+2]} != {actual[pos:pos+2]}")
+
+
 def compare_creation(ids, sizes=None):
     outputs = []
     for program in PROGRAMS:
@@ -190,6 +212,7 @@ def compare_creation(ids, sizes=None):
                         raise ValueError(f"Bad setup media for {path.name}")
                 configs[path.name] = doc
                 if program == PROGRAMS[1]:
+                    compare_plan(raw, directory)
                     status, _ = run(PROGRAMS[0], "problems", raw, directory)
                     if status != (b"", b""):
                         raise ValueError(f"Rust failed to load Blood VM {path.name}: {status}")
@@ -380,6 +403,74 @@ def compare_configs():
             compare("problems", broken, cwd=tmp)
 
 
+def check_saved():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        if run(PROGRAMS[0], "create", b"", tmp)[0] != (b"", b""):
+            raise ValueError("Rust profile creation emitted diagnostics")
+        profiles = {c["guest"]: c for c in (json.loads(p.read_bytes()) for p in root.glob("*.ftvm"))}
+        guests = ["windows-xp"]
+        for guest, arch in [("alpine-x64", "x86_64"), ("alpine-arm64", "aarch64")]:
+            binary = shutil.which(f"qemu-system-{arch}")
+            if binary and (Path(binary).parent.parent / "share/qemu" / f"edk2-{arch}-code.fd").is_file():
+                guests.append(guest)
+        for guest in guests:
+            folder = root / guest
+            folder.mkdir()
+            config = profiles[guest]
+            disk = folder / "café, test.qcow2"
+            subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", disk, "128M"], check=True, timeout=30)
+            config.update(nics=[], memory_mib=256, sound=False,
+                          disks=[dict(id="disk0", file=disk.name, independent=False,
+                                      bus="ide" if guest == "windows-xp" else "virtio")])
+            key = uuid.UUID(config["id"]).hex.encode()
+            saved = folder / "saved.ftvm"
+            saved.write_text(json.dumps(config), encoding="utf-8")
+            if run(PROGRAMS[1], "saved", b"0" * 32, folder)[0] != (b"refused", b""):
+                raise ValueError("Accepted a changed VM identity")
+            if guest == "windows-xp":
+                check_failed_start(folder, key)
+            output, _ = run(PROGRAMS[1], "saved", key, folder)
+            if output != (b"prelaunch\nrunning\npaused\nrunning\n", b""):
+                raise ValueError(f"Unexpected saved lifecycle for {guest}: {output}")
+            subprocess.run(["qemu-img", "check", "-q", disk], check=True, timeout=30)
+        return [f"saved-{guest}" for guest in guests]
+
+
+def check_failed_start(folder, key):
+    # Keep each mock alive even after replying. The owner must terminate and reap it.
+    tool = folder / "qemu-system-x86_64"
+    for phase in ("greeting", "capabilities", "display"):
+        tool.write_text(f"""#!{sys.executable}
+import json, os, sys, time
+from pathlib import Path
+Path('pid').write_text(str(os.getpid()))
+print('{{}}' if '{phase}' == 'greeting' else '{{"QMP":{{}}}}', flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    answer = 'error' if '{phase}' == 'capabilities' else 'return'
+    print(json.dumps({{'id':msg['id'], answer:{{}}}}), flush=True)
+    if msg['execute'] == 'quit':
+        break
+time.sleep(90)
+""", encoding="utf-8")
+        tool.chmod(0o700)
+        proc = subprocess.run([PROGRAMS[1], "saved"], cwd=folder, input=key, capture_output=True,
+                              env=dict(os.environ, PATH=str(folder) + os.pathsep + os.environ["PATH"]), timeout=30)
+        pid = folder / "pid"
+        try:
+            os.kill(int(pid.read_text()), 0)
+        except ProcessLookupError:
+            pid.unlink()
+        else:
+            raise ValueError(f"Child survived failed {phase}")
+        if phase != "display" and proc.stdout != b"refused":
+            raise ValueError(f"Unexpected {phase} result")
+        if phase == "display" and proc.stdout.startswith(b"prelaunch"):
+            raise ValueError("Missing display accepted")
+    tool.unlink()
+
+
 def main():
     if sys.stderr.isatty():
         title = " 🩸  EmuPilot BLOOD   /   EXPERIMENTAL BENCHMARKS "
@@ -452,6 +543,8 @@ def main():
                 raise ValueError(f"Unexpected QEMU states: {states}")
             live.append(mode)
     if shutil.which("qemu-img") and shutil.which("qemu-io"):
+        if os.name == "posix" and shutil.which("qemu-system-x86_64"):
+            live.extend(check_saved())
         compare_creation(ids, {row.split("|")[0]: int(row.split("|")[6]) << 30 for row in rows})
         live.append("create-disks")
         compare_drafts()

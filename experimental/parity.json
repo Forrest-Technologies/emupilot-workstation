@@ -13,8 +13,8 @@
       "rust": "435ca8207c4d673ec7419e2886d129213a27cc98cc2d91b06959ff2185b1bb2b"
     },
     "crates/core/src/setup.rs": {
-      "blood": "48a200f8f643e661195ba74f05dd0405233f0fd7f484b987afde1b75d229a2dd",
-      "rust": "155abdfb1ff4a24963ea0a6301ad92c9cda0bbe7696038cf0674cfd5244f99a9"
+      "blood": "62d082c9eab2cb09009f294653c01f4cf789039b5a78156759d7d4807d14a3a3",
+      "rust": "8c690844cbdfc22755dee16b457d27b4d4ae2c6244f2e04b2719fc08e8fa1438"
     },
     "crates/machine/src/base64.rs": {
       "blood": "eba9e6fe19f8e2f2243487cbceb9b3e1da56cfcf6912b754ca4df12e96bbe6b2",
@@ -41,11 +41,11 @@
       "rust": "99656283f0e0caf39acded26cda34db05209201a4d5c77cd8ebf417b7d340926"
     },
     "crates/machine/src/plan.rs": {
-      "blood": "51f4432d27ba4a0b3c670c8af7effbbeee004362305b3602323c1db606748057",
+      "blood": "d54f6f3a2da7579f1b904ea1e6eba222e6c163a7f05970722aa382fca21ce773",
       "rust": "18620b82d29cc3b9e9216636e0bd0364d33f96899c47c49e5e2f050d6be41aa1"
     },
     "crates/machine/src/qmp.rs": {
-      "blood": "efbdca7ee633ab9f269d550e6376b6a1d4524aa3086b420629c21b4567eb64f2",
+      "blood": "2be846084d57a255134506b6281e241e64dfcf860c228d6883630a5ac0dec2fc",
       "rust": "c0ee11dcb0bfed045554f9e3fb9ee41126bc44fe3419d0d324d655222c62f7eb"
     },
     "crates/machine/src/settings.rs": {
@@ -60,10 +60,10 @@
   "reviewed_inputs": {
     "android": "5eec73d76602e332ad676bc2fd29d8b327414fd16ad4dc33b3e1b9662c288dcc",
     "app": "d36c8dca79b72d1160bd3bbc4c74b7f82ed4059701c618c7222a195606edd468",
-    "core": "6e9748fa44a8cea9b72bae170c482256626ae8660912121843143fff0af4bb74",
+    "core": "4ca5ea153f8aedb5e243ddb9b55c3b1ea49a076a73236f246b82233f5632c4d0",
     "desktop": "62bef46da352d9fec922a700d567e8d70090f70f76c4aad5be95959f59757779",
-    "experimental/blood": "f45c5a42df44f171355fc0741a90b5fd79a7c3211c96cc16b49a1eb3f8ef9c08",
-    "experimental/workstation": "39e8fe4bb56e5418550209e639397f123e5264ad9856800e9182ce946471e510",
+    "experimental/blood": "78cb362fa676b77920a38800f0fac7eea79ca6c9774cb122d0aaa512b653d6d0",
+    "experimental/workstation": "a01120bbc47b1a3362d7da545129a1de19d1028a0328b70838133b7b4e699c84",
     "machine": "bda6305d99bfb0876e58760fa1115fd75a236b7cb9c2647f348f2249f4acbf30",
     "mcp": "760199a05dfe2d3cb9d4b19baa7636e002d7c9c043ef19b88ae66fcbf396bbbd",
     "space": "f042f73d79b6712dc7f47131d2030b32809f5f8c64ef04f0eb9f5aaf9cd8a627",

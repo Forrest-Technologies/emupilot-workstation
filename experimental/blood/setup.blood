@@ -58,7 +58,7 @@ fn cloud_instructions(name: str, guest: str, account: Account) -> str {
     let launch = std.json.encode("systemctl enable qemu-guest-agent; systemctl restart qemu-guest-agent || { rc-update add qemu-guest-agent; rc-service qemu-guest-agent restart; }")
     let doc = "#cloud-config\n{\"hostname\":\"$host\",\"users\":[{\"name\":$user,\"gecos\":\"\","
     doc.push("\"sudo\":\"ALL=(ALL) NOPASSWD:ALL\",\"shell\":\"$shell\",\"lock_passwd\":false,")
-    doc.push("\"plain_text_passwd\":$password,\"ssh_authorized_keys\":[]}],\"ssh_pwauth\":true,")
+    doc.push("\"plain_text_passwd\":$password}],\"ssh_pwauth\":true,")
     doc.push("\"package_update\":true,\"packages\":[\"qemu-guest-agent\",\"sudo\"],\"runcmd\":[$allow,$launch]}\n")
     doc
 }

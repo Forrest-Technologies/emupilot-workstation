@@ -1,31 +1,5 @@
 namespace emupilot
 
-// QMP is line-delimited. Preserve partial messages and bytes following a reply.
-fn response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, id: u64) -> str
-    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    while true {
-        let end: u64 = 0
-        while true {
-            while end < pending.len() && pending.view_of()[end] != 10 { end += 1 }
-            if end < pending.len() { break }
-            if child.read_stdout_within(mut pending, 10000000000)? == 0 { fail std.Malformed { at: id } }
-            if pending.len() > 1048576 { fail std.Malformed { at: id } }
-        }
-        let line = take_line(mut pending, end)?
-        let msg = std.json.Cursor.new(line)
-        if id == 0 {
-            let _ = msg.field("QMP")?
-            return ""
-        }
-        if (try msg.field("event")).is_ok() { continue }
-        if msg.field("id")?.as_u64()? != id { fail std.Malformed { at: id } }
-        let answer = msg.field("return")?
-        if (try answer.field("status")) is .Ok(status) { return status.as_str()? }
-        return ""
-    }
-    fail std.Malformed { at: id }
-}
-
 fn exercise(mut child: std.sys.IoChild) -> str fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let pending = std.bytes.Bytes.new()
     let _ = response(mut child, mut pending, 0)?
@@ -60,22 +34,37 @@ pub fn lifecycle(arm: bool) -> str needs { std.sys.Process }
     states
 }
 
-fn take_line(mut pending: std.bytes.Bytes, end: u64) -> str fails { std.Malformed } {
-    let line = std.text.from_utf8_slice(pending.view_of()[0..end])?
-    let tail = std.bytes.Bytes.new()
-    tail.push_bytes(pending.view_of()[end + 1..pending.len()])
-    pending = move tail
-    line
-}
-
-test "fragmented Unicode monitor event followed by a reply" {
-    let buffer = std.bytes.Bytes.new()
-    buffer.push_str("{\"event\":\"")
-    buffer.push_byte(0xc3)
-    buffer.push_byte(0xa9)
-    buffer.push_str("\"}")
-    let end = buffer.len()
-    buffer.push_str("\n{}\n")
-    assert take_line(mut buffer, end)? == "{\"event\":\"é\"}"
-    assert take_line(mut buffer, 2)? == "{}"
+// The comparison runner supplies a private machine folder and its expected UUID.
+fn saved_cycle(expected: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio,
+            std.sys.Clock, std.sys.Net, std.sys.Unix, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.sys.Fs.resolve("saved.ftvm")?
+    let result = start_vm(path, expected, false, "none")
+    let .Ok(vm) = move result else { return "refused" }
+    defer vm.close()
+    let duplicate = start_vm(path, expected, false, "none")
+    if move duplicate is .Ok(other) { other.close(); fail std.Malformed { at: 1 } }
+    let display = connect_display(vm.socket())?
+    defer display.close()
+    let screen = Screen {}
+    let states = vm.command("query-status")?
+    let _ = vm.command("cont")?
+    states.push("\n${vm.command("query-status")?}")
+    for _ in 0..250 {
+        if display.refresh(mut screen)? && !screen.pixels.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if screen.width == 0 || screen.height == 0 || screen.pixels.len() != screen.width * screen.height * 4 {
+        fail std.Malformed { at: 2 }
+    }
+    display.pointer(0, 0, 0)?
+    display.key(0xffe1, true)?
+    display.key(0xffe1, false)?
+    let _ = vm.command("stop")?
+    states.push("\n${vm.command("query-status")?}")
+    let _ = vm.command("system_reset")?
+    let _ = vm.command("cont")?
+    states.push("\n${vm.command("query-status")?}\n")
+    states
 }

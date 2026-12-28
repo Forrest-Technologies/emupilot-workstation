@@ -7,7 +7,7 @@ fn codes(values: Option<Vec<u64>>) -> str {
     result
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random } fails { std.os.Errno, std.Overflow, std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
+pub fn main() needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random } fails { std.os.Errno, std.Overflow, std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
     let args = std.os.args()
     if args.is_empty() {
         std.sys.Stdio.write_out("  /\\     EmuPilot BLOOD  /  EXPERIMENTAL\n ( ~ )    Benchmark tools\n  \\/     Run python3 compare.py for the comparison suite.\n")?
@@ -49,6 +49,27 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "plan" {
+        let root = std.json.Cursor.new(input.view_of())
+        let arch = root.field("arch")?.as_str()?
+        let firmware = root.field("firmware")?.as_str()?
+        let id = root.field("id")?.as_str()?.replace("-", "")
+        if id.len() != 32 || !std.text.is_ascii(id) { fail std.Malformed { at: 0 } }
+        let key = id[0..12]
+        let suffix = if firmware == "uefi-secure" { "-secure" } else { "" }
+        let code = if firmware == "bios" { "" } else { "/fixture/bin/../share/qemu/edk2-$arch$suffix-code.fd" }
+        let nvram = if firmware == "bios" { "" } else { "machine.nvram" }
+        let (args, issue) = launch_plan(input.view_of(), LaunchOptions {
+            accel: "tcg", code, nvram, display: "/run/$key.vnc", channels: "/run/$key"
+        })?
+        if !issue.is_empty() { fail std.Malformed { at: 0 } }
+        for arg in args { std.sys.Stdio.write_out("$arg\0")? }
+        return
+    }
+    if mode == "saved" {
+        std.sys.Stdio.write_out(saved_cycle(input.to_str()?)?)?
+        return
+    }
     if mode == "cloud-cache" || mode == "cloud-install" {
         let guest = input.to_str()?
         if mode == "cloud-cache" {
@@ -130,6 +151,6 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std
             std.sys.Stdio.write_out(result)?
         },
         "type" => std.sys.Stdio.write_out(codes(us_layout(input.to_str()?)))?,
-        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|cloud|cloud-cache|cloud-install|draft|packed|media|hardware|vm-arm64|vm-x64|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|cloud|cloud-cache|cloud-install|draft|packed|media|hardware|vm-arm64|vm-x64|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
     }
 }

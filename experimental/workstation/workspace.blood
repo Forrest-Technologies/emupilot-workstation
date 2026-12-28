@@ -102,7 +102,7 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                     button(mut v, "Status Bar", s.show_status, .Status)
                 },
                 3 => {
-                    if s.viewing is .Some(i) { button(mut v, s.machines[i].name, true, .Open { index: i }) }
+                    if s.viewing is .Some(i) { let _ = controls(mut v, s, i, true) }
                     else { text(mut v, "Select a machine first.", 15.0, TEXT, ui.FACE_REGULAR) }
                 },
                 4 => {

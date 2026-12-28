@@ -1,0 +1,184 @@
+namespace emupilot
+
+// A single owner keeps the QMP pipe and the machine lock until QEMU exits.
+pub linear struct Vm {
+    child: std.sys.IoChild,
+    guard: std.sys.Fs.Lock,
+    directory: str,
+    pending: std.bytes.Bytes,
+    seq: u64,
+}
+
+pub fn Vm.socket(vm: Vm) -> str { "${vm.directory}/display" }
+
+pub fn Vm.command(mut vm: Vm, operation: str) -> str
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    vm.seq += 1
+    let id = vm.seq
+    let name = std.json.encode(operation)
+    vm.child.write_all("{\"execute\":$name,\"id\":$id}\n")?
+    response(mut vm.child, mut vm.pending, id)?
+}
+
+pub fn Vm.exited(mut vm: Vm) -> bool fails { std.sys.IoError } {
+    vm.child.try_wait()?.is_some()
+}
+
+priv fn clear_run(directory: str) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    cleanup("$directory/display.qga")
+    cleanup("$directory/display.ftt")
+    cleanup("$directory/display")
+    cleanup("$directory/errors")
+    if (try std.os.rmdir(directory)) is .Err(_) { std.sys.Stdio.eprintln("Could not remove $directory") }
+}
+
+pub fn Vm.close(move vm: Vm) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if !(vm.exited() ?? false) {
+        let reply: Option<str> = try vm.command("quit")
+        if reply.is_some() && (vm.child.wait_within(3000000000) ?? .None).is_none() {
+            std.sys.Stdio.eprintln("QEMU did not exit after accepting quit.")
+        }
+    }
+    let Vm { child, guard, directory, .. } = move vm
+    child.abort()
+    guard.release()
+    clear_run(directory)
+}
+
+priv fn parent_dir(path: str) -> str {
+    let pos = std.text.rfind(path, "/") ?? { return "." }
+    if pos == 0 { return "/" }
+    path[0..pos].clone()
+}
+
+priv fn code_file(binary: str, arch: str, firmware: str) -> str needs { std.sys.Fs } {
+    if firmware == "bios" { return "" }
+    let base = parent_dir(parent_dir(binary))
+    let suffix = if firmware == "uefi-secure" { "-secure" } else { "" }
+    let file = "edk2-$arch$suffix-code.fd"
+    for root in ["$base/share/qemu", "$base/share", "/opt/homebrew/share/qemu", "/usr/local/share/qemu", "/usr/share/qemu"] {
+        let path = "$root/$file"
+        if std.sys.Fs.exists(path) ?? false { return move path }
+    }
+    ""
+}
+
+priv fn prepare_vars(folder: str, stem: str, share: str, arm: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed } {
+    let target = "$folder/$stem.nvram"
+    if std.sys.Fs.exists(target)? {
+        if std.sys.Fs.lstat(target)?.kind != .File { fail std.Malformed { at: 0 } }
+        return
+    }
+    let old = "$folder/${ascii_only(stem)}.nvram"
+    if old != target && std.sys.Fs.exists(old)? {
+        if std.sys.Fs.lstat(old)?.kind != .File { fail std.Malformed { at: 0 } }
+        std.os.link(old, target)?
+        std.sys.Fs.remove(old)?
+        return
+    }
+    let id = new_uuid()?
+    let temp = "$folder/.$id.nvram"
+    let blank_file = "$temp.blank"
+    defer { cleanup(temp); cleanup(blank_file) }
+    let source = "$share/edk2-i386-vars.fd"
+    if arm {
+        source = "$share/edk2-arm-vars.fd"
+        if !std.sys.Fs.exists(source)? { source = "$share/edk2-aarch64-vars.fd" }
+    } else if !std.sys.Fs.exists(source)? {
+        std.sys.Fs.write_atomic(blank_file, blank())?
+        source = blank_file.clone()
+    }
+    let _ = image_command(["convert", "-f", "raw", "-O", "qcow2", source.clone(), temp.clone()])?
+    std.os.link(temp, target)?
+}
+
+priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str) -> Result<Vm, str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let log = "$directory/errors"
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .File { path: log.clone() }, own_group: true, reset_sigpipe: true
+    }
+    let .Ok(child) = try std.sys.spawn_io(cmd, options) else {
+        guard.release()
+        clear_run(directory)
+        return .Err("Could not start QEMU.")
+    }
+    let vm = Vm { child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
+    let greeting: Option<str> = try response(mut vm.child, mut vm.pending, 0)
+    if greeting.is_some() {
+        let caps: Option<str> = try vm.command("qmp_capabilities")
+        if caps.is_some() { return .Ok(move vm) }
+    }
+    let reason = "QEMU did not open its monitor."
+    if (try std.sys.Fs.read_regular_bounded_nofollow(log, 16384)) is .Ok(output) {
+        let lines = std.text.from_utf8_lossy(output.view_of()).trim().split("\n")
+        for line in lines { if !line.is_empty() { reason = line.clone(); break } }
+    }
+    vm.close()
+    .Err(move reason)
+}
+
+priv fn prepare(path: str, expected: str, hvf: bool, audio: str, socket: str) -> (std.sys.Command, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, std.sys.Nonzero, std.os.Errno } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
+    let issues = problems(raw.view_of())?
+    if !issues.is_empty() { return (std.sys.command(""), move issues) }
+    let root = std.json.Cursor.new(raw.view_of())
+    let id = root.field("id")?.as_str()?
+    let key = std.text.lower(id).replace("urn:uuid:", "").replace("{", "").replace("}", "").replace("-", "")
+    if key != expected { return (std.sys.command(""), "The selected machine changed. Reopen its configuration.") }
+    if root.get_field("saved_state")? is .Some(saved) && !(try saved.as_null()).is_ok() {
+        return (std.sys.command(""), "A saved state must be resumed before a cold boot.")
+    }
+    let arch = root.field("arch")?.as_str()?
+    let firmware = root.field("firmware")?.as_str()?
+    let arm = arch == "aarch64"
+    let choice = root.opt_str("accel")? ?? "auto"
+    if choice == "hardware" && !(arm && hvf) { return (std.sys.command(""), "Hardware acceleration unavailable.") }
+    let accel = if arm && hvf && choice != "emulated" { "hvf" } else { "tcg" }
+    let .Some(binary) = std.sys.which("qemu-system-$arch", .BinaryOnly) else {
+        return (std.sys.command(""), "QEMU for $arch is missing.")
+    }
+    let folder = parent_dir(path)
+    let file = path.split("/")
+    let name = file[file.len() - 1]
+    let ext = std.text.rfind(name, ".") ?? name.len()
+    let stem = name[0..ext].clone()
+    if !own_file(stem, false) { return (std.sys.command(""), "Invalid machine filename.") }
+    let code = code_file(binary, arch, firmware)
+    if code.is_empty() && firmware != "bios" { return (std.sys.command(""), "Could not find the QEMU firmware for $arch.") }
+    let vars = if code.is_empty() { "" } else { "$stem.nvram" }
+    let seed = root.opt_str("setup_volume")? ?? ""
+    let present = !seed.is_empty() && own_file(seed, false) && std.sys.Fs.exists("$folder/$seed")?
+    let (args, error) = launch_plan(raw.view_of(), LaunchOptions {
+        accel, code: code.clone(), nvram: vars, display: socket.clone(), channels: socket.clone(), audio: audio.clone(), seed_present: present
+    })?
+    if !error.is_empty() { return (std.sys.command(""), move error) }
+    if !code.is_empty() { prepare_vars(folder, stem, parent_dir(code), arm)? }
+    let command = std.sys.command(binary)
+    command.args = move args
+    command.cwd = move folder
+    (move command, "")
+}
+
+pub fn start_vm(path: str, expected: str, hvf: bool, audio: str) -> Result<Vm, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
+    let .Some(lock) = move guard else { return .Err("The virtual machine is already powered on.") }
+    let id = new_uuid() ?? { lock.release(); return .Err("Cannot allocate a session identifier.") }
+    let directory = "/tmp/ep-$id"
+    let socket = "$directory/display"
+    let (cmd, error) = prepare(path, expected, hvf, audio, socket) ?? {
+        lock.release()
+        return .Err("Could not prepare this configuration and its firmware. Check the files and QEMU installation.")
+    }
+    if !error.is_empty() { lock.release(); return .Err(move error) }
+    if (try std.sys.Fs.create_dir_mode(directory, 448)) is .Err(_) {
+        lock.release()
+        return .Err("Could not create a private QEMU session directory.")
+    }
+    launch_child(move lock, cmd, directory)
+}

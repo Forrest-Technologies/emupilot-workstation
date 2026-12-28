@@ -1,0 +1,47 @@
+namespace emupilot
+
+// QMP is line-delimited. Preserve partial messages and bytes following a reply.
+fn response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, id: u64) -> str
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    while true {
+        let end: u64 = 0
+        while true {
+            while end < pending.len() && pending.view_of()[end] != 10 { end += 1 }
+            if end < pending.len() { break }
+            if child.read_stdout_within(mut pending, 10000000000)? == 0 { fail std.Malformed { at: id } }
+            if pending.len() > 1048576 { fail std.Malformed { at: id } }
+        }
+        let line = take_line(mut pending, end)?
+        let msg = std.json.Cursor.new(line)
+        if id == 0 {
+            let _ = msg.field("QMP")?
+            return ""
+        }
+        if (try msg.field("event")).is_ok() { continue }
+        if msg.field("id")?.as_u64()? != id { fail std.Malformed { at: id } }
+        let answer = msg.field("return")?
+        if (try answer.field("status")) is .Ok(status) { return status.as_str()? }
+        return ""
+    }
+    fail std.Malformed { at: id }
+}
+
+fn take_line(mut pending: std.bytes.Bytes, end: u64) -> str fails { std.Malformed } {
+    let line = std.text.from_utf8_slice(pending.view_of()[0..end])?
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(pending.view_of()[end + 1..pending.len()])
+    pending = move tail
+    line
+}
+
+test "fragmented Unicode monitor event followed by a reply" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_str("{\"event\":\"")
+    buffer.push_byte(0xc3)
+    buffer.push_byte(0xa9)
+    buffer.push_str("\"}")
+    let end = buffer.len()
+    buffer.push_str("\n{}\n")
+    assert take_line(mut buffer, end)? == "{\"event\":\"é\"}"
+    assert take_line(mut buffer, 2)? == "{}"
+}

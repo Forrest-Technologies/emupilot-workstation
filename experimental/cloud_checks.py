@@ -230,6 +230,8 @@ def _install(program, guest, qemu, source, identifiers):
             identifiers.add(identifier)
         shell = "/bin/sh" if guest.startswith("alpine-") else "/bin/bash"
         user = cloud["users"][0]
+        if "ssh_authorized_keys" in user:
+            raise ValueError("Omit SSH keys when none are configured")
         if user["shell"] != shell or not user["plain_text_passwd"]:
             raise ValueError("Invalid cloud user settings")
         return config, cloud

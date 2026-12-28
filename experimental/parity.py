@@ -14,7 +14,7 @@ PORTS = {
     "crates/core/src/library.rs": "library.blood",
     "crates/machine/src/model.rs": "model.blood",
     "crates/machine/src/catalog.rs": "catalog.blood",
-    "crates/machine/src/plan.rs": "catalog.blood",
+    "crates/machine/src/plan.rs": "launch.blood",
     "crates/machine/src/iso.rs": "iso.blood",
     "crates/machine/src/qmp.rs": "qmp.blood",
     "crates/machine/src/image.rs": "image.blood",
@@ -27,6 +27,8 @@ PORTS = {
 
 def port_units(port):
     shared = {
+        "launch.blood": ["catalog.blood"],
+        "qmp.blood": ["monitor.blood", "runtime.blood", "rfb.blood"],
         "iso.blood": ["volume.blood"],
         "library.blood": ["discovery.blood", "configuration.blood"],
         "image.blood": ["configuration.blood", "import.blood"],

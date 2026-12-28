@@ -1,0 +1,151 @@
+namespace workstation
+
+linear struct Live {
+    index: u64,
+    vm: emupilot.Vm,
+    display: emupilot.Display,
+    screen: emupilot.Screen = emupilot.Screen {},
+    asked: bool = false,
+}
+
+fn Live.close(move live: Live) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let Live { vm, display, .. } = move live
+    display.close()
+    vm.close()
+}
+
+priv fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    if state.machines[index].power != .Off { return }
+    let path = state.machines[index].path
+    let id = state.machines[index].id
+    let result = emupilot.start_vm(path, id, state.hvf, "coreaudio")
+    match move result {
+        .Err(reason) => state.status = move reason,
+        .Ok(vm) => {
+            let connection: Option<emupilot.Display> = try emupilot.connect_display(vm.socket())
+            let .Some(display) = move connection else {
+                vm.close()
+                state.status = "Could not connect to the guest display."
+                return
+            }
+            let running: Option<str> = try vm.command("cont")
+            if running.is_none() {
+                display.close()
+                vm.close()
+                state.status = "QEMU could not start the guest."
+                return
+            }
+            sessions.push(Live { index, vm: move vm, display: move display })
+            state.machines[index].power = .Running
+        },
+    }
+}
+
+priv fn send_input(mut live: Live, inputs: Vec<GuestInput>) needs { std.sys.Net } fails { std.sys.IoError } {
+    for input in inputs {
+        match input {
+            .Key { symbol, down } => live.display.key(symbol, down)?,
+            .Pointer { x, y, buttons } => live.display.pointer(x, y, buttons)?,
+        }
+    }
+}
+
+priv fn operate(mut live: Live, op: Operation) -> Power fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    match op {
+        .Pause => { let _ = live.vm.command("stop")? },
+        .Resume => { let _ = live.vm.command("cont")? },
+        .Shutdown => { let _ = live.vm.command("system_powerdown")? },
+        _ => {},
+    }
+    if live.vm.command("query-status")? == "paused" { .Paused } else { .Running }
+}
+
+fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>)
+    needs { ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let operation = state.operation
+    state.operation = .None
+    if operation is .Some((index, .Start)) {
+        start(mut sessions, mut state, index)
+        runner.invalidate(ui.app.MAIN)
+    }
+    let visible = active(state)
+    if visible != state.displayed || state.decision.is_some() { ungrab(mut state.console) }
+    if state.displayed is .Some(index) && !state.console.inputs.is_empty() {
+        for i in 0..sessions.len() {
+            if sessions[i].index == index {
+                if (try send_input(mut sessions[i], state.console.inputs)).is_err() {
+                    state.status = "Guest input disconnected."
+                }
+                break
+            }
+        }
+        state.console.inputs.clear()
+    }
+    let changed = visible != state.displayed
+    if changed {
+        clear_frame(mut runner, mut state.console)
+        state.displayed = visible
+    }
+    let i: u64 = 0
+    while i < sessions.len() {
+        let index = sessions[i].index
+        let stop = state.stop_all
+        if operation is .Some((target, op)) && target == index {
+            if op == .Off { stop = true }
+            else if op != .Start {
+                let power: Option<Power> = try operate(mut sessions[i], op)
+                if power is .Some(value) {
+                    state.machines[index].power = value
+                    if op == .Shutdown { sessions[i].asked = true }
+                }
+                else { state.status = "QEMU did not complete the requested operation." }
+                runner.invalidate(ui.app.MAIN)
+            }
+        }
+        let exited = sessions[i].vm.exited() ?? {
+            state.status = "Could not determine whether QEMU exited."
+            false
+        }
+        if stop || exited {
+            let .Ok(session) = try sessions.swap_remove(i) else { break }
+            let requested = stop || session.asked
+            session.close()
+            if requested && state.machines[index].close_on_stop { close_tab(mut state, index) }
+            state.machines[index].power = .Off
+            if visible == .Some(index) {
+                clear_frame(mut runner, mut state.console)
+                state.displayed = .None
+            }
+            if state.decision == .Some(.Force(index)) || state.decision == .Some(.Tab(index)) { state.decision = .None }
+            runner.invalidate(ui.app.MAIN)
+            continue
+        }
+        if visible == .Some(index) {
+            let refresh: Option<bool> = try poll_screen(mut sessions[i])
+            if refresh.is_none() { state.status = "The guest display disconnected." }
+            if refresh == .Some(true) || changed {
+                let frame = sessions[i].screen
+                if !frame.pixels.is_empty() {
+                    upload_frame(mut runner, mut state.console, frame.pixels, frame.width, frame.height)
+                    runner.invalidate(ui.app.MAIN)
+                }
+            }
+        }
+        i += 1
+    }
+    if sessions.is_empty() && state.decision == .Some(.Exit) { state.decision = .None }
+    if state.stop_all { state.stop_all = false; state.closing = true }
+    if state.hide {
+        state.hide = false
+        let _ = runner.with_window(ui.app.MAIN) { mut window =>
+            if !window.hide_to_app(0) { state.status = "Guests are running. Minimize this window to continue in the background." }
+        }
+    }
+}
+
+priv fn poll_screen(mut live: Live) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    live.display.refresh(mut live.screen)?
+}

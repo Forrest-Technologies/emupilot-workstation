@@ -1,0 +1,285 @@
+namespace emupilot
+
+pub struct Screen {
+    width: u64 = 0,
+    height: u64 = 0,
+    pixels: Vec<u8> = [],
+}
+
+// Only the handshake waits. During playback keep incomplete rows and unsent
+// input across ticks, including when QEMU stops draining its socket.
+pub linear struct Display {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    width: u64 = 0,
+    height: u64 = 0,
+    rectangles: u64 = 0,
+    skip: u64 = 0,
+    row_bytes: u64 = 0,
+    rows: u64 = 0,
+    offset: u64 = 0,
+    full: bool = true,
+    resized: bool = false,
+}
+
+pub fn Display.close(move d: Display) needs { std.sys.Net } {
+    let Display { fd, .. } = move d
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn rfb_retry(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+fn Display.receive(mut d: Display, limit: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = try { std.sys.Net.recv_upto(d.fd, mut d.rx, limit)? } catch {
+        err => {
+            if rfb_retry(err) { return false }
+            fail err
+        },
+    }
+    if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "RFB" } }
+    true
+}
+
+fn Display.flush(mut d: Display) needs { std.sys.Net } fails { std.sys.IoError } {
+    if d.tx.len() > 65536 { fail std.sys.IoError { kind: .WouldBlock, path: "RFB" } }
+    if d.tx.is_empty() { return }
+    let n = try { std.sys.Net.send_from(d.fd, d.tx, 0)? } catch {
+        err => {
+            if rfb_retry(err) { return }
+            fail err
+        },
+    }
+    if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "RFB" } }
+    d.tx.consume(n)
+}
+
+fn Display.exchange(mut d: Display, count: u64, start: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    d.rx.clear()
+    while !d.tx.is_empty() || d.rx.len() < count {
+        if std.sys.Clock.now() - start >= 10000000000 {
+            fail std.sys.IoError { kind: .TimedOut, path: "RFB" }
+        }
+        d.flush()?
+        if !d.tx.is_empty() || (d.rx.len() < count && !d.receive(count - d.rx.len())?) {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}
+
+fn Display.dimensions(mut d: Display, w: u64, h: u64) fails { std.Malformed } {
+    // Bound both row length and total storage (up to an 8K UHD frame).
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || w * h > 33554432 {
+        fail std.Malformed { at: 0 }
+    }
+    d.width = w
+    d.height = h
+    d.full = true
+}
+
+fn Display.request(mut d: Display) {
+    d.tx.push_byte(3)
+    d.tx.push_byte(if d.full { 0 } else { 1 })
+    d.tx.push_u32_be(0)
+    d.tx.push_u16_be(d.width.to_u16())
+    d.tx.push_u16_be(d.height.to_u16())
+    d.full = false
+}
+
+pub fn connect_display(path: str) -> Display needs { std.sys.Unix, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let d = Display { fd: std.sys.Unix.connect(path)? }
+    errdefer d.close()
+    std.sys.Net.set_nonblocking(d.fd, true)?
+    let start = std.sys.Clock.now()
+    d.exchange(12, start)?
+    if d.rx.to_str()? != "RFB 003.008\n" { fail std.Malformed { at: 0 } }
+    d.tx.push_str("RFB 003.008\n")
+    d.exchange(1, start)?
+    let count = d.rx.byte(0).to_u64()
+    d.exchange(count, start)?
+    if std.bytes.find_byte(d.rx, 0, count, 1) == count { fail std.Malformed { at: 12 } }
+    d.tx.push_byte(1)
+    d.exchange(4, start)?
+    if std.bytes.load_u32_be(d.rx.view_of(), 0) != 0 { fail std.Malformed { at: 13 + count } }
+    d.tx.push_byte(1)
+    d.exchange(24, start)?
+    let w = std.bytes.load_u16_be(d.rx.view_of(), 0).to_u64()
+    let h = std.bytes.load_u16_be(d.rx.view_of(), 2).to_u64()
+    d.dimensions(w, h)?
+    let name = std.bytes.load_u32_be(d.rx.view_of(), 20).to_u64()
+    if name > 1048576 { fail std.Malformed { at: 20 } }
+    d.exchange(name, start)?
+    // Little-endian BGRX, then Raw and DesktopSize (-223).
+    let setup: Vec<u8> = [0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
+                          2, 0, 0, 2, 0, 0, 0, 0, 255, 255, 255, 33]
+    d.tx.push_bytes(setup)
+    d.request()
+    d.exchange(0, start)?
+    move d
+}
+
+pub fn Display.pointer(mut d: Display, x: u64, y: u64, buttons: u8)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if d.tx.len() > 65530 { fail std.sys.IoError { kind: .WouldBlock, path: "RFB" } }
+    d.tx.push_byte(5)
+    d.tx.push_byte(buttons)
+    d.tx.push_u16_be(if x >= d.width { (d.width - 1).to_u16() } else { x.to_u16() })
+    d.tx.push_u16_be(if y >= d.height { (d.height - 1).to_u16() } else { y.to_u16() })
+    d.flush()?
+}
+
+pub fn Display.key(mut d: Display, symbol: u32, down: bool)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if d.tx.len() > 65528 { fail std.sys.IoError { kind: .WouldBlock, path: "RFB" } }
+    d.tx.push_byte(4)
+    d.tx.push_byte(if down { 1 } else { 0 })
+    d.tx.push_u16_be(0)
+    d.tx.push_u32_be(symbol)
+    d.flush()?
+}
+
+fn Screen.blank(mut screen: Screen, w: u64, h: u64) {
+    screen.width = w
+    screen.height = h
+    screen.pixels = std.Vec.zeroed_u8(w * h * 4)
+    for i in 0..(w * h) { screen.pixels[i * 4 + 3] = 255 }
+}
+
+// Consume whole headers and rows only. A single cursor avoids moving the
+// remaining buffer after every row in a large update.
+fn Display.decode(mut d: Display, mut screen: Screen) -> bool fails { std.Malformed } {
+    let changed = false
+    let at: u64 = 0
+    let stride = d.width * 4
+    while at < d.rx.len() {
+        let left = d.rx.len() - at
+        if d.skip > 0 {
+            let n = if left < d.skip { left } else { d.skip }
+            d.skip -= n
+            at += n
+            continue
+        }
+        if d.rows > 0 {
+            if left < d.row_bytes { break }
+            if screen.width != d.width || screen.height != d.height || screen.pixels.len() != stride * d.height {
+                screen.blank(d.width, d.height)
+            }
+            screen.pixels.copy_from_slice(d.offset, d.rx.view_of(), at, d.row_bytes)
+            for i in 0..(d.row_bytes / 4) { screen.pixels[d.offset + i * 4 + 3] = 255 }
+            changed = true
+            d.offset += stride
+            at += d.row_bytes
+            d.rows -= 1
+            if d.rows == 0 && d.rectangles == 0 { d.request() }
+            continue
+        }
+        if d.rectangles > 0 {
+            if left < 12 { break }
+            let x = std.bytes.load_u16_be(d.rx.view_of(), at).to_u64()
+            let y = std.bytes.load_u16_be(d.rx.view_of(), at + 2).to_u64()
+            let w = std.bytes.load_u16_be(d.rx.view_of(), at + 4).to_u64()
+            let h = std.bytes.load_u16_be(d.rx.view_of(), at + 6).to_u64()
+            let encoding = std.bytes.load_u32_be(d.rx.view_of(), at + 8)
+            d.rectangles -= 1
+            if encoding == 0xffffff21 {
+                d.dimensions(w, h)?
+                d.resized = true
+                screen.blank(w, h)
+                changed = true
+            } else {
+                if encoding != 0 || x + w > d.width || y + h > d.height { fail std.Malformed { at } }
+                if w > 0 && h > 0 {
+                    d.offset = y * stride + x * 4
+                    d.row_bytes = w * 4
+                    d.rows = h
+                }
+            }
+            at += 12
+            if d.rows == 0 && d.rectangles == 0 { d.request() }
+            if d.resized { break }
+            continue
+        }
+        match d.rx.byte(at) {
+            0 => {
+                if left < 4 { break }
+                d.rectangles = std.bytes.load_u16_be(d.rx.view_of(), at + 2).to_u64()
+                at += 4
+                if d.rectangles == 0 { d.request() }
+            },
+            1 => {
+                if left < 6 { break }
+                d.skip = std.bytes.load_u16_be(d.rx.view_of(), at + 4).to_u64() * 6
+                at += 6
+            },
+            2 => { at += 1 },
+            3 => {
+                if left < 8 { break }
+                d.skip = std.bytes.load_u32_be(d.rx.view_of(), at + 4).to_u64()
+                if d.skip > 16777216 { fail std.Malformed { at } }
+                at += 8
+            },
+            _ => fail std.Malformed { at },
+        }
+        if d.tx.len() > 65536 { fail std.Malformed { at } }
+    }
+    d.rx.consume(at)
+    changed
+}
+
+pub fn Display.refresh(mut d: Display, mut screen: Screen) -> bool needs { std.sys.Net }
+    fails { std.sys.IoError, std.Malformed } {
+    d.flush()?
+    // At most one resize and 4 MiB of new input per tick.
+    d.resized = false
+    let changed = d.decode(mut screen)?
+    d.flush()?
+    for _ in 0..32 {
+        if d.resized { break }
+        if !d.receive(131072)? { break }
+        if d.decode(mut screen)? { changed = true }
+        d.flush()?
+    }
+    changed
+}
+
+test "RFB fragmented resize and raw rows preserve neighboring pixels" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let d = Display { fd }
+        defer d.close()
+        let screen = Screen {}
+        let resize: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 255, 255, 255, 33]
+        for i in 0..resize.len() {
+            d.rx.push_byte(resize[i])
+            assert d.refresh(mut screen)? == (i == 15)
+        }
+        assert screen.width == 2 && screen.height == 2
+        let raw: Vec<u8> = [0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+        for i in 0..raw.len() {
+            d.rx.push_byte(raw[i])
+            assert d.refresh(mut screen)? == (i == 19 || i == 23)
+        }
+        let expected: Vec<u8> = [0, 0, 0, 255, 1, 2, 3, 255, 0, 0, 0, 255, 5, 6, 7, 255]
+        assert screen.pixels == expected
+        assert !d.refresh(mut screen)?
+        d.pointer(9, 0, 1)?
+        d.key(0xff0d, true)?
+        let sent = std.bytes.Bytes.new()
+        while sent.len() < 34 { assert std.sys.Net.recv_upto(peer, mut sent, 34 - sent.len())? > 0 }
+        let messages: Vec<u8> = [3, 0, 0, 0, 0, 0, 0, 2, 0, 2, 3, 1, 0, 0, 0, 0, 0, 2, 0, 2,
+                                 5, 1, 0, 1, 0, 0, 4, 1, 0, 0, 0, 0, 255, 13]
+        assert sent.into_vec() == messages
+        d.rx.push_bytes(raw)
+        d.rx.set(5, 2)
+        assert !(try d.decode(mut screen)).is_ok()
+    }
+}

@@ -134,12 +134,41 @@ fn main() {
                 println!();
             }
         }
-        "problems" => {
+        "plan" | "problems" => {
             use emupilot_machine::model::VmConfig;
             let path = std::path::Path::new("fixture.ftvm");
             std::fs::File::create_new(path).unwrap().write_all(&input).unwrap();
             let loaded = VmConfig::load(path);
             std::fs::remove_file(path).unwrap();
+            if mode == "plan" {
+                use emupilot_machine::{
+                    host::{Accel, Qemu},
+                    plan::{self, PlanInput, Sockets},
+                    prefs::Networks,
+                };
+                let config = loaded.unwrap();
+                let run_dir = std::path::Path::new("/run");
+                let qemu = Qemu { dir: "/fixture/bin".into(), version: (0, 0, 0) };
+                let sockets = Sockets::new(run_dir, config.id);
+                let networks = Networks::default();
+                let args = plan::command_line(&PlanInput {
+                    config: &config,
+                    qemu: &qemu,
+                    accel: Accel::Tcg,
+                    sockets: &sockets,
+                    run_dir,
+                    networks: &networks,
+                    audio: "none",
+                    nvram: Some("machine.nvram"),
+                    seed: config.setup_volume.as_deref(),
+                    restore: false,
+                    enter_firmware: false,
+                });
+                for arg in args {
+                    print!("{arg}\0");
+                }
+                return;
+            }
             match loaded {
                 Ok(config) => {
                     for problem in config.problems() {

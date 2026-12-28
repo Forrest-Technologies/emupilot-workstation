@@ -1,7 +1,7 @@
 # Experimental Blood benchmarks
 
 Rust remains the application and the reference for behavior. The Blood executable is a
-benchmark tool. It launches disposable, diskless QEMU machines for testing. It cannot replace an installed copy of EmuPilot.
+benchmark tool. Use disposable guest copies for all tests, including the native workstation. It cannot replace an installed copy of EmuPilot.
 
 ## Run
 
@@ -35,8 +35,19 @@ and status visibility persist. The tab strip starts visible like Rust’s.
 Headless renders skip persistence unless a Blood home is explicitly supplied.
 To scan another library recursively at startup, launch with `EMUPILOT_BLOOD_LIBRARY="/path/to/folder" ./emupilot-blood`.
 This scans six levels deep on startup and opens regular configuration files up
-to 16 MiB read-only. It does not launch or edit the selected VM. Validation is
-partial. Only open trusted folders. File links can point outside the folder.
+to 16 MiB. Only open trusted folders. Validation is partial and file links can
+point outside the folder. Opening a configuration leaves it powered off.
+
+Power on (Ctrl+B) runs the selected VM with QEMU from PATH. Running a VM
+can change its disks and create UEFI variables. The macOS preview supports
+TCG and ARM64 HVF, a local RFB display, keyboard and pointer input, pause
+and resume (Ctrl+Shift+P), guest shutdown and confirmed forced power off.
+Release captured input with Ctrl+Alt. Run in Background keeps the workstation
+process responsible for QEMU. There is no recovery after losing that process.
+Do not run the same VM simultaneously in Rust and Blood. Serial ports,
+custom arguments, compressed disks, saved memory, LAN segments and port
+forwarding are unsupported. Guest tools, snapshots and advanced power policies
+are incomplete. Only use a disposable copy with networking disabled for boot tests.
 On a Mac with Metal, run `python3 experimental/check-window.py` after the build
 to check native renders, restart behavior and preference isolation. The preview checks the
 toolbar, right Machines pane, bottom tabs, status strip, Home cards and visible Alpine Create controls against
@@ -108,7 +119,12 @@ Install QEMU including `qemu-img` and `qemu-io`, then pass `--require-qemu` to i
 The runner uses temporary directories for `disk`, `vm-arm64` and `vm-x64`.
 Without that flag, missing tools are reported as skipped. CI requires all three.
 The Rust reference uses its Unix socket monitor. Blood uses QMP over child
-process pipes. Neither launches an installed OS in this test.
+process pipes. The saved-machine check uses Rust-created configurations with
+temporary disks, exercises duplicate launch rejection, display, input, pause,
+reset and resume, and checks disk integrity. It injects failed QMP handshakes
+and a missing display to check child cleanup. Windows XP uses BIOS. Alpine
+profiles run when the corresponding EDK2 firmware is available. These tests
+do not install a guest OS.
 
 The runner warms up both binaries, alternates order and reports median elapsed
 milliseconds over five samples. Pass `--samples 10` to change this. Times include
@@ -143,6 +159,13 @@ Each CI host publishes its own gap analysis in the job summary.
   have differential tests. No claim of exhaustive input equivalence.
 - The 41 guest profiles, ISO directory lookup, QCOW2 creation, resize, overlays,
   conversion, rebase and diskless QEMU state transitions have comparison cases.
+- Ordered TCG arguments are compared for every diskless and populated default
+  profile, including firmware, boot order, network, sound and guest channels.
+  The test checks each monitor transport separately. Blood starts paused and
+  continues after its display connects. Agent requests and replies are untested.
+- An instrumented macOS Metal run booted an isolated Alpine ARM64 guest to
+  its login prompt. Its cloud-init seed passed the bundled schema. With no
+  network, package installation failed and guest tools were unavailable.
 - Remaining machine model behavior, storage, display, networking, concurrent QMP and guest protocols
   still need ports. Then port core orchestration, guest tools, MCP and Spaces.
 - Windows, macOS, Linux and Android app front ends, integration tests and
@@ -156,8 +179,8 @@ Each CI host publishes its own gap analysis in the job summary.
 2. Extend imports to other image formats, multipart images and compressed storage.
    Verify name collisions and round trips with unknown JSON fields.
 3. Verify native chooser, cancellation, resizing and keyboard focus in a
-   running window. Verify installed guest sessions through the workstation and implement editing. Verify native close and save failures.
-4. Compare real launch plans and installed guest sessions before measuring
+   running window. Verify interactive guest login and implement editing. Verify native close and save failures.
+4. Extend launch comparisons to edited hardware and installed guest sessions before measuring
    startup, responsiveness, CPU and memory on each supported platform.
 5. Keep platform results separate. A native macOS render and an emulated
    Linux x64 command-line check do not verify Windows, Android or Linux ARM64.

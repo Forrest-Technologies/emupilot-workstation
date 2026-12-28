@@ -1,6 +1,8 @@
 namespace workstation
 
 pub enum Msg {
+    Console { event: ConsoleEvent }, Tick, Ask { decision: Decision }, Confirm, Background,
+    Power { index: u64, op: Operation },
     PollCreation, Ready, User { value: str }, Password { value: str }, Erase, PasswordFocus { active: bool },
     DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
     Install, Media { path: str, suggestion: Option<u64> }, Submit, Failed { reason: str },
@@ -11,6 +13,13 @@ pub enum Msg {
 }
 @derive(Copy, Eq) pub enum Page { Home, Create, Machine, Agents, Settings }
 pub struct State {
+    console: Console = Console {},
+    displayed: Option<u64> = .None,
+    operation: Option<(u64, Operation)> = .None,
+    decision: Option<Decision> = .None,
+    stop_all: bool = false,
+    hide: bool = false,
+    hvf: bool = false,
     draft: emupilot.Draft = emupilot.Draft {},
     cpus: u64 = 1,
     max_memory: u64 = 512,
@@ -134,7 +143,7 @@ priv fn machines(mut v: ui.View<Msg>, s: State) {
                 let style = v.style(ui.Style { bg: .Some(ink(bg)), hover_bg: .Some(ink(0x6e2035)), radius: 3.0 })
                 v.col(m.path, ui.Box { style, pad: ui.Insets.xy(5.0, 2.0) }) { mut v =>
                     text(mut v, m.name, 15.0, TEXT, ui.FACE_REGULAR)
-                    text(mut v, if m.guest.is_empty() { m.status } else { "Powered off" }, 15.0, DIM, ui.FACE_REGULAR)
+                    text(mut v, if m.guest.is_empty() { m.status } else { power_label(m.power) }, 15.0, DIM, ui.FACE_REGULAR)
                 }
                 v.on_click(.Open { index: i })
             }
@@ -164,26 +173,43 @@ priv fn tabs(mut v: ui.View<Msg>, s: State) {
 fn State.status_visible(s: State) -> bool { s.show_status || !s.status.is_empty() }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
-    v.key(.F { n: 9 }, ui.Mods {}, .Sidebar)
-    v.key(.Escape, ui.Mods {}, .Dismiss)
-    v.key(.Char { ch: 110 }, ui.Mods { ctrl: true }, .Create)
-    v.key(.Char { ch: 111 }, ui.Mods { ctrl: true }, .Choose { folder: false })
-    v.key(.Char { ch: 112 }, ui.Mods { ctrl: true }, .Settings)
-    v.key(.Tab, ui.Mods { ctrl: true }, .Cycle { reverse: false })
-    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Cycle { reverse: true })
-    if s.viewing is .Some(i) { v.key(.Char { ch: 119 }, ui.Mods { ctrl: true }, .Close { index: i }) }
+    if !s.console.grab {
+        v.key(.F { n: 9 }, ui.Mods {}, .Sidebar)
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Char { ch: 110 }, ui.Mods { ctrl: true }, .Create)
+        v.key(.Char { ch: 111 }, ui.Mods { ctrl: true }, .Choose { folder: false })
+        v.key(.Char { ch: 112 }, ui.Mods { ctrl: true }, .Settings)
+        v.key(.Tab, ui.Mods { ctrl: true }, .Cycle { reverse: false })
+        v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Cycle { reverse: true })
+        if s.viewing is .Some(i) { v.key(.Char { ch: 119 }, ui.Mods { ctrl: true }, .Close { index: i }) }
+        if s.viewing is .Some(index) {
+            let power = s.machines[index].power
+            if power == .Off { v.key(.Char { ch: 98 }, ui.Mods { ctrl: true }, .Power { index, op: .Start }) }
+            else {
+                v.key(.Char { ch: 112 }, ui.Mods { ctrl: true, shift: true },
+                      .Power { index, op: if power == .Paused { .Resume } else { .Pause } })
+            }
+        }
+    }
     v.stack("desktop", ui.Box { h: .Fill, style: fill(mut v, BG) }) { mut v =>
         v.col("chrome", ui.Box { h: .Fill }) { mut v =>
             toolbar(mut v, s)
             v.row("body", ui.Box { h: .Fill }) { mut v =>
                 v.col("work", ui.Box { h: .Fill }) { mut v =>
-                    v.scroll("surface", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
-                        match s.page {
-                            .Home => workspace(mut v, s),
-                            .Machine => { if s.viewing is .Some(i) { machine_details(mut v, s.machines[i]) } },
-                            .Create => create_page(mut v, s),
-                            .Agents => agents_page(mut v),
-                            .Settings => preferences(mut v, s),
+                    if active(s) is .Some(i) {
+                        v.col("live", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
+                            let height = controls(mut v, s, i, false)
+                            console_view(mut v, s, height)
+                        }
+                    } else {
+                        v.scroll("surface", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
+                            match s.page {
+                                .Home => workspace(mut v, s),
+                                .Machine => { if s.viewing is .Some(i) { machine_details(mut v, s, i) } },
+                                .Create => create_page(mut v, s),
+                                .Agents => agents_page(mut v),
+                                .Settings => preferences(mut v, s),
+                            }
                         }
                     }
                     if s.show_tabs { tabs(mut v, s) }
@@ -192,7 +218,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
             if s.status_visible() {
                 v.row("status", ui.Box { style: fill(mut v, PANEL), h: .Fixed(34.0), pad: ui.Insets.all(3.0), gap: 8.0, align: .Center }) { mut v =>
-                    if s.viewing.is_some() { text(mut v, "Powered off", 15.0, RED, ui.FACE_REGULAR) }
+                    if s.viewing is .Some(i) { text(mut v, power_label(s.machines[i].power), 15.0, RED, ui.FACE_REGULAR) }
                     text(mut v, s.status, 15.0, TEXT, ui.FACE_REGULAR)
                     v.space()
                     text(mut v, "BLOOD  /  EXPERIMENTAL", 12.0, 0xff8ca1, ui.FACE_BOLD)
@@ -200,6 +226,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         if s.menu is .Some(index) { menu(mut v, s, index) }
+        if s.decision is .Some(decision) { confirmation(mut v, s, decision) }
     }
 }
 
@@ -213,6 +240,13 @@ fn select(mut s: State, next: Option<u64>) {
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Tick { return }
+    if s.decision is .Some(decision) {
+        if msg is .Dismiss { s.decision = .None }
+        if msg is .Confirm { decide(mut s, decision, false) }
+        if msg is .Background { decide(mut s, decision, true) }
+        return
+    }
     if s.busy {
         if msg is .Quit { s.status = "Finish the current operation before closing." }
         if msg is .PollCreation { cmds.after(std.time.millis(80), .PollCreation) }
@@ -228,7 +262,18 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             accept(mut s, true, items)
             s.status = ""
         },
-        .Quit => s.closing = true,
+        .Quit => {
+            if running(s) { s.decision = .Some(.Exit) } else { s.closing = true }
+        },
+        .Tick | .Confirm | .Background => {},
+        .Console { event } => console_event(mut s.console, move event),
+        .Ask { decision } => s.decision = .Some(decision),
+        .Power { index, op } => {
+            if index < s.machines.len() {
+                s.operation = .Some((index, op))
+                if op == .Start { select(mut s, .Some(index)) }
+            }
+        },
         .SaveFailed => s.status = "Could not save workspace. Check folder permissions and available space.",
         .Reopen { value } => s.reopen = value,
         .PickerFailed => s.status = "Could not open the macOS selection dialog. Check permissions and try again.",
@@ -287,10 +332,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Menu { index } => { if old != .Some(index) { s.menu = .Some(index) } },
         .Pending { name } => s.status = "$name is unavailable in this experimental build.",
         .Close { index } => {
-            let keep = Vec.new<u64>()
-            for i in s.tabs { if i != index { keep.push(i) } }
-            s.tabs = move keep
-            if s.viewing == .Some(index) { select(mut s, .None) }
+            if index < s.machines.len() && s.machines[index].power != .Off { s.decision = .Some(.Tab(index)) }
+            else { close_tab(mut s, index) }
         },
         .Cycle { reverse } => {
             let current: u64 = 0
@@ -313,7 +356,8 @@ priv fn probe(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
 
 priv fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, small: bool) -> bool
     needs { ui.WindowHost } {
-    runner.next(mut state, { _s, mut shell =>
+    runner.next(mut state, { s, mut shell =>
+        if running(s) { shell.every("console", std.time.millis(33), .Tick) }
         let minimum = ui.Size { w: 680.0, h: 460.0 }
         let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
         shell.window_with(ui.app.MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
@@ -323,7 +367,7 @@ priv fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State
     }, { _id, s, mut v => draw(s, mut v) }, on)
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
     let state = State {}
     let folder = session_root()
     if (try restore(mut state, folder)) is .Err(_) {
@@ -354,6 +398,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sy
         state.qemu = "QEMU $number is installed."
         if probe("/usr/sbin/sysctl", ["-n", "kern.hv_support"]) == "1" &&
            probe("qemu-system-aarch64", ["-accel", "help"]).split("\n").contains("hvf") {
+            state.hvf = true
             state.qemu.push("\nARM64 acceleration available")
         }
     }
@@ -361,7 +406,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sy
     provide { ui.WindowHost } {
         let runner = ui.app.Runner.open<ui.app.Main, Msg>()
         defer runner.close()
+        let sessions = Vec.new<Live>()
+        defer sessions.drain_with { move session => session.close() }
         while next_frame(mut runner, mut state, small) {
+            step_machines(mut runner, mut state, mut sessions)
             if state.closing {
                 state.closing = false
                 if save(state, folder) { return 0u8 }
