@@ -19,8 +19,8 @@ if [[ $(uname -s) == Darwin ]]; then
     # Resolve the native UI against this exact compiler in a fresh workspace.
     stage="$tool/workspace"
     mkdir -p "$stage"/{blood,workstation}
-    cp experimental/blood/catalog.blood "$stage/blood/"
-    echo 'Package { name: "emupilot" }' > "$stage/blood/package.blood"
+    cp experimental/blood/{catalog,discovery,model}.blood "$stage/blood/"
+    echo 'Package { name: "emupilot", ffi: Ffi {} }' > "$stage/blood/package.blood"
     cp experimental/workstation/*.blood "$stage/workstation/"
     echo 'Workspace { members: ["blood", "workstation"] }' > "$stage/workspace.blood"
     gate="$PWD/experimental/diagnostics.py"

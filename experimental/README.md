@@ -7,7 +7,13 @@ benchmark tool. It launches disposable, diskless QEMU machines for testing. It c
 
 In an extracted benchmark archive run `python3 compare.py` with Python 3.10 or newer.
 The macOS ARM64 archive also includes `./emupilot-blood`, a native Blood
-profile browser. Select a guest to inspect its machine defaults. The crimson
+profile browser. Select a guest to inspect its machine defaults. To inspect a
+saved library, launch with `EMUPILOT_BLOOD_LIBRARY="/path/to/folder" ./emupilot-blood`.
+This scans six levels deep on startup and opens regular configuration files up
+to 16 MiB read-only. It does not launch or edit the selected VM. Validation is
+partial. Only open trusted folders. File links can point outside the folder.
+On a Mac with Metal, run `python3 experimental/check-window.py` after the build
+to verify native renders of empty, broken, linked and regular configurations. The crimson
 header, drop with a pulse line, window title and experimental label identify
 the build. Keep these visible as new screens are added. Linux archives currently
 contain the command-line tools only. Run `./blood-bench` without arguments for
@@ -100,8 +106,7 @@ Each CI host publishes its own gap analysis in the job summary.
    skipped cases in the generated report before interpreting any timings.
 2. Extend creation to existing disks, import, compression and preallocation.
    Verify name collisions and round trips with unknown JSON fields.
-3. Connect the native profile browser to the machine library and creation
-   flow. Preserve the Blood header and window title. Verify keyboard access,
+3. Add a folder picker and creation flow to the read-only library browser. Preserve the Blood header and window title. Verify keyboard access,
    resizing and selections in running windows.
 4. Compare real launch plans and installed guest sessions before measuring
    startup, responsiveness, CPU and memory on each supported platform.

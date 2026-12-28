@@ -1,7 +1,7 @@
 {
   "comparisons": {
     "crates/core/src/library.rs": {
-      "blood": "d17b77fca60f5b5db835ca0bc2b4b42fb49422e481c533fc351593fc340d3d2d",
+      "blood": "ee5afc463db2b4b233987e839f7cd3fc6992997a618344fdc8415fec9dfc234f",
       "rust": "435ca8207c4d673ec7419e2886d129213a27cc98cc2d91b06959ff2185b1bb2b"
     },
     "crates/machine/src/base64.rs": {
@@ -50,6 +50,8 @@
     "app": "d36c8dca79b72d1160bd3bbc4c74b7f82ed4059701c618c7222a195606edd468",
     "core": "6e9748fa44a8cea9b72bae170c482256626ae8660912121843143fff0af4bb74",
     "desktop": "61c6fa59216cde4637c9503d78d1229b03fd24feca42b0ba82540839eea400f9",
+    "experimental/blood": "f83d441caad40e120bbcdda7232e94673c3def88ed1b218070a3e0f741dfd8ec",
+    "experimental/workstation": "626d12523496e7a3184b2529c31a86d6b125a84f633f3b6e1addfe3603ddeb34",
     "machine": "bda6305d99bfb0876e58760fa1115fd75a236b7cb9c2647f348f2249f4acbf30",
     "mcp": "760199a05dfe2d3cb9d4b19baa7636e002d7c9c043ef19b88ae66fcbf396bbbd",
     "space": "f042f73d79b6712dc7f47131d2030b32809f5f8c64ef04f0eb9f5aaf9cd8a627",

@@ -25,6 +25,16 @@ for case in ["vm-arm64", "vm-x64", "disk", "create-disks"]:
     status = "passed" if case in results["live_qemu"] else "skipped, QEMU unavailable"
     print(f"- {case} {status}")
 PYTHON
+    if [[ $(uname -s) == Darwin && -z ${CI:-} ]]; then
+        if python3 -W error experimental/check-window.py; then
+            echo 'Native library render comparisons passed.' | tee -a "$report"
+        else
+            echo 'Native library render comparisons failed.' | tee -a "$report"
+            outcome=1
+        fi
+    else
+        echo 'Native Metal render comparisons skipped on this host.' | tee -a "$report"
+    fi
 else
     echo 'Build or comparison failed. No passing result for this run.' | tee -a "$report"
     outcome=1

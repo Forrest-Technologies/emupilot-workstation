@@ -1,45 +1,5 @@
 namespace emupilot
 
-fn vm_filename(name: [u8]) -> bool {
-    if name.len() <= 5 { return false }
-    let suffix = std.text.from_utf8_lossy(name[name.len() - 5..name.len()])
-    lower_ascii(suffix, false) == ".ftvm"
-}
-
-priv fn discover(folder: [u8], depth: u64, root: bool, mut paths: Vec<Vec<u8>>) needs { std.os.Libc } {
-    // Rust follows an explicitly selected root, never directory links inside it.
-    let opened = if root { try std.os.DirFd.open_dir_bytes(folder) }
-                 else { try std.os.DirFd.open_dir_nofollow_bytes(folder) }
-    let .Ok(dir) = move opened else { return }
-    defer dir.close_quiet()
-    let cursor = std.os.DirCursor.new()
-    let buffer = std.bytes.Bytes.new()
-    loop {
-        let .Ok(.Some(entry)) = try cursor.next(dir, mut buffer, 32768) else { break }
-        let name = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
-        let path = Vec.new<u8>()
-        for b in folder { path.push(b) }
-        path.push(47)
-        for b in name { path.push(b) }
-        // DT_UNKNOWN requires lstat on filesystems without a directory type hint.
-        let directory = entry.dtype == 4
-        if entry.dtype == 0 {
-            if (try std.os.lstat_bytes(path)) is .Ok(meta) {
-                directory = std.sys.stat_mode(meta) & 0xf000 == 0x4000
-            }
-        }
-        if directory {
-            if depth > 0 { discover(path, depth - 1, false, mut paths) }
-        } else if vm_filename(name) { paths.push(move path) }
-    }
-}
-
-pub fn configurations(folder: [u8], depth: u64) -> Vec<Vec<u8>> needs { std.os.Libc } {
-    let paths = Vec.new<Vec<u8>>()
-    discover(folder, depth, true, mut paths)
-    paths
-}
-
 fn new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
     let bytes = std.sys.Random.bytes(16)?
     bytes[6] = (bytes[6] & 15) | 64

@@ -1,7 +1,12 @@
 namespace workstation
 
-@derive(Copy, Eq) pub enum Msg { Select { index: u64 } }
-@derive(Copy) pub struct State { selected: u64 = 0 }
+@derive(Copy, Eq) pub enum Msg { Select { index: u64 }, Open { index: u64 } }
+pub struct State {
+    selected: u64 = 0,
+    machines: Vec<Machine> = [],
+    viewing: Option<u64> = .None,
+    library: bool = false,
+}
 
 fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
@@ -44,19 +49,35 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         header(mut v)
         v.row("split", ui.Box { h: .Fill }) { mut v =>
             v.col("library", ui.Box { w: .Fixed(290.0), h: .Fill, style: panel, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+                if s.library {
+                    text(mut v, "Saved machines", 18.0, 0xfff5f7, ui.FACE_BOLD)
+                    if s.machines.is_empty() { text(mut v, "No machines found", 14.0, 0xd2b8c1, ui.FACE_REGULAR) }
+                    else {
+                        v.scroll("saved", ui.Box { h: .Fixed(150.0), gap: 4.0 }) { mut v =>
+                            for i in 0..s.machines.len() {
+                                let m = s.machines[i]
+                                let bg = if s.viewing == .Some(i) { 0xa81132u32 } else { 0x25171du32 }
+                                let style = v.style(ui.Style { bg: .Some(ink(bg)), hover_bg: .Some(ink(0x6e2035)),
+                                    color: .Some(ink(0xfff4f6)), radius: 7.0, font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+                                v.button_box(m.path, m.name, .Fill, .Fixed(36.0), style, .Open { index: i })
+                            }
+                        }
+                    }
+                }
                 text(mut v, "Guest profiles", 18.0, 0xfff5f7, ui.FACE_BOLD)
                 v.scroll("profiles", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
                     let rows = emupilot.catalog()
                     for i in 0..rows.len() {
                         let fields = rows[i].split("|")
-                        let bg = if i == s.selected { 0xa81132u32 } else { 0x25171du32 }
+                        let bg = if i == s.selected && s.viewing == .None { 0xa81132u32 } else { 0x25171du32 }
                         let style = v.style(ui.Style { bg: .Some(ink(bg)), hover_bg: .Some(ink(0x6e2035)),
                             color: .Some(ink(0xfff4f6)), radius: 7.0, font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
                         v.button_box(fields[0], fields[1], .Fill, .Fixed(36.0), style, .Select { index: i })
                     }
                 }
             }
-            details(mut v, s.selected)
+            if s.viewing is .Some(i) { machine_details(mut v, s.machines[i]) }
+            else { details(mut v, s.selected) }
         }
     }
 }
@@ -86,11 +107,20 @@ fn details(mut v: ui.View<Msg>, index: u64) {
 }
 
 fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    match move msg { .Select { index } => s.selected = index }
+    match move msg {
+        .Select { index } => { s.selected = index; s.viewing = .None },
+        .Open { index } => { if index < s.machines.len() { s.viewing = .Some(index) } },
+    }
 }
 
-pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.app.run("EmuPilot Blood  •  Experimental benchmarks", 880.0, 620.0, State {}, draw, on) }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let state = State {}
+    if std.sys.Env.var("EMUPILOT_BLOOD_LIBRARY") is .Some(folder) && !folder.is_empty() {
+        state.library = true
+        state.machines = load_library(folder)
+        if !state.machines.is_empty() { state.viewing = .Some(0) }
+    }
+    provide { ui.WindowHost } { ui.app.run("EmuPilot Blood  •  Experimental benchmarks", 880.0, 620.0, move state, draw, on) }
 }
 
 test "selecting a profile changes the machine defaults" {
@@ -99,4 +129,16 @@ test "selecting a profile changes the machine defaults" {
     on(mut state, .Select { index: 1 }, mut commands)
     let profile = emupilot.catalog()[state.selected].split("|")
     assert profile[0] == "windows11-x64"
+}
+
+test "library selection and guest defaults stay separate" {
+    let state = State { library: true, machines: [Machine { name: "Bench", path: "Bench.ftvm", status: "Read only" }] }
+    let commands = ui.Cmds.new<Msg>()
+    on(mut state, .Open { index: 1 }, mut commands)
+    assert state.viewing == .None
+    on(mut state, .Open { index: 0 }, mut commands)
+    assert state.viewing == .Some(0)
+    on(mut state, .Select { index: 1 }, mut commands)
+    assert state.viewing == .None
+    assert state.machines[0].name == "Bench"
 }

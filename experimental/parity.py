@@ -24,7 +24,7 @@ PORTS = {
 
 def inventory():
     paths = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.ps1"],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates", "experimental/blood", "experimental/workstation", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.ps1"],
         cwd=ROOT,
     ).decode().split("\0")
     groups = {}
@@ -33,13 +33,18 @@ def inventory():
         if not path.is_file():
             raise SystemExit(f"Missing tracked input {name}")
         group = name.split("/")[1] if name.startswith("crates/") else "workspace"
+        if name.startswith("experimental/"):
+            group = "experimental/" + name.split("/")[1]
         digest = groups.setdefault(group, hashlib.sha256())
         digest.update(name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
     paired = {}
     for source, port in PORTS.items():
+        units = [port]
+        if port == "library.blood":
+            units.append("discovery.blood")
         paired[source] = {
             "rust": hashlib.sha256((ROOT / source).read_bytes()).hexdigest(),
-            "blood": hashlib.sha256((ROOT / "experimental/blood" / port).read_bytes()).hexdigest(),
+            "blood": hashlib.sha256(b"".join((ROOT / "experimental/blood" / unit).read_bytes() for unit in units)).hexdigest(),
         }
     return {"reviewed_inputs": {k: h.hexdigest() for k, h in groups.items()}, "comparisons": paired}
 
