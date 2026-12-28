@@ -8,10 +8,14 @@ linear struct Live {
     asked: bool = false,
     display_lost: Option<u64> = .None,
     pending: Vec<emupilot.Agent>,
+    tools: Vec<emupilot.Tools>,
+    next_probe: u64 = 0,
+    generation: u64 = 0,
 }
 
 fn Live.close(move live: Live) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
-    let Live { vm, display, pending, .. } = move live
+    let Live { vm, display, pending, tools, .. } = move live
+    tools.drain_with { move link => link.close() }
     pending.drain_with { move agent => agent.close() }
     display.close()
     vm.close()
@@ -40,7 +44,7 @@ priv fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
                 state.status = "QEMU could not start the guest."
                 return
             }
-            sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>() })
+            sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>(), tools: Vec.new<emupilot.Tools>() })
             state.machines[index].power = .Running
         },
     }
@@ -77,7 +81,11 @@ priv fn request_power(mut live: Live, reboot: bool) -> str
     if !live.pending.is_empty() { return "Waiting for the guest agent." }
     let (tools, agent) = live.vm.guest_ports() ?? (false, false)
     let prefix = live.vm.socket()
-    if tools && (try emupilot.tools_power("$prefix.ftt", reboot)).is_ok() {
+    if tools && !live.tools.is_empty() && live.tools[0].power(reboot) {
+        live.asked = !reboot
+        return ""
+    }
+    if tools && live.tools.is_empty() && (try emupilot.tools_power("$prefix.ftt", reboot)).is_ok() {
         live.asked = !reboot
         return ""
     }
@@ -103,6 +111,27 @@ priv fn poll_agent(mut live: Live) -> str needs { std.sys.Net, std.sys.Clock } {
         return ""
     }
     fallback(mut live, reboot)
+}
+
+priv fn poll_tools(mut live: Live) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if live.vm.ports.generation != live.generation {
+        if (try live.tools.pop()) is .Ok(link) { link.close() }
+        live.generation = live.vm.ports.generation
+        live.next_probe = 0
+    }
+    if live.vm.ports.tools && live.tools.is_empty() && now >= live.next_probe {
+        live.next_probe = now + 2000000000
+        let prefix = live.vm.socket()
+        let result = try emupilot.open_tools("$prefix.ftt", "workspace-development")
+        if move result is .Ok(link) { live.tools.push(move link) }
+    }
+    if live.tools.is_empty() { return false }
+    if (try live.tools[0].poll()).is_err() {
+        if (try live.tools.pop()) is .Ok(link) { link.close() }
+        return false
+    }
+    live.tools[0].ready && (live.vm.clipboard_allowed() ?? false)
 }
 
 fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>)
@@ -159,6 +188,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
                 runner.invalidate(ui.app.MAIN)
             }
         }
+        let _ = sessions[i].vm.poll_events() ?? false
         let exited = sessions[i].vm.exited() ?? {
             state.status = "Could not determine whether QEMU exited."
             false
@@ -168,10 +198,11 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             if session.display_lost.is_some() && state.status == "The guest display disconnected." {
                 state.status = ""
             }
-            let requested = stop || session.asked
+            let requested = stop || session.asked || session.vm.ports.guest_shutdown
             session.close()
             if requested && state.machines[index].close_on_stop { close_tab(mut state, index) }
             if state.popup is .Some((owner, _, _)) && owner == index { state.popup = .None }
+            state.machines[index].send_image = false
             state.machines[index].power = .Off
             if visible == .Some(index) {
                 clear_frame(mut runner, mut state.console)
@@ -181,8 +212,18 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             runner.invalidate(ui.app.MAIN)
             continue
         }
+        if operation == .Some((index, .Resume)) && !sessions[i].tools.is_empty() {
+            sessions[i].tools[0].sync_time()
+        }
+        let enabled = poll_tools(mut sessions[i])
+        if enabled != state.machines[index].send_image {
+            state.machines[index].send_image = enabled
+            runner.invalidate(ui.app.MAIN)
+        }
         if requested_device is .Some((target, action)) && target == index {
-            state.status = device_action(mut sessions[i].vm, mut state.devices, action)
+            if action == .Image {
+                state.status = if enabled { send_image(mut sessions[i].tools[0]) } else { "Requires EmuPilot Tools and clipboard sharing" }
+            } else { state.status = device_action(mut sessions[i].vm, mut state.devices, action) }
             if !state.status.is_empty() { state.popup = .None }
             runner.invalidate(ui.app.MAIN)
         }
@@ -195,7 +236,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             let refresh: Option<bool> = try poll_screen(mut sessions[i])
             // QEMU closes RFB just before it exits. Give the process a chance
             // to finish before treating EOF as a lost display.
-            if refresh.is_none() {
+            if refresh.is_none() && !sessions[i].vm.ports.shutting_down {
                 let now = std.sys.Clock.now()
                 if sessions[i].display_lost is .Some(since) {
                     if now - since >= 500000000 && state.status != "The guest display disconnected." {

@@ -30,6 +30,21 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "tools-session" => {
+            use emupilot_tools_proto::{ClipboardKind, GuestMessage, HostMessage, PROTOCOL, read_frame, write_frame};
+            let mut wire = std::os::unix::net::UnixStream::connect("guest.sock").unwrap();
+            write_frame(&mut wire, &HostMessage::Hello { protocol: PROTOCOL, version: "test".into() }, &[]).unwrap();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+            write_frame(
+                &mut wire,
+                &HostMessage::SetTime { secs: now.as_secs() as i64, nanos: now.subsec_nanos() },
+                &[],
+            )
+            .unwrap();
+            while !matches!(read_frame::<GuestMessage>(&mut wire).unwrap().0, GuestMessage::Hello { .. }) {}
+            write_frame(&mut wire, &HostMessage::Clipboard { kind: ClipboardKind::Image }, &input).unwrap();
+            write_frame(&mut wire, &HostMessage::Shutdown { reboot: true }, &[]).unwrap();
+        }
         "agent" | "tools" => {
             use emupilot_machine::guest::Agent;
             use emupilot_tools_proto::{HostMessage, write_frame};

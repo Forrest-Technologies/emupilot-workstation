@@ -1,6 +1,7 @@
 namespace workstation
 
 pub struct Machine {
+    send_image: bool = false,
     power: Power = .Off,
     close_on_stop: bool = false,
     id: str = "",

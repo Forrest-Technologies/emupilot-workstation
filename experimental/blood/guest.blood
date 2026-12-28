@@ -38,11 +38,7 @@ priv fn deliver(path: str, bytes: std.bytes.Bytes) needs { std.sys.Unix, std.sys
 pub fn tools_power(path: str, reboot: bool) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     let header = "{\"type\":\"shutdown\",\"reboot\":$reboot}"
     let frame = std.bytes.Bytes.new()
-    frame.push_byte(241)
-    frame.push_str("FTV")
-    frame.push_u32_le(header.len().to_u32())
-    frame.push_u32_le(0)
-    frame.push_str(header)
+    append_frame(mut frame, header, "")
     deliver(path, frame)?
 }
 

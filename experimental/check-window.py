@@ -91,6 +91,28 @@ def check_geometry(preview, width, height, create=False):
                     raise ValueError(f"Card {index} horizontal bounds changed")
 
 
+def check_clipboard_conversion(preview):
+    # Use the production AppKit conversion with a private, disposable pasteboard.
+    source = (Path(__file__).parent / "workstation/devices.blood").read_text()
+    arguments = json.loads(source.split("cmd.args = ", 1)[1].split("\n    cmd.timeout_ns", 1)[0])
+    board = arguments.index("const board = $.NSPasteboard.generalPasteboard")
+    for kind in ("PNG", "TIFF", "empty"):
+        args = arguments.copy()
+        setup = "const board = $.NSPasteboard.pasteboardWithUniqueName; try {"
+        if kind != "empty":
+            data = f"$.NSData.alloc.initWithContentsOfFile({json.dumps(str(preview))})"
+            if kind == "TIFF":
+                data = f"$.NSBitmapImageRep.imageRepWithData({data}).TIFFRepresentation"
+            setup += f"board.setDataForType({data}, $.NSPasteboardType{kind});"
+        args[board] = setup
+        args[-1] = "} finally { board.releaseGlobally } }"
+        if "generalPasteboard" in "".join(args):
+            raise ValueError("Clipboard fixture must be isolated")
+        proc = subprocess.run(["/usr/bin/osascript", *args], capture_output=True, timeout=8, check=True)
+        if proc.stderr or (proc.stdout if kind == "empty" else proc.stdout[:24] != preview.read_bytes()[:24]):
+            raise ValueError(f"Unexpected {kind} clipboard conversion")
+
+
 def check_window():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -118,6 +140,7 @@ def check_window():
         check_geometry(preview, 680, 460)
         empty = render()
         check_geometry(preview, 1180, 780)
+        check_clipboard_conversion(preview)
         selected = library / "machine.ftvm"
         selected.symlink_to(source / "missing.ftvm")
         broken = render()

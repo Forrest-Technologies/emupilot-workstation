@@ -217,7 +217,77 @@ def power_exchange(program, channel, mode, case="ok"):
                     proc.wait()
 
 
+def tools_session(program, payload):
+    def frame(header, body=b""):
+        return b"\xf1FTV" + len(header).to_bytes(4, "little") + len(body).to_bytes(4, "little") + header + body
+
+    def read(stream):
+        prefix = stream.read(12)
+        if len(prefix) != 12 or prefix[:4] != b"\xf1FTV":
+            raise ValueError("Tools header missing")
+        header, size = int.from_bytes(prefix[4:8], "little"), int.from_bytes(prefix[8:], "little")
+        if header > 1048576 or size > 67108864:
+            raise ValueError("Tools exceeded a frame limit")
+        return stream.read(header), stream.read(size)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(Path(tmp) / "guest.sock"))
+        server.listen(1)
+        server.settimeout(10)
+        path = Path(tmp) / "image"
+        path.write_bytes(payload)
+        before = time.time_ns()
+        with path.open("rb") as source, subprocess.Popen([program, "tools-session"], cwd=tmp, stdin=source,
+                                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                conn, _ = server.accept()
+                with conn, conn.makefile("rb") as stream:
+                    conn.settimeout(10)
+                    hello = read(stream)
+                    clock, body = read(stream)
+                    stamp = json.loads(clock)
+                    if (body or stamp["type"] != "set_time" or not 0 <= stamp["nanos"] < 10**9 or
+                            not before <= stamp["secs"] * 10**9 + stamp["nanos"] <= time.time_ns()):
+                        raise ValueError("Unexpected Tools clock synchronization")
+                    conn.sendall(b"noise\xf1" + frame(b"invalid") + frame(b'{"type":"hello"}'))
+                    greeting = frame(b'{"type":"hello","protocol":1,"version":"guest","os":"Linux",'
+                                     b'"hostname":"test","unity":false}', b"ignored")
+                    conn.sendall(greeting[:-1])
+                    conn.settimeout(0.05)
+                    try:
+                        conn.recv(1)
+                    except socket.timeout:
+                        pass
+                    else:
+                        raise ValueError("Tools acted before receiving a complete greeting")
+                    conn.settimeout(10)
+                    conn.sendall(greeting[-1:])
+                    if program == PROGRAMS[1]:
+                        # Force full-duplex pressure while the outgoing image is still queued.
+                        conn.sendall(frame(b'{"type":"addresses","ips":[]}', payload))
+                    image = read(stream)
+                    power = read(stream)
+                    if image[1] != payload or stream.read(1):
+                        raise ValueError("Unexpected Tools image or trailing bytes")
+                if proc.communicate(timeout=10) != (b"", b"") or proc.returncode:
+                    raise ValueError("Unexpected Tools client diagnostics")
+                return hello, image, power
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+
+def compare_tools_session():
+    # A binary payload larger than the socket buffer exercises partial writes.
+    payload = bytes(range(256)) * 8192
+    rust, blood = [tools_session(p, payload) for p in PROGRAMS]
+    if rust != blood:
+        raise ValueError("Different Tools greeting, clipboard or restart frames")
+
+
 def compare_guest_power():
+    compare_tools_session()
     for channel in ["agent", "tools"]:
         for mode in ["reboot", "powerdown"]:
             rust, blood = [power_exchange(p, channel, mode) for p in PROGRAMS]
@@ -562,7 +632,13 @@ for line in sys.stdin:
     if op == "eject" and args["id"] == "floppy0-dev":
         saved.rmdir()
         Path("original").rename(saved)
+    if op == "cont":
+        print('{"event":"VSERPORT_CHANGE","data":{"id":"tools-port","open":true}}')
+    if op == "blockdev-change-medium" and args["filename"].endswith(".missing"):
+        print('RT_CHANGE","data":{"id":"tools-port","open":false}}')
     print(json.dumps({"id":msg["id"], key:{}}), flush=True)
+    if op == "cont":
+        print('{"event":"VSERPO', end="", flush=True)
     if op == "quit":
         break
 """, encoding="utf-8")
@@ -575,7 +651,8 @@ for line in sys.stdin:
     if (ops[:3] != ["qmp_capabilities", "set_link", "cont"] or
             commands[1]["arguments"] != {"name": "net0-dev", "up": False}):
         raise ValueError("Disconnected link was not restored before guest execution")
-    if (commands[4]["arguments"]["read-only-mode"] != "read-only" or
+    if (ops[3:5] != ["blockdev-change-medium"] * 2 or commands[4]["arguments"]["id"] != "floppy0-dev" or
+            commands[4]["arguments"]["read-only-mode"] != "read-only" or
             proc.stdout != b"Could not save the device change." or proc.stderr or saved.read_bytes() != original):
         raise ValueError("Read-only floppy or failed device save rollback mismatch")
 

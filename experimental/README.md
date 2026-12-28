@@ -47,7 +47,10 @@ Shutdown can fall back to the virtual power button. Restart needs guest software
 Devices can insert or eject an image, toggle NAT or host-only adapters,
 send Ctrl+Alt+Del and save a guest PNG. Image and link changes update the
 machine file. Disconnected adapters start with the link down before guest
-execution. Clipboard images and file transfer still require a Tools client.
+execution. Send clipboard image to guest becomes available when the guest
+greets the workstation over EmuPilot Tools and sharing is enabled. Only an
+explicit click requests an image from the Mac pasteboard. File transfer and
+automatic clipboard synchronization are pending.
 Release captured input with Ctrl+Alt. Run in Background keeps the workstation
 process responsible for QEMU. There is no recovery after losing that process.
 Do not run the same VM simultaneously in Rust and Blood. Serial ports,
@@ -175,7 +178,14 @@ Each CI host publishes its own gap analysis in the job summary.
   synchronized connection for the final request. Rust reconnects after ping.
   An isolated Alpine ARM64 VM with the QEMU agent provisioned separately
   rebooted and powered down from an instrumented macOS workstation.
-  A live EmuPilot Tools service and persistent message handling remain unverified.
+  A separate persistent Tools test compares the greeting, clock sync,
+  clipboard payload and restart against Rust. It exercises partial frames,
+  simultaneous 2 MiB sends and receives, and malformed greetings. The native
+  test uses isolated PNG, TIFF and empty pasteboards. In a separate
+  instrumented run a network-isolated Alpine ARM64 fixture opened the
+  Tools port, exchanged greetings, verified the SHA-256 digest of the PNG
+  from a private pasteboard and powered off. The Windows EmuPilot Tools
+  service remains unverified.
 - An instrumented macOS Metal run booted an isolated Alpine ARM64 guest to
   its login prompt. Its cloud-init seed passed the bundled schema. With no
   network, package installation failed and guest tools were unavailable.

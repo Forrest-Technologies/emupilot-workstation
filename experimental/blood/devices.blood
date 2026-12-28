@@ -112,7 +112,8 @@ priv fn Vm.medium(mut vm: Vm, item: Device, twin: bool) needs { std.sys.Fs }
     }
     let path = item.image.replace("\\", "/")
     if !local_path(path) { fail std.Malformed { at: 0 } }
-    let writable = item.floppy && (std.sys.Fs.stat(path)?.mode & 146u16) != 0u16
+    let writable = item.floppy
+    if item.floppy && (try std.sys.Fs.stat(path)) is .Ok(meta) { writable = (meta.mode & 146u16) != 0u16 }
     let mode = if writable { "read-write" } else { "read-only" }
     let file = std.json.encode(path)
     let _ = vm.execute("blockdev-change-medium",

@@ -19,10 +19,20 @@ if [[ $(uname -s) == Darwin ]]; then
     # Resolve the native UI against this exact compiler in a fresh workspace.
     stage="$tool/workspace"
     mkdir -p "$stage"/{blood,workstation}
-    cp experimental/blood/{binary,cache,catalog,cloud,configuration,devices,discovery,distribution,guest,home,import,launch,model,monitor,rfb,runtime,seed,settings,setup,volume}.blood "$stage/blood/"
+    cp experimental/blood/{binary,cache,catalog,cloud,configuration,devices,discovery,distribution,guest,home,import,launch,model,monitor,rfb,runtime,seed,settings,setup,tools,volume}.blood "$stage/blood/"
     echo 'Package { name: "emupilot", ffi: Ffi {} }' > "$stage/blood/package.blood"
     cp experimental/workstation/*.blood "$stage/workstation/"
     echo 'Workspace { members: ["blood", "workstation"] }' > "$stage/workspace.blood"
+    python3 - "$stage/workstation/live.blood" <<'PYTHON'
+import json, sys, tomllib
+from pathlib import Path
+source = Path(sys.argv[1])
+version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+text = source.read_text()
+if text.count('"workspace-development"') != 1:
+    raise SystemExit("Missing Tools version in Blood workstation")
+source.write_text(text.replace('"workspace-development"', json.dumps(version)))
+PYTHON
     gate="$PWD/experimental/diagnostics.py"
     (cd "$stage" && python3 "$gate" "$tool/blood" "$out/emupilot-blood" workstation.main)
     cp "$stage/package.lock" "$out/ui-dependencies.lock"

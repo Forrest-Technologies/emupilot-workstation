@@ -1,0 +1,140 @@
+namespace emupilot
+
+// The guest service can restart mid-frame. Skip stale data and wait for
+// a complete, bounded frame before interpreting a new greeting.
+fn append_frame(mut bytes: std.bytes.Bytes, header: str, payload: [u8]) {
+    bytes.push_byte(241)
+    bytes.push_str("FTV")
+    bytes.push_u32_le(header.len().to_u32())
+    bytes.push_u32_le(payload.len().to_u32())
+    bytes.push_str(header)
+    bytes.push_bytes(payload)
+}
+
+priv fn greeting(header: [u8]) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(header)
+    let check = root
+    check.skip_value()?
+    if !check.at_end() || root.field("type")?.as_str()? != "hello" { return false }
+    if root.field("protocol")?.as_u64()? > 4294967295 { return false }
+    let _ = root.field("version")?.as_str()?
+    let _ = root.field("hostname")?.as_str()?
+    let _ = root.field("os")?.as_str()?
+    let _ = root.field("unity")?.as_bool()?
+    let _ = root.bool_or("gpu_driver", false)?
+    true
+}
+
+fn take_greeting(mut rx: std.bytes.Bytes) -> bool {
+    let found = false
+    let at: u64 = 0
+    while at < rx.len() {
+        at = std.bytes.find_byte(rx, at, rx.len(), 241)
+        if rx.len() - at < 12 { break }
+        let data = rx.view_of()
+        if data[at + 1] != 70 || data[at + 2] != 84 || data[at + 3] != 86 { at += 1; continue }
+        let header = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let payload = std.bytes.load_u32_le(data, at + 8).to_u64()
+        if header > 1048576 || payload > 67108864 { at += 12; continue }
+        let end = at + 12 + header
+        if end + payload > data.len() { break }
+        if greeting(data[at + 12..end]) ?? false { found = true }
+        at = end + payload
+    }
+    if at > 0 { rx.consume(at) }
+    found
+}
+
+pub linear struct Tools {
+    fd: std.os.Fd,
+    ready: bool = false,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+}
+
+pub fn Tools.close(move link: Tools) needs { std.sys.Net } {
+    let Tools { fd, .. } = move link
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Tools.sync_time(mut link: Tools) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let secs = now / 1000000000
+    let nanos = now % 1000000000
+    if nanos < 0 { secs -= 1; nanos += 1000000000 }
+    if link.tx.len() < 67112960 {
+        append_frame(mut link.tx, "{\"type\":\"set_time\",\"secs\":$secs,\"nanos\":$nanos}", "")
+    }
+}
+
+pub fn open_tools(path: str, version: str) -> Tools needs { std.sys.Unix, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let link = Tools { fd: move fd }
+    let name = std.json.encode(version)
+    append_frame(mut link.tx, "{\"type\":\"hello\",\"protocol\":1,\"version\":$name}", "")
+    link.sync_time()
+    move link
+}
+
+pub fn Tools.power(mut link: Tools, reboot: bool) -> bool {
+    if link.tx.len() >= 67112960 { return false }
+    append_frame(mut link.tx, "{\"type\":\"shutdown\",\"reboot\":$reboot}", "")
+    true
+}
+
+pub fn Tools.image(mut link: Tools, png: [u8]) -> bool {
+    if !link.ready || png.len() > 67108864 || png.is_empty() || link.tx.len() > 4096 { return false }
+    append_frame(mut link.tx, "{\"type\":\"clipboard\",\"kind\":\"image\"}", png)
+    true
+}
+
+priv fn Tools.flush(mut link: Tools) needs { std.sys.Net } fails { std.sys.IoError } {
+    if link.sent < link.tx.len() {
+        let n = try { std.sys.Net.send_from(link.fd, link.tx, link.sent)? } catch {
+            err => { if err.kind is .WouldBlock { return }; fail err },
+        }
+        if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Tools" } }
+        link.sent += n
+        if link.sent == link.tx.len() { link.sent = 0; link.tx = std.bytes.Bytes.new() }
+    }
+}
+
+pub fn Tools.poll(mut link: Tools) needs { std.sys.Net } fails { std.sys.IoError } {
+    // A full send buffer must not prevent us from draining guest traffic.
+    link.flush()?
+    for _ in 0..8 {
+        let n = try { std.sys.Net.recv_upto(link.fd, mut link.rx, 65536)? } catch {
+            err => { if err.kind is .WouldBlock { return }; fail err },
+        }
+        if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Tools" } }
+        if take_greeting(mut link.rx) { link.ready = true }
+    }
+}
+
+pub fn Vm.clipboard_allowed(vm: Vm) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(vm.config)
+    if root.opt_field("options")? is .Some(opts) { return opts.bool_or("copy_paste", true)? }
+    true
+}
+
+test "Tools skips corrupt frames and preserves partial payloads" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("discard")
+    rx.push_byte(241)
+    rx.push_str("FTV")
+    rx.push_u32_le(1048577)
+    rx.push_u32_le(0)
+    append_frame(mut rx, "{\"type\":\"hello\"}", "")
+    append_frame(mut rx, "broken", "data")
+    let message = std.bytes.Bytes.new()
+    append_frame(mut message, "{\"type\":\"hello\",\"protocol\":1,\"version\":\"v\",\"os\":\"Linux\",\"hostname\":\"guest\",\"unity\":false}", "test")
+    for i in 0..message.len() {
+        rx.push_byte(message.view_of()[i])
+        assert take_greeting(mut rx) == (i + 1 == message.len())
+    }
+    assert rx.is_empty()
+}

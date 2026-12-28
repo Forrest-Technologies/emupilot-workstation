@@ -1,11 +1,12 @@
 namespace workstation
 
 @derive(Copy, Eq)
-pub enum DeviceAction { List, Insert(u64), Eject(u64), Link(u64), Keys, Capture }
+pub enum DeviceAction { List, Insert(u64), Eject(u64), Link(u64), Keys, Capture, Image }
 
 fn device_action(mut vm: emupilot.Vm, mut items: Vec<emupilot.Device>, action: DeviceAction) -> str
     needs { std.sys.Fs, std.sys.Process } {
     match action {
+        .Image => return "Requires EmuPilot Tools and clipboard sharing",
         .List => items = vm.devices() ?? { return "Could not read the machine devices." },
         .Insert(i) => {
             let .Some(path) = picker("POSIX path of (choose file)") else { return "Could not open the image picker." }
@@ -50,7 +51,9 @@ fn device_popup(mut v: ui.View<Msg>, s: State, index: u64, x: f32, y: f32) {
                 }
             }
             button(mut v, "Send Ctrl+Alt+Del", false, .DeviceAction { index, action: .Keys })
-            text(mut v, "Send clipboard image to guest", 15.0, DIM, ui.FACE_REGULAR)
+            if s.machines[index].send_image {
+                button(mut v, "Send clipboard image to guest", false, .DeviceAction { index, action: .Image })
+            } else { text(mut v, "Send clipboard image to guest", 15.0, DIM, ui.FACE_REGULAR) }
             button(mut v, "Save screenshot", false, .DeviceAction { index, action: .Capture })
             button(mut v, "Send files to guest", false, .Pending { name: "Guest file transfer" })
         }
@@ -67,4 +70,27 @@ test "Devices dismisses on Escape and routes commands to its original machine" {
     assert s.popup.is_none() && s.device_action.is_none()
     on(mut s, .DeviceAction { index: 2, action: .Link(1) }, mut cmds)
     assert s.device_action == .Some((2, .Link(1)))
+}
+
+// Ask AppKit for a fresh PNG only after an explicit menu click. Do not
+// transmit the original file, clipboard metadata or a file URL.
+fn send_image(mut link: emupilot.Tools) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    cmd.args = ["-l", "JavaScript", "-e", "ObjC.import('AppKit')",
+        "-e", "function run(){",
+        "-e", "const board = $.NSPasteboard.generalPasteboard",
+        "-e", "const kind = board.availableTypeFromArray($([$.NSPasteboardTypePNG,$.NSPasteboardTypeTIFF]))",
+        "-e", "if (!kind.js) return",
+        "-e", "const bitmap = $.NSBitmapImageRep.imageRepWithData(board.dataForType(kind))",
+        "-e", "const w = bitmap.pixelsWide, h = bitmap.pixelsHigh",
+        "-e", "if (!w || !h || w>16384 || h>16384 || w*h>16777216) return",
+        "-e", "const png = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG,$({}))",
+        "-e", "if (png.length <= 67108864) $.NSFileHandle.fileHandleWithStandardOutput.writeData(png)",
+        "-e", "}"]
+    cmd.timeout_ns = 5000000000
+    let message = "No supported image on the clipboard."
+    let output = std.sys.run_bytes(cmd, 67108864) ?? { return move message }
+    if output.status != (.Code { code: 0 }) || output.truncated || output.stdout.is_empty() { return move message }
+    if !link.image(output.stdout) { return "EmuPilot Tools is not responding." }
+    ""
 }

@@ -1,8 +1,9 @@
 namespace emupilot
 
 fn exercise(mut child: std.sys.IoChild) -> str fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let ports = Ports {}
     let pending = std.bytes.Bytes.new()
-    let _ = response(mut child, mut pending, 0)?
+    let _ = response(mut child, mut pending, mut ports, 0)?
     let transcript = ""
     let id: u64 = 0
     let commands: Vec<str> = ["qmp_capabilities", "query-status", "cont", "query-status",
@@ -10,7 +11,7 @@ fn exercise(mut child: std.sys.IoChild) -> str fails { std.sys.IoError, std.Malf
     for command in commands {
         id += 1
         child.write_all("{\"execute\":\"$command\",\"id\":$id}\n")?
-        let state = response(mut child, mut pending, id)?
+        let state = response(mut child, mut pending, mut ports, id)?
         if command == "query-status" { transcript.push("$state\n") }
     }
     transcript
@@ -50,6 +51,7 @@ fn saved_cycle(expected: str) -> str
     let screen = Screen {}
     let (tools, agent) = vm.guest_ports()?
     if tools || agent { fail std.Malformed { at: 3 } }
+    let _ = vm.poll_events()?
     let states = vm.command("query-status")?
     let _ = vm.command("cont")?
     states.push("\n${vm.command("query-status")?}")
@@ -73,14 +75,18 @@ fn saved_cycle(expected: str) -> str
 
 // Exercise devices against the comparison runner's isolated host-only VM.
 fn device_cycle(expected: str) -> str
-    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.sys.Fs.resolve("saved.ftvm")?
     let result = start_vm(path, expected, false, "none")
     let .Ok(vm) = move result else { return "refused" }
     defer vm.close()
     let _ = vm.command("cont")?
+    let started = std.sys.Clock.now()
+    for _ in 0..100 { let _ = vm.poll_events()? }
+    if std.sys.Clock.now() - started > 1000000000 { fail std.Malformed { at: 4 } }
     let items = vm.devices()?
+    if !vm.clipboard_allowed()? { fail std.Malformed { at: 3 } }
     if items.len() != 2 || items[1].network != "Host-only" { fail std.Malformed { at: 0 } }
     let file = std.sys.Fs.resolve("café, test.iso")?
     if vm.change_device(0, "$file.missing").is_empty() { fail std.Malformed { at: 1 } }

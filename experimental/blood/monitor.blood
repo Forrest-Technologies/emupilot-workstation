@@ -1,7 +1,33 @@
 namespace emupilot
 
+@derive(Copy)
+pub struct Ports {
+    shutting_down: bool = false,
+    guest_shutdown: bool = false,
+    tools: bool = false,
+    agent: bool = false,
+    generation: u64 = 0,
+}
+
+fn Ports.event(mut ports: Ports, msg: std.json.Cursor) fails { std.json.Bad } {
+    let event = msg.field("event")?.as_str()?
+    if event == "SHUTDOWN" {
+        ports.shutting_down = true
+        ports.guest_shutdown = msg.field("data")?.bool_or("guest", false)?
+        return
+    }
+    if event != "VSERPORT_CHANGE" { return }
+    let data = msg.field("data")?
+    let open = data.field("open")?.as_bool()?
+    match data.field("id")?.as_str()? {
+        "tools-port" => { ports.tools = open; ports.generation += 1 },
+        "qga-port" => ports.agent = open,
+        _ => {},
+    }
+}
+
 // QMP is line-delimited. Preserve partial messages and bytes following a reply.
-fn response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, id: u64) -> str
+fn response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut ports: Ports, id: u64) -> str
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     while true {
         let end: u64 = 0
@@ -17,7 +43,7 @@ fn response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, id: u64) -
             let _ = msg.field("QMP")?
             return ""
         }
-        if (try msg.field("event")).is_ok() { continue }
+        if (try msg.field("event")).is_ok() { ports.event(msg)?; continue }
         if msg.field("id")?.as_u64()? != id { fail std.Malformed { at: id } }
         let answer = msg.field("return")?
         if (try answer.as_str()) is .Ok(text) { return text.clone() }
@@ -45,4 +71,46 @@ test "fragmented Unicode monitor event followed by a reply" {
     buffer.push_str("\n{}\n")
     assert take_line(mut buffer, end)? == "{\"event\":\"é\"}"
     assert take_line(mut buffer, 2)? == "{}"
+}
+
+// Between synchronous commands there are only asynchronous events. Never
+// wait for QEMU on an idle frame, even with a partially received event.
+pub fn Vm.poll_events(mut vm: Vm) -> bool fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let changed = false
+    for _ in 0..32 {
+        let end = std.bytes.find_byte(vm.pending, 0, vm.pending.len(), 10)
+        if end < vm.pending.len() {
+            let line = take_line(mut vm.pending, end)?
+            let msg = std.json.Cursor.new(line)
+            if msg.get_field("event")?.is_some() {
+                vm.ports.event(msg)?
+                changed = true
+            }
+            continue
+        }
+        if vm.pending.len() > 1048576 { fail std.Malformed { at: end } }
+        let count = try { vm.child.read_stdout_within(mut vm.pending, 0)? } catch {
+            err => { if err.kind is .TimedOut { return changed }; fail err },
+        }
+        if count == 0 { break }
+    }
+    changed
+}
+
+test "Tools port reopening replaces the connection even between frames" {
+    let ports = Ports {}
+    let open = "{\"event\":\"VSERPORT_CHANGE\",\"data\":{\"id\":\"tools-port\",\"open\":true}}"
+    ports.event(std.json.Cursor.new(open))?
+    ports.event(std.json.Cursor.new(open.replace("true", "false")))?
+    ports.event(std.json.Cursor.new(open))?
+    assert ports.tools && !ports.agent && ports.generation == 3
+}
+
+test "QEMU shutdown distinguishes guest and host requests" {
+    let ports = Ports {}
+    let shutdown = "{\"event\":\"SHUTDOWN\",\"data\":{\"guest\":true}}"
+    ports.event(std.json.Cursor.new(shutdown))?
+    assert ports.shutting_down && ports.guest_shutdown
+    ports.event(std.json.Cursor.new(shutdown.replace("true", "false")))?
+    assert ports.shutting_down && !ports.guest_shutdown
 }

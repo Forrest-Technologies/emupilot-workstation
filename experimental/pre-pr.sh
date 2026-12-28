@@ -25,6 +25,7 @@ for case in ["vm-arm64", "vm-x64", "saved-windows-xp", "saved-alpine-x64", "save
     status = "passed" if case in results["live_qemu"] else "skipped, required tools, firmware or platform unavailable"
     print(f"- {case} {status}")
 print("Tools power frames and guest-agent requests matched Rust. Rejection, malformed reply and timeout cases passed.")
+print("Tools greeting, clipboard payload and restart matched Rust. Clock sync, fragmented frames and simultaneous transfers passed.")
 print("Ordered TCG plans matched for diskless profiles. Monitor transports and initial pause were checked separately.")
 if "create-disks" in results["live_qemu"]:
     print("Ordered TCG plans also matched for profiles with disks and setup media.")
@@ -35,9 +36,9 @@ elif "preallocation-unsupported" in results["live_qemu"]:
 PYTHON
     if [[ $(uname -s) == Darwin && -z ${CI:-} ]]; then
         if python3 -W error experimental/check-window.py; then
-            echo 'Home and Create geometry, library render and restart checks passed.' | tee -a "$report"
+            echo 'Home and Create geometry, private pasteboard conversion, library render and restart checks passed.' | tee -a "$report"
         else
-            echo 'Home and Create geometry, library render and restart checks failed.' | tee -a "$report"
+            echo 'Home and Create geometry, private pasteboard conversion, library render and restart checks failed.' | tee -a "$report"
             outcome=1
         fi
     else

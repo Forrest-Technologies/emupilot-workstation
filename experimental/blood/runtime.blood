@@ -9,6 +9,7 @@ pub linear struct Vm {
     seq: u64,
     path: str,
     config: str,
+    ports: Ports = Ports {},
 }
 
 pub fn Vm.socket(vm: Vm) -> str { "${vm.directory}/display" }
@@ -24,7 +25,7 @@ fn Vm.execute(mut vm: Vm, operation: str, args: str) -> str
     let id = vm.seq
     let name = std.json.encode(operation)
     vm.child.write_all("{\"execute\":$name,\"arguments\":$args,\"id\":$id}\n")?
-    response(mut vm.child, mut vm.pending, id)?
+    response(mut vm.child, mut vm.pending, mut vm.ports, id)?
 }
 
 pub fn Vm.exited(mut vm: Vm) -> bool fails { std.sys.IoError } {
@@ -113,7 +114,7 @@ priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, director
         return .Err("Could not start QEMU.")
     }
     let vm = Vm { path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
-    let greeting: Option<str> = try response(mut vm.child, mut vm.pending, 0)
+    let greeting: Option<str> = try response(mut vm.child, mut vm.pending, mut vm.ports, 0)
     if greeting.is_some() {
         let caps: Option<str> = try vm.command("qmp_capabilities")
         if caps.is_some() {
