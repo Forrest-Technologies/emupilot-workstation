@@ -1,0 +1,83 @@
+namespace emupilot
+
+fn codes(values: Option<Vec<u64>>) -> str {
+    let .Some(items) = values else { return "invalid" }
+    let result = ""
+    for item in items { result.push("$item ") }
+    result
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random } fails { std.os.Errno, std.Overflow, std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.write_out("  /\\     EmuPilot BLOOD  /  EXPERIMENTAL\n ( ~ )    Benchmark tools\n  \\/     Run python3 compare.py for the comparison suite.\n")?
+        return
+    }
+    let mode = if args.len() == 1 { args[0].clone() } else { "" }
+    if mode == "vm-arm64" || mode == "vm-x64" {
+        std.sys.Stdio.write_out(lifecycle(mode == "vm-arm64")?)?
+        return
+    }
+    if mode == "create" || mode == "create-disks" { create_profiles(mode == "create-disks")?; return }
+    if mode == "disk" {
+        std.sys.Stdio.write_out(disk_cycle()?)?
+        return
+    }
+    if mode == "workspace" {
+        std.sys.Stdio.write_out(workspace())?
+        return
+    }
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "catalog" || mode == "media" || mode == "hardware" {
+        std.sys.Stdio.write_out(query_catalog(mode, input.to_str()?))?
+        return
+    }
+    match mode {
+        "library" => {
+            let paths = Vec.new<str>()
+            for raw in configurations("machines", input.len()) { paths.push(std.text.to_hex(raw)) }
+            paths.sort()
+            for path in paths { std.sys.Stdio.write_out("$path\n")? }
+        },
+        "problems" => std.sys.Stdio.write_out(problems(input) ?? "invalid")?,
+        "model" => {
+            let name = input.to_str()?
+            let problem = name_problem(name)
+            let mac = valid_mac(name)
+            let own = own_file(name, false)
+            let ascii = ascii_only(name)
+            std.sys.Stdio.write_out("$problem\n$mac\n$own\n$ascii")?
+        },
+        "iso" => {
+            let path = input.to_str()?
+            let image = std.sys.Fs.open("media.iso", .Read)?
+            let listing = iso_files(image, path) ?? "invalid"
+            std.sys.Fs.close(move image)?
+            std.sys.Stdio.write_out(listing)?
+        },
+        "settings" => {
+            let spec = input.to_str()?
+            let data = template(spec.contains("bios"), spec.contains("arm"), spec.contains("old"),
+                                spec.contains("new"), spec.contains("pc"))
+            std.sys.Stdio.write_out(data)?
+        },
+        "encode" => std.sys.Stdio.write_out(encode(input))?,
+        "decode" => {
+            if decode(input) is .Some(data) {
+                std.sys.Stdio.write_out(data)?
+            } else {
+                std.sys.Stdio.eprintln("invalid base64")
+            }
+        },
+        "keys" => {
+            let text = input.to_str()?
+            let result = ""
+            for line in text.split("\n") {
+                result.push("${find(line)}|${codes(chord(line))}\n")
+            }
+            std.sys.Stdio.write_out(result)?
+        },
+        "type" => std.sys.Stdio.write_out(codes(us_layout(input.to_str()?)))?,
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|media|hardware|vm-arm64|vm-x64|iso|disk|model|problems|library|create|create-disks"),
+    }
+}

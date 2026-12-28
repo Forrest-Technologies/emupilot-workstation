@@ -1,0 +1,51 @@
+namespace emupilot
+
+const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn encode(input: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>((input.len() + 2) / 3 * 4)
+    let i: u64 = 0
+    while i < input.len() {
+        let left = input.len() - i
+        let a = input[i].to_u64()
+        let b = if left > 1 { input[i + 1].to_u64() } else { 0 }
+        let c = if left > 2 { input[i + 2].to_u64() } else { 0 }
+        out.push(LETTERS.byte(a >> 2))
+        out.push(LETTERS.byte((a & 3) * 16 + (b >> 4)))
+        out.push(if left > 1 { LETTERS.byte((b & 15) * 4 + (c >> 6)) } else { 61 })
+        out.push(if left > 2 { LETTERS.byte(c & 63) } else { 61 })
+        i += 3
+    }
+    out
+}
+
+pub fn decode(input: [u8]) -> Option<Vec<u8>> {
+    let values = Vec.filled<u8>(256, 255)
+    for i in 0..64 { values[LETTERS.byte(i).to_u64()] = i.to_u8() }
+    let out = Vec.with_capacity<u8>(input.len() / 4 * 3)
+    let padded = false
+    let bits: u64 = 0
+    let count: u64 = 0
+    for ch in input {
+        if ch == 32 || ch == 9 || ch == 10 || ch == 12 || ch == 13 { continue }
+        if ch == 61 {
+            padded = true
+            continue
+        }
+        let v = values[ch.to_u64()]
+        if padded || v == 255 { return .None }
+        bits = ((bits << 6) | v.to_u64()) & 65535
+        count += 6
+        if count >= 8 {
+            count -= 8
+            out.push(((bits >> count) & 255).to_u8())
+        }
+    }
+    .Some(move out)
+}
+
+test "padding and whitespace match QEMU blocks" {
+    assert encode("fo") == std.bytes.of_str("Zm8=")
+    assert decode("Z m9v\n") == .Some(std.bytes.of_str("foo"))
+    assert decode("Zg==x").is_none()
+}

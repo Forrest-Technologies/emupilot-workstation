@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p target/experimental
+report=target/experimental/GAPS.md
+python3 experimental/gaps.py "${1:-origin/develop}" | tee "$report"
+outcome=0
+if python3 experimental/parity.py; then
+    echo 'Reviewed input manifest matches.' | tee -a "$report"
+else
+    echo 'Input drift needs review. See the changed paths above.' | tee -a "$report"
+    outcome=1
+fi
+if [[ $# -gt 0 ]]; then shift; fi
+if bash experimental/build.sh "$@"; then
+    echo "Blood check, lint, release tests and build passed with zero diagnostics." | tee -a "$report"
+    head -n 3 target/experimental/toolchains.txt | tee -a "$report"
+    python3 - <<'PYTHON' | tee -a "$report"
+import json
+from pathlib import Path
+results = json.loads(Path("target/experimental/results.json").read_text())
+print(f"Passed on this host for {results['guest_profiles']} guest profiles, diskless configuration creation and Rust loading, library discovery, media detection, hardware defaults, VM names, filenames, MAC validation, VM startup checks, "
+      "ISO and Joliet files, Base64, keyboard input, firmware settings and home data.")
+for case in ["vm-arm64", "vm-x64", "disk", "create-disks"]:
+    status = "passed" if case in results["live_qemu"] else "skipped, QEMU unavailable"
+    print(f"- {case} {status}")
+PYTHON
+else
+    echo 'Build or comparison failed. No passing result for this run.' | tee -a "$report"
+    outcome=1
+fi
+exit "$outcome"

@@ -1,0 +1,6 @@
+Package {
+    name: "emupilot"
+    version: "0.1.0"
+    ffi: Ffi {}
+    entry: "emupilot.main"
+}

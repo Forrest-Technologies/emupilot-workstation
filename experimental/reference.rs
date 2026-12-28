@@ -1,0 +1,296 @@
+use emupilot_machine::{base64, keys};
+use emupilot_workspace_ui::*;
+use std::fmt::Write as _;
+use std::io::{Read, Write};
+
+fn codes(items: Option<impl Iterator<Item = u16>>) -> String {
+    let Some(items) = items else { return "invalid".into() };
+    let mut result = String::new();
+    for item in items {
+        write!(result, "{item} ").unwrap();
+    }
+    result
+}
+
+fn key(k: keys::Key) -> u16 {
+    u16::from(k.scancode) + 256 * u16::from(k.extended)
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap();
+    if mode == "workspace" {
+        println!("{BRAND}|{TITLE}|{WIDTH}|{PAGE}|{BAR}|{TEXT}|{MUTED}|{HEADING}|{ACCENT}");
+        for action in HOME {
+            let (bg, fg) = action.colors();
+            println!("{}|{}|{}|{bg}|{fg}", action.title(), action.detail(), action.shortcut());
+        }
+        return;
+    }
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+    let text = || std::str::from_utf8(&input).unwrap();
+    match mode.as_str() {
+        "create" | "create-disks" => {
+            use emupilot_core::library::{NewDisk, NewVm};
+            use emupilot_machine::{catalog::GUESTS, host::Qemu};
+            let folder = std::env::current_dir().unwrap();
+            assert!(folder.read_dir().unwrap().next().is_none());
+            let qemu = if mode == "create-disks" {
+                Qemu::locate(None).unwrap()
+            } else {
+                Qemu { dir: folder.clone(), version: (11, 2, 0) }
+            };
+            for (index, guest) in GUESTS.iter().enumerate() {
+                let mut new = NewVm::recommended(guest, guest.name, folder.clone(), (index % 5) as u32);
+                if mode == "create-disks" {
+                    new.setup_volume = Some(vec![0, 255, index as u8, 13, 10]);
+                } else {
+                    new.disk = NewDisk::None;
+                }
+                new.create(&qemu).unwrap();
+            }
+        }
+        "library" => {
+            let mut paths = Vec::new();
+            emupilot_core::library::find_configurations(
+                std::path::Path::new("machines"),
+                input.len() as u32,
+                &mut paths,
+            );
+            paths.sort_by(|a, b| a.as_os_str().as_encoded_bytes().cmp(b.as_os_str().as_encoded_bytes()));
+            for path in paths {
+                for byte in path.as_os_str().as_encoded_bytes() {
+                    print!("{byte:02x}");
+                }
+                println!();
+            }
+        }
+        "problems" => {
+            use emupilot_machine::model::VmConfig;
+            let path = std::path::Path::new("fixture.ftvm");
+            std::fs::File::create_new(path).unwrap().write_all(&input).unwrap();
+            let loaded = VmConfig::load(path);
+            std::fs::remove_file(path).unwrap();
+            match loaded {
+                Ok(config) => {
+                    for problem in config.problems() {
+                        println!("{problem}");
+                    }
+                }
+                Err(error) if error.to_string().contains("created by a newer version") => println!("{error}"),
+                Err(_) => print!("invalid"),
+            }
+        }
+        "model" => {
+            use emupilot_machine::model::{ascii_only, is_own_file, is_valid_mac, validate_name};
+            let name = text();
+            let problem = validate_name(name).err().map(|e| e.to_string()).unwrap_or_default();
+            print!("{problem}\n{}\n{}\n{}", is_valid_mac(name), is_own_file(name), ascii_only(name));
+        }
+        "disk" => disk_cycle(),
+        "vm-arm64" | "vm-x64" => lifecycle(mode == "vm-arm64"),
+        "catalog" | "media" | "hardware" => catalog_query(&mode, text()),
+        "iso" => {
+            use emupilot_machine::iso::Iso;
+            let listing = Iso::open(std::path::Path::new("media.iso")).and_then(|mut image| {
+                let mut result = format!("{}\n", image.label);
+                for (name, content) in image.files_in(text())? {
+                    writeln!(result, "{name}|{}", base64::encode(&content)).unwrap();
+                }
+                Ok(result)
+            });
+            print!("{}", listing.as_deref().unwrap_or("invalid"));
+        }
+        "settings" => {
+            use emupilot_machine::{
+                host::Qemu,
+                model::{Arch, Firmware, fixtures},
+                settings::{Template, template},
+            };
+            let mut config = fixtures::sample();
+            if !text().contains("arm") {
+                config.arch = Arch::X86_64;
+            }
+            if text().contains("bios") {
+                config.firmware = Firmware::Bios;
+            }
+            let qemu = Qemu { dir: std::env::current_dir().unwrap(), version: (11, 2, 0) };
+            match template(&config, &qemu) {
+                None => (),
+                Some(Template::File(path)) => print!("{}", path.file_name().unwrap().to_str().unwrap()),
+                Some(Template::Blank(bytes)) => std::io::stdout().write_all(&bytes).unwrap(),
+            }
+        }
+        "encode" => std::io::stdout().write_all(base64::encode(&input).as_bytes()).unwrap(),
+        "decode" => match base64::decode(text()) {
+            Some(bytes) => std::io::stdout().write_all(&bytes).unwrap(),
+            None => eprintln!("invalid base64"),
+        },
+        "keys" => {
+            let mut result = String::new();
+            for line in text().split('\n') {
+                let name = keys::find(line).map(key).unwrap_or_default();
+                let chord = keys::chord(line).ok().map(|items| items.into_iter().map(key));
+                writeln!(result, "{name}|{}", codes(chord)).unwrap();
+            }
+            print!("{result}");
+        }
+        "type" => {
+            let items = keys::us_layout(text())
+                .ok()
+                .map(|items| items.into_iter().map(|k| u16::from(k.scancode) + 256 * u16::from(k.shift)));
+            print!("{}", codes(items));
+        }
+        _ => panic!("unknown mode"),
+    }
+}
+
+use emupilot_machine::{
+    catalog,
+    model::{Arch, fixtures},
+    plan,
+};
+fn catalog_query(mode: &str, text: &str) {
+    if mode == "catalog" {
+        for g in catalog::GUESTS {
+            println!(
+                "{}|{}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}",
+                g.id,
+                g.name,
+                g.family,
+                g.arch,
+                g.memory_mib,
+                g.min_memory_mib,
+                g.disk_gib,
+                g.cores,
+                g.firmware,
+                g.disk_bus,
+                g.nic,
+                g.adapter,
+                g.usb,
+                g.old_pc,
+                g.processor.unwrap_or(""),
+                g.easy_install
+            );
+        }
+        return;
+    }
+    for label in text.split('\n') {
+        if mode == "media" {
+            println!(
+                "{}|{}",
+                catalog::detect(label).map_or("", |g| g.id),
+                catalog::suggest(label).map_or("", |g| g.id)
+            );
+        } else {
+            for arch in [Arch::X86_64, Arch::Aarch64] {
+                let mut c = fixtures::sample();
+                c.guest = label.to_owned();
+                c.arch = arch;
+                c.display.adapter = emupilot_machine::model::Adapter::Auto;
+                println!(
+                    "{}|{}|{}|{:?}",
+                    catalog::guest(label, arch).id,
+                    plan::input_port(&c),
+                    plan::drive_port(&c),
+                    plan::effective_adapter(&c)
+                );
+            }
+        }
+    }
+}
+
+fn lifecycle(arm: bool) {
+    use emupilot_machine::qmp::Qmp;
+    use std::{
+        path::Path,
+        process::{Child, Command, Stdio},
+        time::Duration,
+    };
+
+    struct Machine(Child);
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let (binary, machine, cpu) = if arm {
+        ("qemu-system-aarch64", "virt,gic-version=3", "cortex-a72")
+    } else {
+        ("qemu-system-x86_64", "q35,vmport=off", "qemu64")
+    };
+    let socket = Path::new("benchmark.qmp");
+    assert!(!socket.exists());
+    let mut child = Machine(
+        Command::new(binary)
+            .args([
+                "-nodefaults",
+                "-no-user-config",
+                "-M",
+                machine,
+                "-cpu",
+                cpu,
+                "-accel",
+                "tcg",
+                "-m",
+                "128",
+                "-display",
+                "none",
+                "-S",
+                "-qmp",
+                "unix:benchmark.qmp,server=on,wait=off",
+            ])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let qmp = Qmp::connect_retry(socket, Duration::from_secs(10), || true, |_| {}).unwrap();
+    for command in
+        ["query-status", "cont", "query-status", "stop", "query-status", "system_reset", "query-status", "quit"]
+    {
+        let value = qmp.execute(command, Default::default()).unwrap();
+        if command == "query-status" {
+            println!("{}", value["status"].as_str().unwrap());
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn disk_cycle() {
+    use emupilot_machine::{host::Qemu, image::Images};
+    let folder = std::env::current_dir().unwrap();
+    assert!(folder.read_dir().unwrap().next().is_none());
+    let qemu = Qemu::locate(None).unwrap();
+    let images = Images { qemu: &qemu, folder: &folder };
+    let describe = |path| {
+        let info = images.info(path).unwrap();
+        println!("{}|{}|{}", info.format, info.virtual_size, info.backing_filename.unwrap_or_default());
+    };
+    let write_pattern = |path: &str, operation: &str| {
+        let output =
+            std::process::Command::new("qemu-io").args(["-f", "qcow2", "-c", operation, path]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    images.create("base.qcow2", 4 << 20, false).unwrap();
+    describe("base.qcow2");
+    write_pattern("base.qcow2", "write -P 0x57 0 4096");
+    images.resize("base.qcow2", 8 << 20).unwrap();
+    describe("base.qcow2");
+    images.create_overlay("layer.qcow2", "base.qcow2").unwrap();
+    describe("layer.qcow2");
+    write_pattern("layer.qcow2", "write -P 0xa3 65536 4096");
+    images.convert("layer.qcow2", "flat.qcow2", "qcow2", "", &|_| {}).unwrap();
+    describe("flat.qcow2");
+    images.rebase("layer.qcow2", None, &|_| {}).unwrap();
+    describe("layer.qcow2");
+}

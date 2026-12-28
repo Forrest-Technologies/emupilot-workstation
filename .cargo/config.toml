@@ -1,3 +1,7 @@
 # A freshly installed Windows has no Visual C++ runtime, and EmuPilot Tools has to run there.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[build]
+warnings = "deny"
+rustdocflags = ["-D", "warnings"]

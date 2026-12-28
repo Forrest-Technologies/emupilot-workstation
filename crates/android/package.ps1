@@ -31,7 +31,12 @@ try {
     $env:CC_aarch64_linux_android = $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
     $env:AR_aarch64_linux_android = "$clang\llvm-ar.exe"
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = '-C link-arg=-Wl,-z,max-page-size=16384'
-    cargo build --locked --target aarch64-linux-android -p emupilot-android -p emupilot-space --release
+    $diagnostic = $false
+    cargo build --color never --locked --target aarch64-linux-android -p emupilot-android -p emupilot-space --release 2>&1 | ForEach-Object {
+        if ("$_" -match '^\s*(warning|error|note|help|advice|info)(\[[^]]+\])?:') { $diagnostic = $true }
+        Write-Host $_
+    }
+    if ($diagnostic) { throw 'Cargo emitted a diagnostic.' }
     Test-ExitCode
     & "$tools\aapt2.exe" compile --dir "$PSScriptRoot\res" -o "$temp\res.zip"
     Test-ExitCode

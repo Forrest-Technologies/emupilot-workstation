@@ -1,0 +1,63 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import diagnostics
+import toolchain
+
+
+class Checks(unittest.TestCase):
+    def test_advice_is_a_failure(self):
+        report = dict(count=0, warnings=0, errors=0, advice=0, findings=[], dead={"dead_count": 0})
+        self.assertTrue(diagnostics.clean("lint", report))
+        for key in ("warnings", "advice", "errors", "count", "messages"):
+            self.assertFalse(diagnostics.clean("lint", {**report, key: 1}))
+
+    def test_warning_from_successful_build_script(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src").mkdir()
+            (root / "src/main.rs").write_text("fn main() {}")
+            (root / "Cargo.toml").write_text('[workspace]\n[package]\nname="probe"\nversion="0.1.0"\nedition="2024"')
+            (root / "build.rs").write_text('fn main() {println!("cargo::warning=diagnostic probe");}')
+            result = subprocess.run(["python3", ".github/check-cargo.py", "build", "--offline",
+                                     "--manifest-path", root / "Cargo.toml"], capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(b"diagnostic probe", result.stderr)
+            self.assertTrue((root / "target/debug/probe").is_file())
+
+    def test_passing_test_with_diagnostics(self):
+        observation = dict(stop="Complete", budget_reached=False, stdout="", stderr="", detail="")
+        report = dict(ok=True, picked=1, passed=1, executed=1, failed=0, omitted=0, refused=0, skipped=0,
+                      refusals=[], choices=[dict(refusal="", observation=observation)])
+        self.assertTrue(diagnostics.clean("test", report))
+        for field in ("detail", "stdout", "stderr"):
+            observation[field] = "warning"
+            self.assertFalse(diagnostics.clean("test", report))
+            observation[field] = ""
+
+    def test_no_unrecognized_success(self):
+        for out, err in [('{"ok":true}', ''), ('{"ok":true,"diagnostics":[]}', 'note'),
+                         ('{"ok":true,"diagnostics":["warning"]}', ''), ('new format', '')]:
+            with patch("diagnostics.subprocess.run", return_value=subprocess.CompletedProcess([], 0, out, err)):
+                with self.assertRaises(SystemExit):
+                    diagnostics.run("blood", "build")
+
+    def test_release_and_checksum(self):
+        host = toolchain.HOSTS[toolchain.platform.system(), toolchain.platform.machine()]
+        name = f"blood-99.7.1-{host}.tar.gz"
+        import json
+        release = dict(tag_name="v99.7.1", draft=False, prerelease=False,
+                       assets=[dict(name=name, digest="sha256:" + "0" * 64)])
+        self.assertEqual(toolchain.asset(release, host), ("v99.7.1", name, "0" * 64))
+
+        def download(url, dest):
+            dest.write_text(json.dumps(release) if url.endswith("/latest") else "damaged")
+
+        with tempfile.TemporaryDirectory() as directory, patch("toolchain.fetch", download):
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                toolchain.install(Path(directory))
+        with self.assertRaises(ValueError):
+            toolchain.asset({**release, "assets": []}, host)

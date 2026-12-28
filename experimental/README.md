@@ -1,0 +1,109 @@
+# Experimental Blood benchmarks
+
+Rust remains the application and the reference for behavior. The Blood executable is a
+benchmark tool. It launches disposable, diskless QEMU machines for testing. It cannot replace an installed copy of EmuPilot.
+
+## Run
+
+In an extracted benchmark archive run `python3 compare.py` with Python 3.10 or newer.
+The macOS ARM64 archive also includes `./emupilot-blood`, a native Blood
+profile browser. Select a guest to inspect its machine defaults. The crimson
+header, drop with a pulse line, window title and experimental label identify
+the build. Keep these visible as new screens are added. Linux archives currently
+contain the command-line tools only. Run `./blood-bench` without arguments for
+the build identity. Terminal comparisons respect `NO_COLOR`.
+
+From a checkout with stable Rust, curl and Python 3.12 or newer, run
+`bash experimental/build.sh` from the repository root. Every build resolves the
+latest published [Blood](https://blood-lang.org/) release and verifies the host
+archive against GitHub's SHA-256 digest. There is no older compiler fallback.
+The version and digest in `toolchains.txt` identify the run. Daily CI checks
+catch upstream changes between PRs. Advice, warnings, errors, unexpected output
+and unrecognized diagnostic formats fail the Blood checks. On macOS with SDK 27.2,
+use `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` if installed.
+Output goes to `target/experimental`. The isolated Rust harness uses the application
+crates and starts from the workspace lockfile. The Blood program runs independently.
+
+Both binaries read stdin. The modes are `encode` and `decode` for Base64, `keys`
+for newline-separated key names and chords, `type` for US keyboard text, `settings` for BIOS and UEFI template selection, and
+`workspace` for shared home screen data. Comparisons check stdout and stderr,
+including malformed cases. Key codes use bit 8 for extended keys or shifted text.
+Keyboard error strings are normalized to `invalid` for comparison.
+
+The `model` mode compares VM names, ASCII filenames, single-file paths and
+unicast MAC addresses against Rust. The problems mode reads VM JSON from stdin
+and compares startup checks for CPU, memory, firmware, storage, device IDs,
+network adapters and board options. It does not implement the full saved VM schema.
+
+The `catalog`, `media` and `hardware` modes compare guest defaults, label detection,
+filename suggestions, USB ports and automatic display selection. The `iso` mode
+lists files from the requested directory in a `media.iso` fixture. The reader uses
+sector reads and applies the Rust limit of 256 MiB per extent.
+
+The library comparison covers discovery depth, mixed extensions, hidden files and
+directory symlinks, multiline names and raw Linux filename bytes. The creation comparison writes diskless configurations in
+disposable directories for every guest. Rust loads the Blood files. The runner
+compares the JSON fields after validating and removing generated UUIDs and MAC
+addresses. With QEMU present, the comparison also creates each recommended
+sparse QCOW2 disk, verifies its format, integrity and virtual size, and checks
+the setup image bytes. A failing image tool tests partial disk cleanup. Run
+creation modes only in private, empty temporary folders.
+
+Install QEMU including `qemu-img` and `qemu-io`, then pass `--require-qemu` to include mandatory live comparisons.
+The runner uses temporary directories for `disk`, `vm-arm64` and `vm-x64`.
+Without that flag, missing tools are reported as skipped. CI requires all three.
+The Rust reference uses its Unix socket monitor. Blood uses QMP over child
+process pipes. Neither launches an installed OS in this test.
+
+The runner warms up both binaries, alternates order and reports median elapsed
+milliseconds over five samples. Pass `--samples 10` to change this. Times include
+process startup, pipes and serialization. They do not measure VM performance.
+
+## Before every PR
+
+Fetch the target branch, then run `bash experimental/pre-pr.sh origin/develop`
+(substitute the actual target). Read `target/experimental/GAPS.md` before
+opening the PR. Report affected behavior, unmapped files, comparison results
+and platform limitations to Steven first. Include the findings in the PR.
+For a quick inventory without building, run `python3 experimental/gaps.py`.
+A branch push runs the comparison against develop. A PR uses its own base.
+Each CI host publishes its own gap analysis in the job summary.
+
+## Keep the port current
+
+1. For every Rust change, run `python3 experimental/parity.py`. It identifies
+   changed crates and mapped files, including build and dependency inputs. Untracked, non-ignored files are included.
+2. Port changed behavior in the same PR. Add representative success and error cases
+   to `compare.py`. Register new source pairs in `PORTS` and update coverage below.
+3. Run `bash experimental/build.sh`. After reviewing the changes, run
+   `python3 experimental/parity.py --record` and include the reviewed manifest.
+   A digest records review only. It cannot establish behavioral equivalence.
+4. The benchmark workflow checks the manifest and reruns comparisons on PRs.
+   The release workflow attaches separate Linux x64, Linux ARM64 and macOS ARM64 archives with checksums only
+   after both the benchmark checks and Rust publication succeed.
+
+## Coverage and remaining work
+
+- Machine Base64, keyboard scan codes, chords, US layout, UEFI variable templates and workspace home data
+  have differential tests. No claim of exhaustive input equivalence.
+- The 41 guest profiles, ISO directory lookup, QCOW2 creation, resize, overlays,
+  conversion, rebase and diskless QEMU state transitions have comparison cases.
+- Remaining machine model behavior, storage, display, networking, concurrent QMP and guest protocols
+  still need ports. Then port core orchestration, guest tools, MCP and Spaces.
+- Windows, macOS, Linux and Android app front ends, integration tests and
+  full-system benchmarks remain outstanding. Keep Rust as the only app package.
+
+## Pickup checklist
+
+1. Fetch the current integration branch and run the pre-PR check above with
+   `--require-qemu`. Check the toolchain identities, the branch delta and
+   skipped cases in the generated report before interpreting any timings.
+2. Extend creation to existing disks, import, compression and preallocation.
+   Verify name collisions and round trips with unknown JSON fields.
+3. Connect the native profile browser to the machine library and creation
+   flow. Preserve the Blood header and window title. Verify keyboard access,
+   resizing and selections in running windows.
+4. Compare real launch plans and installed guest sessions before measuring
+   startup, responsiveness, CPU and memory on each supported platform.
+5. Keep platform results separate. A native macOS render and an emulated
+   Linux x64 command-line check do not verify Windows, Android or Linux ARM64.

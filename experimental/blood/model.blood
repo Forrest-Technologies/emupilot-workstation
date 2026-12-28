@@ -1,0 +1,335 @@
+namespace emupilot
+
+pub fn valid_mac(mac: str) -> bool {
+    let parts = mac.split(":")
+    if parts.len() != 6 { return false }
+    for part in parts {
+        if part.len() != 2 || !std.text.is_ascii_hexdigit(part.byte(0)) ||
+           !std.text.is_ascii_hexdigit(part.byte(1)) { return false }
+    }
+    "02468aceACE".contains(mac[1..2])
+}
+
+pub fn own_file(name: str, windows: bool) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") &&
+        !name.contains("\\") && !(windows && name.contains(":"))
+}
+
+pub fn ascii_only(name: str) -> str {
+    if name.len() == std.text.char_count(name) { return name.clone() }
+    let result = ""
+    let i: u64 = 0
+    while i < name.len() {
+        let cp = std.text.scalar_at(name, i)
+        if cp < 128 { std.text.push_scalar(mut result, cp) }
+        else {
+            result.push("_")
+            std.text.push_hex_u64(mut result, cp.to_u64(), 0)
+        }
+        i += std.text.scalar_len(name.byte(i))
+    }
+    if result.len() <= 80 { return result }
+    let hash: u64 = 0x811c9dc5
+    for j in 0..name.len() { hash = ((hash ^ name.byte(j).to_u64()) * 0x01000193) & 0xffffffff }
+    let short = result[0..71].clone()
+    short.push("_")
+    std.text.push_hex_u64(mut short, hash, 8)
+    short
+}
+
+fn space(cp: u32) -> bool {
+    (cp >= 9 && cp <= 13) || cp == 32 || cp == 133 || cp == 160 || cp == 5760 ||
+        (cp >= 8192 && cp <= 8202) || cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288
+}
+
+fn escaped(cp: u32) -> str {
+    match cp {
+        9 => "\\t", 10 => "\\n", 13 => "\\r", 34 => "\\\"", 92 => "\\\\",
+        _ => {
+            if cp >= 32 && cp < 127 { return std.text.from_scalar(cp) }
+            let hex = std.text.fmt_hex_u64(cp.to_u64(), 0)
+            "\\u{$hex}"
+        },
+    }
+}
+
+pub fn name_problem(name: str) -> str {
+    let first_space = true
+    let last_space = true
+    let empty = true
+    let bad: Option<u32> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        let cp = std.text.scalar_at(name, i)
+        last_space = space(cp)
+        if i == 0 { first_space = last_space }
+        if !last_space { empty = false }
+        if bad is .None && (cp < 32 || (cp >= 127 && cp < 160) || "<>:\"/\\|?*".contains(std.text.from_scalar(cp))) {
+            bad = .Some(cp)
+        }
+        i += std.text.scalar_len(name.byte(i))
+    }
+    if empty { return "Enter a name for the virtual machine." }
+    if first_space || last_space || name.ends_with(".") {
+        return "The name cannot start or end with a space, or end with a period."
+    }
+    if std.text.char_count(name) > 80 { return "The name is too long. Use 80 characters or fewer." }
+    if bad is .Some(cp) {
+        let text = escaped(cp)
+        return "The name cannot contain the character '$text'."
+    }
+    let stem = lower_ascii(name.split(".")[0], false)
+    let numbered = stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+                   stem.byte(3) >= 48 && stem.byte(3) <= 57
+    if numbered || stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" {
+        return "'$name' is reserved by Windows. Choose another name."
+    }
+    ""
+}
+
+test "VM names and unicast addresses" {
+    assert valid_mac("52:54:00:af:22:3C")
+    assert !valid_mac("53:54:00:af:22:3C")
+    assert name_problem("Mac Studio") == ""
+    assert name_problem("Com0.img") != ""
+    assert ascii_only("München") == "M_fcnchen"
+    assert !own_file("C:drive", true)
+}
+
+fn valid_ip(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 || part.len() > 1 && part.starts_with("0") { return false }
+        let value: u64 = 0
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return false }
+            value = value * 10 + part.byte(i).to_u64() - 48
+        }
+        if value > 255 { return false }
+    }
+    true
+}
+
+fn valid_id(id: str) -> bool {
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 45 && c != 95 { return false }
+    }
+    !id.is_empty()
+}
+
+fn keys_of(obj: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let cursor = obj
+    let keys = Vec.new<str>()
+    while cursor.next_field()? is .Some(field) { keys.push(field.key_str()?) }
+    keys.sort()
+    keys
+}
+
+fn check_file(mut issues: str, path: str) {
+    if !name_problem(path).is_empty() {
+        issues.push("'$path' has to be the name of a file in the virtual machine's folder.\n")
+    }
+}
+
+fn board_problems(mut issues: str, board: std.json.Cursor, arm: bool) fails { std.json.Bad } {
+    if board.opt_str("firmware")? is .Some(file) { check_file(mut issues, file) }
+    let acpi = false
+    if board.get_field("acpi_tables")? is .Some(tables) {
+        let cursor = tables
+        while cursor.next_elem()? is .Some(file) {
+            acpi = true
+            check_file(mut issues, file.as_str()?)
+        }
+    }
+    let config = Vec.new<str>()
+    if board.get_field("config_files")? is .Some(files) {
+        config = keys_of(files)?
+        for key in config { check_file(mut issues, files.field(key)?.as_str()?) }
+    }
+    if board.get_field("identity")? is .Some(identity) {
+        let allowed: Vec<str> = ["manufacturer", "product", "version", "serial", "sku", "family"]
+        for key in keys_of(identity)? {
+            if !allowed.contains(key) {
+                issues.push("A machine's identity has no '$key', only manufacturer, product, version, serial, sku, family.\n")
+            }
+        }
+    }
+    for key in config {
+        if !key.starts_with("opt/") || key.len() > 55 || !std.text.is_ascii(key) {
+            issues.push("'$key' has to start with 'opt/' and have at most 55 characters.\n")
+        }
+    }
+    if arm && board.bool_or("old_pc", false)? { issues.push("Older PC hardware needs an x64 virtual machine.\n") }
+    if arm && acpi { issues.push("ACPI tables can only be added to x64 virtual machines.\n") }
+}
+
+fn network_problems(mut issues: str, devices: std.json.Cursor, arm: bool) fails { std.json.Bad } {
+    let supported: Vec<str> = ["virtio", "e1000e", "usb-net", "vmxnet3", "igb", "e1000", "rtl8139"]
+    let isa: u64 = 0
+    let unsupported = false
+    let details = ""
+    let nics = devices
+    while nics.next_elem()? is .Some(nic) {
+        let model = nic.field("model")?.as_str()?
+        if arm && !supported.contains(model) { unsupported = true }
+        if model == "ne2k-isa" { isa += 1 }
+        let mac = nic.field("mac")?.as_str()?
+        if !valid_mac(mac) { details.push("'$mac' is not a valid unicast MAC address.\n") }
+        if nic.get_field("forwards")? is .Some(forwards) {
+            let cursor = forwards
+            while cursor.next_elem()? is .Some(rule) {
+                let host = rule.str_or("host_ip", "")?
+                if !host.is_empty() && !valid_ip(host) {
+                    details.push("'$host' is not a valid IPv4 address to forward from.\n")
+                }
+            }
+        }
+    }
+    if unsupported { issues.push("This kind of machine has no place for one of its network adapters.\n") }
+    if isa > 1 { issues.push("Only one network adapter can be on the ISA bus, where each has a fixed place.\n") }
+    issues.push(details)
+}
+
+fn valid_uuid(id: str) -> bool {
+    if !std.text.is_ascii(id) { return false }
+    let body = if id.len() == 38 && id.starts_with("{") && id.ends_with("}") { id[1..37].clone() }
+               else if id.len() == 45 && id.starts_with("urn:uuid:") { id[9..45].clone() }
+               else { id.clone() }
+    if body.len() != 32 && body.len() != 36 { return false }
+    for i in 0..body.len() {
+        if body.len() == 36 && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if body.byte(i) != 45 { return false }
+        } else if !std.text.is_ascii_hexdigit(body.byte(i)) { return false }
+    }
+    true
+}
+
+fn valid_nic(device: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let models: Vec<str> = ["virtio", "e1000e", "usb-net", "vmxnet3", "igb", "e1000", "rtl8139",
+                             "pcnet", "e1000-82545em", "i82559er", "tulip", "ne2k-pci", "ne2k-isa"]
+    if !models.contains(device.field("model")?.as_str()?) { return false }
+    let network = device.field("network")?
+    let kind = network.field("kind")?.as_str()?
+    if kind == "bridged" || kind == "lan-segment" { let _ = network.field("name")?.as_str()? }
+    else if kind != "nat" && kind != "host-only" { return false }
+    let _ = device.field("mac")?.as_str()?
+    if device.get_field("forwards")? is .Some(forwards) {
+        let cursor = forwards
+        while cursor.next_elem()? is .Some(rule) {
+            let _ = rule.field("udp")?.as_bool()?
+            if rule.field("host_port")?.as_u64()? > 65535 || rule.field("guest_port")?.as_u64()? > 65535 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn valid_device(device: std.json.Cursor, group: str) -> bool fails { std.json.Bad } {
+    if group == "serial_ports" {
+        let target = device.field("target")?
+        let kind = target.field("kind")?.as_str()?
+        if kind == "tcp" { return target.field("path")?.as_u64()? <= 65535 }
+        if kind != "file" { return false }
+        let _ = target.field("path")?.as_str()?
+        return true
+    }
+    if group == "disks" {
+        let _ = device.field("file")?.as_str()?
+        let _ = device.bool_or("independent", false)?
+        let buses: Vec<str> = ["ide", "nvme", "sata", "scsi", "virtio", "usb"]
+        return buses.contains(device.field("bus")?.as_str()?)
+    }
+    let _ = device.bool_or("connect_at_power_on", true)?
+    if group == "nics" { return valid_nic(device)? }
+    let kind = device.str_or("kind", "disc")?
+    if kind != "disc" && kind != "floppy" { return false }
+    if device.get_field("media")? is .Some(media) {
+        let source = media.field("kind")?.as_str()?
+        if source == "none" { return true }
+        if source != "image" && source != "host-drive" { return false }
+        let _ = media.field("path")?.as_str()?
+    }
+    true
+}
+
+pub fn problems(input: [u8]) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(input)
+    let cursor = root
+    cursor.skip_value()?
+    if !cursor.at_end() { return "invalid" }
+    let name = root.field("name")?.as_str()?
+    let _ = root.field("guest")?.as_str()?
+    if !valid_uuid(root.field("id")?.as_str()?) { return "invalid" }
+    let arch = root.field("arch")?.as_str()?
+    if arch != "x86_64" && arch != "aarch64" { return "invalid" }
+    let firmware = root.field("firmware")?.as_str()?
+    if firmware != "uefi" && firmware != "bios" && firmware != "uefi-secure" { return "invalid" }
+    let cpu = root.field("cpu")?
+    let sockets = cpu.field("sockets")?.as_u64()?
+    let cores = cpu.field("cores")?.as_u64()?
+    let memory = root.field("memory_mib")?.as_u64()?
+    let version = root.field("format")?.as_u64()?
+    if version > 0xffffffff || sockets > 0xffffffff || cores > 0xffffffff { return "invalid" }
+    let issues = name_problem(name)
+    if !issues.is_empty() { issues.push("\n") }
+    if sockets == 0 || cores == 0 {
+        issues.push("The virtual machine needs at least one processor.\n")
+    }
+    let arm = arch == "aarch64"
+    let least: u64 = if arm { 64 } else { 4 }
+    if memory < least {
+        issues.push("The virtual machine needs at least $least MB of memory.\n")
+    }
+    if arm && firmware == "bios" { issues.push("ARM64 virtual machines always use UEFI firmware.\n") }
+    if arm && firmware == "uefi-secure" { issues.push("The bundled ARM64 firmware does not include Secure Boot.\n") }
+    let ide: u64 = 0
+    let discs: u64 = 0
+    let floppies: u64 = 0
+    let ids = Vec.new<str>()
+    let groups: Vec<str> = ["disks", "drives", "nics", "serial_ports"]
+    for group in groups {
+        if root.get_field(group)? is .Some(devices) {
+            let cursor = devices
+            while cursor.next_elem()? is .Some(device) {
+                if !valid_device(device, group)? { return "invalid" }
+                ids.push(device.field("id")?.as_str()?)
+                if group == "disks" && device.field("bus")?.as_str()? == "ide" { ide += 1 }
+                if group == "drives" {
+                    if device.str_or("kind", "disc")? == "disc" { discs += 1 } else { floppies += 1 }
+                }
+            }
+        }
+    }
+    if version > 1 {
+        return "'$name' was created by a newer version of EmuPilot Workstation.\n"
+    }
+    if arm && ide > 0 { issues.push("ARM64 virtual machines have no IDE disks. Use another type.\n") }
+    let old = false
+    if root.get_field("options")? is .Some(options) {
+        if options.get_field("board")? is .Some(board) { old = board.bool_or("old_pc", false)? }
+    }
+    if !arm && (old || ide > 0) {
+        if firmware == "uefi-secure" { issues.push("Secure Boot is not available with IDE disks and other older PC hardware.\n") }
+        if ide + discs > 4 { issues.push("There is room for four IDE disks and CD/DVD drives together.\n") }
+    }
+    if arm && floppies > 0 { issues.push("ARM64 virtual machines have no floppy drives.\n") }
+    if floppies > 2 { issues.push("There is room for two floppy drives.\n") }
+    ids.sort()
+    let duplicate = false
+    let invalid = ""
+    for i in 0..ids.len() {
+        if i > 0 && ids[i] == ids[i - 1] { duplicate = true; continue }
+        let id = ids[i]
+        if !valid_id(id) { invalid.push("'$id' is not a valid device identifier.\n") }
+    }
+    if duplicate { issues.push("Two devices share the same identifier.\n") }
+    issues.push(invalid)
+    if root.get_field("nics")? is .Some(devices) { network_problems(mut issues, devices, arm)? }
+    if root.get_field("options")? is .Some(options) {
+        if options.get_field("board")? is .Some(board) { board_problems(mut issues, board, arm)? }
+    }
+    issues
+}

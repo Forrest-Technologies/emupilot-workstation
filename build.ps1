@@ -24,7 +24,12 @@ function Build-Package([string]$Package, [string]$Architecture) {
     $vc = $toolset.Directory.Parent.Parent.Parent.Parent.Parent.FullName
     $setup = Join-Path $vc 'Auxiliary\Build\vcvarsall.bat'
     $environment = if ($Architecture -eq $hostArch) { $hostArch } else { "$($hostArch)_$Architecture" }
-    cmd /d /c "`"$setup`" $environment >nul && cargo build --locked --release --package $Package --target $($guests[$Architecture])"
+    $diagnostic = $false
+    cmd /d /c "`"$setup`" $environment >nul && cargo build --color never --locked --release --package $Package --target $($guests[$Architecture])" 2>&1 | ForEach-Object {
+        if ("$_" -match '^\s*(warning|error|note|help|advice|info)(\[[^]]+\])?:') { $diagnostic = $true }
+        Write-Host $_
+    }
+    if ($diagnostic) { throw 'Cargo emitted a diagnostic.' }
     if ($LASTEXITCODE -ne 0) { throw "Building $Package for $Architecture failed" }
 }
 

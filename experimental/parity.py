@@ -1,0 +1,66 @@
+"""Track reviewed Rust inputs separately from behavioral comparisons."""
+import argparse
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BASELINE = ROOT / "experimental/parity.json"
+PORTS = {
+    "crates/core/src/library.rs": "library.blood",
+    "crates/machine/src/model.rs": "model.blood",
+    "crates/machine/src/catalog.rs": "catalog.blood",
+    "crates/machine/src/plan.rs": "catalog.blood",
+    "crates/machine/src/iso.rs": "iso.blood",
+    "crates/machine/src/qmp.rs": "qmp.blood",
+    "crates/machine/src/image.rs": "image.blood",
+    "crates/machine/src/base64.rs": "base64.blood",
+    "crates/machine/src/settings.rs": "settings.blood",
+    "crates/machine/src/keys.rs": "keys.blood",
+    "crates/workspace-ui/src/lib.rs": "home.blood",
+}
+
+
+def inventory():
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.ps1"],
+        cwd=ROOT,
+    ).decode().split("\0")
+    groups = {}
+    for name in sorted(filter(None, paths)):
+        path = ROOT / name
+        if not path.is_file():
+            raise SystemExit(f"Missing tracked input {name}")
+        group = name.split("/")[1] if name.startswith("crates/") else "workspace"
+        digest = groups.setdefault(group, hashlib.sha256())
+        digest.update(name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    paired = {}
+    for source, port in PORTS.items():
+        paired[source] = {
+            "rust": hashlib.sha256((ROOT / source).read_bytes()).hexdigest(),
+            "blood": hashlib.sha256((ROOT / "experimental/blood" / port).read_bytes()).hexdigest(),
+        }
+    return {"reviewed_inputs": {k: h.hexdigest() for k, h in groups.items()}, "comparisons": paired}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--record", action="store_true", help="record reviewed inputs after comparing both builds")
+    args = parser.parse_args()
+    current = inventory()
+    if args.record:
+        BASELINE.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n")
+        return
+    previous = json.loads(BASELINE.read_text())
+    for section, entries in current.items():
+        old = previous.get(section, {})
+        for name in sorted(old.keys() | entries.keys()):
+            if old.get(name) != entries.get(name):
+                print(f"Review {section}: {name}")
+    if previous != current:
+        raise SystemExit("Experimental inputs changed. Follow experimental/README.md before recording.")
+
+
+if __name__ == "__main__":
+    main()

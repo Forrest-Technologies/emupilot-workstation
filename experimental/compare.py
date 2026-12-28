@@ -1,0 +1,344 @@
+"""Run identical byte streams through the two release binaries."""
+import argparse
+import base64
+import json
+import os
+import platform
+import random
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+PROGRAMS = [ROOT / "rust-bench", ROOT / "blood-bench"]
+
+
+def run(program, mode, data, cwd):
+    start = time.perf_counter_ns()
+    proc = subprocess.run([program, mode], input=data, cwd=cwd, capture_output=True, check=True, timeout=60)
+    elapsed = time.perf_counter_ns() - start
+    return (proc.stdout, proc.stderr), elapsed
+
+
+def compare(mode, data, samples=0, cwd=None):
+    expected, _ = run(PROGRAMS[0], mode, data, cwd)
+    times = {p.name: [] for p in PROGRAMS}
+    for i in range(samples + 1):
+        for program in PROGRAMS[::(-1 if i % 2 else 1)]:
+            result, elapsed = run(program, mode, data, cwd)
+            if result != expected:
+                raise ValueError(f"{mode} mismatch on {len(data)} bytes: "
+                                 f"{str(expected)[:150]} vs {str(result)[:150]}")
+            if i:
+                times[program.name].append(elapsed)
+    if samples:
+        return {name: statistics.median(ns) / 1e6 for name, ns in times.items()}
+
+
+def disc(joliet):
+    image = bytearray(25 * 2048)
+
+    def record(at, name, sector, length, directory=False):
+        size = (34 + len(name)) & ~1
+        image[at] = size
+        image[at + 2:at + 6] = sector.to_bytes(4, "little")
+        image[at + 10:at + 14] = length.to_bytes(4, "little")
+        image[at + 25] = 2 if directory else 0
+        image[at + 32] = len(name)
+        image[at + 33:at + 33 + len(name)] = name
+        return at + size
+
+    for sector, kind in [(16, 1), (17, 2 if joliet else 255), (18, 255)]:
+        pos = sector * 2048
+        image[pos:pos + 6] = bytes([kind]) + b"CD001"
+        image[pos + 40:pos + 72] = b"Ubuntu ARM64".ljust(32)
+        if kind == 2:
+            image[pos + 88:pos + 91] = b"%/E"
+        record(pos + 156, bytes([0]), 21 if kind == 2 else 20, 2048, True)
+    root = 21 if joliet else 20
+    codec = "utf-16-be" if joliet else "utf-8"
+    at = record(root * 2048, bytes([0]), root, 2048, True)
+    at = record(at, bytes([1]), root, 2048, True)
+    at = record(at, "Drivers".encode(codec), 22, 4096, True)
+    record(at, "README.;1".encode(codec), 24, 4)
+    record(22 * 2048, "Driver File.inf;1".encode(codec), 24, 8)
+    record(23 * 2048, "测试😀.bin;2".encode(codec), 24, 256)
+    image[24 * 2048:24 * 2048 + 256] = bytes(range(256))
+    return image
+
+
+def compare_discs():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "media.iso"
+        for joliet in [True, False]:
+            image = disc(joliet)
+            path.write_bytes(image)
+            root = (21 if joliet else 20) * 2048
+            assert image[root + 32:root + 34] == bytes([1, 0])
+            assert image[root + 66:root + 68] == bytes([1, 1])
+            for program in PROGRAMS:
+                listing, _ = run(program, "iso", b"", tmp)
+                if listing != (b"Ubuntu ARM64\nREADME|AAECAw==\n", b""):
+                    raise ValueError(f"Unexpected root directory: {listing}")
+            for folder in [b"", b"/DRIVERS/", b"missing", b"README/child"]:
+                compare("iso", folder, cwd=tmp)
+            with path.open("r+b") as file:
+                file.truncate(5 << 30)
+            compare("iso", b"drivers", cwd=tmp)
+            for damaged in [image[:-2048], image[:300], b""]:
+                path.write_bytes(damaged)
+                compare("iso", b"drivers", cwd=tmp)
+            image[22 * 2048 + 10:22 * 2048 + 14] = (2**32 - 1).to_bytes(4, "little")
+            path.write_bytes(image)
+            compare("iso", b"drivers", cwd=tmp)
+
+
+def compare_creation(ids, sizes=None):
+    outputs = []
+    for program in PROGRAMS:
+        with tempfile.TemporaryDirectory() as directory:
+            logs, _ = run(program, "create-disks" if sizes else "create", b"", directory)
+            if logs != (b"", b""):
+                raise ValueError(f"{program.name} emitted diagnostics during creation: {logs}")
+            configs = {}
+            identifiers = set()
+            expected_files = set()
+            for path in Path(directory).glob("*.ftvm"):
+                expected_files.add(path.name)
+                raw = path.read_bytes()
+                doc = json.loads(raw)
+                identifier = uuid.UUID(doc.pop("id"))
+                mac = doc["nics"][0].pop("mac")
+                if identifier.version != 4 or identifier in identifiers or not re.fullmatch("52:54:00(:[0-9a-f]{2}){3}", mac):
+                    raise ValueError(f"{program.name} invalid UUID or MAC for {path.name}")
+                identifiers.add(identifier)
+                if path.name != doc["name"] + ".ftvm":
+                    raise ValueError(f"Incorrect VM filename {path.name}")
+                if sizes:
+                    image = doc["disks"][0]["file"]
+                    volume = doc["setup_volume"]
+                    expected_files.update([image, volume])
+                    info = json.loads(subprocess.check_output(
+                        ["qemu-img", "info", "--output=json", image], cwd=directory, timeout=30))
+                    if (info["format"] != "qcow2" or info["virtual-size"] != sizes[doc["guest"]]
+                            or "backing-filename" in info):
+                        raise ValueError(f"Unexpected disk info {info}")
+                    subprocess.run(["qemu-img", "check", "-q", image], cwd=directory, check=True, timeout=30)
+                    expected = bytes([0, 255, ids.index(doc["guest"]), 13, 10])
+                    if (Path(directory) / volume).read_bytes() != expected:
+                        raise ValueError(f"Bad setup media for {path.name}")
+                configs[path.name] = doc
+                if program == PROGRAMS[1]:
+                    status, _ = run(PROGRAMS[0], "problems", raw, directory)
+                    if status != (b"", b""):
+                        raise ValueError(f"Rust failed to load Blood VM {path.name}: {status}")
+            if set(os.listdir(directory)) != expected_files:
+                raise ValueError(f"{program.name} unexpected VM files")
+            if sorted(c["guest"] for c in configs.values()) != sorted(ids):
+                raise ValueError(f"{program.name} did not create every guest profile")
+            outputs.append(configs)
+    reference, blood = outputs
+    for path, config in reference.items():
+        if blood.get(path) != config:
+            fields = [key for key in config.keys() | blood[path].keys() if config.get(key) != blood[path].get(key)]
+            raise ValueError(f"Creation mismatch for {path} in {fields}")
+
+
+def check_creation_failure():
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "vm"
+        folder.mkdir()
+        tool = Path(tmp) / "qemu-img"
+        tool.write_text('#!/bin/sh\nset -eu\nprintf partial > "$7"\ntouch ../attempted\nexit 1\n')
+        tool.chmod(0o700)
+        result = subprocess.run([PROGRAMS[1], "create-disks"], cwd=folder, capture_output=True,
+                                env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"]}, timeout=30)
+        if not result.returncode or not (Path(tmp) / "attempted").exists() or list(folder.iterdir()):
+            raise ValueError("Partial disk was not rolled back after qemu-img failed")
+        for name in [b"existing.ftvm"] + ([b"raw-\xff"] if sys.platform.startswith("linux") else []):
+            path = folder / os.fsdecode(name)
+            path.write_bytes(b"keep")
+            result = subprocess.run([PROGRAMS[1], "create"], cwd=folder, capture_output=True, timeout=30)
+            if not result.returncode or list(folder.iterdir()) != [path] or path.read_bytes() != b"keep":
+                raise ValueError("Creation must leave occupied scratch directories untouched")
+            path.unlink()
+
+
+def compare_library():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "machines"
+        compare("library", b"", cwd=tmp)
+        (root / "archive" / "old").mkdir(parents=True)
+        (root / "directory.ftvm").mkdir()
+        for name in [".ftvm", "one.ftvm", "two.FtVm", "config.ftvm.bak", "notes", "archive/.hidden.ftvm",
+                     "archive/old/テスト.ftvm", "directory.ftvm/vm.ftvm"]:
+            (root / name).touch()
+        (root / "loop").symlink_to(root, target_is_directory=True)
+        (root / "linked.ftvm").symlink_to(root / "one.ftvm")
+        (root / "absent.ftvm").symlink_to(root / "missing")
+        (root / "two\nlines.ftvm").touch()
+        if sys.platform.startswith("linux"):
+            raw = os.fsencode(root) + b"/raw-\xff"
+            os.mkdir(raw)
+            for name in [raw + b".FTVM", raw + b"/child.ftvm", raw + b"/\xfe.ftvm"]:
+                with open(name, "xb"):
+                    pass
+        for depth in range(4):
+            compare("library", b"+" * depth, cwd=tmp)
+        target = root.rename(Path(tmp) / "selected")
+        root.symlink_to(target, target_is_directory=True)
+        compare("library", b"++", cwd=tmp)
+
+
+def compare_configs():
+    base = dict(format=1, id="d61fc3cc-f169-4910-84f1-5e758acd7488", name="Bench", guest="other-arm64",
+                arch="aarch64", firmware="uefi", cpu=dict(sockets=1, cores=2), memory_mib=64)
+    drives = [dict(id=f"disc{i}") for i in range(4)] + [dict(id=f"fd{i}", kind="floppy") for i in range(3)]
+    disks = [dict(id="disc0", file="disk.qcow2", bus="ide")]
+    rules = [dict(host_ip=host, host_port=2200, guest_port=22, udp=False)
+             for host in ["", "0.0.0.0", "127.0.0.1", "0.0.0.256", "00.0.0.0", "1.2.3", "::1"]]
+    nics = [dict(id=key, model="ne2k-isa", mac="ff:00:11:22:33:44", network=dict(kind="nat"), forwards=rules)
+            for key in ["b?", "a!", "a!"]]
+    board = dict(old_pc=True, acpi_tables=["ok.aml", "a/invalid"], firmware="nul",
+                 config_files={"opt/é": "a", "z": "..", "opt/" + "a" * 52: "valid", "a": "CON"},
+                 identity={"version": "1", "bad": "field"})
+    with tempfile.TemporaryDirectory() as tmp:
+        for updates in [{}, dict(id="invalid"), dict(arch="arm"), dict(firmware="unknown"), dict(memory_mib=-1),
+                        dict(cpu=dict(sockets=2**32, cores=1)), dict(guest=None), dict(format=2), dict(firmware="bios", memory_mib=63), dict(arch="x86_64", memory_mib=3),
+                        dict(name="Lpt0.img", cpu=dict(sockets=0, cores=0)), dict(options=dict(board=board)),
+                        dict(serial_ports=[dict(id="", target=dict(kind="tcp", path=1234))]),
+                        dict(drives=[dict(id="fd0", kind="invalid")]), dict(disks=[dict(id="disk0", bus="virtio")]),
+                        dict(drives=[dict(id="cd0", media=dict(kind="image"))]),
+                        dict(disks=[dict(id="disk0", file="drive", bus="bad")]),
+                        dict(serial_ports=[dict(id="serial0", target=dict(kind="tcp", path=65536))]),
+                        dict(nics=[dict(nics[0], model="missing")]), dict(nics=[dict(nics[0], network={})]),
+                        dict(nics=nics), dict(drives=drives, disks=disks),
+                        dict(arch="x86_64", firmware="uefi-secure", drives=drives, disks=disks, nics=nics),
+                        dict(firmware="uefi-secure", drives=drives, disks=disks, nics=nics, options=dict(board=board))]:
+            compare("problems", json.dumps({**base, **updates}).encode(), cwd=tmp)
+        compare("problems", json.dumps(base).encode() + b" \n", cwd=tmp)
+        for broken in [b"", b"{}", b"{", b"null", json.dumps(base).encode() + b"{}"]:
+            compare("problems", broken, cwd=tmp)
+
+
+def main():
+    if sys.stderr.isatty():
+        title = " 🩸  EmuPilot BLOOD   /   EXPERIMENTAL BENCHMARKS "
+        if "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb":
+            title = f"\033[1;97;48;2;153;10;44m{title}\033[0m"
+        print(title, file=sys.stderr)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--require-qemu", action="store_true")
+    args = parser.parse_args()
+    if args.samples < 1:
+        parser.error("samples must be positive")
+    rng = random.Random(37)
+    for n in [*range(10), 63, 64, 65, 255, 256, 257, 65537]:
+        data = rng.randbytes(n)
+        compare("encode", data)
+        encoded = base64.b64encode(data)
+        compare("decode", encoded)
+        compare("decode", encoded[:n] + b" \t\n\r\f" + encoded[n:])
+    for data in [b"=", b"a", b"AA", b"Zm9v!", b"Zg==x", b"\v", b"Zg====", b"Zm 9v\n"]:
+        compare("decode", data)
+    printable = bytes(range(32, 127))
+    keys = b"\n".join([bytes([c]) for c in printable] +
+                      [f"F{i}".encode() for i in range(27)] +
+                      ["Kp0".encode(), b"ctrl++", b"ctrl+CTRL+z", b" Alt + F4 ", b"Page_Down",
+                       b"Super_L", b"ctrl+nothing", b"ArrowLeft", b"ctrl+shift+Escape", b""])
+    compare("keys", keys)
+    for data in [b"", printable, b"aB \"\r\n\t\b", b"\r", "ß".encode()]:
+        compare("type", data)
+    for name in ["", " ", ".", "..", "linux", "aux", "auxiliary", "CON.img", "prn", "nUl", "COM0",
+                 "Lpt9.txt", "COM10", "a.", " a", "a ", "/tmp", "a\\b", "A:B", "a/b", "a/..",
+                 "a" * 81, "🦀" * 80, "🦀" * 81, "é" * 42, "X" * 72 + "αβγ", "\u3000a", "a\u00a0",
+                 "ff:ff:ff:ff:ff:ff", "52:54:00:AF:22:3c", "00:00:00:00:00:00", "0:00:00:00:00:00",
+                 "00:00:00:00:00:gg", "02:00:00:00:00:00:", "00:00:00:00:00:é",
+                 *[f"a{c}b" for c in '<>:"/\\|?*\0\t\r\n\x7f\x85\x9f']]:
+        compare("model", name.encode())
+    compare_library()
+    compare_configs()
+    compare_discs()
+    compare("workspace", b"")
+    compare("catalog", b"")
+    rows = run(PROGRAMS[0], "catalog", b"", None)[0][0].decode().splitlines()
+    ids = [row.split("|")[0] for row in rows]
+    compare_creation(ids)
+    check_creation_failure()
+    compare("hardware", "\n".join(ids + ["unknown", ""]).encode())
+    labels = ["CCCOMA_A64FRE", "SSS_X64FREE", "IR5_X64FRE", "GRMCPRXFRER",
+              "GRMCULFRER", "WXPVOL", "W2P", "WIN_98", "FD14", "ARCH_202612",
+              "Rocky", "SUSE", "OMNIOS", "AlmaLinux", "FreeDOS", "Windows XP x64.iso",
+              "windows_7_x86.iso", "Windows 7 x64", "Файл", "", "custom.iso"]
+    labels.extend(ids)
+    labels.extend(row.split("|")[1] for row in rows)
+    media = "\n".join(label + arch for label in labels
+                      for arch in ["", "-aarch64", "-x86_64", "-i386", "-arm64"]).encode()
+    compare("media", media)
+    live = []
+    for mode, binary in [("vm-arm64", "qemu-system-aarch64"), ("vm-x64", "qemu-system-x86_64")]:
+        if not shutil.which(binary):
+            if args.require_qemu:
+                raise SystemExit(f"Missing {binary}")
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            compare(mode, b"", cwd=tmp)
+            states = run(PROGRAMS[1], mode, b"", tmp)[0][0].splitlines()
+            if states[:3] != [b"prelaunch", b"running", b"paused"] or len(states) != 4:
+                raise ValueError(f"Unexpected QEMU states: {states}")
+            live.append(mode)
+    if shutil.which("qemu-img") and shutil.which("qemu-io"):
+        compare_creation(ids, {row.split("|")[0]: int(row.split("|")[6]) << 30 for row in rows})
+        live.append("create-disks")
+        results = []
+        for program in PROGRAMS:
+            with tempfile.TemporaryDirectory() as tmp:
+                results.append(run(program, "disk", b"", tmp)[0])
+                for image in ["base.qcow2", "layer.qcow2", "flat.qcow2"]:
+                    subprocess.run(["qemu-img", "check", "-q", image], cwd=tmp, check=True, timeout=30)
+                    # Check guest-visible bytes independently of either implementation.
+                    subprocess.check_output(["qemu-img", "convert", "-O", "raw", image, "check.raw"],
+                                                  cwd=tmp, timeout=30)
+                    expected = bytearray(8 << 20)
+                    expected[:4096] = bytes([0x57]) * 4096
+                    if image != "base.qcow2":
+                        expected[65536:69632] = bytes([0xa3]) * 4096
+                    if (Path(tmp) / "check.raw").read_bytes() != expected:
+                        raise ValueError(f"{program.name} lost data in {image}")
+                    (Path(tmp) / "check.raw").unlink()
+                subprocess.run(["qemu-img", "compare", "-q", "layer.qcow2", "flat.qcow2"],
+                               cwd=tmp, check=True, timeout=30)
+        if results[0] != results[1]:
+            raise ValueError(f"Disk state mismatch: {results}")
+        live.append("disk")
+    elif args.require_qemu:
+        raise SystemExit("Missing qemu-img or qemu-io")
+    for flags in range(8):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "qemu"
+            (directory / "share").mkdir(parents=True)
+            names = [("old", "arm"), ("new", "aarch64"), ("pc", "i386")]
+            available = ""
+            for bit, (flag, arch) in enumerate(names):
+                if flags & (1 << bit):
+                    (directory / "share" / f"edk2-{arch}-vars.fd").touch()
+                    available += " " + flag
+            for firmware in ["arm", "x86", "bios", "arm bios"]:
+                compare("settings", (firmware + available).encode(), cwd=directory)
+    payload = rng.randbytes(4 * 1024 * 1024)
+    report = {"live_qemu": live, "guest_profiles": len(ids), "platform": platform.platform(), "samples": args.samples, "median_wall_ms": {}}
+    for mode, data in [("encode", payload), ("decode", base64.b64encode(payload)),
+                       ("keys", keys * 128), ("type", printable * 2048), ("media", media)]:
+        report["median_wall_ms"][mode] = compare(mode, data, args.samples)
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

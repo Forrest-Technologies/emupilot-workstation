@@ -86,3 +86,22 @@ Releases also contain the Android APK, signed with the release key in the secret
 | winkit | Windows integration utilities |
 
 Keep the guest wire format, persisted VM identifiers and MCP tool contracts stable. Document any compatibility change and test both sides. Include the host architecture, QEMU version, reproduction steps and verification limits in pull requests.
+
+## Experimental Blood parity
+
+Before opening any PR, run `bash experimental/pre-pr.sh origin/develop` with the actual target ref.
+Review `target/experimental/GAPS.md` and summarize missing coverage, test results and release impact in the PR.
+Review Rust changes against the [parallel benchmark implementation](experimental/README.md#keep-the-port-current).
+Update affected Blood behavior and comparisons in the same PR. Keep the Rust application independent of Blood.
+
+## Toolchains and diagnostics
+
+Use rolling stable Rust and the latest published Blood release. Keep Cargo's
+compatible version ranges. For a crate below 1.0 the first nonzero component
+sets the compatibility boundary. Keep Cargo.lock for repeatable builds and
+review dependency updates with the same checks as source changes.
+
+All repository code must build, lint and test with zero diagnostics, including
+advice and warnings. Fix the cause before submitting. Ordinary progress and
+test summaries are expected. Every Rust crate inherits the workspace lints.
+Run the experimental checks even when only Rust changed.

@@ -1,0 +1,166 @@
+namespace emupilot
+
+// id, name, family, architecture, memory, minimum memory, disk, cores, firmware,
+// disk bus, NIC, display, USB, old PC, CPU override and unattended setup.
+pub fn catalog() -> Vec<str> {
+    [
+        "windows11-arm64|Windows 11 ARM64|Windows|Aarch64|4096|2048|64|4|Uefi|Nvme|Virtio|Ramfb|Three|false||Windows",
+        "windows11-x64|Windows 11 x64|Windows|X86_64|4096|2048|64|4|Uefi|Nvme|E1000e|Vga|Three|false||Windows",
+        "windows10-x64|Windows 10 x64|Windows|X86_64|4096|2048|60|4|Uefi|Nvme|E1000e|Vga|Three|false||Windows",
+        "windows-server-2025-x64|Windows Server 2025|Windows|X86_64|4096|2048|64|4|Uefi|Nvme|E1000e|Vga|Three|false||Windows",
+        "windows-server-2022-x64|Windows Server 2022|Windows|X86_64|4096|2048|64|4|Uefi|Nvme|E1000e|Vga|Three|false||Windows",
+        "windows8-x64|Windows 8.1 x64|Windows|X86_64|4096|2048|60|4|Uefi|Nvme|E1000e|Vga|Three|false||None",
+        "windows7-x64|Windows 7 x64|Windows|X86_64|2048|1024|40|2|Bios|Sata|E1000|Vga|Two|false||None",
+        "windows7-x86|Windows 7 32-bit|Windows|X86_64|2048|1024|40|2|Bios|Sata|E1000|Vga|Two|false||None",
+        "windows-xp|Windows XP|Windows|X86_64|512|64|20|1|Bios|Ide|Rtl8139|Cirrus|Two|true|qemu32|None",
+        "windows-2000|Windows 2000|Windows|X86_64|256|64|8|1|Bios|Ide|Rtl8139|Cirrus|Two|true|pentium3|None",
+        "windows-98|Windows 95, 98 and Me|Windows|X86_64|128|16|4|1|Bios|Ide|Pcnet|Cirrus|None|true|pentium2|None",
+        "ubuntu-arm64|Ubuntu 64-bit ARM|Linux|Aarch64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||Ubuntu",
+        "debian-arm64|Debian 64-bit ARM|Linux|Aarch64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "fedora-arm64|Fedora 64-bit ARM|Linux|Aarch64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||Kickstart",
+        "rhel-arm64|Red Hat Enterprise Linux 64-bit ARM|Linux|Aarch64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||Kickstart",
+        "opensuse-arm64|openSUSE 64-bit ARM|Linux|Aarch64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "alpine-arm64|Alpine Linux ARM64|Linux|Aarch64|1024|256|8|2|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "linux-arm64|Other Linux 64-bit ARM|Linux|Aarch64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "ubuntu-x64|Ubuntu 64-bit|Linux|X86_64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||Ubuntu",
+        "debian-x64|Debian 64-bit|Linux|X86_64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "arch-x64|Arch Linux 64-bit|Linux|X86_64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "opensuse-x64|openSUSE 64-bit|Linux|X86_64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "fedora-x64|Fedora 64-bit|Linux|X86_64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||Kickstart",
+        "rhel-x64|Red Hat Enterprise Linux 64-bit|Linux|X86_64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||Kickstart",
+        "alpine-x64|Alpine Linux|Linux|X86_64|1024|256|8|2|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "linux-x64|Other Linux 64-bit|Linux|X86_64|4096|1024|40|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "freebsd-arm64|FreeBSD 64-bit ARM|Other|Aarch64|2048|1024|20|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "openbsd-arm64|OpenBSD 64-bit ARM|Other|Aarch64|2048|1024|20|4|Uefi|Virtio|Virtio|Virtio|Three|false|neoverse-n1|None",
+        "netbsd-arm64|NetBSD 64-bit ARM|Other|Aarch64|2048|1024|20|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "freebsd-x64|FreeBSD 64-bit|Other|X86_64|2048|1024|20|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "openbsd-x64|OpenBSD 64-bit|Other|X86_64|2048|1024|20|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "netbsd-x64|NetBSD 64-bit|Other|X86_64|2048|1024|20|4|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "darwin-x64|Darwin and PureDarwin 64-bit|Other|X86_64|2048|1024|20|4|Uefi|Virtio|Virtio|Virtio|Three|false|Skylake-Client-v4,vendor=GenuineIntel|None",
+        "solaris-x64|Solaris and illumos|Other|X86_64|2048|1024|20|4|Uefi|Sata|E1000|Vga|Three|false||None",
+        "haiku-x64|Haiku 64-bit|Other|X86_64|2048|1024|20|4|Uefi|Sata|E1000|Vga|Three|false||None",
+        "reactos|ReactOS|Other|X86_64|512|4|8|1|Bios|Ide|E1000|Vga|Two|true||None",
+        "templeos|TempleOS|Other|X86_64|2048|512|8|1|Bios|Ide|Pcnet|Vga|None|true||None",
+        "dos|MS-DOS and FreeDOS|Other|X86_64|64|4|2|1|Bios|Ide|Pcnet|Vga|None|true|pentium|None",
+        "other-old-pc|Other, on an older PC|Other|X86_64|512|4|8|1|Bios|Ide|Rtl8139|Vga|None|true||None",
+        "other-arm64|Other 64-bit ARM|Other|Aarch64|1024|64|8|1|Uefi|Virtio|Virtio|Virtio|Three|false||None",
+        "other-x64|Other 64-bit|Other|X86_64|1024|64|8|1|Bios|Sata|E1000e|Vga|Three|false||None",
+    ]
+}
+
+fn lower_ascii(value: str, tokenize: bool) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c >= 65 && c <= 90 { c += 32 }
+        if tokenize && !(c >= 97 && c <= 122 || c >= 48 && c <= 57) { c = 32 }
+        bytes.push_byte(c)
+    }
+    bytes.to_str() ?? ""
+}
+
+fn starts(label: str, codes: Vec<str>) -> bool {
+    for code in codes {
+        if label.starts_with(code) { return true }
+    }
+    false
+}
+
+pub fn detect(label: str) -> str {
+    let s = lower_ascii(label, false)
+    let arm = s.contains("arm64") || s.contains("aarch64") || s.contains("a64")
+    let suffix = if arm { "arm64" } else { "x64" }
+    if s.contains("a64fre") { return "windows11-arm64" }
+    let old = ""
+    if s.starts_with("ir") && s.contains("x64fre") { old = "windows8-x64" }
+    else if s.starts_with("grmc") {
+        old = if s.contains("xfre") { "windows7-x64" } else { "windows7-x86" }
+    } else if starts(s, ["wxp", "grtmp"]) { old = "windows-xp" }
+    else if starts(s, ["w2p", "w2s", "w2a"]) { old = "windows-2000" }
+    else if starts(s, ["win95", "win98", "winme", "win_98", "win_95"]) { old = "windows-98" }
+    else if s.contains("templeos") { old = "templeos" }
+    else if s.contains("freedos") || starts(s, ["fd12", "fd13", "fd14"]) { old = "dos" }
+    else if s.contains("reactos") { old = "reactos" }
+    else if s.contains("haiku") { old = "haiku-x64" }
+    else if s.contains("solaris") || s.contains("openindiana") || s.contains("omnios") { old = "solaris-x64" }
+    if !old.is_empty() { return if arm { "" } else { old } }
+    if s.contains("x64fre") {
+        if starts(s, ["sss", "server"]) { return "windows-server-2025-x64" }
+        return "windows11-x64"
+    }
+    if s.contains("ubuntu") { return "ubuntu-$suffix" }
+    if s.contains("debian") { return "debian-$suffix" }
+    if s.contains("fedora") { return "fedora-$suffix" }
+    if s.contains("rhel") || s.contains("almalinux") || s.contains("rocky") || s.contains("centos") {
+        return "rhel-$suffix"
+    }
+    if s.contains("suse") { return "opensuse-$suffix" }
+    if s.starts_with("arch_2") { return if arm { "" } else { "arch-x64" } }
+    if s.contains("alpine") { return "alpine-$suffix" }
+    if s.contains("freebsd") { return "freebsd-$suffix" }
+    if s.contains("openbsd") { return "openbsd-$suffix" }
+    if s.contains("netbsd") { return "netbsd-$suffix" }
+    ""
+}
+
+fn suggest(name: str, detected: str, entries: Vec<str>) -> str {
+    let words = Vec.new<str>()
+    for word in lower_ascii(name, true).split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    let arm = words.contains("aarch64") || words.contains("arm64")
+    let x64 = words.contains("amd64") || words.contains("x64") || lower_ascii(name, false).contains("x86_64")
+    let x86 = !x64 && (words.contains("x86") || words.contains("i386") || words.contains("i686") || words.contains("32bit"))
+    let joined = std.text.join(words, " ")
+    let title = " $joined "
+    for row in entries {
+        let g = row.split("|")
+        if detected.is_empty() {
+            if g[0].ends_with("-x86") && !x86 || g[0].ends_with("-x64") && x86 { continue }
+            let base = lower_ascii(g[1], false).replace(" x64", "").replace(" 32-bit", "")
+            if !title.contains(" $base ") && !words.contains(g[0]) { continue }
+        } else if g[0] != detected { continue }
+        if arm && g[3] != "Aarch64" || (x64 || x86) && g[3] != "X86_64" || x64 && g[14] == "qemu32" {
+            return ""
+        }
+        return g[0].clone()
+    }
+    ""
+}
+
+pub fn query_catalog(mode: str, input: str) -> str {
+    let rows = catalog()
+    if mode == "catalog" { let lines = std.text.join(rows, "\n")
+        return "$lines\n" }
+    let result = ""
+    for line in input.split("\n") {
+        if mode == "media" {
+            let id = detect(line)
+            result.push("$id|${suggest(line, id, rows)}\n")
+        } else {
+            for arch in 0..2 {
+                let arm = arch == 1
+                let fallback = if arm { "other-arm64" } else { "other-x64" }
+                let selected = ""
+                for row in rows {
+                    let g = row.split("|")
+                    if g[0] == fallback || g[0] == line {
+                        let old = !arm && g[12] != "Three"
+                        let keyboard = if old { "uhci.0" } else { "xhci.0" }
+                        let drive = if old || arm && g[2] == "Windows" { "ehci.0" } else { "xhci.0" }
+                        selected = "${g[0]}|$keyboard|$drive|${g[11]}\n"
+                        if g[0] == line { break }
+                    }
+                }
+                result.push(selected)
+            }
+        }
+    }
+    result
+}
+
+test "media selection and unsupported architectures" {
+    assert detect("SSS_X64FREE_EN-US_DV9") == "windows-server-2025-x64"
+    assert detect("Ubuntu ARM64") == "ubuntu-arm64"
+    assert suggest("Windows XP x64.iso", "", catalog()) == ""
+}

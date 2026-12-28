@@ -1,0 +1,144 @@
+namespace emupilot
+
+fn vm_filename(name: [u8]) -> bool {
+    if name.len() <= 5 { return false }
+    let suffix = std.text.from_utf8_lossy(name[name.len() - 5..name.len()])
+    lower_ascii(suffix, false) == ".ftvm"
+}
+
+priv fn discover(folder: [u8], depth: u64, root: bool, mut paths: Vec<Vec<u8>>) needs { std.os.Libc } {
+    // Rust follows an explicitly selected root, never directory links inside it.
+    let opened = if root { try std.os.DirFd.open_dir_bytes(folder) }
+                 else { try std.os.DirFd.open_dir_nofollow_bytes(folder) }
+    let .Ok(dir) = move opened else { return }
+    defer dir.close_quiet()
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        let .Ok(.Some(entry)) = try cursor.next(dir, mut buffer, 32768) else { break }
+        let name = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        let path = Vec.new<u8>()
+        for b in folder { path.push(b) }
+        path.push(47)
+        for b in name { path.push(b) }
+        // DT_UNKNOWN requires lstat on filesystems without a directory type hint.
+        let directory = entry.dtype == 4
+        if entry.dtype == 0 {
+            if (try std.os.lstat_bytes(path)) is .Ok(meta) {
+                directory = std.sys.stat_mode(meta) & 0xf000 == 0x4000
+            }
+        }
+        if directory {
+            if depth > 0 { discover(path, depth - 1, false, mut paths) }
+        } else if vm_filename(name) { paths.push(move path) }
+    }
+}
+
+pub fn configurations(folder: [u8], depth: u64) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let paths = Vec.new<Vec<u8>>()
+    discover(folder, depth, true, mut paths)
+    paths
+}
+
+fn new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(16)?
+    bytes[6] = (bytes[6] & 15) | 64
+    bytes[8] = (bytes[8] & 63) | 128
+    let id = ""
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { id.push("-") }
+        std.text.push_hex_u64(mut id, bytes[i].to_u64(), 2)
+    }
+    id
+}
+
+fn new_mac() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let mac = "52:54:00"
+    for byte in std.sys.Random.bytes(3)? {
+        mac.push(":")
+        std.text.push_hex_u64(mut mac, byte.to_u64(), 2)
+    }
+    mac
+}
+
+priv fn recommended_config(profile: str, name: str, host_cpus: u64, disk: bool, setup: bool) -> str
+    needs { std.sys.Random } fails { std.os.Errno, std.Malformed, std.Overflow } {
+    let fields = profile.split("|")
+    if fields.len() != 16 || !name_problem(name).is_empty() { fail std.Malformed { at: 0 } }
+    let id = new_uuid()?
+    let mac = new_mac()?
+    let title = std.json.encode(name)
+    let guest = std.json.encode(fields[0])
+    let arch = if fields[3] == "Aarch64" { "aarch64" } else { "x86_64" }
+    let firmware = lower_ascii(fields[8], false)
+    let ram = std.text.parse_u64(fields[4])?
+    let cores = std.text.parse_u64(fields[7])?
+    if host_cpus == 0 { cores = 1 } else if host_cpus < cores { cores = host_cpus }
+    let nic = lower_ascii(fields[10], false)
+    let usb = fields[12] != "None"
+    let old = fields[13] == "true"
+    let doc = "{\"format\":1,\"id\":\"$id\",\"name\":$title,\"description\":\"\",\"guest\":$guest,"
+    doc.push("\"arch\":\"$arch\",\"firmware\":\"$firmware\",\"accel\":\"auto\",")
+    doc.push("\"cpu\":{\"sockets\":1,\"cores\":$cores},\"memory_mib\":$ram,\"disks\":[")
+    if disk {
+        let bus = lower_ascii(fields[9], false)
+        let file = std.json.encode("$name.qcow2")
+        doc.push("{\"id\":\"disk0\",\"file\":$file,\"bus\":\"$bus\",\"independent\":false}")
+    }
+    doc.push("],")
+    if setup {
+        let volume = std.json.encode("$name-setup.img")
+        doc.push("\"setup_volume\":$volume,")
+    }
+    doc.push("\"drives\":[{\"id\":\"cd0\",\"media\":{\"kind\":\"none\"},\"connect_at_power_on\":true}")
+    if old { doc.push(",{\"id\":\"floppy0\",\"kind\":\"floppy\",\"media\":{\"kind\":\"none\"},\"connect_at_power_on\":true}") }
+    doc.push("],\"nics\":[{\"id\":\"net0\",\"network\":{\"kind\":\"nat\"},\"model\":\"$nic\",")
+    doc.push("\"mac\":\"$mac\",\"connect_at_power_on\":true,\"forwards\":[]}],")
+    doc.push("\"display\":{\"adapter\":\"auto\",\"width\":1280,\"height\":800},\"sound\":true,\"usb\":$usb,")
+    doc.push("\"serial_ports\":[],\"options\":{\"full_screen_on_power_on\":false,\"close_tab_on_power_off\":false,")
+    doc.push("\"on_power_off\":\"nothing\",\"auto_protect\":{\"enabled\":false,\"interval_minutes\":1440,\"keep\":3},")
+    doc.push("\"autofit_guest\":true,\"match_scaling\":true,\"copy_paste\":true,")
+    doc.push("\"shared_folders\":{\"enabled\":false,\"map_drive\":true,\"folders\":[]},")
+    if old {
+        doc.push("\"board\":{\"firmware\":null,\"identity\":{},\"acpi_tables\":[],\"config_files\":{},\"all_levels\":false,\"old_pc\":true},")
+    }
+    doc.push("\"extra_args\":[]}}")
+    doc
+}
+
+priv fn discard(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.remove(path)) is .Err(_) { std.sys.Stdio.eprintln("Failed to clean up $path") }
+}
+
+pub fn create_recommended(profile: str, name: str, host_cpus: u64, disk: bool, setup: Option<Vec<u8>>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.Overflow, std.json.Bad } {
+    let config = recommended_config(profile, name, host_cpus, disk, setup.is_some())?
+    let path = "$name.ftvm"
+    let image = "$name.qcow2"
+    let volume = "$name-setup.img"
+    if !problems(config)?.is_empty() || std.sys.Fs.exists(path)? { fail std.Malformed { at: 0 } }
+    if disk && std.sys.Fs.exists(image)? { fail std.Malformed { at: 0 } }
+    if setup.is_some() && std.sys.Fs.exists(volume)? { fail std.Malformed { at: 0 } }
+    errdefer { if disk { discard(image) } }
+    if disk {
+        let gib = std.text.parse_u64(profile.split("|")[6])?
+        let bytes = gib << 30
+        let _ = image_command(["create", "-q", "-f", "qcow2", "-o", "preallocation=off", "./$image", "$bytes"])?
+    }
+    if setup is .Some(data) { std.sys.Fs.write_atomic(volume, data)? }
+    errdefer { if setup.is_some() { discard(volume) } }
+    std.sys.Fs.write_atomic(path, config)?
+}
+
+pub fn create_profiles(disk: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.Overflow, std.json.Bad } {
+    let listing = std.sys.Fs.list_lossless(".")?
+    if !listing.entries.is_empty() || !listing.invalid.is_empty() { fail std.Malformed { at: 0 } }
+    let profiles = catalog()
+    for i in 0..profiles.len() {
+        let name = profiles[i].split("|")[1].clone()
+        let setup: Option<Vec<u8>> = if disk { .Some([0, 255, i.to_u8(), 13, 10]) } else { .None }
+        create_recommended(profiles[i], name, i % 5, disk, setup)?
+    }
+}

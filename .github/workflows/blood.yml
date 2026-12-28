@@ -1,0 +1,102 @@
+name: Experimental Blood benchmarks
+on:
+  push:
+    branches-ignore: [main, develop]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  licenses:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: bash .github/licenses.sh LICENSES.txt --workspace
+      - uses: actions/upload-artifact@v7
+        with:
+          name: experimental-blood-licenses
+          path: LICENSES.txt
+          if-no-files-found: error
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: python3 -W error -B -m unittest discover -s experimental
+      - name: Install QEMU for disposable guest and disk comparisons
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew install qemu
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-utils
+          fi
+      - name: Review changed inputs and compare both builds
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || (github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'develop') && github.event.before) || 'origin/develop' }}
+        run: |
+          if [[ "$BASE" =~ ^0+$ ]]; then BASE=origin/develop; fi
+          bash experimental/pre-pr.sh "$BASE" --require-qemu
+      - name: Show coverage and gaps even on failure
+        if: always()
+        run: |
+          if test -s target/experimental/GAPS.md; then
+            cat target/experimental/GAPS.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Benchmark setup failed before comparison." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Stage benchmark tools only
+        run: |
+          tar -C target -czf ${{ matrix.platform }}.tar.gz experimental
+      - uses: actions/upload-artifact@v7
+        with:
+          name: experimental-blood-${{ matrix.platform }}
+          path: ${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+  package:
+    needs: [licenses, compare]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: experimental-blood-*
+          merge-multiple: true
+          path: builds
+      - name: Add licenses and checksums
+        run: |
+          mkdir downloads
+          for platform in linux-x64 linux-arm64 macos-arm64; do
+            mkdir "$platform"
+            tar -xzf "builds/$platform.tar.gz" -C "$platform"
+            cp builds/LICENSES.txt "$platform/experimental/"
+            tar -C "$platform" -czf "downloads/experimental-blood-benchmarks-$platform.tar.gz" experimental
+          done
+          cd downloads
+          sha256sum -- *.tar.gz > experimental-blood-benchmarks-SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: experimental-blood-benchmarks
+          path: downloads/
+          if-no-files-found: error

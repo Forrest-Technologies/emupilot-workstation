@@ -1,0 +1,18 @@
+[workspace]
+[package]
+name = "rust-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "rust-bench"
+path = "../../experimental/reference.rs"
+
+[dependencies]
+emupilot-core = { path = "../../crates/core" }
+emupilot-machine = { path = "../../crates/machine", features = ["test-fixtures"] }
+emupilot-workspace-ui = { path = "../../crates/workspace-ui" }
+
+[lints.rust]
+warnings = "deny"

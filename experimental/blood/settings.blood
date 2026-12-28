@@ -1,0 +1,56 @@
+namespace emupilot
+
+fn put_le(mut data: Vec<u8>, offset: u64, value: u64, size: u64) {
+    for i in 0..size {
+        data[offset + i] = ((value >> (8 * i)) & 255).to_u8()
+    }
+}
+
+// The firmware volume, variable store and fault-tolerant write area of a blank PC.
+pub fn blank() -> Vec<u8> {
+    let size: u64 = 0x84000
+    let header: u64 = 0x48
+    let spare: u64 = 0x41000
+    let file = Vec.filled<u8>(size, 255)
+    for i in 0..header { file[i] = 0 }
+    put_le(mut file, 0x10, 0x4c8b7696fff12b8d, 8)
+    put_le(mut file, 0x18, 0x504f5b07472785a9, 8)
+    put_le(mut file, 0x20, size, 8)
+    put_le(mut file, 0x28, 0x4856465f, 4)
+    put_le(mut file, 0x2c, 0x4feff, 4)
+    put_le(mut file, 0x30, header, 2)
+    file[0x37] = 2
+    put_le(mut file, 0x38, size / 4096, 4)
+    put_le(mut file, 0x3c, 4096, 4)
+    let sum: u64 = 0
+    for i in 0..(header / 2) {
+        sum += file[2 * i].to_u64() + 256 * file[2 * i + 1].to_u64()
+    }
+    put_le(mut file, 0x32, 65536 - (sum & 65535), 2)
+    put_le(mut file, header, 0x439a947baaf32c78, 8)
+    put_le(mut file, header + 8, 0x9277c34e142e80a1, 8)
+    put_le(mut file, 0x58, 0x40000 - header, 4)
+    put_le(mut file, 0x5c, 0xfe5a, 8)
+    put_le(mut file, spare, 0x497d7c689e58292b, 8)
+    put_le(mut file, spare + 8, 0x951b9ffd0065cea0, 8)
+    put_le(mut file, spare + 0x10, 0x642caf2c, 4)
+    file[spare + 0x14] = 254
+    put_le(mut file, spare + 0x18, 0xfe0, 8)
+    file
+}
+
+priv fn template(bios: bool, arm: bool, arm_vars: bool, aarch64_vars: bool, pc_vars: bool) -> Vec<u8> {
+    if bios { return [] }
+    if arm {
+        if arm_vars || !aarch64_vars { return std.bytes.of_str("edk2-arm-vars.fd") }
+        return std.bytes.of_str("edk2-aarch64-vars.fd")
+    }
+    if pc_vars { return std.bytes.of_str("edk2-i386-vars.fd") }
+    blank()
+}
+
+test "BIOS and UEFI settings" {
+    assert template(true, false, false, false, false).is_empty()
+    assert template(false, true, true, true, false) == std.bytes.of_str("edk2-arm-vars.fd")
+    assert blank().len() == 540672
+}

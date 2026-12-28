@@ -28,11 +28,11 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target aarch64-pc-windows-msvc
-      - run: cargo +stable fmt --all --check
-      - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo +stable build --locked --workspace
-      - run: cargo +stable test --locked --workspace -- --test-threads=1
-      - run: cargo +stable check --locked --workspace --target aarch64-pc-windows-msvc
+      - run: python .github/check-cargo.py +stable fmt --all --check
+      - run: python .github/check-cargo.py +stable clippy --locked --workspace --all-targets -- -D warnings
+      - run: python .github/check-cargo.py +stable build --locked --workspace
+      - run: python .github/check-cargo.py +stable test --locked --workspace -- --test-threads=1
+      - run: python .github/check-cargo.py +stable check --locked --workspace --target aarch64-pc-windows-msvc
   windows-qemu:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -45,15 +45,15 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - name: Install QEMU
         run: choco install qemu --version 2026.12.18 --yes --no-progress
-      - run: cargo +stable build --locked -p emupilot-workstation
+      - run: python .github/check-cargo.py +stable build --locked -p emupilot-workstation
       - name: Work with compressed disks
-        run: cargo +stable test --locked -p emupilot-core --test compressed -- --test-threads=1
+        run: python .github/check-cargo.py +stable test --locked -p emupilot-core --test compressed -- --test-threads=1
       - name: The same with the disk server of the app
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $env:EMUPILOT_DISK_SERVER = Join-Path $PWD 'target\debug\emupilot-workstation.exe'
-          cargo +stable test --locked -p emupilot-core --test compressed -- --test-threads=1
+          python .github/check-cargo.py +stable test --locked -p emupilot-core --test compressed -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Operate the dialogs
         if: ${{ !cancelled() }}
@@ -63,7 +63,7 @@ jobs:
           $env:EMUPILOT_UI_SHOTS = Join-Path $env:RUNNER_TEMP 'shots'
           $env:EMUPILOT_DISK_SERVER = Join-Path $PWD 'target\debug\emupilot-workstation.exe'
           foreach ($name in 'ui_dialogs', 'ui_new_vm_wizard', 'ui_compressed_disks') {
-            cargo +stable test --locked -p emupilot-workstation "ui_tests::$name" -- --ignored
+            python .github/check-cargo.py +stable test --locked -p emupilot-workstation "ui_tests::$name" -- --ignored
             if ($LASTEXITCODE -ne 0) { $failed = $LASTEXITCODE }
           }
           if ($failed) { exit $failed }
@@ -80,7 +80,7 @@ jobs:
           EMUPILOT_RELEASE: 0.0.1
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo +stable build --locked -p emupilot-workstation
+          python .github/check-cargo.py +stable build --locked -p emupilot-workstation
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $folder = Join-Path $env:RUNNER_TEMP 'Büro app'
           $env:EMUPILOT_DATA = Join-Path $env:RUNNER_TEMP 'data'
@@ -200,6 +200,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - name: Build and verify both Windows architectures
         shell: pwsh
         env:
@@ -233,18 +234,19 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: cargo clippy --locked -p emupilot-machine -p emupilot-tools-proto -p emupilot-core -p emupilot-mcp -p emupilot-desktop --all-targets -- -D warnings
-      - run: cargo test --locked -p emupilot-machine -p emupilot-tools-proto
-      - run: cargo test --locked -p emupilot-core --lib --test local_host
-      - run: cargo test --locked -p emupilot-mcp --lib --test http
-      - run: cargo test --locked -p emupilot-desktop
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: python3 .github/check-cargo.py clippy --locked -p emupilot-machine -p emupilot-tools-proto -p emupilot-core -p emupilot-mcp -p emupilot-desktop -p emupilot-workspace-ui --all-targets -- -D warnings
+      - run: python3 .github/check-cargo.py test --locked -p emupilot-machine -p emupilot-tools-proto
+      - run: python3 .github/check-cargo.py test --locked -p emupilot-core --lib --test local_host
+      - run: python3 .github/check-cargo.py test --locked -p emupilot-mcp --lib --test http
+      - run: python3 .github/check-cargo.py test --locked -p emupilot-desktop
       - name: Build the desktop and serial console
         env:
           EMUPILOT_RELEASE: ${{ inputs.version }}
         run: |
-          cargo build --locked --release -p emupilot-core --example emupilot-console
+          python3 .github/check-cargo.py build --locked --release -p emupilot-core --example emupilot-console
           target/release/examples/emupilot-console --help
-          cargo build --locked --release -p emupilot-desktop
+          python3 .github/check-cargo.py build --locked --release -p emupilot-desktop
           cp target/release/emupilot-desktop target/release/examples/emupilot-workstation
           tar -czf emupilot-console.tar.gz LICENSE -C target/release/examples emupilot-console emupilot-workstation
       - name: Serve an agent from the console
@@ -265,14 +267,14 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         timeout-minutes: 8
         run: |
-          cargo test --locked -p emupilot-desktop graphical_guest -- --ignored
+          python3 .github/check-cargo.py test --locked -p emupilot-desktop graphical_guest -- --ignored
           export EMUPILOT_REQUIRE_QEMU=1
           export EMUPILOT_X64_ISO="$RUNNER_TEMP/alpine.iso"
           curl -fsSL --retry 3 https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-virt-3.25.1-x86_64.iso -o "$EMUPILOT_X64_ISO"
           echo "898a1dbca84095f8d154feb34c190d2e7d0c158057bf4013b41b666212d57352  $EMUPILOT_X64_ISO" | sha256sum -c -
-          cargo test --locked -p emupilot-core --test compressed -- --test-threads=1
-          EMUPILOT_DISK_SERVER="$PWD/target/release/examples/emupilot-console" cargo test --locked -p emupilot-core --test compressed -- --test-threads=1
-          EMUPILOT_BIOS=1 cargo test --locked -p emupilot-core --test local_host x64_iso -- --ignored --nocapture
+          python3 .github/check-cargo.py test --locked -p emupilot-core --test compressed -- --test-threads=1
+          EMUPILOT_DISK_SERVER="$PWD/target/release/examples/emupilot-console" python3 .github/check-cargo.py test --locked -p emupilot-core --test compressed -- --test-threads=1
+          EMUPILOT_BIOS=1 python3 .github/check-cargo.py test --locked -p emupilot-core --test local_host x64_iso -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: console-${{ matrix.os }}
@@ -285,10 +287,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: cargo clippy --locked -p emupilot-space -p emupilot-android --all-targets -- -D warnings
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: python3 .github/check-cargo.py clippy --locked -p emupilot-space -p emupilot-android --all-targets -- -D warnings
       # The tests of the app use this program.
-      - run: cargo build --locked -p emupilot-space
-      - run: cargo test --locked -p emupilot-space -p emupilot-android
+      - run: python3 .github/check-cargo.py build --locked -p emupilot-space
+      - run: python3 .github/check-cargo.py test --locked -p emupilot-space -p emupilot-android
   # Memory, processors and devices of a guest on hosts other than Windows. The QEMU of Ubuntu comes without the firmware
   # these tests start, and the one of Homebrew has it.
   unix-hardware:
@@ -302,13 +305,14 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - name: Install QEMU
         run: |
           brew=$(command -v brew || echo /home/linuxbrew/.linuxbrew/bin/brew)
           "$brew" install qemu
           echo "$("$brew" --prefix qemu)/bin" >> "$GITHUB_PATH"
       - run: qemu-img --version
-      - run: cargo test --locked -p emupilot-core --test hardware --test atlas --test extract --no-fail-fast -- --test-threads=1 --nocapture
+      - run: python3 .github/check-cargo.py test --locked -p emupilot-core --test hardware --test atlas --test extract --no-fail-fast -- --test-threads=1 --nocapture
   android-native:
     runs-on: ubuntu-latest
     env:
@@ -318,6 +322,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: rustup target add aarch64-linux-android
       - name: Link ARM64 NativeActivity
         run: |
@@ -325,9 +330,9 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang/aarch64-linux-android28-clang"
           export CC_aarch64_linux_android="$clang/aarch64-linux-android28-clang" AR_aarch64_linux_android="$clang/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-          cargo clippy --locked -p emupilot-android -p emupilot-space --target aarch64-linux-android -- -D warnings
-          cargo build --locked -p emupilot-android -p emupilot-space --target aarch64-linux-android --release
-          cargo test --locked -p emupilot-machine -p emupilot-tools-proto --target aarch64-linux-android --no-run
+          python3 .github/check-cargo.py clippy --locked -p emupilot-android -p emupilot-space --target aarch64-linux-android -- -D warnings
+          python3 .github/check-cargo.py build --locked -p emupilot-android -p emupilot-space --target aarch64-linux-android --release
+          python3 .github/check-cargo.py test --locked -p emupilot-machine -p emupilot-tools-proto --target aarch64-linux-android --no-run
 
       # Termux removes older versions from its rolling mirror.
       - uses: actions/cache@v5
