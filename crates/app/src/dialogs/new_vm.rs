@@ -714,6 +714,12 @@ impl Wizard<'_> {
                 if let Some(guest) = self.detected {
                     self.choose_guest(guest);
                     self.vm.disk_bus = setup::recommended_bus(guest, self.easy_install());
+                } else if let Media::Image(path) = &self.media
+                    && let Some(name) = std::path::Path::new(path).file_name().and_then(|n| n.to_str())
+                    && let Some(guest) = catalog::suggest(name)
+                {
+                    // Show the guest selection page and leave unattended setup off for filename hints.
+                    self.choose_guest(guest);
                 }
                 self.vm.media = self.media.clone();
             }

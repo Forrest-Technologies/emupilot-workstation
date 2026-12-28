@@ -13,7 +13,7 @@ use desktops::settle;
 use emupilot_core::{
     catalog::EasyInstall,
     cloud::{self, READY},
-    model::{Arch, NicModel},
+    model::{Adapter, Arch, DiskBus, NicModel},
     setup::Account,
 };
 use emupilot_space::desktop::{Kind, Program, Room};
@@ -239,6 +239,9 @@ pub enum Pick {
     /// How much more room a display has than suits the screen.
     Room,
     More,
+    GuestType,
+    Controller,
+    Graphics,
     Boot,
     Media,
     Adapter,
@@ -251,6 +254,9 @@ pub enum Pick {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     Boot(u8, bool),
+    Profile(&'static str),
+    Controller(DiskBus),
+    Graphics(Adapter),
     Media(Option<Uuid>),
     Adapter(NicModel),
     Screen(u32, u32),
@@ -834,7 +840,7 @@ impl App {
         self.incoming = Some((name.to_owned(), image));
         let detail = |x64: bool| {
             if x64 {
-                "For images labeled AMD64, x64 or x86_64. Emulated, so it is slower."
+                "For 32-bit x86 and 64-bit PC systems, including AMD64 and x86_64."
             } else {
                 "For images labeled ARM64 or aarch64, like this device."
             }
@@ -992,18 +998,19 @@ impl App {
             }
             Report::Imported(image, DiscTarget::Machine(id)) => {
                 let (media, x64) = (image.id, image.x64);
-                self.library.media.push(image);
                 let stopped = self.runs(id).is_none();
                 let message = if stopped
                     && let Some(m) = self.library.machines.iter_mut().find(|m| m.id == id)
                     && m.x64 == x64
                     && !m.frozen(&self.library.dir)
                 {
+                    m.detect_guest(&image, &self.library.dir, self.cores);
                     (m.media, m.disc, m.boot) = (Some(media), None, boot::MEDIA);
                     "ISO attached. The machine will boot from it."
                 } else {
                     "ISO saved in Installation media. It could not be attached to that machine."
                 };
+                self.library.media.push(image);
                 self.library.save();
                 self.say(message);
             }
@@ -1011,10 +1018,16 @@ impl App {
                 let name = image.name.trim_end_matches(".iso").trim_end_matches(".ISO").to_owned();
                 let mut machine = Machine::blank(&self.library.free_name(&name), image.x64);
                 (machine.media, machine.boot) = (Some(image.id), boot::MEDIA);
+                machine.detect_guest(&image, &self.library.dir, self.cores);
+                let recognized = machine.guest().is_some();
                 self.library.media.push(image);
                 let id = self.library.add(machine);
                 self.show_machine(id);
-                self.say("Copied. Here is a machine that starts from it.");
+                self.say(if recognized {
+                    "Copied. Check the detected system under Type."
+                } else {
+                    "System not recognized. Choose the operating system under Type."
+                });
             }
             other => self.report_space(other),
         }
@@ -1323,9 +1336,28 @@ impl App {
                 ));
                 ("More", options)
             }
+            (Pick::GuestType, Some(m)) => (
+                "Operating system",
+                m.profiles()
+                    .map(|g| {
+                        (
+                            mark(m.profile.as_deref() == Some(g.id), g.name),
+                            format!(
+                                "{} · {} · {} CPUs · {} MB · {}",
+                                if g.firmware == emupilot_core::model::Firmware::Bios { "BIOS" } else { "UEFI" },
+                                g.disk_bus.label(),
+                                g.cores.min(self.cores.max(1)),
+                                g.memory_mib,
+                                g.nic.label().split(" (").next().unwrap_or_default()
+                            ),
+                            Action::Set(Change::Profile(g.id)),
+                        )
+                    })
+                    .collect(),
+            ),
             (Pick::Boot, Some(m)) => {
                 let mut ways: Vec<(u8, bool, &str)> = Vec::new();
-                if !m.x64 && m.media.is_none() && m.disc.is_none() {
+                if !m.x64 && m.media.is_none() && m.disc.is_none() && m.guest().is_none_or(|g| g.id == "alpine-arm64") {
                     ways.push((
                         boot::KERNEL,
                         false,
@@ -1380,6 +1412,34 @@ impl App {
                     ),
                 );
                 ("Installation media", options)
+            }
+            (Pick::Controller, Some(m)) => {
+                let arch = if m.x64 { Arch::X86_64 } else { Arch::Aarch64 };
+                let choices = DiskBus::choices(arch)
+                    .iter()
+                    .map(|&bus| {
+                        (
+                            mark(bus == m.disk_bus(), bus.label()),
+                            "The installed system needs a driver for this controller.".into(),
+                            Action::Set(Change::Controller(bus)),
+                        )
+                    })
+                    .collect();
+                ("First disk controller", choices)
+            }
+            (Pick::Graphics, Some(m)) => {
+                let arch = if m.x64 { Arch::X86_64 } else { Arch::Aarch64 };
+                let choices = Adapter::choices(arch)
+                    .iter()
+                    .map(|&adapter| {
+                        (
+                            mark(adapter == m.graphics, adapter.label()),
+                            String::new(),
+                            Action::Set(Change::Graphics(adapter)),
+                        )
+                    })
+                    .collect();
+                ("Display adapter", choices)
             }
             (Pick::Adapter, Some(m)) => {
                 let arch = if m.x64 { Arch::X86_64 } else { Arch::Aarch64 };
@@ -1567,15 +1627,27 @@ impl App {
             }
             Action::Set(change) => {
                 self.sheet = None;
+                let cores = self.cores;
+                let dir = self.library.dir.clone();
+                let image = match change {
+                    Change::Media(Some(id)) => self.library.media.iter().find(|i| i.id == id).cloned(),
+                    _ => None,
+                };
                 self.change(|m| match change {
                     Change::Boot(way, bios) => (m.boot, m.bios) = (way, bios),
+                    Change::Profile(id) => m.select_guest(id, cores, !m.exists(&dir)),
                     Change::Media(media) => {
+                        if let Some(image) = &image {
+                            m.detect_guest(image, &dir, cores);
+                        }
                         (m.media, m.disc) = (media, None);
                         // The kernel of the app only starts its own image, and a new image is there to be started.
                         if media.is_some() && m.boot == boot::KERNEL || m.boot == boot::DISK {
                             m.boot = boot::MEDIA;
                         }
                     }
+                    Change::Controller(bus) => m.controller = Some(bus),
+                    Change::Graphics(adapter) => m.graphics = adapter,
                     Change::Adapter(adapter) => m.adapter = adapter,
                     Change::Screen(w, h) => (m.width, m.height) = (w, h),
                     Change::Network(on) => m.network = on,
@@ -1770,8 +1842,12 @@ impl App {
         self.commands.push(Command::Live(id, live));
     }
 
-    /// One step back. False when there is nowhere to go, which leaves the app.
-    fn back(&mut self) -> bool {
+    pub(crate) fn handles_back(&self) -> bool {
+        self.busy.is_some() || self.front.is_some() || self.sheet.is_some() || self.screen != Screen::Library
+    }
+
+    /// One step back. False at the library root.
+    pub(crate) fn back(&mut self) -> bool {
         self.dirty = true;
         if self.busy.is_some() {
             return true;
@@ -1820,11 +1896,7 @@ impl App {
         const BACK: u32 = 4;
         if press.code == BACK {
             // Leaving happens when the key comes up, and both halves belong to whoever takes it.
-            return if press.down {
-                self.front.is_some() || self.sheet.is_some() || self.screen != Screen::Library
-            } else {
-                self.back()
-            };
+            return if press.down { self.handles_back() } else { self.back() };
         }
         self.dirty = true;
         if self.busy.is_some() {
@@ -2209,7 +2281,9 @@ impl App {
             }
             p.row(next(line), "Name", &m.name, Some(Action::Ask(Then::Rename)));
             let kind = if m.x64 { "x86_64 PC, emulated" } else { "ARM64, like this device" };
-            p.row(next(line), "Type", kind, None);
+            let kind = m.guest().map_or(kind, |guest| guest.name);
+            let choose = Some(Action::Pick(Pick::GuestType));
+            p.row(next(line), "Type", kind, choose);
             let cores = if m.cpus == 1 { "1 core".to_owned() } else { format!("{} cores", m.cpus) };
             p.stepper(
                 next(line),
@@ -2268,6 +2342,8 @@ impl App {
             p.row(next(line), "Screen", &screen, Some(Action::Pick(Pick::Screen)));
             let count = if snapshots == 0 { "None".to_owned() } else { snapshots.to_string() };
             p.row(next(line), "Snapshots", &count, Some(Action::ShowSnapshots));
+            p.row(next(line), "Disk controller", m.disk_bus().label(), Some(Action::Pick(Pick::Controller)));
+            p.row(next(line), "Display adapter", m.graphics.label(), Some(Action::Pick(Pick::Graphics)));
             y + p.u(16.0) - at.y
         });
     }
@@ -3119,6 +3195,71 @@ mod tests {
     }
 
     #[test]
+    fn system_back_closes_one_layer_and_leaves_the_library_to_android() {
+        let mut phone = Phone::new();
+        assert!(!phone.app.handles_back());
+        phone.tap(Action::Open(model::ALPINE));
+        phone.tap(Action::Pick(Pick::Boot));
+        assert!(phone.app.handles_back() && phone.app.back());
+        assert!(phone.app.sheet.is_none());
+        assert_eq!(phone.machine().id, model::ALPINE);
+        assert!(phone.app.handles_back() && phone.app.back());
+        assert_eq!(phone.app.screen, Screen::Library);
+        assert!(!phone.app.handles_back() && !phone.app.back());
+    }
+
+    #[test]
+    fn unknown_media_can_use_generic_profiles_and_custom_hardware_on_both_architectures() {
+        for (x64, id) in [(true, "other-x64"), (false, "other-arm64")] {
+            let mut phone = Phone::new();
+            let image = Iso { id: Uuid::new_v4(), name: "custom.iso".into(), x64 };
+            phone.app.report(Report::Imported(image.clone(), DiscTarget::New));
+            phone.draw();
+            assert!(phone.machine().profile.is_none());
+            phone.tap(Action::Pick(Pick::GuestType));
+            for _ in 0..5 {
+                if phone.app.options.by >= phone.app.options.most {
+                    break;
+                }
+                phone.drag((500, 2000), (500, 350));
+            }
+            phone.tap(Action::Set(Change::Profile(id)));
+            assert_eq!(phone.machine().media, Some(image.id));
+            phone.drag((500, 2000), (500, 350));
+            phone.tap(Action::Pick(Pick::Controller));
+            phone.tap(Action::Set(Change::Controller(DiskBus::Scsi)));
+            phone.tap(Action::Pick(Pick::Graphics));
+            phone.tap(Action::Set(Change::Graphics(Adapter::Virtio)));
+            let kept = Library::open(&phone.dir).unwrap();
+            let config = kept.machine(phone.machine().id).unwrap().config(&phone.dir);
+            assert_eq!(config.guest, id);
+            assert_eq!(config.disks[0].bus, DiskBus::Scsi);
+            assert_eq!(config.display.adapter, Adapter::Virtio);
+        }
+    }
+
+    #[test]
+    fn xp_media_selects_legacy_hardware_and_an_existing_pc_can_switch() {
+        let mut phone = Phone::new();
+        let image = Iso { id: Uuid::new_v4(), name: "en_windows_xp_professional_sp3_x86.iso".into(), x64: true };
+        phone.app.report(Report::Imported(image, DiscTarget::New));
+        phone.draw();
+        assert!(phone.machine().profile.as_deref() == Some("windows-xp") && phone.machine().bios);
+        phone.tap(Action::Pick(Pick::GuestType));
+        phone.tap(Action::Set(Change::Profile("windows11-x64")));
+        assert!(phone.machine().profile.as_deref() == Some("windows11-x64"));
+        phone.tap(Action::Pick(Pick::GuestType));
+        phone.tap(Action::Set(Change::Profile("windows-xp")));
+        let kept = Library::open(&phone.dir).unwrap();
+        assert!(kept.machine(phone.machine().id).unwrap().profile.as_deref() == Some("windows-xp"));
+        phone.tap(Action::Pick(Pick::Boot));
+        phone.tap(Action::Set(Change::Boot(boot::DISK, true)));
+        assert!(
+            phone.machine().profile.as_deref() == Some("windows-xp") && phone.machine().image(&phone.dir).is_none()
+        );
+    }
+
+    #[test]
     fn a_shared_image_becomes_a_machine() {
         let mut phone = Phone::new();
         phone.app.incoming("debian-13-amd64-netinst.iso", Image::Disc);
@@ -3137,6 +3278,7 @@ mod tests {
             (machine.name.as_str(), machine.media, machine.boot),
             ("debian-13-amd64-netinst", Some(image.id), boot::MEDIA)
         );
+        assert_eq!(machine.profile.as_deref(), Some("debian-x64"));
         assert!(machine.x64 && machine.problem(&phone.app.library.media).is_none());
 
         // The image is listed, and cannot be deleted from under the machine.
@@ -3201,6 +3343,7 @@ mod tests {
         phone.write("é");
         assert_eq!(guest.take(), [r#"sent "é""#]);
 
+        assert!(phone.app.handles_back());
         // Back leaves a running machine alone. Its settings stay as they are, and starting it shows it again.
         assert!(phone.key(4));
         assert!(phone.app.console().is_none() && phone.app.windows.len() == 1);

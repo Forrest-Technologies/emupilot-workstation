@@ -649,7 +649,7 @@ impl Home {
         let made = (|| {
             io::copy(&mut file, &mut File::create_new(&arrived)?).context("The device may be out of space")?;
             unpack(&arrived)?;
-            let (guest, bus) = if x64 { ("linux-x64", DiskBus::Sata) } else { ("linux-arm64", DiskBus::Virtio) };
+            let (guest, bus) = if x64 { ("other-x64", DiskBus::Sata) } else { ("other-arm64", DiskBus::Virtio) };
             self.make(name, guest, arrived.clone(), Some(bus), None)
         })();
         let _ = fs::remove_file(arrived);

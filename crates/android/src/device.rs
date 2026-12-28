@@ -53,6 +53,7 @@ enum News {
     Release(emupilot_core::update::Update),
     Report(Report),
     Typed(String),
+    Back,
     /// Something was shared with the app that is open already.
     Look,
     Shared(Result<Shared>),
@@ -110,6 +111,11 @@ extern "system" fn Java_com_forresttechnologies_emupilot_Letters_typed(mut env: 
     if let Ok(text) = env.get_string(&text) {
         tell(News::Typed(text.into()));
     }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_forresttechnologies_emupilot_Letters_back(_: JNIEnv, _: JClass) {
+    tell(News::Back);
 }
 
 #[unsafe(no_mangle)]
@@ -973,6 +979,9 @@ impl Device {
                     self.app.typed(&text);
                     self.lively = Instant::now() + Duration::from_secs(1);
                 }
+                News::Back => {
+                    self.app.back();
+                }
                 News::Look => self.look(),
                 News::Shared(Ok(shared)) => {
                     self.app.incoming(&shared.name, shared.image);
@@ -1126,6 +1135,7 @@ pub fn run(android: AndroidApp) {
     }
     device.look();
     let (mut done, mut visible, mut ready) = (false, false, false);
+    let mut handling_back = false;
     while !done {
         let wait = match (visible && ready, device.app.console().is_some() && Instant::now() < device.lively) {
             (false, _) => 250,
@@ -1168,6 +1178,10 @@ pub fn run(android: AndroidApp) {
         }
         device.obey();
         device.listen();
+        let wanted = device.app.handles_back();
+        if wanted != handling_back && AndroidApp::sdk_version() >= 33 && java::handle_back(&android, wanted).is_ok() {
+            handling_back = wanted;
+        }
         device.count();
         device.share_clipboard(false);
         if visible && ready {

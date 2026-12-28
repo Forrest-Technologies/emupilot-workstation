@@ -485,6 +485,12 @@ pub fn wish(app: &AndroidApp, permissions: &[&str]) -> Result<()> {
     })
 }
 
+pub fn handle_back(app: &AndroidApp, enabled: bool) -> Result<()> {
+    on(app, |env, activity| {
+        Ok(env.call_method(activity, "handleBack", "(Z)V", &[JValue::Bool(enabled.into())])?.v()?)
+    })
+}
+
 pub fn keyboard(app: &AndroidApp, show: bool) -> Result<()> {
     on(app, |env, activity| Ok(env.call_method(activity, "keyboard", "(Z)V", &[JValue::Bool(show.into())])?.v()?))
 }

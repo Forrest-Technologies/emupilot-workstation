@@ -11,6 +11,37 @@ public class Main extends NativeActivity {
     private Letters letters;
     private static final int PICK_IMAGE = 17;
 
+    private Runnable removeBack;
+
+    /** Only intercept system Back while the app has somewhere to go. */
+    public void handleBack(boolean enabled) {
+        runOnUiThread(() -> {
+            if (isDestroyed()) return;
+            if (enabled && removeBack == null) {
+                removeBack = Back.register(this);
+            } else if (!enabled && removeBack != null) {
+                removeBack.run();
+                removeBack = null;
+            }
+        });
+    }
+
+    // Keep API 33 types out of the activity on older devices.
+    private static final class Back {
+        static Runnable register(Main activity) {
+            android.window.OnBackInvokedDispatcher dispatcher = activity.getOnBackInvokedDispatcher();
+            android.window.OnBackInvokedCallback callback = Letters::back;
+            dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            return () -> dispatcher.unregisterOnBackInvokedCallback(callback);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (removeBack != null) removeBack.run();
+        super.onDestroy();
+    }
+
     public void downloadRelease(String url) {
         runOnUiThread(() -> {
             try {

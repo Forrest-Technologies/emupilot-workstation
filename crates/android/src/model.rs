@@ -5,12 +5,13 @@ use anyhow::{Context, Result, ensure};
 use emupilot_core::{
     cloud::READY,
     model::{
-        AccelChoice, Arch, Cpu, Disk, DiskBus, DriveKind, FORMAT, Firmware, Media, MediaDrive, Network, Nic, NicModel,
-        PortForward, VmConfig,
+        AccelChoice, Adapter, Arch, Cpu, Disk, DiskBus, DriveKind, FORMAT, Firmware, Media, MediaDrive, Network, Nic,
+        NicModel, PortForward, VmConfig,
     },
     snapshot::Snapshot,
     vm::WAY_TO_START,
 };
+use emupilot_machine::{catalog, iso};
 use emupilot_space::space::{Shelf, Space};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -77,6 +78,12 @@ pub struct Machine {
     pub x64: bool,
     #[serde(default)]
     pub bios: bool,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub controller: Option<DiskBus>,
+    #[serde(default)]
+    pub graphics: Adapter,
     #[serde(default = "virtio")]
     pub adapter: NicModel,
     /// Resolution of the screen. Zero follows the screen of the device.
@@ -120,12 +127,74 @@ impl Machine {
             boot: if x64 { boot::DISK } else { boot::KERNEL },
             x64,
             bios: false,
+            profile: None,
+            controller: None,
+            graphics: Adapter::Auto,
             adapter: if x64 { NicModel::E1000e } else { NicModel::Virtio },
             width: 0,
             height: 0,
             forwards: Vec::new(),
             file: None,
             disc: None,
+        }
+    }
+
+    pub fn profiles(&self) -> impl Iterator<Item = &'static catalog::Guest> {
+        let x64 = self.x64;
+        catalog::GUESTS.iter().filter(move |guest| (guest.arch == Arch::X86_64) == x64)
+    }
+
+    pub fn guest(&self) -> Option<&'static catalog::Guest> {
+        self.profiles().find(|guest| self.profile.as_deref() == Some(guest.id))
+    }
+
+    pub fn select_guest(&mut self, id: &str, cores: u32, new_disk: bool) {
+        let Some(guest) = self.profiles().find(|guest| guest.id == id) else { return };
+        if self.profile.as_deref() == Some(id) {
+            return;
+        }
+        self.profile = Some(id.into());
+        self.controller = None;
+        self.graphics = Adapter::Auto;
+        self.bios = guest.firmware == Firmware::Bios;
+        self.adapter = guest.nic;
+        self.cpus = guest.cores.min(cores.max(1));
+        self.ram = guest.memory_mib;
+        if new_disk {
+            self.gib = guest.disk_gib;
+        }
+        if self.boot == boot::KERNEL && guest.id != "alpine-arm64" {
+            self.boot = boot::DISK;
+        }
+    }
+
+    pub fn detect_guest(&mut self, image: &Iso, dir: &Path, cores: u32) {
+        if self.profile.is_none()
+            && self.controller.is_none()
+            && self.graphics == Adapter::Auto
+            && !self.exists(dir)
+            && self.x64 == image.x64
+            && let Some(guest) = image.detect(dir)
+        {
+            self.select_guest(guest.id, cores, true);
+        }
+    }
+
+    pub fn disk_bus(&self) -> DiskBus {
+        self.controller.or_else(|| self.guest().map(|guest| guest.disk_bus)).unwrap_or(if self.x64 {
+            DiskBus::Sata
+        } else {
+            DiskBus::Virtio
+        })
+    }
+
+    fn apply_profile(&self, config: &mut VmConfig) {
+        if let Some(guest) = self.guest() {
+            config.guest = guest.id.into();
+            config.firmware = self.firmware();
+            config.options.board.old_pc = guest.old_pc;
+            config.usb = guest.usb != catalog::Usb::None;
+            config.unknown.insert("emupilotMobileProfile".into(), true.into());
         }
     }
 
@@ -158,8 +227,8 @@ impl Machine {
     /// The configuration for the engine of a machine that has none yet.
     pub fn config(&self, dir: &Path) -> VmConfig {
         let guest = match (self.x64, self.media.is_some()) {
-            (true, _) => "linux-x64",
-            (false, true) => "linux-arm64",
+            (true, _) => "other-x64",
+            (false, true) => "other-arm64",
             (false, false) => "alpine-arm64",
         };
         let mut config = VmConfig {
@@ -176,7 +245,7 @@ impl Machine {
             disks: vec![Disk {
                 id: "disk0".into(),
                 file: self.disk(),
-                bus: if self.x64 { DiskBus::Sata } else { DiskBus::Virtio },
+                bus: self.disk_bus(),
                 independent: false,
                 compressed: None,
             }],
@@ -192,6 +261,8 @@ impl Machine {
             snapshots: Default::default(),
             unknown: Default::default(),
         };
+        self.apply_profile(&mut config);
+        config.display.adapter = self.graphics;
         self.put_disc(dir, &mut config);
         self.put_network(&mut config);
         config
@@ -243,6 +314,17 @@ impl Machine {
         (machine.id, machine.name, machine.x64) = (config.id, config.name.clone(), x64);
         machine.file = file.map(Path::to_owned);
         (machine.cpus, machine.ram) = (config.cpu.total(), config.memory_mib);
+        // Earlier Android machines use Linux defaults even for non-Linux media.
+        machine.profile = (file.is_some()
+            || config.unknown.contains_key("emupilotMobileProfile")
+            || !matches!(
+                config.guest.as_str(),
+                "linux-x64" | "linux-arm64" | "alpine-arm64" | "other-x64" | "other-arm64"
+            ))
+        .then(|| config.guest.clone());
+        machine.graphics = config.display.adapter;
+        machine.controller = None;
+        machine.controller = config.disks.first().map(|disk| disk.bus).filter(|bus| *bus != machine.disk_bus());
         machine.bios = x64 && config.firmware == Firmware::Bios;
         let image = config.drives.iter().find(|d| d.kind == DriveKind::Disc).and_then(|d| match &d.media {
             Media::Image(path) => Some(PathBuf::from(path)),
@@ -282,6 +364,17 @@ impl Machine {
             config.cpu = self.processors();
         }
         config.memory_mib = self.ram;
+        if self.profile != was.profile {
+            self.apply_profile(config);
+        }
+        if self.disk_bus() != was.disk_bus()
+            && let Some(disk) = config.disks.first_mut()
+        {
+            disk.bus = self.disk_bus();
+        }
+        if self.graphics != was.graphics {
+            config.display.adapter = self.graphics;
+        }
         if self.bios != was.bios {
             config.firmware = self.firmware();
         }
@@ -527,6 +620,15 @@ pub struct Iso {
 }
 
 impl Iso {
+    pub fn detect(&self, dir: &Path) -> Option<&'static catalog::Guest> {
+        let label = iso::volume_label(&dir.join(self.file()));
+        label
+            .as_deref()
+            .and_then(catalog::detect)
+            .or_else(|| catalog::suggest(&self.name))
+            .filter(|guest| (guest.arch == Arch::X86_64) == self.x64)
+    }
+
     pub fn file(&self) -> String {
         format!("{}.iso", self.id)
     }
@@ -782,6 +884,140 @@ mod tests {
         assert_eq!(library.media.len(), 1);
         assert!(library.media[0].x64 && library.media[0].name == "Image of x86_64 ISO 01", "{:?}", library.media);
         assert_eq!(Library::open(&dir).unwrap().media, library.media, "and it is remembered");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn custom_hardware_survives_a_boot_change() {
+        let dir = folder("custom");
+        for x64 in [false, true] {
+            let mut pc = Machine::blank("Custom", x64);
+            pc.select_guest(if x64 { "other-x64" } else { "other-arm64" }, 2, true);
+            let mut custom = pc.clone();
+            custom.controller = Some(DiskBus::Scsi);
+            custom.graphics = Adapter::Virtio;
+            let mut config = pc.config(&dir);
+            custom.apply(&pc, &dir, &mut config);
+            let installed = Machine { boot: boot::DISK, ..custom.clone() };
+            installed.apply(&custom, &dir, &mut config);
+            assert_eq!(config.disks[0].bus, DiskBus::Scsi);
+            assert_eq!(config.display.adapter, Adapter::Virtio);
+            assert_eq!(Machine::of(&config, &dir, None, Some(&installed)), installed);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_catalog_profile_survives_creation_editing_and_reopening() {
+        let dir = folder("profiles");
+        for guest in catalog::GUESTS {
+            let pc = Machine { boot: boot::DISK, ..Machine::blank(guest.name, guest.arch == Arch::X86_64) };
+            let mut selected = pc.clone();
+            selected.select_guest(guest.id, 8, true);
+            let mut edited = pc.config(&dir);
+            selected.apply(&pc, &dir, &mut edited);
+            for config in [selected.config(&dir), edited] {
+                assert_eq!(config.guest, guest.id);
+                assert_eq!(config.firmware, guest.firmware);
+                assert_eq!(config.disks[0].bus, guest.disk_bus);
+                assert_eq!(config.nics[0].model, guest.nic);
+                assert_eq!(config.is_old_pc(), guest.old_pc);
+                assert_eq!(config.usb, guest.usb != catalog::Usb::None);
+                assert_eq!(emupilot_machine::plan::effective_adapter(&config), guest.adapter);
+                assert_eq!(Machine::of(&config, &dir, None, Some(&selected)), selected);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detection_respects_architecture_existing_disks_and_manual_choices() {
+        let dir = folder("detect");
+        let image = |name: &str, x64| Iso { id: Uuid::new_v4(), name: name.into(), x64 };
+        for (name, x64, expected) in [
+            ("FreeBSD-14-amd64.iso", true, Some("freebsd-x64")),
+            ("ubuntu-24.04-arm64.iso", false, Some("ubuntu-arm64")),
+            ("windows_10_x64.iso", true, Some("windows10-x64")),
+            ("ReactOS.iso", true, Some("reactos")),
+            ("ubuntu-arm64.iso", true, None),
+            ("custom.iso", false, None),
+        ] {
+            assert_eq!(image(name, x64).detect(&dir).map(|g| g.id), expected);
+        }
+        let mut pc = Machine::blank("test", true);
+        let rescue = image("debian-amd64.iso", true);
+        pc.controller = Some(DiskBus::Scsi);
+        pc.detect_guest(&rescue, &dir, 2);
+        assert_eq!(pc.controller, Some(DiskBus::Scsi));
+        pc.controller = None;
+        pc.graphics = Adapter::Virtio;
+        pc.detect_guest(&rescue, &dir, 2);
+        assert_eq!(pc.graphics, Adapter::Virtio);
+        pc.graphics = Adapter::Auto;
+        fs::write(dir.join(pc.disk()), b"disk").unwrap();
+        pc.detect_guest(&rescue, &dir, 2);
+        assert!(pc.profile.is_none());
+        pc.select_guest("freebsd-arm64", 2, false);
+        assert!(pc.profile.is_none());
+        pc.select_guest("windows7-x64", 2, false);
+        fs::remove_file(dir.join(pc.disk())).unwrap();
+        pc.detect_guest(&rescue, &dir, 2);
+        assert_eq!(pc.profile.as_deref(), Some("windows7-x64"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn xp_on_an_existing_pc_keeps_the_disk_and_uses_the_same_hardware_after_setup() {
+        use emupilot_machine::{
+            host::{Accel, Qemu},
+            plan::{PlanInput, Sockets, command_line},
+        };
+        let dir = folder("xp");
+        let image = Iso { id: Uuid::new_v4(), name: "setup.iso".into(), x64: true };
+        let mut data = vec![0u8; 17 * 2048];
+        let descriptor = &mut data[16 * 2048..];
+        descriptor[..6].copy_from_slice(b"\x01CD001");
+        descriptor[40..49].copy_from_slice(b"GRTMPVOL_");
+        fs::write(dir.join(image.file()), data).unwrap();
+        assert_eq!(image.detect(&dir).unwrap().id, "windows-xp");
+        assert!(Iso { x64: false, ..image.clone() }.detect(&dir).is_none());
+        assert!(
+            Iso { name: "Windows XP Professional x64.iso".into(), id: Uuid::new_v4(), x64: true }
+                .detect(&dir)
+                .is_none()
+        );
+        let pc = Machine { media: Some(image.id), boot: boot::MEDIA, bios: true, ..Machine::blank("XP", true) };
+        let mut config = pc.config(&dir);
+        let disk = config.disks[0].file.clone();
+        let mut xp = pc.clone();
+        xp.select_guest("windows-xp", 4, false);
+        xp.apply(&pc, &dir, &mut config);
+        assert_eq!(Machine::of(&config, &dir, None, Some(&xp)), xp);
+        assert_eq!(config.disks[0].file, disk);
+        assert_eq!(config.nics[0].model, NicModel::Rtl8139);
+        assert!(config.problems().is_empty(), "{:?}", config.problems());
+        let line = command_line(&PlanInput {
+            config: &config,
+            qemu: &Qemu { dir: dir.clone(), version: (11, 1, 0) },
+            accel: Accel::Tcg,
+            sockets: &Sockets::new(&dir, config.id),
+            run_dir: &dir,
+            networks: &Default::default(),
+            audio: "none",
+            nvram: None,
+            seed: None,
+            restore: false,
+            enter_firmware: false,
+        })
+        .join(" ");
+        for part in ["-M pc,", "-cpu qemu32", "ide-hd,bus=ide.0", "ide-cd,bus=ide.1", "cirrus-vga"] {
+            assert!(line.contains(part), "{line}");
+        }
+        assert!(!line.contains("ich9-ahci"));
+        let installed = Machine { boot: boot::DISK, ..xp.clone() };
+        installed.apply(&xp, &dir, &mut config);
+        assert!(config.is_old_pc() && config.guest == "windows-xp");
+        assert_eq!(config.drives[0].media, Media::None);
         fs::remove_dir_all(dir).unwrap();
     }
 
