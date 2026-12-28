@@ -5,18 +5,19 @@ impl Desktop {
     pub(super) fn shortcuts(&mut self, ctx: &Context) {
         let (m, key) = ctx.input(|i| (i.modifiers, i.keys_down.iter().copied().find(|k| i.key_pressed(*k))));
         let command = m.command || m.ctrl;
+        if command && key == Some(Key::Tab) && !self.console.captured() {
+            self.cycle(!m.shift);
+            return;
+        }
         if m.ctrl && m.alt {
             self.console.release();
             match key {
+                Some(Key::Insert) if self.selected.is_some() => {
+                    self.action(|v| v.send_keys(&["ctrl", "alt", "delete"]))
+                }
                 Some(Key::Enter) => self.fullscreen(ctx),
                 Some(Key::ArrowLeft | Key::ArrowRight) => {
-                    let len = self.tabs.len() + 1;
-                    let active =
-                        self.vm().and_then(|vm| self.tabs.iter().position(|id| *id == vm.id)).map_or(0, |i| i + 1);
-                    let next = (active + if key == Some(Key::ArrowRight) { 1 } else { len - 1 }) % len;
-                    self.select(
-                        next.checked_sub(1).and_then(|i| self.machines.iter().position(|vm| vm.id == self.tabs[i])),
-                    );
+                    self.cycle(key == Some(Key::ArrowRight));
                 }
                 _ => (),
             }
@@ -27,6 +28,24 @@ impl Desktop {
                         self.close_tab(vm.id);
                     }
                 }
+                Some(Key::P) if command && m.shift => {
+                    if let Some(vm) = self.vm() {
+                        match vm.power() {
+                            Power::Running => self.action(|v| v.pause()),
+                            Power::Paused => self.action(|v| v.resume()),
+                            _ => (),
+                        }
+                    }
+                }
+                Some(Key::P) if command => self.page = Page::Preferences,
+                Some(Key::D) if command && self.selected.is_some() => self.page = Page::Settings,
+                Some(Key::B)
+                    if command && self.vm().is_some_and(|v| matches!(v.power(), Power::Off | Power::Suspended)) =>
+                {
+                    self.page = Page::Machine;
+                    self.action(|v| v.power_on(false));
+                }
+                Some(Key::G) if command && self.page == Page::Machine => self.console.grab = true,
                 Some(Key::F9) => self.sidebar = !self.sidebar,
                 Some(Key::N) if command => self.page = Page::Create,
                 Some(Key::O) if command => self.choose(false),
@@ -36,6 +55,67 @@ impl Desktop {
                 _ => (),
             }
         }
+    }
+    pub(super) fn network_editor(&mut self, ui: &mut Ui) {
+        use emupilot_core::prefs::{Networks, Subnet};
+        ui.heading("Virtual Network Editor");
+        ui.label("Changes apply when machines next power on.");
+        let fields = self.networks.get_or_insert_with(|| {
+            let prefs = self.env.prefs.lock().unwrap();
+            let n = &prefs.networks;
+            [
+                n.nat.base.to_string(),
+                n.nat.dhcp_first.to_string(),
+                n.host_only.base.to_string(),
+                n.host_only.dhcp_first.to_string(),
+                n.segments.join(", "),
+            ]
+        });
+        for (i, name) in [(0, "NAT"), (2, "Host-only")] {
+            ui.heading(name);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Subnet");
+                ui.add(TextEdit::singleline(&mut fields[i]).desired_width(146.));
+                ui.label("First DHCP host");
+                ui.add(TextEdit::singleline(&mut fields[i + 1]).desired_width(55.));
+            });
+        }
+        ui.label("LAN segments (comma separated)");
+        ui.text_edit_singleline(&mut fields[4]);
+        if ui.button("Apply").clicked() {
+            let save = || -> Result<()> {
+                let nat = Subnet::parse(&fields[0], &fields[1])?;
+                let host_only = Subnet::parse(&fields[2], &fields[3])?;
+                ensure!(nat.base != host_only.base, "Choose different subnets for NAT and host-only.");
+                let mut segments = vec![];
+                for name in fields[4].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    validate_name(name)?;
+                    if !segments.iter().any(|old| old == name) {
+                        segments.push(name.to_owned());
+                    }
+                }
+                let mut prefs = self.env.prefs.lock().unwrap();
+                let mut next = prefs.clone();
+                next.networks = Networks { nat, host_only, segments };
+                next.save(&self.root.join(".preferences.json"))?;
+                *prefs = next;
+                Ok(())
+            };
+            self.status = match save() {
+                Ok(()) => "Network settings saved.".into(),
+                Err(e) => e.to_string(),
+            };
+        }
+        if ui.button("Close").clicked() {
+            self.networks = None;
+            self.page = Page::Home;
+        }
+    }
+    fn cycle(&mut self, forward: bool) {
+        let len = self.tabs.len() + 1;
+        let active = self.vm().and_then(|vm| self.tabs.iter().position(|id| *id == vm.id)).map_or(0, |i| i + 1);
+        let next = (active + if forward { 1 } else { len - 1 }) % len;
+        self.select(next.checked_sub(1).and_then(|i| self.machines.iter().position(|vm| vm.id == self.tabs[i])));
     }
     fn tabs(&mut self, ui: &mut Ui) {
         let home = ui.selectable_label(self.page == Page::Home, "      Home  ");
@@ -76,8 +156,40 @@ impl Desktop {
                         self.choose(false);
                         ui.close_menu();
                     }
+                    if ui.button("Scan for Virtual Machines...").clicked() {
+                        ui.close_menu();
+                        if let Some(folder) = FileDialog::new().set_directory(&self.root).pick_folder() {
+                            self.run(move || {
+                                let mut paths = vec![];
+                                emupilot_core::library::find_configurations(&folder, 6, &mut paths);
+                                Ok(Reply::Scanned(paths))
+                            });
+                        }
+                    }
                     if ui.button("Import a machine").clicked() {
                         self.choose(true);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.vm().is_some_and(|vm| vm.power() == Power::Off),
+                            Button::new("Export to OVF..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        if let Some(parent) = FileDialog::new().pick_folder() {
+                            self.export_ovf(parent);
+                        }
+                    }
+                    if ui.button("Connect an AI agent...").clicked() {
+                        self.page = Page::Agents;
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(self.selected.is_some(), Button::new("Close Tab    Ctrl+W")).clicked() {
+                        if let Some(vm) = self.vm() {
+                            self.close_tab(vm.id);
+                        }
                         ui.close_menu();
                     }
                     if ui.button("Refresh library").clicked() {
@@ -91,13 +203,51 @@ impl Desktop {
                     }
                 });
                 ui.menu_button("Edit", |ui| {
-                    if ui.button("Preferences").clicked() {
+                    if ui.button("Virtual Network Editor...").clicked() {
+                        self.page = Page::Networks;
+                        ui.close_menu();
+                    }
+                    if ui.button("Preferences    Ctrl+P").clicked() {
                         self.page = Page::Preferences;
                         ui.close_menu();
                     }
                 });
                 ui.menu_button("View", |ui| {
                     ui.checkbox(&mut self.sidebar, "Machines     F9");
+                    ui.checkbox(&mut self.tabs_visible, "Tabs");
+                    ui.checkbox(&mut self.env.prefs.lock().unwrap().show_status_bar, "Status Bar");
+                    if let Some(vm) = self.vm()
+                        && vm.session().is_some()
+                    {
+                        if ui.button("Console View").clicked() {
+                            self.leave_seamless();
+                            self.page = Page::Machine;
+                            ui.close_menu();
+                        }
+                        if vm.status().guest.unity && ui.button("Seamless").clicked() {
+                            self.toggle_seamless(&vm);
+                            ui.close_menu();
+                        }
+                        if ui.button("Fit Guest Now").clicked() {
+                            self.console.fit = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Fit Window Now").clicked() {
+                            self.console.fit_window = true;
+                            ui.close_menu();
+                        }
+                        let mut auto = vm.status().config.options.autofit_guest;
+                        if ui.checkbox(&mut auto, "Autofit Guest").changed() {
+                            self.action(move |vm| vm.edit(false, |c| c.options.autofit_guest = auto));
+                        }
+                    }
+                    ui.menu_button("Stretch Guest", |ui| {
+                        use emupilot_core::prefs::Stretch;
+                        let mut prefs = self.env.prefs.lock().unwrap();
+                        ui.selectable_value(&mut prefs.stretch, Stretch::None, "One pixel per pixel");
+                        ui.selectable_value(&mut prefs.stretch, Stretch::KeepAspect, "Keep aspect ratio");
+                        ui.selectable_value(&mut prefs.stretch, Stretch::Free, "Fill window");
+                    });
                     if ui.button("Full screen    Ctrl+Alt+Enter").clicked() {
                         self.fullscreen(ctx);
                         ui.close_menu();
@@ -110,9 +260,25 @@ impl Desktop {
                         ui.label("Select a machine first.");
                     }
                 });
-                ui.menu_button("Tabs", |ui| self.tabs(ui));
+                ui.menu_button("Tabs", |ui| {
+                    self.tabs(ui);
+                    if ui.button("Next Tab    Ctrl+Tab").clicked() {
+                        self.cycle(true);
+                        ui.close_menu();
+                    }
+                    if ui.button("Previous Tab    Ctrl+Shift+Tab").clicked() {
+                        self.cycle(false);
+                        ui.close_menu();
+                    }
+                });
                 ui.menu_button("Help", |ui| {
-                    ui.label(concat!("EmuPilot Workstation ", env!("CARGO_PKG_VERSION")));
+                    ui.label(format!("EmuPilot Workstation {}", emupilot_core::update::VERSION));
+                    #[cfg(unix)]
+                    if ui.button("Check for updates").clicked() {
+                        self.check_updates(true);
+                        ui.close_menu();
+                    }
+                    ui.hyperlink_to("Release notes and downloads", emupilot_core::update::PAGE);
                     ui.label("Click the screen to type. Ctrl+Alt releases input.");
                     ui.hyperlink_to(
                         "User guide",
@@ -134,25 +300,27 @@ impl Desktop {
                 }
             });
         });
-        TopBottomPanel::bottom("status").frame(Frame::new().fill(PANEL).inner_margin(5)).show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if self.pending.is_some() {
-                    ui.spinner();
-                    ui.label("Working…");
-                }
-                if let Some(vm) = self.vm() {
-                    let s = vm.status();
-                    ui.colored_label(MINT, s.power.label());
-                    if let Some(a) = s.activity {
-                        ui.label(a.label);
-                        if let Some(p) = a.percent {
-                            ui.label(format!("{p:.0}%"));
+        if self.env.prefs.lock().unwrap().show_status_bar || !self.status.is_empty() {
+            TopBottomPanel::bottom("status").frame(Frame::new().fill(PANEL).inner_margin(5)).show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.pending.is_some() {
+                        ui.spinner();
+                        ui.label("Working…");
+                    }
+                    if let Some(vm) = self.vm() {
+                        let s = vm.status();
+                        ui.colored_label(MINT, s.power.label());
+                        if let Some(a) = s.activity {
+                            ui.label(a.label);
+                            if let Some(p) = a.percent {
+                                ui.label(format!("{p:.0}%"));
+                            }
                         }
                     }
-                }
-                ui.label(&self.status);
+                    ui.label(&self.status);
+                });
             });
-        });
+        }
         if self.sidebar {
             SidePanel::right("machines").default_width(225.).width_range(150. ..=350.).show(ctx, |ui| {
                 if !enabled {
@@ -316,6 +484,8 @@ impl Desktop {
             }
         } else {
             ui.heading("Preferences");
+            #[cfg(unix)]
+            self.update_options(ui);
             ui.checkbox(&mut self.env.prefs.lock().unwrap().reopen_tabs, "Reopen tabs at startup");
             ui.label(format!("Machine folder   {}", self.root.display()));
             ui.label(&self.qemu);
@@ -383,7 +553,18 @@ impl Desktop {
         ui.horizontal(|ui| {
             if let Some(Network::LanSegment(name)) = &mut vm.network {
                 ui.label("Segment name");
-                ui.text_edit_singleline(name);
+                ui.text_edit_singleline(&mut *name);
+                let prefs = self.env.prefs.lock().unwrap();
+                if !prefs.networks.segments.is_empty() {
+                    ui.menu_button("Saved segments", |ui| {
+                        for segment in &prefs.networks.segments {
+                            if ui.button(segment).clicked() {
+                                name.clone_from(segment);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
             }
         });
         if vm.network.is_some() {

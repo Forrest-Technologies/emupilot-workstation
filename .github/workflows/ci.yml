@@ -239,6 +239,8 @@ jobs:
       - run: cargo test --locked -p emupilot-mcp --lib --test http
       - run: cargo test --locked -p emupilot-desktop
       - name: Build the desktop and serial console
+        env:
+          EMUPILOT_RELEASE: ${{ inputs.version }}
         run: |
           cargo build --locked --release -p emupilot-core --example emupilot-console
           target/release/examples/emupilot-console --help
@@ -310,6 +312,7 @@ jobs:
   android-native:
     runs-on: ubuntu-latest
     env:
+      EMUPILOT_RELEASE: ${{ inputs.version }}
       TERMUX_CACHE: ${{ github.workspace }}/.termux-cache
     steps:
       - uses: actions/checkout@v6

@@ -50,6 +50,7 @@ use std::{
 
 /// What a thread that worked, or Java, has to say.
 enum News {
+    Release(emupilot_core::update::Update),
     Report(Report),
     Typed(String),
     /// Something was shared with the app that is open already.
@@ -814,6 +815,22 @@ impl Device {
         }
         for command in self.app.take_commands() {
             match command {
+                Command::Release => {
+                    if let Some(new) = &self.app.release
+                        && let Err(e) = on(&self.android, |env, activity| {
+                            let url = env.new_string(new.url())?;
+                            env.call_method(
+                                activity,
+                                "downloadRelease",
+                                "(Ljava/lang/String;)V",
+                                &[JValue::Object(&url)],
+                            )?;
+                            Ok(())
+                        })
+                    {
+                        self.fail(format!("{e:#}"));
+                    }
+                }
                 Command::PickImage => {
                     if let Err(e) = on(&self.android, |env, activity| {
                         env.call_method(activity, "pickImage", "()V", &[])?;
@@ -946,6 +963,7 @@ impl Device {
                     }
                     self.app.report(report);
                 }
+                News::Release(update) => self.app.release = Some(update),
                 News::Machines => {
                     look_at_machines(&mut self.app);
                     self.counted = None;
@@ -1063,6 +1081,17 @@ pub fn run(android: AndroidApp) {
     let is_first = left.is_none();
     let Left { app, news, since, kept } = left.unwrap_or_else(|| begin(&android));
     *lock(&LISTENER) = Some((news.0.clone(), android.create_waker()));
+    if is_first && emupilot_core::update::IS_RELEASE && !app.library.dir.as_os_str().is_empty() {
+        let dir = app.library.dir.clone();
+        std::thread::spawn(move || {
+            use emupilot_core::update;
+            if let Ok(Some(new)) = update::find_in(&dir, update::is_preview(), &|url, path| {
+                emupilot_space::images::download(url, path, &|_| true)
+            }) {
+                tell(News::Release(new));
+            }
+        });
+    }
     let helper = java::libraries().unwrap_or_default().join("libemupilot_space.so");
     let desk = Desk { app: android.clone(), shelf: app.library.shelf.clone(), helper };
     let mut device = Device {

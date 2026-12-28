@@ -1031,7 +1031,7 @@ impl App {
         };
         std::thread::spawn(move || {
             let mut found = Vec::new();
-            find_configurations(&folder, 6, &mut found);
+            emupilot_core::library::find_configurations(&folder, 6, &mut found);
             on_ui(move || {
                 let app = app();
                 let before = app.vms.borrow().len();
@@ -1113,17 +1113,3 @@ pub fn image_files(floppy: bool) -> (&'static str, &'static [(&'static str, &'st
 
 const FLOPPY_FILES: &[(&str, &str)] = &[("Floppy images", "*.img;*.ima;*.flp;*.vfd;*.dsk"), ("All files", "*.*")];
 pub const DISC_FILES: &[(&str, &str)] = &[("Disc images", "*.iso;*.img"), ("All files", "*.*")];
-
-fn find_configurations(folder: &Path, depth: u32, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(folder) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            if depth > 0 {
-                find_configurations(&path, depth - 1, found);
-            }
-        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(emupilot_core::model::CONFIG_EXTENSION)) {
-            found.push(path);
-        }
-    }
-}

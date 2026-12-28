@@ -88,6 +88,7 @@ pub enum Live {
 /// What the app cannot do itself.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    Release,
     PickImage,
     Keyboard(bool),
     /// Starts a machine, with a screen of that size, or from a snapshot.
@@ -275,6 +276,7 @@ pub enum Then {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    Release,
     PickImage,
     /// Nothing, but what is below does not get the touch either.
     Nothing,
@@ -656,6 +658,7 @@ impl Painter<'_, '_> {
 }
 
 pub struct App {
+    pub release: Option<emupilot_core::update::Update>,
     pub library: Library,
     /// What agents do.
     pub watch: Arc<Watch>,
@@ -716,6 +719,7 @@ impl App {
     pub fn new(library: Library) -> Self {
         let log = (!library.dir.as_os_str().is_empty()).then(|| library.dir.join("agents.log"));
         Self {
+            release: None,
             watch: Watch::new(library.settings.care, log),
             overseen: (0, Duration::ZERO),
             put_aside: Vec::new(),
@@ -1441,6 +1445,7 @@ impl App {
                 let id = self.library.add(machine);
                 self.show_machine(id);
             }
+            Action::Release => self.commands.push(Command::Release),
             Action::PickImage => self.commands.push(Command::PickImage),
             Action::ShowMedia => {
                 self.sheet = None;
@@ -1755,11 +1760,28 @@ impl App {
         if self.sheet.is_some() {
             return false;
         }
+        // The release chord also switches tabs while the guest owns the keyboard.
+        if press.ctrl
+            && !self.windows.is_empty()
+            && ((press.alt && matches!(press.code, 21 | 22)) || (self.front.is_none() && press.code == 61))
+        {
+            if press.down {
+                let len = self.windows.len() + 1;
+                let current = self.front.map_or(0, |i| i + 1);
+                let backwards = press.code == 21 || (press.code == 61 && press.shift);
+                let next = (current + if backwards { len - 1 } else { 1 }) % len;
+                let action = next.checked_sub(1).map_or(Act::Home, Act::Front);
+                self.act(Action::Space(action));
+            }
+            return true;
+        }
         // A physical keyboard uses the desktop shortcuts outside the guest.
         if self.front.is_none() && press.ctrl && !press.alt && !press.shift {
             let action = match (self.screen, crate::keys::letter(press.code, false)) {
                 (Screen::Library, Some('n')) => Some(Action::Pick(Pick::New)),
                 (Screen::Library, Some('o')) => Some(Action::Pick(Pick::Machines)),
+                (Screen::Machine(id), Some('b')) => Some(Action::Start(id)),
+                (Screen::Machine(_), Some('w')) => Some(Action::Back),
                 (Screen::Machine(_), Some('m')) => Some(Action::ShowSnapshots),
                 (Screen::Machine(id), Some('i')) if self.runs(id).is_some() => Some(Action::Inspect(Inspect::Open(id))),
                 _ => None,
@@ -1993,7 +2015,13 @@ impl App {
             let side = if wide { (at.w / 3).min(p.u(340.0)) } else { 0 };
             let width = (at.w - side).min(p.u(emupilot_workspace_ui::WIDTH) + 2 * pad);
             let main = Rect::new(at.x + (at.w - side - width) / 2, at.y, width, at.h);
-            let mut y = p.workspace(main, self.library.settings.agents);
+            let mut y = main.y;
+            if let Some(new) = &self.release {
+                let r = Rect::new(main.x + pad, y, main.w - 2 * pad, p.u(44.));
+                p.button(r, &format!("Download EmuPilot {}", new.version), Look::Primary, Action::Release);
+                y = r.bottom() + p.u(6.);
+            }
+            y = p.workspace(Rect::new(main.x, y, main.w, main.h), self.library.settings.agents);
             y = self.paint_spaces(p, main, y + p.u(6.0));
             let left_bottom = y;
             let at = if wide {
@@ -3112,6 +3140,11 @@ mod tests {
         phone.app.opened("debian", command.clone(), true);
         phone.draw();
         phone.tap(of(Act::Front(0)));
+        let cycle = |code| Press { down: true, ctrl: true, alt: true, code, ..Default::default() };
+        assert!(phone.app.key(cycle(22)));
+        assert_eq!(phone.app.front, Some(1));
+        assert!(phone.app.key(cycle(21)));
+        assert_eq!(phone.app.front, Some(0));
         first.take();
         second.take();
         command.take();

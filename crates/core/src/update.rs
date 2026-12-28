@@ -18,6 +18,16 @@ use sha2::{Digest, Sha256};
 
 use crate::download::{hidden, system_program};
 
+/// A private per-user download must never replace a privileged or system-managed executable.
+#[cfg(unix)]
+pub fn user_install(app: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: process identity queries take no pointers and have no side effects.
+    let (uid, euid, gid, egid) = unsafe { (libc::getuid(), libc::geteuid(), libc::getgid(), libc::getegid()) };
+    let owned = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.uid() == uid && m.mode() & 0o6022 == 0);
+    uid != 0 && uid == euid && gid == egid && owned(app) && app.parent().is_some_and(owned)
+}
+
 pub const PAGE: &str = "https://github.com/Forrest-Technologies/emupilot-workstation/releases";
 const LIST: &str = "https://api.github.com/repos/Forrest-Technologies/emupilot-workstation/releases?per_page=100";
 
@@ -33,8 +43,22 @@ pub const VERSION: &str = match RELEASE {
 };
 
 /// What a release consists of. The app itself comes last, because without it nothing starts.
+#[cfg(windows)]
 const FILES: [&str; 3] = ["emupilot-tools-arm64.exe", "emupilot-tools-x64.exe", APP];
+#[cfg(windows)]
 const APP: &str = "emupilot-workstation.exe";
+#[cfg(unix)]
+const APP: &str = "emupilot-workstation";
+#[cfg(unix)]
+const FILES: [&str; 2] = ["emupilot-console", APP];
+
+fn asset(version: &str, arch: &str, os: &str) -> String {
+    match os {
+        "linux" | "macos" => format!("emupilot-console-{version}-{os}-{arch}.tar.gz"),
+        "android" => format!("emupilot-{version}-android-{arch}.apk"),
+        _ => format!("emupilot-workstation-{version}-windows-{arch}.zip"),
+    }
+}
 
 /// Gets the file behind an address.
 pub type Fetch<'a> = &'a dyn Fn(&str, &Path) -> Result<()>;
@@ -53,9 +77,21 @@ pub fn is_preview() -> bool {
 
 /// Asks GitHub for a version that is newer than this one.
 pub fn find(previews: bool, fetch: Fetch) -> Result<Option<Update>> {
-    let list = std::env::temp_dir().join(format!("emupilot-releases-{}.json", uuid::Uuid::new_v4().simple()));
-    fetch(LIST, &list)?;
-    let text = fs::read(&list)?;
+    find_in(&std::env::temp_dir(), previews, fetch)
+}
+
+impl Update {
+    pub fn url(&self) -> &str {
+        &self.address
+    }
+}
+
+/// Android has a private app directory instead of a writable system temporary directory.
+pub fn find_in(folder: &Path, previews: bool, fetch: Fetch) -> Result<Option<Update>> {
+    let list = folder.join(format!("emupilot-releases-{}.json", uuid::Uuid::new_v4().simple()));
+    let result = fetch(LIST, &list).and_then(|()| Ok(fs::read(&list)?));
+    let _ = fs::remove_file(list.with_added_extension("partial"));
+    let text = result?;
     let _ = fs::remove_file(&list);
     newest(&text, &Version::parse(VERSION)?, previews, std::env::consts::ARCH)
 }
@@ -82,7 +118,7 @@ fn newest(list: &[u8], current: &Version, previews: bool, arch: &str) -> Result<
             return None;
         }
         // The name that .github/package-release.sh gives it.
-        let name = format!("emupilot-workstation-{version}-windows-{arch}.zip");
+        let name = asset(&version.to_string(), arch, std::env::consts::OS);
         let digest = r.assets.into_iter().find(|a| a.name == name)?.digest?;
         let sha256 = digest.strip_prefix("sha256:")?.to_ascii_lowercase();
         Some(Update { address: format!("{PAGE}/download/v{version}/{name}"), version, sha256 })
@@ -136,7 +172,10 @@ pub fn prepare(data: &Path, update: &Update, fetch: Fetch, goes_on: &dyn Fn() ->
     result
 }
 
+#[cfg(windows)]
 const ARCHIVE: &str = "download.zip";
+#[cfg(unix)]
+const ARCHIVE: &str = "download.tar.gz";
 const PARTIAL: &str = "partial";
 
 /// The tar of Windows also reads ZIP files. It may not understand every letter in the path to the user's folder.
@@ -146,6 +185,14 @@ fn unpack(room: &Path) -> Result<()> {
     let output = command.output().context("starting tar")?;
     if !output.status.success() {
         bail!("The download could not be unpacked: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    // The top-level Mac launchers are relative symlinks. Stage the real executables.
+    #[cfg(target_os = "macos")]
+    {
+        let dir = room.join(PARTIAL);
+        for name in FILES {
+            fs::rename(dir.join("EmuPilot Workstation.app/Contents/MacOS").join(name), dir.join(name))?;
+        }
     }
     Ok(())
 }
@@ -444,7 +491,7 @@ mod tests {
     fn list(releases: &[(&str, bool, bool)]) -> Vec<u8> {
         let release = |(tag, draft, prerelease): &(&str, bool, bool)| {
             let asset = |arch: &str| {
-                let name = format!("emupilot-workstation-{}-windows-{arch}.zip", &tag[1..]);
+                let name = asset(&tag[1..], arch, std::env::consts::OS);
                 serde_json::json!({ "name": name, "digest": format!("sha256:{arch}"), "size": 1 })
             };
             let assets = [serde_json::json!({ "name": "SHA256SUMS", "digest": null }), asset("x64"), asset("arm64")];
@@ -473,7 +520,10 @@ mod tests {
         assert_eq!(find("0.2.0-preview.10", true), None);
         assert_eq!(find("0.2.0", true), None);
         let update = newest(&list, &version("0.1.0"), false, "aarch64").unwrap().unwrap();
-        assert!(update.address.ends_with("/releases/download/v0.1.1/emupilot-workstation-0.1.1-windows-arm64.zip"));
+        assert!(update.address.ends_with(&asset("0.1.1", "arm64", std::env::consts::OS)));
+        assert_eq!(asset("1", "x64", "windows"), "emupilot-workstation-1-windows-x64.zip");
+        assert_eq!(asset("1", "arm64", "macos"), "emupilot-console-1-macos-arm64.tar.gz");
+        assert_eq!(asset("1", "x64", "linux"), "emupilot-console-1-linux-x64.tar.gz");
         assert_eq!(update.sha256, "arm64");
         assert!(newest(b"<html>Sign in</html>", &version("0.1.0"), true, "x86_64").is_err());
     }
@@ -491,14 +541,21 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(windows, target_os = "macos"))]
     fn an_update_is_downloaded_and_checked() {
         let folder = Folder::new();
-        folder.release("emupilot-workstation-9.0.0-windows-x64", "new");
-        let archive = folder.0.join("source.zip");
+        let source = "package";
+        folder.release(
+            if cfg!(target_os = "macos") { "package/EmuPilot Workstation.app/Contents/MacOS" } else { source },
+            "new",
+        );
+        let archive = folder.0.join(ARCHIVE);
         let mut tar = hidden(&system_program("tar"));
-        tar.args(["--format", "zip", "-cf"]).arg(&archive).arg("-C").arg(&folder.0);
-        assert!(tar.arg("emupilot-workstation-9.0.0-windows-x64").status().unwrap().success());
+        if cfg!(windows) {
+            tar.args(["--format", "zip", "-cf"]);
+        } else {
+            tar.arg("-czf");
+        }
+        assert!(tar.arg(&archive).arg("-C").arg(&folder.0).arg(source).status().unwrap().success());
         let sum: String = Sha256::digest(fs::read(&archive).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
         let update = Update { version: version("9.0.0"), address: "address".into(), sha256: sum };
         let data = folder.0.join("data");
@@ -559,12 +616,15 @@ mod tests {
         fs::rename(place.join(APP), &app).unwrap();
         fs::write(place.join("notes.old"), "mine").unwrap();
         assert!(can_install(&app));
+        let files = FILES.map(|name| if name == APP { "My EmuPilot.exe" } else { name });
         let check = |text: &str| {
-            for name in ["My EmuPilot.exe", FILES[0], FILES[1]] {
+            for name in files {
                 assert_eq!(fs::read_to_string(place.join(name)).unwrap(), text);
             }
         };
-        let clean = ["My EmuPilot.exe", FILES[0], FILES[1], "notes.old"];
+        let mut clean = files.to_vec();
+        clean.push("notes.old");
+        clean.sort();
         install(&folder.release("1.1.0", "one"), &app).unwrap();
         check("one");
         assert!(!folder.0.join("1.1.0").exists() && !has_started(&app));
@@ -611,7 +671,8 @@ mod tests {
         fs::remove_file(place.join(FILES[0])).unwrap();
         install(&folder.release("1.3.0", "three"), &app).unwrap();
         undo(&app).unwrap();
-        assert_eq!(names(&place), ["My EmuPilot.exe", FILES[1], "notes.old"]);
+        clean.retain(|s| *s != FILES[0]);
+        assert_eq!(names(&place), clean);
     }
 
     #[test]

@@ -48,10 +48,17 @@ impl Desktop {
             {
                 ui.selectable_value(&mut self.page, page, title);
             }
+            if ui.selectable_label(self.page == Page::Settings, "Settings").on_hover_text("Ctrl+D").clicked() {
+                self.page = Page::Settings;
+            }
             if power.is_live() {
                 if ui.selectable_label(self.page == Page::Files, "Files").clicked() {
                     self.page = Page::Files;
                     self.list_files(vm.clone(), self.guest_folder.clone());
+                }
+                let active = self.seamless.lock().unwrap().id == Some(vm.id);
+                if (active || vm.status().guest.unity) && ui.selectable_label(active, "Seamless").clicked() {
+                    self.toggle_seamless(vm);
                 }
                 ui.menu_button("Devices", |ui| {
                     self.devices(ui, vm);
@@ -70,6 +77,15 @@ impl Desktop {
                     }
                 });
             }
+        });
+    }
+    pub(super) fn export_ovf(&mut self, parent: PathBuf) {
+        self.action(move |v| {
+            let name = v.name();
+            validate_name(&name)?;
+            let target = parent.join(name);
+            fs::create_dir(&target)?;
+            v.export_ovf(&target).map(|_| ())
         });
     }
     fn list_files(&mut self, vm: Arc<Vm>, folder: String) {
@@ -234,6 +250,7 @@ impl Desktop {
                         }
                     }
                 });
+                self.inspect(ui, &vm);
                 ui.monospace(&self.inspection);
             }
             _ => {
@@ -314,13 +331,7 @@ impl Desktop {
                         if ui.button("Export to OVF").clicked()
                             && let Some(parent) = FileDialog::new().pick_folder()
                         {
-                            self.action(move |v| {
-                                let name = v.name();
-                                validate_name(&name)?;
-                                let target = parent.join(name);
-                                fs::create_dir(&target)?;
-                                v.export_ovf(&target).map(|_| ())
-                            });
+                            self.export_ovf(parent);
                         }
                         if ui.button("Delete from disk").clicked() {
                             let v = vm.clone();

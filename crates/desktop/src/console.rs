@@ -10,6 +10,12 @@ pub(super) struct Console {
     session: Option<Arc<Session>>,
     screen: Option<TextureHandle>,
     captured: bool,
+    pub(super) grab: bool,
+    pub(super) fit: bool,
+    pub(super) fit_window: bool,
+    last_size: Option<(usize, usize)>,
+    pub(super) stretch: emupilot_core::prefs::Stretch,
+    pub(super) focus: Option<u64>,
     held: Vec<keys::Key>,
     pointer: Option<(usize, usize, u8)>,
 }
@@ -37,7 +43,7 @@ impl Console {
             s.display.key(key.scancode, key.extended, down);
         }
     }
-    fn ungrab(&mut self) {
+    pub(super) fn ungrab(&mut self) {
         if let Some(s) = &self.session {
             for k in self.held.drain(..) {
                 s.display.key(k.scancode, k.extended, false);
@@ -47,6 +53,7 @@ impl Console {
             }
         }
         self.captured = false;
+        self.focus = None;
     }
     pub(super) fn release(&mut self) {
         self.ungrab();
@@ -54,6 +61,8 @@ impl Console {
             s.display.set_visible(false);
         }
         self.screen = None;
+        self.last_size = None;
+        self.grab = false;
     }
     // The window backend replaces these key presses with clipboard events.
     fn shortcut(&mut self, key: Key, mods: Modifiers) {
@@ -71,7 +80,7 @@ impl Console {
             self.key(keys::find("win").unwrap(), true);
         }
     }
-    pub(super) fn show(&mut self, ui: &mut Ui, vm: &Vm, s: Arc<Session>) {
+    pub(super) fn show(&mut self, ui: &mut Ui, vm: &Vm, s: Arc<Session>, shared: &seamless::Shared) {
         let display = &s.display;
         if self.session.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &s)) {
             self.release();
@@ -107,10 +116,56 @@ impl Console {
             return;
         };
         let size = screen.size_vec2();
+        let id = screen.id();
+        if let Some(state) = seamless::snapshot(shared, vm.id) {
+            self.mirrors(ui, vm, id, size, state);
+            return;
+        }
+        let pixels = ui.ctx().pixels_per_point();
+        let available = ui.available_size();
+        if self.fit_window {
+            self.fit_window = false;
+            let outer = ui.ctx().screen_rect().size();
+            ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(outer - available + size / pixels));
+        } else if self.fit || vm.status().config.options.autofit_guest {
+            let (w, h) = display.fit((available.x * pixels) as usize, (available.y * pixels) as usize);
+            if (self.fit || self.last_size != Some((w, h))) && display.size() != (w, h) {
+                if display.can_resize() {
+                    display.request_size(w, h, (96. * pixels) as u32);
+                }
+                let _ = vm.send_tools(&HostMessage::SetResolution { width: w as u32, height: h as u32 }, &[]);
+            }
+            self.fit = false;
+            self.last_size = Some((w, h));
+        }
+        if std::mem::take(&mut self.grab) {
+            self.captured = true;
+            self.focus = Some(0);
+            return;
+        }
+        self.paint(ui, vm, id, size, Rect::from_min_size(Pos2::ZERO, size), 0);
+    }
+    pub(super) fn paint(&mut self, ui: &mut Ui, vm: &Vm, id: TextureId, full: Vec2, area: Rect, window: u64) {
+        let size = area.size();
         let scale = ui.available_size() / size;
         let (bounds, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        let r = Rect::from_center_size(bounds.center(), size * scale.x.min(scale.y));
-        ui.painter().image(screen.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), Color32::WHITE);
+        use emupilot_core::prefs::Stretch;
+        let target = match self.stretch {
+            Stretch::None if window == 0 => size / ui.ctx().pixels_per_point(),
+            Stretch::Free if window == 0 => bounds.size(),
+            _ => size * scale.x.min(scale.y),
+        };
+        let r = Rect::from_center_size(bounds.center(), target);
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(bounds));
+        ui.set_clip_rect(bounds.intersect(ui.clip_rect()));
+        ui.painter().image(
+            id,
+            r,
+            Rect::from_min_max((area.min.to_vec2() / full).to_pos2(), (area.max.to_vec2() / full).to_pos2()),
+            Color32::WHITE,
+        );
+        let Some(s) = self.session.clone() else { return };
+        let display = &s.display;
         let response = ui.interact(r, ui.id().with("guest"), Sense::click_and_drag());
         let (focused, pressed, mods) = ui.input(|i| (i.focused, i.pointer.any_pressed(), i.modifiers));
         if !ui.is_enabled()
@@ -118,13 +173,22 @@ impl Console {
             || (mods.ctrl && mods.alt)
             || (pressed && !response.hovered() && !response.is_pointer_button_down_on())
         {
-            self.ungrab();
+            if self.focus == Some(window) {
+                self.ungrab();
+            }
             return;
         }
         if pressed && response.is_pointer_button_down_on() {
+            if self.focus != Some(window) {
+                self.ungrab();
+                if window != 0 {
+                    seamless::activate(vm, window);
+                }
+            }
+            self.focus = Some(window);
             self.captured = true;
         }
-        if !self.captured {
+        if !self.captured || self.focus != Some(window) {
             return;
         }
         for (name, down) in [("ctrl", mods.ctrl), ("shift", mods.shift), ("alt", mods.alt), ("win", mods.mac_cmd)] {
@@ -153,9 +217,9 @@ impl Console {
                 }
             }
             if let Some(pos) = i.pointer.interact_pos() {
-                let at = (r.clamp(pos) - r.min) * size / r.size();
-                let x = (at.x as usize).min(size.x as usize - 1);
-                let y = (at.y as usize).min(size.y as usize - 1);
+                let at = area.min.to_vec2() + (r.clamp(pos) - r.min) * size / r.size();
+                let x = (at.x as usize).min(full.x as usize - 1);
+                let y = (at.y as usize).min(full.y as usize - 1);
                 let buttons = (u8::from(i.pointer.primary_down()) * button::LEFT)
                     | (u8::from(i.pointer.secondary_down()) * button::RIGHT)
                     | (u8::from(i.pointer.middle_down()) * button::MIDDLE);

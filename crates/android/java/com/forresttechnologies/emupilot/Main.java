@@ -11,6 +11,16 @@ public class Main extends NativeActivity {
     private Letters letters;
     private static final int PICK_IMAGE = 17;
 
+    public void downloadRelease(String url) {
+        runOnUiThread(() -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+            } catch (android.content.ActivityNotFoundException missing) {
+                android.widget.Toast.makeText(this, "Open EmuPilot releases in a browser.", android.widget.Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
     public void pickImage() {
         runOnUiThread(() -> {
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)

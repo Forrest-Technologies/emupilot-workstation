@@ -49,6 +49,10 @@ fn library_matches_the_console_depth() -> Result<()> {
         fs::write(root.join(path), [])?;
     }
     assert_eq!(library(root)?, [root.join("guest/two.ftvm"), root.join("one.ftvm")]);
+    let mut scanned = vec![];
+    emupilot_core::library::find_configurations(root, 6, &mut scanned);
+    assert_eq!(scanned.len(), 3);
+    assert!(scanned.contains(&root.join("guest/data/ignored.ftvm")));
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -127,9 +131,14 @@ fn graphical_guest() -> Result<()> {
             }
             Ok(())
         };
+        use inspector::{Inspector, Op};
+        ensure!(Inspector::default().perform(&vm, Op::Step).is_err());
         vm.pause()?;
         wait(Power::Paused)?;
         ensure!(!vm.hardware()?.ask_monitor(None, "info registers")?.is_empty());
+        Inspector::default().perform(&vm, Op::Registers)?;
+        Inspector::exercise(&vm)?;
+        Inspector::default().perform(&vm, Op::Step)?;
         vm.resume()?;
         wait(Power::Running)?;
         Ok(())

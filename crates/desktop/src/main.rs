@@ -3,9 +3,13 @@
 mod agents;
 mod console;
 mod icons;
+mod inspector;
 mod machine;
+mod seamless;
 #[cfg(test)]
 mod tests;
+#[cfg(unix)]
+mod updates;
 mod workspace;
 
 use anyhow::{Context as _, Result, ensure};
@@ -57,7 +61,10 @@ fn main() -> Result<()> {
     }
     let mut app = Desktop::new(home.join("EmuPilot"))?;
     #[cfg(unix)]
-    app.listen(&control)?;
+    {
+        app.listen(&control)?;
+        app.start_updates(control)?;
+    }
     match args.as_slice() {
         [] => (),
         [path] => app.open(path.into())?,
@@ -112,6 +119,8 @@ enum Page {
     Agents,
     Preferences,
     Machine,
+    Settings,
+    Networks,
     Snapshots,
     Inspector,
     Files,
@@ -119,6 +128,7 @@ enum Page {
 enum Reply {
     Done,
     Open(PathBuf),
+    Scanned(Vec<PathBuf>),
     Deleted(Uuid),
     Inspection(String),
     Files(String, Vec<emupilot_tools_proto::FileEntry>),
@@ -128,6 +138,8 @@ type Job = Box<dyn FnOnce() -> Result<Reply> + Send>;
 struct Desktop {
     #[cfg(unix)]
     bridge: agents::Bridge,
+    #[cfg(unix)]
+    updates: updates::Updates,
     root: PathBuf,
     env: Arc<Env>,
     machines: Vec<Arc<Vm>>,
@@ -138,12 +150,14 @@ struct Desktop {
     tabs_visible: bool,
     search: String,
     fullscreen: bool,
+    networks: Option<[String; 5]>,
     qemu: String,
     draft: NewVm,
     ready: bool,
     account: emupilot_core::setup::Account,
     label: String,
     linked: bool,
+    inspector: inspector::Inspector,
     inspection: String,
     guest_folder: String,
     files: Vec<emupilot_tools_proto::FileEntry>,
@@ -153,6 +167,7 @@ struct Desktop {
     pending: Option<mpsc::Receiver<Result<Reply>>>,
     confirm: Option<(String, Job)>,
     console: console::Console,
+    seamless: seamless::Shared,
 }
 fn library(root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = vec![];
@@ -184,6 +199,8 @@ impl Desktop {
         fs::create_dir(&run_dir)?;
         let clipboard = Arc::new(Mutex::new(None));
         let incoming = clipboard.clone();
+        let seamless = seamless::Shared::default();
+        let windows = seamless.clone();
         let (tx, issues) = mpsc::channel();
         let mut prefs = Prefs::load(&root.join(".preferences.json"));
         prefs.vm_folder = Some(root.clone());
@@ -211,6 +228,7 @@ impl Desktop {
                         *incoming.lock().unwrap() = Some((id, text));
                     }
                 }
+                VmEvent::Tools(id, message, _) => seamless::receive(&windows, id, message),
                 _ => (),
             }),
         });
@@ -219,6 +237,9 @@ impl Desktop {
         let mut app = Self {
             #[cfg(unix)]
             bridge: Default::default(),
+            #[cfg(unix)]
+            updates: Default::default(),
+            networks: None,
             qemu: Self::probe(&env),
             env,
             root,
@@ -235,6 +256,7 @@ impl Desktop {
             account: Default::default(),
             label: String::new(),
             linked: false,
+            inspector: Default::default(),
             inspection: String::new(),
             guest_folder: String::new(),
             files: vec![],
@@ -244,6 +266,7 @@ impl Desktop {
             pending: None,
             confirm: None,
             console: Default::default(),
+            seamless,
         };
         app.refresh()?;
         for file in remembered.into_iter().filter(|p| p.is_file()) {
@@ -320,6 +343,7 @@ impl Desktop {
         }
     }
     fn select(&mut self, index: Option<usize>) {
+        self.leave_seamless();
         self.console.release();
         self.selected = index;
         if let Some(i) = index
@@ -328,6 +352,7 @@ impl Desktop {
             self.tabs.push(self.machines[i].id);
         }
         self.label.clear();
+        self.inspector = Default::default();
         self.inspection.clear();
         self.guest_folder.clear();
         self.files.clear();
@@ -362,6 +387,17 @@ impl Desktop {
                 self.pending = None;
                 match reply?? {
                     Reply::Done => self.status = "Done".into(),
+                    Reply::Scanned(paths) => {
+                        let before = self.machines.len();
+                        for path in paths {
+                            let _ = self.add(path);
+                        }
+                        self.status = match self.machines.len() - before {
+                            0 => "No new virtual machines were found".into(),
+                            1 => "Added 1 virtual machine to the library".into(),
+                            n => format!("Added {n} virtual machines to the library"),
+                        };
+                    }
                     Reply::Open(path) => self.open(path)?,
                     Reply::Deleted(id) => self.forget(id),
                     Reply::Inspection(text) => self.inspection = text,
@@ -453,11 +489,13 @@ impl Desktop {
             }
             match self.page {
                 Page::Home => self.home(ui),
+                Page::Networks => self.network_editor(ui),
                 Page::Machine if self.vm().is_some_and(|v| v.session().is_some()) => {
                     let vm = self.vm().unwrap();
                     self.controls(ui, &vm);
                     if let Some(s) = vm.session() {
-                        self.console.show(ui, &vm, s);
+                        self.console.stretch = self.env.prefs.lock().unwrap().stretch;
+                        self.console.show(ui, &vm, s, &self.seamless);
                     }
                 }
                 _ => {
@@ -473,8 +511,11 @@ impl Desktop {
                 }
             }
         });
-        if self.page != Page::Machine || !enabled || self.vm().is_none_or(|vm| vm.session().is_none()) {
+        if self.page != Page::Machine || self.vm().is_none_or(|vm| vm.session().is_none()) {
+            self.leave_seamless();
             self.console.release();
+        } else if !enabled {
+            self.console.ungrab();
         }
         if let Some((message, _)) = &self.confirm {
             let message = message.clone();
@@ -500,6 +541,8 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.draw(ctx);
+        #[cfg(unix)]
+        self.poll_updates();
     }
 }
 impl Drop for Desktop {
