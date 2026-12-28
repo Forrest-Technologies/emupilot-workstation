@@ -24,6 +24,10 @@
       "blood": "51f4432d27ba4a0b3c670c8af7effbbeee004362305b3602323c1db606748057",
       "rust": "cf67d10435ffa40c7968fad1a157a6a352c8d57e791c4ee3896c371bb374a97f"
     },
+    "crates/machine/src/guest.rs": {
+      "blood": "cdbc0d3aa4172b429c573c8847a4447a9a9a5aa588e141ca4605b3c5530360fa",
+      "rust": "b9af469dfe2e25b1b48f99e6e48409b5debdd553e4f96b01d6bc997180ad08f7"
+    },
     "crates/machine/src/image.rs": {
       "blood": "43dc95f5c4be08e964a983a87658ce07ff96d38e96b420e075dbf9891282fe2a",
       "rust": "bff08aed34f738d24b028440a554de286d700abfbf4fed60becb7f5a3318e8c8"
@@ -45,12 +49,16 @@
       "rust": "18620b82d29cc3b9e9216636e0bd0364d33f96899c47c49e5e2f050d6be41aa1"
     },
     "crates/machine/src/qmp.rs": {
-      "blood": "2be846084d57a255134506b6281e241e64dfcf860c228d6883630a5ac0dec2fc",
+      "blood": "54780a33f8fe418ae480567639c0a6051d0b0f2e6a10a21ff6af1db7d1f50a13",
       "rust": "c0ee11dcb0bfed045554f9e3fb9ee41126bc44fe3419d0d324d655222c62f7eb"
     },
     "crates/machine/src/settings.rs": {
       "blood": "442e1a82a0fae2a55f03414f72101e8829f8e5684e122c6a78b75f156e30d0fd",
       "rust": "ec96ad39eb3acf95d7a37b2a43938047e0085f85dcde51cf5091f4746173ab7b"
+    },
+    "crates/tools-proto/src/lib.rs": {
+      "blood": "cdbc0d3aa4172b429c573c8847a4447a9a9a5aa588e141ca4605b3c5530360fa",
+      "rust": "465bef7648bd249d92fb4d5f46de101e8c6a8c11c5dd2f071a9655ae52145a0d"
     },
     "crates/workspace-ui/src/lib.rs": {
       "blood": "5b70d0be5e4bfb07fef0e619bdacceced93227ac47f73cb9e08b358e930cab98",
@@ -60,10 +68,10 @@
   "reviewed_inputs": {
     "android": "5eec73d76602e332ad676bc2fd29d8b327414fd16ad4dc33b3e1b9662c288dcc",
     "app": "d36c8dca79b72d1160bd3bbc4c74b7f82ed4059701c618c7222a195606edd468",
-    "core": "4ca5ea153f8aedb5e243ddb9b55c3b1ea49a076a73236f246b82233f5632c4d0",
+    "core": "7d531cc7080786a8d8114b17379274bdc1c94f722d38e269c70a1bc948351bfb",
     "desktop": "62bef46da352d9fec922a700d567e8d70090f70f76c4aad5be95959f59757779",
-    "experimental/blood": "78cb362fa676b77920a38800f0fac7eea79ca6c9774cb122d0aaa512b653d6d0",
-    "experimental/workstation": "a01120bbc47b1a3362d7da545129a1de19d1028a0328b70838133b7b4e699c84",
+    "experimental/blood": "5f9cc59b02ac5bd4192c0655d05f99e761c0a3dd05eaaea3c1c76eeaff94edbe",
+    "experimental/workstation": "1e2b1e354213754e1459efe3b372965f7fe9c416a17c17034a9439eed5b9361d",
     "machine": "bda6305d99bfb0876e58760fa1115fd75a236b7cb9c2647f348f2249f4acbf30",
     "mcp": "760199a05dfe2d3cb9d4b19baa7636e002d7c9c043ef19b88ae66fcbf396bbbd",
     "space": "f042f73d79b6712dc7f47131d2030b32809f5f8c64ef04f0eb9f5aaf9cd8a627",

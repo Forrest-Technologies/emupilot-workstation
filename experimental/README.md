@@ -41,7 +41,9 @@ point outside the folder. Opening a configuration leaves it powered off.
 Power on (Ctrl+B) runs the selected VM with QEMU from PATH. Running a VM
 can change its disks and create UEFI variables. The macOS preview supports
 TCG and ARM64 HVF, a local RFB display, keyboard and pointer input, pause
-and resume (Ctrl+Shift+P), guest shutdown and confirmed forced power off.
+and resume (Ctrl+Shift+P), guest shutdown, restart and confirmed forced power off.
+Shutdown and restart try EmuPilot Tools first, then the QEMU guest agent.
+Shutdown can fall back to the virtual power button. Restart needs guest software.
 Release captured input with Ctrl+Alt. Run in Background keeps the workstation
 process responsible for QEMU. There is no recovery after losing that process.
 Do not run the same VM simultaneously in Rust and Blood. Serial ports,
@@ -162,7 +164,14 @@ Each CI host publishes its own gap analysis in the job summary.
 - Ordered TCG arguments are compared for every diskless and populated default
   profile, including firmware, boot order, network, sound and guest channels.
   The test checks each monitor transport separately. Blood starts paused and
-  continues after its display connects. Agent requests and replies are untested.
+  continues after its display connects.
+- Local socket tests compare Tools shutdown and reboot frames byte for byte
+  and compare QEMU guest-agent commands with Rust. They exercise stale,
+  fragmented, malformed, refused and timed-out replies. Blood keeps the
+  synchronized connection for the final request. Rust reconnects after ping.
+  An isolated Alpine ARM64 VM with the QEMU agent provisioned separately
+  rebooted and powered down from an instrumented macOS workstation.
+  A live EmuPilot Tools service and persistent message handling remain unverified.
 - An instrumented macOS Metal run booted an isolated Alpine ARM64 guest to
   its login prompt. Its cloud-init seed passed the bundled schema. With no
   network, package installation failed and guest tools were unavailable.

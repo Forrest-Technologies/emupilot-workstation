@@ -49,6 +49,13 @@ pub fn main() needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, s
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "agent" || mode == "tools" {
+        let reboot = input.to_str()? == "reboot"
+        let sent = if mode == "tools" { (try tools_power("guest.sock", reboot)).is_ok() }
+            else { agent_cycle(reboot) ?? false }
+        std.sys.Stdio.write_out(if sent { "sent" } else { "unavailable" })?
+        return
+    }
     if mode == "plan" {
         let root = std.json.Cursor.new(input.view_of())
         let arch = root.field("arch")?.as_str()?
@@ -151,6 +158,14 @@ pub fn main() needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, s
             std.sys.Stdio.write_out(result)?
         },
         "type" => std.sys.Stdio.write_out(codes(us_layout(input.to_str()?)))?,
-        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|cloud|cloud-cache|cloud-install|draft|packed|media|hardware|vm-arm64|vm-x64|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|cloud|cloud-cache|cloud-install|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
     }
+}
+
+priv fn agent_cycle(reboot: bool) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let agent = agent_start("guest.sock", reboot)?
+    defer agent.close()
+    while !agent.ready()? { std.sys.Clock.sleep(std.time.millis(1)) }
+    (try agent.power()).is_ok()
 }

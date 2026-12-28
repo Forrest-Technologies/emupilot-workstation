@@ -7,6 +7,7 @@ import platform
 import random
 import re
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -152,6 +153,79 @@ def compare_drafts():
                                         capture_output=True, timeout=30)
                 if not failed.returncode or not (Path(tmp) / "attempted").exists() or os.listdir(folder):
                     raise ValueError(f"{mode} left files after a partial qemu-img write")
+
+
+def power_exchange(program, channel, mode, case="ok"):
+    # Both binaries use relative paths. Keep sockaddr_un short even on macOS.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(Path(tmp) / "guest.sock"))
+        server.listen(2)
+        server.settimeout(8)
+        with subprocess.Popen([program, channel], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, cwd=tmp) as proc:
+            try:
+                proc.stdin.write(mode.encode())
+                proc.stdin.close()
+                proc.stdin = None
+                conn, _ = server.accept()
+                with conn, conn.makefile("rb") as stream:
+                    conn.settimeout(8)
+                    if channel == "tools":
+                        frame = stream.read(4096)
+                        if (frame[:4] != b"\xf1FTV" or int.from_bytes(frame[4:8], "little") != len(frame) - 12
+                                or frame[8:12] != bytes(4) or json.loads(frame[12:]) !=
+                                {"type": "shutdown", "reboot": mode == "reboot"}):
+                            raise ValueError("Invalid EmuPilot Tools shutdown frame")
+                        request = frame
+                    else:
+                        if stream.read(1) != b"\xff":
+                            raise ValueError("Missing sync delimiter")
+                        sync = json.loads(stream.readline(4096))
+                        token = sync["arguments"]["id"]
+                        if sync != {"execute": "guest-sync-delimited", "arguments": {"id": token}} or not 0 <= token < 2**32:
+                            raise ValueError("Invalid sync request")
+                        conn.sendall(b'partial\xff{"return":-1}\n\xff{"ret')
+                        time.sleep(0.005)
+                        conn.sendall(b'urn":' + str(token).encode() + b'}\n')
+                        if json.loads(stream.readline(4096)) != {"execute": "guest-ping"}:
+                            raise ValueError("Missing agent ping")
+                        if case != "timeout":
+                            conn.sendall({"ok": b'{"return":{}}\n', "invalid": b'{"return":{} }broken\n',
+                                          "error": b'{"error":{"desc":"refused"}}\n'}[case])
+                        request = stream.readline(4096)
+                        # Rust reconnects after ping. Blood retains the synchronized socket.
+                        if case == "ok" and program == PROGRAMS[0]:
+                            if request:
+                                raise ValueError("Rust guest agent connection behavior changed")
+                            second, _ = server.accept()
+                            with second, second.makefile("rb") as reader:
+                                second.settimeout(8)
+                                request = reader.readline(4096)
+                        if case == "ok":
+                            request = json.loads(request)
+                            if request != {"execute": "guest-shutdown", "arguments": {"mode": mode}}:
+                                raise ValueError("Invalid guest power request")
+                        elif request:
+                            raise ValueError(f"Agent received a power command after {case}")
+                output = proc.communicate(timeout=8)
+                if proc.returncode or output != (b"sent" if case == "ok" else b"unavailable", b""):
+                    raise ValueError(f"{program.name} unexpected {channel} result for {case}: {output}")
+                return request
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+
+def compare_guest_power():
+    for channel in ["agent", "tools"]:
+        for mode in ["reboot", "powerdown"]:
+            rust, blood = [power_exchange(p, channel, mode) for p in PROGRAMS]
+            if rust != blood:
+                raise ValueError(f"Different {channel} messages for {mode}")
+    for case in ["error", "invalid", "timeout"]:
+        for program in PROGRAMS:
+            power_exchange(program, "agent", "reboot", case)
 
 
 def compare_plan(raw, directory):
@@ -517,6 +591,7 @@ def main():
     rows = run(PROGRAMS[0], "catalog", b"", None)[0][0].decode().splitlines()
     ids = [row.split("|")[0] for row in rows]
     compare_creation(ids)
+    compare_guest_power()
     check_creation_failure()
     compare("hardware", "\n".join(ids + ["unknown", ""]).encode())
     labels = ["CCCOMA_A64FRE", "SSS_X64FREE", "IR5_X64FRE", "GRMCPRXFRER",

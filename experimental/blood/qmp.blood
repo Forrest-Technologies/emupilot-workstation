@@ -48,6 +48,8 @@ fn saved_cycle(expected: str) -> str
     let display = connect_display(vm.socket())?
     defer display.close()
     let screen = Screen {}
+    let (tools, agent) = vm.guest_ports()?
+    if tools || agent { fail std.Malformed { at: 3 } }
     let states = vm.command("query-status")?
     let _ = vm.command("cont")?
     states.push("\n${vm.command("query-status")?}")

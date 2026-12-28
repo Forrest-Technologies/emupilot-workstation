@@ -24,6 +24,7 @@ print(f"Passed on this host for {results['guest_profiles']} guest profiles, disk
 for case in ["vm-arm64", "vm-x64", "saved-windows-xp", "saved-alpine-x64", "saved-alpine-arm64", "disk", "create-disks", "draft", "packed", "cloud-install", "storage"]:
     status = "passed" if case in results["live_qemu"] else "skipped, required tools, firmware or platform unavailable"
     print(f"- {case} {status}")
+print("Tools power frames and guest-agent requests matched Rust. Rejection, malformed reply and timeout cases passed.")
 print("Ordered TCG plans matched for diskless profiles. Monitor transports and initial pause were checked separately.")
 if "create-disks" in results["live_qemu"]:
     print("Ordered TCG plans also matched for profiles with disks and setup media.")

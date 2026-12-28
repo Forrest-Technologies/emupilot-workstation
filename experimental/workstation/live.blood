@@ -6,10 +6,13 @@ linear struct Live {
     display: emupilot.Display,
     screen: emupilot.Screen = emupilot.Screen {},
     asked: bool = false,
+    display_lost: Option<u64> = .None,
+    pending: Vec<emupilot.Agent>,
 }
 
 fn Live.close(move live: Live) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
-    let Live { vm, display, .. } = move live
+    let Live { vm, display, pending, .. } = move live
+    pending.drain_with { move agent => agent.close() }
     display.close()
     vm.close()
 }
@@ -37,7 +40,7 @@ priv fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
                 state.status = "QEMU could not start the guest."
                 return
             }
-            sessions.push(Live { index, vm: move vm, display: move display })
+            sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>() })
             state.machines[index].power = .Running
         },
     }
@@ -56,10 +59,50 @@ priv fn operate(mut live: Live, op: Operation) -> Power fails { std.sys.IoError,
     match op {
         .Pause => { let _ = live.vm.command("stop")? },
         .Resume => { let _ = live.vm.command("cont")? },
-        .Shutdown => { let _ = live.vm.command("system_powerdown")? },
         _ => {},
     }
     if live.vm.command("query-status")? == "paused" { .Paused } else { .Running }
+}
+
+priv fn fallback(mut live: Live, reboot: bool) -> str {
+    if reboot { return "Restarting the guest needs EmuPilot Tools or the QEMU guest agent. Use Reset instead." }
+    let result: Option<str> = try live.vm.command("system_powerdown")
+    if result.is_none() { return "QEMU did not complete the requested operation." }
+    live.asked = true
+    ""
+}
+
+priv fn request_power(mut live: Live, reboot: bool) -> str
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random } {
+    if !live.pending.is_empty() { return "Waiting for the guest agent." }
+    let (tools, agent) = live.vm.guest_ports() ?? (false, false)
+    let prefix = live.vm.socket()
+    if tools && (try emupilot.tools_power("$prefix.ftt", reboot)).is_ok() {
+        live.asked = !reboot
+        return ""
+    }
+    if agent {
+        let connection: Option<emupilot.Agent> = try emupilot.agent_start("$prefix.qga", reboot)
+        if move connection is .Some(pending) {
+            live.pending.push(move pending)
+            return ""
+        }
+    }
+    fallback(mut live, reboot)
+}
+
+priv fn poll_agent(mut live: Live) -> str needs { std.sys.Net, std.sys.Clock } {
+    if live.pending.is_empty() { return "" }
+    let result: Option<bool> = try live.pending[0].ready()
+    if result == .Some(false) { return "" }
+    let .Ok(agent) = try live.pending.pop() else { return "" }
+    let reboot = agent.reboot
+    defer agent.close()
+    if result == .Some(true) && (try agent.power()).is_ok() {
+        live.asked = !reboot
+        return ""
+    }
+    fallback(mut live, reboot)
 }
 
 fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>)
@@ -95,11 +138,20 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
         let stop = state.stop_all
         if operation is .Some((target, op)) && target == index {
             if op == .Off { stop = true }
+            else if op == .Shutdown || op == .Restart {
+                if state.machines[index].power == .Paused {
+                    let resumed: Option<Power> = try operate(mut sessions[i], .Resume)
+                    if resumed == .Some(.Running) { state.machines[index].power = .Running }
+                }
+                if state.machines[index].power == .Running {
+                    state.status = request_power(mut sessions[i], op == .Restart)
+                } else { state.status = "Could not resume the guest." }
+                runner.invalidate(ui.app.MAIN)
+            }
             else if op != .Start {
                 let power: Option<Power> = try operate(mut sessions[i], op)
                 if power is .Some(value) {
                     state.machines[index].power = value
-                    if op == .Shutdown { sessions[i].asked = true }
                 }
                 else { state.status = "QEMU did not complete the requested operation." }
                 runner.invalidate(ui.app.MAIN)
@@ -111,6 +163,9 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
         }
         if stop || exited {
             let .Ok(session) = try sessions.swap_remove(i) else { break }
+            if session.display_lost.is_some() && state.status == "The guest display disconnected." {
+                state.status = ""
+            }
             let requested = stop || session.asked
             session.close()
             if requested && state.machines[index].close_on_stop { close_tab(mut state, index) }
@@ -123,9 +178,24 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             runner.invalidate(ui.app.MAIN)
             continue
         }
+        let message = poll_agent(mut sessions[i])
+        if !message.is_empty() {
+            state.status = move message
+            runner.invalidate(ui.app.MAIN)
+        }
         if visible == .Some(index) {
             let refresh: Option<bool> = try poll_screen(mut sessions[i])
-            if refresh.is_none() { state.status = "The guest display disconnected." }
+            // QEMU closes RFB just before it exits. Give the process a chance
+            // to finish before treating EOF as a lost display.
+            if refresh.is_none() {
+                let now = std.sys.Clock.now()
+                if sessions[i].display_lost is .Some(since) {
+                    if now - since >= 500000000 && state.status != "The guest display disconnected." {
+                        state.status = "The guest display disconnected."
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                } else { sessions[i].display_lost = .Some(now) }
+            } else { sessions[i].display_lost = .None }
             if refresh == .Some(true) || changed {
                 let frame = sessions[i].screen
                 if !frame.pixels.is_empty() {

@@ -4,7 +4,7 @@ namespace workstation
 pub enum Power { Off, Running, Paused }
 
 @derive(Copy, Eq)
-pub enum Operation { Start, Pause, Resume, Shutdown, Off }
+pub enum Operation { Start, Pause, Resume, Shutdown, Restart, Off }
 
 @derive(Copy, Eq)
 pub enum Decision { Force(u64), Tab(u64), Exit }
@@ -42,7 +42,7 @@ priv fn action_message(title: str, index: u64) -> Msg {
         "Shut down" => .Power { index, op: .Shutdown },
         "Power off" => .Ask { decision: .Force(index) },
         "Machine" => .Open { index },
-        "Restart" => .Failed { reason: "Restarting the guest needs EmuPilot Tools or the QEMU guest agent. Use Reset instead." },
+        "Restart" => .Power { index, op: .Restart },
         _ => .Pending { name: title.clone() },
     }
 }
@@ -133,6 +133,11 @@ test "Live machine controls defer force and close until confirmation" {
     assert s.operation == .Some((0, .Start))
     s.operation = .None
     s.machines[0].power = .Running
+    on(mut s, action_message("Restart", 0), mut cmds)
+    assert s.operation == .Some((0, .Restart))
+    on(mut s, action_message("Shut down", 0), mut cmds)
+    assert s.operation == .Some((0, .Shutdown))
+    s.operation = .None
     on(mut s, .Ask { decision: .Force(0) }, mut cmds)
     assert s.operation.is_none()
     on(mut s, .Dismiss, mut cmds)

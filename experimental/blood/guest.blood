@@ -1,0 +1,149 @@
+namespace emupilot
+
+// Only send power requests to a port that the guest has opened. The host
+// socket itself exists even when there is no software listening inside.
+fn guest_port(tree: str, id: str) -> bool {
+    let parts = tree.split("id \"$id\"")
+    if parts.len() < 2 { return false }
+    let lines = parts[1].split("\n")
+    for i in 0..lines.len() {
+        if lines[i].trim().starts_with("dev:") { break }
+        if lines[i].contains("guest on") { return true }
+    }
+    false
+}
+
+pub fn Vm.guest_ports(mut vm: Vm) -> (bool, bool)
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    vm.seq += 1
+    let id = vm.seq
+    vm.child.write_all("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"info qtree\"},\"id\":$id}\n")?
+    let tree = response(mut vm.child, mut vm.pending, id)?
+    (guest_port(tree, "tools-port"), guest_port(tree, "qga-port"))
+}
+
+priv fn send_packet(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let n = std.sys.Net.send_from(fd, bytes, offset)?
+        if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Guest channel" } }
+        offset += n
+    }
+}
+
+priv fn deliver(path: str, bytes: std.bytes.Bytes) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    send_packet(fd, bytes)?
+}
+
+pub fn tools_power(path: str, reboot: bool) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let header = "{\"type\":\"shutdown\",\"reboot\":$reboot}"
+    let frame = std.bytes.Bytes.new()
+    frame.push_byte(241)
+    frame.push_str("FTV")
+    frame.push_u32_le(header.len().to_u32())
+    frame.push_u32_le(0)
+    frame.push_str(header)
+    deliver(path, frame)?
+}
+
+// Retain a pending exchange across frames so an unresponsive agent never
+// blocks input or display refresh for the other machines.
+pub linear struct Agent {
+    fd: std.os.Fd,
+    token: u64,
+    started: u64,
+    reboot: bool,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    marked: bool = false,
+    ping: bool = false,
+    skipped: u64 = 0,
+    scanned: u64 = 0,
+}
+
+pub fn Agent.close(move a: Agent) needs { std.sys.Net } {
+    let Agent { fd, .. } = move a
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn agent_start(path: str, reboot: bool) -> Agent
+    needs { std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let token = std.bytes.load_u32_le(std.sys.Random.bytes(4)?, 0).to_u64()
+    let fd = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(255)
+    bytes.push_str("{\"execute\":\"guest-sync-delimited\",\"arguments\":{\"id\":$token}}\n")
+    send_packet(fd, bytes)?
+    Agent { fd: move fd, token, started: std.sys.Clock.now(), reboot }
+}
+
+pub fn Agent.ready(mut a: Agent) -> bool needs { std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if std.sys.Clock.now() - a.started >= 5000000000 { fail std.Malformed { at: 0 } }
+    for _ in 0..16 {
+        if !a.marked {
+            let at = std.bytes.find_byte(a.rx, 0, a.rx.len(), 255)
+            a.skipped += at
+            if a.skipped >= 1048576 { fail std.Malformed { at } }
+            a.marked = at < a.rx.len()
+            a.rx.consume(if a.marked { at + 1 } else { at })
+        }
+        if a.marked {
+            let end = std.bytes.find_byte(a.rx, a.scanned, a.rx.len(), 10)
+            if end >= 8388608 { fail std.Malformed { at: end } }
+            if end < a.rx.len() {
+                let line = take_line(mut a.rx, end)?
+                a.scanned = 0
+                let document = std.json.Cursor.new(line)
+                document.skip_value()?
+                if !document.at_end() { fail std.Malformed { at: end } }
+                let reply = std.json.Cursor.new(line)
+                if a.ping {
+                    if reply.get_field("error")?.is_some() { fail std.Malformed { at: end } }
+                    let _ = reply.field("return")?
+                    return true
+                }
+                if (try { reply.field("return")?.as_u64()? }) is .Ok(value) && value == a.token {
+                    if !a.rx.is_empty() { fail std.Malformed { at: end } }
+                    let ping = std.bytes.Bytes.new()
+                    ping.push_str("{\"execute\":\"guest-ping\"}\n")
+                    send_packet(a.fd, ping)?
+                    a.ping = true
+                } else { a.marked = false }
+                continue
+            }
+            a.scanned = end
+        }
+        let count = try { std.sys.Net.recv_upto(a.fd, mut a.rx, 16384)? } catch {
+            err => {
+                if err.kind is .WouldBlock { return false }
+                fail err
+            },
+        }
+        if count == 0 { fail std.Malformed { at: 0 } }
+    }
+    false
+}
+
+// Send on the synchronized channel. A replacement client may have joined
+// the stream in the middle of a request.
+pub fn Agent.power(a: Agent) needs { std.sys.Net } fails { std.sys.IoError } {
+    let mode = if a.reboot { "reboot" } else { "powerdown" }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("{\"execute\":\"guest-shutdown\",\"arguments\":{\"mode\":\"$mode\"}}\n")
+    send_packet(a.fd, bytes)?
+}
+
+test "Guest software must open its side of a port" {
+    let tree = "dev: virtserialport, id \"tools-port\"\n  guest off\n"
+    assert !guest_port(tree, "tools-port")
+    assert !guest_port(tree, "qga-port")
+    let adjacent = "${tree}  dev: virtserialport, id \"qga-port\"\n  port 1, guest on, host off\n"
+    assert !guest_port(adjacent, "tools-port")
+    assert guest_port(adjacent, "qga-port")
+    assert guest_port(tree.replace("guest off", "guest on"), "tools-port")
+}

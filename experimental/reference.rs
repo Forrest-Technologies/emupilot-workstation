@@ -30,6 +30,19 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "agent" | "tools" => {
+            use emupilot_machine::guest::Agent;
+            use emupilot_tools_proto::{HostMessage, write_frame};
+            let reboot = text() == "reboot";
+            let result = if mode == "agent" {
+                let args = serde_json::json!({"mode": if reboot { "reboot" } else { "powerdown" }});
+                Agent(std::path::Path::new("guest.sock")).send("guest-shutdown", args).is_ok()
+            } else {
+                let mut wire = std::os::unix::net::UnixStream::connect("guest.sock").unwrap();
+                write_frame(&mut wire, &HostMessage::Shutdown { reboot }, &[]).is_ok()
+            };
+            print!("{}", if result { "sent" } else { "unavailable" });
+        }
         "attach" | "import" | "import-grow" | "preallocate" => {
             use emupilot_core::library::{NewDisk, NewVm};
             use emupilot_machine::{catalog::GUESTS, host::Qemu};

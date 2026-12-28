@@ -20,6 +20,7 @@ fn response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, id: u64) -
         if (try msg.field("event")).is_ok() { continue }
         if msg.field("id")?.as_u64()? != id { fail std.Malformed { at: id } }
         let answer = msg.field("return")?
+        if (try answer.as_str()) is .Ok(text) { return text.clone() }
         if (try answer.field("status")) is .Ok(status) { return status.as_str()? }
         return ""
     }
