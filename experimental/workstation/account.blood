@@ -1,0 +1,69 @@
+namespace workstation
+
+// Keep the password out of text layout, accessibility values and the clipboard.
+fn account_form(mut v: ui.View<Msg>, s: State) {
+    v.row("user", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        text(mut v, "User", 15.0, TEXT, ui.FACE_REGULAR)
+        v.field("input", "User", s.account.user, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value =>
+            Msg.User { value: move value }
+        }
+    }
+    v.row("password", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        text(mut v, "Password", 15.0, TEXT, ui.FACE_REGULAR)
+        let count = std.text.char_count(s.account.password)
+        let shown = if count > 28 { 28u64 } else { count }
+        let dots = std.text.repeat("•", shown)
+        if s.password_focus { dots.push("│") }
+        v.row("masked", ui.Box { w: .Fixed(288.0), h: .Fixed(21.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0),
+                style: fill(mut v, 0x100e11) }) { mut v =>
+            text(mut v, dots, 15.0, TEXT, ui.FACE_REGULAR)
+        }
+        v.on_click(.PasswordFocus { active: true })
+        v.on_input { move e =>
+            match e.kind {
+                .Down { .. } => .Send(.PasswordFocus { active: true }),
+                .Focus => .Send(.PasswordFocus { active: true }),
+                .Blur => .Send(.PasswordFocus { active: false }),
+                .Text { text } => .Send(.Password { value: text.clone() }),
+                .Key { key: .Backspace, .. } => .Send(.Erase),
+                .Key { key: .Space, .. } => .Send(.Password { value: " " }),
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+test "Installed guest fields receive text, erase Unicode and never enter workspace preferences" {
+    let scene = ui.Scene.open<Msg>(512, 1180.0, 780.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let state = State { page: .Create, cpus: 8, max_memory: 8192 }
+    let profiles = emupilot.catalog()
+    for i in 0..profiles.len() {
+        if profiles[i].starts_with("alpine-arm64|") { change_guest(mut state, i); break }
+    }
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 15.0, y: 409.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 15.0, y: 409.0 }, draw, dispatch)
+    assert state.ready
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 110.0, y: 443.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 110.0, y: 443.0 }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'a' } }, draw, dispatch)
+    assert state.account.user == "a"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 110.0, y: 477.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 110.0, y: 477.0 }, draw, dispatch)
+    assert state.password_focus
+    scene.input_with(mut state, .Commit { text: "fixture雪" }, draw, dispatch)
+    assert state.account.password == "fixture雪"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Key { key: .Backspace }, draw, dispatch)
+    assert state.account.password == "fixture"
+    assert !encode_session(state).contains("fixture")
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 30.0, y: 511.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 30.0, y: 511.0 }, draw, dispatch)
+    assert state.busy && state.submitting
+}

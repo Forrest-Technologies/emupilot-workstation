@@ -1,0 +1,121 @@
+namespace emupilot
+
+priv fn seed_text(mut image: Vec<u8>, offset: u64, text: str) {
+    for i in 0..text.len() { image[offset + i] = text.byte(i) }
+}
+
+// Both cloud-init names fit one VFAT long-name entry, followed by its 8.3 alias.
+priv fn seed_entry(mut image: Vec<u8>, pos: u64, name: str, alias: str, first: u64, size: u64) {
+    let checksum: u64 = 0
+    for i in 0..11 {
+        checksum = (((checksum >> 1) | ((checksum & 1) << 7)) + alias.byte(i).to_u64()) & 255
+    }
+    image[pos] = 0x41
+    image[pos + 11] = 0x0f
+    image[pos + 13] = checksum.to_u8()
+    let slots: Vec<u64> = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+    for i in 0..13 {
+        let unit = if i < name.len() { name.byte(i).to_u64() } else if i == name.len() { 0 } else { 65535 }
+        put_le(mut image, pos + slots[i], unit, 2)
+    }
+    seed_text(mut image, pos + 32, alias)
+    image[pos + 43] = 0x20
+    put_le(mut image, pos + 58, first, 2)
+    put_le(mut image, pos + 60, size, 4)
+}
+
+// A partitionless FAT16 disk. Keep at least 4 MiB of data and reserve one
+// cluster for the UUID metadata, even when user-data is empty.
+pub fn seed_volume(instructions: str, instance: str) -> Vec<u8> {
+    let meta = "instance-id: $instance\n"
+    let cluster: u64 = 512
+    while instructions.len() > 65500 * cluster {
+        if cluster == 32768 { return [] }
+        cluster *= 2
+    }
+    let used = (instructions.len() + cluster - 1) / cluster
+    let clusters = if used < 8192 { 8192 } else { used + 1 }
+    let fat = (clusters + 2 + 255) / 256
+    let root = (1 + 2 * fat) * 512
+    let data = root + 32 * 512
+    let sectors = data / 512 + clusters * (cluster / 512)
+    let image = Vec.filled<u8>(sectors * 512, 0)
+    let label = "CIDATA     "
+
+    put_le(mut image, 0, 0x903ceb, 3)
+    seed_text(mut image, 3, "EMUPILOT")
+    put_le(mut image, 11, 512, 2)
+    image[13] = (cluster / 512).to_u8()
+    image[14] = 1
+    image[16] = 2
+    put_le(mut image, 17, 512, 2)
+    if sectors <= 65535 { put_le(mut image, 19, sectors, 2) }
+    else { put_le(mut image, 32, sectors, 4) }
+    image[21] = 0xf8
+    put_le(mut image, 22, fat, 2)
+    image[24] = 63
+    image[26] = 255
+    image[36] = 0x80
+    image[38] = 0x29
+    put_le(mut image, 39, 0x53454544, 4)
+    seed_text(mut image, 43, label)
+    seed_text(mut image, 54, "FAT16   ")
+    put_le(mut image, 510, 0xaa55, 2)
+
+    for copy in 0..2 {
+        let start = (1 + copy * fat) * 512
+        put_le(mut image, start, 0xfffffff8, 4)
+        for i in 0..used {
+            let next = if i + 1 == used { 65535 } else { i + 3 }
+            put_le(mut image, start + 4 + 2 * i, next, 2)
+        }
+        put_le(mut image, start + 4 + 2 * used, 65535, 2)
+    }
+
+    seed_text(mut image, root, label)
+    image[root + 11] = 8
+    let first: u64 = if used == 0 { 0 } else { 2 }
+    seed_entry(mut image, root + 32, "user-data", "USER-D~1   ", first, instructions.len())
+    seed_entry(mut image, root + 96, "meta-data", "META-D~1   ", used + 2, meta.len())
+    seed_text(mut image, data, instructions)
+    seed_text(mut image, data + used * cluster, meta)
+    image
+}
+
+test "CIDATA labels, VFAT names and separate file chains" {
+    let uuid = "12345678-1234-1234-1234-123456789abc"
+    let body = ""
+    for i in 0..256 { body.push("é") }
+    body.push("!")
+    let disk = seed_volume(body, uuid)
+    let root: u64 = 67 * 512
+    let data = root + 32 * 512
+    assert disk.len() == data + 8192 * 512
+    assert disk[510] == 85 && disk[511] == 170
+    assert std.text.from_utf8_lossy(disk[43..54]) == "CIDATA     "
+    assert std.text.from_utf8_lossy(disk[root..root + 11]) == "CIDATA     "
+    assert disk[root + 11] == 8
+    assert disk[root + 45] == 176 && disk[root + 109] == 212
+    for i in 0..9 {
+        let offset = if i < 5 { 1 + 2 * i } else { 14 + 2 * (i - 5) }
+        assert disk[root + 32 + offset] == "user-data".byte(i)
+        assert disk[root + 96 + offset] == "meta-data".byte(i)
+    }
+    assert disk[root + 90] == 2 && disk[root + 154] == 4
+    assert disk[root + 92] == 1 && disk[root + 93] == 2
+    for start in [512u64, 17408] {
+        assert disk[start + 4] == 3 && disk[start + 5] == 0
+        for i in 6..10 { assert disk[start + i] == 255 }
+        assert disk[start + 10] == 0
+    }
+    assert std.text.from_utf8_lossy(disk[data..data + 513]) == body
+    assert std.text.from_utf8_lossy(disk[data + 1024..data + 1074]) == "instance-id: $uuid\n"
+}
+
+test "empty user-data leaves cluster two for meta-data" {
+    let disk = seed_volume("", "12345678-1234-1234-1234-123456789abc")
+    let root: u64 = 67 * 512
+    assert disk[root + 90] == 0 && disk[root + 92] == 0
+    assert disk[root + 154] == 2 && disk[root + 156] == 50
+    assert disk[516] == 255 && disk[517] == 255 && disk[518] == 0
+}

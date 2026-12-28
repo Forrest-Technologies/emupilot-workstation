@@ -1,0 +1,214 @@
+namespace emupilot
+
+// Directory, image filename and checksum filename for fixed releases.
+fn fixed_image(guest: str) -> (str, str, str) {
+    let arm = guest.ends_with("-arm64")
+    let arch = if arm { "aarch64" } else { "x86_64" }
+    let suffix = if arm { "arm64" } else { "amd64" }
+    if guest == "debian-arm64" || guest == "debian-x64" {
+        return ("https://cloud.debian.org/images/cloud/trixie/latest/", "debian-13-generic-$suffix.qcow2", "SHA512SUMS")
+    }
+    if guest == "ubuntu-arm64" || guest == "ubuntu-x64" {
+        return ("https://cloud-images.ubuntu.com/resolute/current/", "resolute-server-cloudimg-$suffix.img", "SHA256SUMS")
+    }
+    if guest == "rhel-arm64" || guest == "rhel-x64" {
+        return ("https://repo.almalinux.org/almalinux/10/cloud/$arch/images/", "AlmaLinux-10-GenericCloud-latest.$arch.qcow2", "CHECKSUM")
+    }
+    if guest == "opensuse-arm64" || guest == "opensuse-x64" {
+        let port = if arm { "ports/aarch64/" } else { "" }
+        let name = "openSUSE-Tumbleweed-Minimal-VM.$arch-Cloud.qcow2"
+        return ("https://download.opensuse.org/${port}tumbleweed/appliances/", name, "$name.sha256")
+    }
+    if guest == "arch-x64" {
+        let name = "Arch-Linux-x86_64-cloudimg.qcow2"
+        return ("https://geo.mirror.pkgbuild.com/images/latest/", name, "$name.SHA256")
+    }
+    ("", "", "")
+}
+
+pub fn listing_url(guest: str) -> str {
+    if guest == "fedora-arm64" || guest == "fedora-x64" { return "https://fedoraproject.org/releases.json" }
+    if guest == "alpine-arm64" || guest == "alpine-x64" {
+        return "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/"
+    }
+    let (folder, _, sums) = fixed_image(guest)
+    "$folder$sums"
+}
+
+fn image_digest(value: str) -> str {
+    if value.len() != 64 && value.len() != 128 { return "" }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !std.text.is_ascii_hexdigit(c) { return "" }
+        if c >= 65 && c <= 70 { c += 32 }
+        bytes.push_byte(c)
+    }
+    bytes.to_str() ?? ""
+}
+
+fn digest_in(list: str, name: str) -> str {
+    for line in list.split("\n") {
+        let words = Vec.new<str>()
+        let start: u64 = 0
+        let pos: u64 = 0
+        while pos < line.len() {
+            let split = space(std.text.scalar_at(line, pos))
+            if split && pos > start { words.push(line[start..pos].clone()) }
+            pos += std.text.scalar_len(line.byte(pos))
+            if split { start = pos }
+            if words.len() == 2 { break }
+        }
+        if words.len() < 2 && pos > start { words.push(line[start..pos].clone()) }
+        if words.is_empty() { continue }
+        let digest = image_digest(words[0])
+        if digest.is_empty() { continue }
+        if words.len() == 1 { return digest }
+        let path = words[1].split("/")
+        let file = path[path.len() - 1]
+        let start: u64 = 0
+        if path.len() == 1 {
+            while start < file.len() && file.byte(start) == 42 { start += 1 }
+        }
+        if file[start..file.len()] == name { return digest }
+    }
+    ""
+}
+
+fn newer_version(candidate: Vec<u64>, best: Vec<u64>) -> bool {
+    for i in 0..candidate.len() {
+        if i >= best.len() { return true }
+        if candidate[i] != best[i] { return candidate[i] > best[i] }
+    }
+    candidate.len() >= best.len()
+}
+
+fn newest_alpine(page: str, arch: str) -> str {
+    let end = "-$arch-cloudinit-r0.qcow2"
+    let links = page.split("href=\"")
+    let best = Vec.new<u64>()
+    let found = ""
+    for i in 1..links.len() {
+        let parts = links[i].split("\"")
+        if parts.is_empty() { continue }
+        let name = parts[0]
+        if !name.starts_with("alpine-") || !name.ends_with(end) || name.len() < 7 + end.len() { continue }
+        let valid = for j in 7..(name.len() - end.len()) {
+            let c = name.byte(j)
+            if c != 46 && (c < 48 || c > 57) { break false }
+        } else { true }
+        if !valid { continue }
+        // Rust compares every digit run in the whole name, including the
+        // architecture and release suffix, and skips overflowing numbers.
+        let version = Vec.new<u64>()
+        let start: u64 = 0
+        for j in 0..name.len() {
+            let c = name.byte(j)
+            if c >= 48 && c <= 57 { continue }
+            if j > start {
+                let number: Option<u64> = try std.text.parse_u64(name[start..j])
+                if number is .Some(n) { version.push(n) }
+            }
+            start = j + 1
+        }
+        if newer_version(version, best) {
+            best = move version
+            found = name.clone()
+        }
+    }
+    found
+}
+
+fn release_field(entry: std.json.Cursor, key: str) -> str {
+    if (try entry.field(key)) is .Ok(value) { return value.as_str() ?? "" }
+    ""
+}
+
+fn fedora_image(list: str, arch: str) -> (str, str) fails { std.json.Bad } {
+    let releases = std.json.Cursor.new(list)
+    let latest: u64 = 0
+    let link = ""
+    let digest = ""
+    while releases.next_elem()? is .Some(entry) {
+        if release_field(entry, "arch") != arch { continue }
+        let url = release_field(entry, "link")
+        if !url.contains("/Fedora-Cloud-Base-Generic-") || !url.ends_with(".qcow2") { continue }
+        let version = std.text.parse_u64(release_field(entry, "version")) ?? 0x100000000
+        if version > 0xffffffff || version < latest { continue }
+        latest = version
+        link = move url
+        digest = image_digest(release_field(entry, "sha256"))
+    }
+    if !releases.at_end() || !link.starts_with("https://") || digest.len() != 64 { return ("", "") }
+    (link, digest)
+}
+
+// Only Alpine needs a second request. Append .sha512 to the returned URL.
+pub fn resolve_image(guest: str, listing: str, sums: str) -> (str, str) {
+    let arch = if guest.ends_with("-arm64") { "aarch64" } else { "x86_64" }
+    if guest == "fedora-arm64" || guest == "fedora-x64" {
+        return fedora_image(listing, arch) ?? ("", "")
+    }
+    if guest == "alpine-arm64" || guest == "alpine-x64" {
+        let file = newest_alpine(listing, arch)
+        if file.is_empty() { return ("", "") }
+        let folder = listing_url(guest)
+        let digest = digest_in(sums, file)
+        if !sums.is_empty() && digest.is_empty() { return ("", "") }
+        return ("$folder$file", digest)
+    }
+    let (folder, name, _) = fixed_image(guest)
+    if name.is_empty() { return ("", "") }
+    let digest = digest_in(listing, name)
+    if digest.is_empty() { return ("", "") }
+    ("$folder$name", digest)
+}
+
+test "fixed image checksum" {
+    let sum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let (url, digest) = resolve_image("debian-x64", "$sum *debian-13-generic-amd64.qcow2", "")
+    assert url == "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
+    assert digest == sum
+}
+
+test "fixed metadata addresses and digest formats" {
+    assert listing_url("opensuse-arm64") == "https://download.opensuse.org/ports/aarch64/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.aarch64-Cloud.qcow2.sha256"
+    assert listing_url("ubuntu-x64") == "https://cloud-images.ubuntu.com/resolute/current/SHA256SUMS"
+    assert listing_url("rhel-x64") == "https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/CHECKSUM"
+    assert listing_url("arch-arm64") == ""
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    let lower = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert digest_in("# sums\n$a *other\n$b$b\t ./folder/image\r\n", "image") == "$lower$lower"
+    assert digest_in("$a\n", "image") == a
+    assert digest_in("$a *other", "image") == ""
+    assert resolve_image("unknown", a, "") == ("", "")
+    assert resolve_image("arch-x64", "bogus", "") == ("", "")
+}
+
+test "Alpine resolves the newest numeric version then checks the sidecar" {
+    let end = "-aarch64-cloudinit-r0.qcow2"
+    let file = "alpine-3.25.1$end"
+    let page = "href=\"alpine-3.9.10$end\" href=\"$file\" href=\"alpine-3.25.0$end\" href=\"alpine-+99$end\" href=\"alpine-9/../../evil$end\""
+    let url = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/$file"
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert newest_alpine("href=\"alpine-3.1.2$end\" href=\"alpine-3.1$end\"", "aarch64") == "alpine-3.1$end"
+    assert resolve_image("alpine-arm64", page, "") == (url.clone(), "")
+    assert resolve_image("alpine-arm64", page, "$a$a  $file") == (url, "$a$a")
+    assert resolve_image("alpine-arm64", page, "$a wrong") == ("", "")
+    assert resolve_image("alpine-x64", page, "") == ("", "")
+}
+
+test "Fedora selects the latest stable matching release and validates it" {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let url = "https://x/Fedora-Cloud-Base-Generic-45.qcow2"
+    let release = "{\"version\":\"45\",\"arch\":\"aarch64\",\"link\":\"$url\",\"sha256\":\"$a\"}"
+    let beta = release.replace("45", "46 Beta")
+    let old = release.replace("45", "9")
+    let list = "[$release,$beta,$old]"
+    assert resolve_image("fedora-arm64", list, "") == (url, a.clone())
+    assert resolve_image("fedora-x64", list, "") == ("", "")
+    assert resolve_image("fedora-arm64", list.replace("https:", "http:"), "") == ("", "")
+    assert resolve_image("fedora-arm64", list.replace(a, "bad"), "") == ("", "")
+    assert resolve_image("fedora-arm64", "$list!", "") == ("", "")
+}

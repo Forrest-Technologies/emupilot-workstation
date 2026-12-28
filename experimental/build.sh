@@ -19,7 +19,7 @@ if [[ $(uname -s) == Darwin ]]; then
     # Resolve the native UI against this exact compiler in a fresh workspace.
     stage="$tool/workspace"
     mkdir -p "$stage"/{blood,workstation}
-    cp experimental/blood/{catalog,cloud,configuration,discovery,home,model,volume}.blood "$stage/blood/"
+    cp experimental/blood/{binary,cache,catalog,cloud,configuration,discovery,distribution,home,import,model,seed,setup,volume}.blood "$stage/blood/"
     echo 'Package { name: "emupilot", ffi: Ffi {} }' > "$stage/blood/package.blood"
     cp experimental/workstation/*.blood "$stage/workstation/"
     echo 'Workspace { members: ["blood", "workstation"] }' > "$stage/workspace.blood"
@@ -35,5 +35,5 @@ awk '/^\[/{copy = ($0 == "[profile.release]")} copy' Cargo.toml > "$out/profile.
 cat "$out/profile.toml" >> target/reference/Cargo.toml
 cp Cargo.lock target/reference/
 python3 .github/check-cargo.py build --offline --manifest-path target/reference/Cargo.toml --release --target-dir target
-cp target/release/rust-bench experimental/compare.py experimental/README.md LICENSE "$out/"
+cp target/release/rust-bench experimental/compare.py experimental/cloud_checks.py experimental/README.md LICENSE "$out/"
 python3 "$out/compare.py" "$@" | tee "$out/results.json"

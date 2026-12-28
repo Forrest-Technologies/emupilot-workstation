@@ -31,7 +31,7 @@ priv fn decode_session(raw: [u8]) -> Session fails { std.json.Bad, std.Malformed
     }
 }
 
-priv fn encode_session(s: State) -> str {
+fn encode_session(s: State) -> str {
     let library = Vec.new<str>()
     let tabs = Vec.new<str>()
     for m in s.machines { if !m.id.is_empty() { library.push(m.path.clone()) } }

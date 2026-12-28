@@ -1,11 +1,5 @@
 namespace emupilot
 
-fn put_le(mut data: Vec<u8>, offset: u64, value: u64, size: u64) {
-    for i in 0..size {
-        data[offset + i] = ((value >> (8 * i)) & 255).to_u8()
-    }
-}
-
 // The firmware volume, variable store and fault-tolerant write area of a blank PC.
 pub fn blank() -> Vec<u8> {
     let size: u64 = 0x84000

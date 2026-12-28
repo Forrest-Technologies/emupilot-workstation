@@ -157,8 +157,8 @@ fn cleanup(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-pub fn create_machine(root: str, draft: Draft) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc }
+pub fn create_machine(root: str, draft: Draft, account: Option<Account>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.json.Bad } {
     let name = draft.name
     let problem = name_problem(name)
@@ -168,9 +168,21 @@ pub fn create_machine(root: str, draft: Draft) -> str
     let parent = std.sys.Fs.resolve(root)?
     let folder = "$parent/$name"
     if std.sys.Fs.exists(folder)? { return "Choose a new name. That folder already exists." }
-    let config = machine_config(draft, "$name.qcow2", false)?
+    let spec = draft.clone()
+    if account.is_some() { spec.iso = "" }
+    let config = machine_config(spec, "$name.qcow2", account.is_some())?
     let issues = problems(config)?
     if !issues.is_empty() { return issues }
+    let source = ""
+    if account is .Some(credentials) {
+        let problem = account_problem(credentials)
+        if !problem.is_empty() { return problem }
+        if draft.compressed { return "Installed images with compression are unavailable in this experimental build." }
+        let (image, error) = cloud_disk("$parent/.images", draft.profile.split("|")[0])?
+        if !error.is_empty() { return move error }
+        source = move image
+    }
+    let volume = "$folder/$name-setup.img"
     let disk = "$folder/$name.qcow2"
     let packed = "$folder/$name.brimg"
     let path = "$folder/$name.ftvm"
@@ -178,6 +190,7 @@ pub fn create_machine(root: str, draft: Draft) -> str
     errdefer {
         cleanup(path)
         cleanup(disk)
+        if account.is_some() { cleanup(volume) }
         if draft.compressed { cleanup(packed) }
         if (try std.os.rmdir(folder)) is .Err(_) { std.sys.Stdio.eprintln("Could not remove $folder") }
     }
@@ -187,6 +200,12 @@ pub fn create_machine(root: str, draft: Draft) -> str
         let cmd = std.sys.command("qemu-img")
         cmd.args = ["create", "-q", "-u", "-f", "qcow2", "-b", backing.clone(), "-F", "raw", disk.clone(), "$size"]
         let _ = std.sys.Process.run(cmd)?
+    } else if account is .Some(credentials) {
+        if !import_image(source, disk, draft.gib)? { fail std.Malformed { at: 0 } }
+        let instructions = cloud_instructions(name, draft.profile.split("|")[0], credentials)
+        let data = seed_volume(instructions, new_uuid()?)
+        if data.is_empty() { fail std.Malformed { at: 0 } }
+        std.sys.Fs.write_atomic(volume, data)?
     } else {
         let _ = create_image(disk, draft.gib, false)?
     }

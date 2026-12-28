@@ -10,8 +10,19 @@ The macOS ARM64 archive also includes `./emupilot-blood`, a native Blood
 workstation preview. Choose Create a machine (Ctrl+N) to select a guest, adjust
 CPU, memory, storage and networking, and optionally attach an installation ISO.
 Create machine saves a new folder in the Blood workspace and opens the configuration.
-Creation requires qemu-img on PATH and currently blocks the window while it runs.
-Saved LAN segments, cloud downloads and account setup are still missing.
+Creation requires qemu-img on PATH. It runs in a worker while the window shows
+Working… and pauses further actions, including closing, as Rust does.
+
+For a supported Linux guest, select Download installed, then enter the guest
+user name and a disposable password. The preview uses curl over HTTPS and
+verifies a new download against the distribution’s SHA-256 or SHA-512 checksum
+before caching it under `.images`. If metadata is unavailable it uses the latest
+cached image for that guest. As in Rust, previously cached images are trusted.
+Keep the workspace private. The cloud-init setup disk in the VM folder contains
+the guest password in plain text. The password field supports text entry and
+backspace. Paste and cursor editing remain missing. Installed images currently
+require compression to be off. Saved LAN segments are also pending.
+
 Open a machine (Ctrl+O) selects a saved configuration. File → Scan for Virtual
 Machines adds configurations from a folder. Both use the macOS chooser
 through osascript. You can also pass a single configuration path to the window.
@@ -59,6 +70,14 @@ and compares startup checks for CPU, memory, firmware, storage, device IDs,
 network adapters and board options. It does not implement the full saved VM schema.
 
 The `cloud` mode compares the names and sizes of the 13 available installed images.
+On POSIX, `compare.py` uses isolated curl fixtures to exercise `cloud-cache`
+for every image, including offline use, corrupt replacements, range retries
+and cache reuse. With qemu-img, `cloud-install` compares Alpine ARM64 and
+Debian x64 configurations, disk size and integrity, and the contents of
+the CIDATA volumes. These checks do not download or boot real operating systems.
+Running either mode directly with a guest ID on stdin contacts the distribution.
+Run them only in a disposable workspace. The installation fixture uses a known
+test account and must stay isolated from networks.
 The `catalog`, `media` and `hardware` modes compare guest defaults, label detection,
 filename suggestions, USB ports and automatic display selection. The `iso` mode
 lists files from the requested directory in a `media.iso` fixture. The reader uses
@@ -137,7 +156,7 @@ Each CI host publishes its own gap analysis in the job summary.
 2. Extend imports to other image formats, multipart images and compressed storage.
    Verify name collisions and round trips with unknown JSON fields.
 3. Verify native chooser, cancellation, resizing and keyboard focus in a
-   running window. Verify creation end to end and implement editing. Verify native close and save failures.
+   running window. Verify installed guest sessions through the workstation and implement editing. Verify native close and save failures.
 4. Compare real launch plans and installed guest sessions before measuring
    startup, responsiveness, CPU and memory on each supported platform.
 5. Keep platform results separate. A native macOS render and an emulated

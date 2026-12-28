@@ -1,0 +1,78 @@
+namespace emupilot
+
+pub struct Account {
+    user: str = "",
+    password: str = "",
+}
+
+pub fn account_problem(account: Account) -> str {
+    let user = std.text.trim(account.user)
+    if user.is_empty() { return "Enter a user name." }
+    let valid = user.len() <= 32
+    for i in 0..user.len() {
+        let c = user.byte(i)
+        if c >= 97 && c <= 122 { continue }
+        if i == 0 || !(c >= 48 && c <= 57 || c == 45 || c == 95) { valid = false; break }
+    }
+    if !valid { return "Linux user names use lowercase letters, digits, - and _, and start with a letter." }
+    if user == "root" { return "Choose a user name other than root." }
+    let password = account.password
+    if password.is_empty() { return "Linux installations need a password." }
+    let i: u64 = 0
+    while i < password.len() {
+        let c = std.text.scalar_at(password, i)
+        if c < 32 || c >= 127 && c < 160 { return "The password contains characters that cannot be typed." }
+        i += std.text.scalar_len(password.byte(i))
+    }
+    ""
+}
+
+priv fn guest_hostname(name: str) -> str {
+    let output = std.bytes.Bytes.new()
+    let gap = false
+    let letter = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 65 && c <= 90 { c += 32 }
+        let alpha = c >= 97 && c <= 122
+        if !alpha && !(c >= 48 && c <= 57) { gap = true; continue }
+        if gap && output.len() > 0 {
+            if output.len() >= 14 { break }
+            output.push_byte(45)
+        }
+        gap = false
+        if alpha { letter = true }
+        output.push_byte(c)
+        if output.len() == 15 { break }
+    }
+    if !letter { return "emupilot-vm" }
+    output.to_str() ?? "emupilot-vm"
+}
+
+fn cloud_instructions(name: str, guest: str, account: Account) -> str {
+    let host = guest_hostname(name)
+    let user = std.json.encode(std.text.trim(account.user))
+    let password = std.json.encode(account.password)
+    let shell = if guest.starts_with("alpine") { "/bin/sh" } else { "/bin/bash" }
+    let allow = std.json.encode("[ ! -f /etc/sysconfig/qemu-ga ] || sed -i -E 's/^(BLACKLIST_RPC|FILTER_RPC_ARGS)=/#&/' /etc/sysconfig/qemu-ga")
+    let launch = std.json.encode("systemctl enable qemu-guest-agent; systemctl restart qemu-guest-agent || { rc-update add qemu-guest-agent; rc-service qemu-guest-agent restart; }")
+    let doc = "#cloud-config\n{\"hostname\":\"$host\",\"users\":[{\"name\":$user,\"gecos\":\"\","
+    doc.push("\"sudo\":\"ALL=(ALL) NOPASSWD:ALL\",\"shell\":\"$shell\",\"lock_passwd\":false,")
+    doc.push("\"plain_text_passwd\":$password,\"ssh_authorized_keys\":[]}],\"ssh_pwauth\":true,")
+    doc.push("\"package_update\":true,\"packages\":[\"qemu-guest-agent\",\"sudo\"],\"runcmd\":[$allow,$launch]}\n")
+    doc
+}
+
+test "Installed Linux accounts and short guest host names" {
+    assert account_problem(Account { user: " test-1_a ", password: "雪" }).is_empty()
+    for user in ["", "1user", "_user", "root", "name with spaces", "User", "abc雪", "abcdefghijklmnopqrstuvwxyz1234567"] {
+        assert !account_problem(Account { user: user.clone(), password: "test" }).is_empty()
+    }
+    for password in ["", "line\nbreak", "tab\t"] {
+        assert !account_problem(Account { user: "test", password: password.clone() }).is_empty()
+    }
+    assert guest_hostname("雪   VM --- 123") == "vm-123"
+    assert guest_hostname("1234") == "emupilot-vm"
+    assert guest_hostname("Alpine Linux ARM64") == "alpine-linux-ar"
+    assert guest_hostname("abcdefghijklmn zz") == "abcdefghijklmn"
+}

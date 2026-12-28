@@ -158,6 +158,32 @@ fn main() {
         }
         "disk" => disk_cycle(),
         "vm-arm64" | "vm-x64" => lifecycle(mode == "vm-arm64"),
+        "cloud-cache" | "cloud-install" => {
+            use emupilot_core::{
+                cloud, download,
+                library::{NewDisk, NewVm},
+                setup::{self, Account, Answers},
+            };
+            use emupilot_machine::host::Qemu;
+            let root = std::env::current_dir().unwrap();
+            let Some(image) = cloud::of(text()) else {
+                print!("failed");
+                return;
+            };
+            let Ok(from) = image.get(&root.join(".images"), &download::download, &|_| true) else {
+                print!("failed");
+                return;
+            };
+            if mode == "cloud-cache" {
+                print!("{}", from.file_name().unwrap().to_string_lossy());
+                return;
+            }
+            let mut spec = NewVm::recommended(image.system(), "Cloud test", root.join("Cloud test"), 4);
+            spec.disk = NewDisk::Copy { from, min_gib: 2 };
+            let account = Account { user: "fixture".into(), password: "fixture \"雪\"".into(), ..Default::default() };
+            let answers = Answers { account, locale: "en-US".into(), ..Default::default() };
+            setup::build(spec, &Qemu::locate(None).unwrap(), Some(&answers), None).unwrap();
+        }
         "cloud" => {
             for image in emupilot_core::cloud::READY {
                 println!("{}|{}|{}", image.guest, image.name, image.megabytes);

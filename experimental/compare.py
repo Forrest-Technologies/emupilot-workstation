@@ -15,6 +15,9 @@ import time
 import uuid
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+from cloud_checks import check_cloud
+
 ROOT = Path(__file__).resolve().parent
 PROGRAMS = [ROOT / "rust-bench", ROOT / "blood-bench"]
 
@@ -419,6 +422,7 @@ def main():
     compare("workspace", b"")
     compare("catalog", b"")
     compare("cloud", b"")
+    check_cloud(PROGRAMS)
     rows = run(PROGRAMS[0], "catalog", b"", None)[0][0].decode().splitlines()
     ids = [row.split("|")[0] for row in rows]
     compare_creation(ids)
@@ -434,6 +438,8 @@ def main():
                       for arch in ["", "-aarch64", "-x86_64", "-i386", "-arm64"]).encode()
     compare("media", media)
     live = []
+    if os.name == "posix" and shutil.which("qemu-img"):
+        live.append("cloud-install")
     for mode, binary in [("vm-arm64", "qemu-system-aarch64"), ("vm-x64", "qemu-system-x86_64")]:
         if not shutil.which(binary):
             if args.require_qemu:

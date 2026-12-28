@@ -7,7 +7,7 @@ fn codes(values: Option<Vec<u64>>) -> str {
     result
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random } fails { std.os.Errno, std.Overflow, std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random } fails { std.os.Errno, std.Overflow, std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
     let args = std.os.args()
     if args.is_empty() {
         std.sys.Stdio.write_out("  /\\     EmuPilot BLOOD  /  EXPERIMENTAL\n ( ~ )    Benchmark tools\n  \\/     Run python3 compare.py for the comparison suite.\n")?
@@ -44,11 +44,32 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
         draft.segment = "Lab \"A\""
         draft.nic = "usb-net"
         draft.iso = "/Volumes/Guest 雪.iso"
-        let problem = create_machine(".", draft)?
+        let problem = create_machine(".", draft, .None)?
         if !problem.is_empty() { std.sys.Stdio.write_out(problem)? }
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "cloud-cache" || mode == "cloud-install" {
+        let guest = input.to_str()?
+        if mode == "cloud-cache" {
+            let (path, _) = cloud_disk(".images", guest)?
+            let parts = path.split("/")
+            std.sys.Stdio.write_out(if path.is_empty() { "failed" } else { parts[parts.len() - 1] })?
+            return
+        }
+        for row in catalog() {
+            if row.split("|")[0] != guest { continue }
+            let draft = recommended(row, 4)
+            draft.name = "Cloud test"
+            draft.gib = 2
+            let account = Account { user: "fixture", password: "fixture \"雪\"" }
+            let problem = create_machine(".", draft, .Some(move account))?
+            if !problem.is_empty() { std.sys.Stdio.write_out("failed")? }
+            return
+        }
+        std.sys.Stdio.write_out("failed")?
+        return
+    }
     if mode == "catalog" || mode == "media" || mode == "hardware" {
         std.sys.Stdio.write_out(query_catalog(mode, input.to_str()?))?
         return
@@ -109,6 +130,6 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, s
             std.sys.Stdio.write_out(result)?
         },
         "type" => std.sys.Stdio.write_out(codes(us_layout(input.to_str()?)))?,
-        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|cloud|draft|packed|media|hardware|vm-arm64|vm-x64|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|cloud|cloud-cache|cloud-install|draft|packed|media|hardware|vm-arm64|vm-x64|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
     }
 }

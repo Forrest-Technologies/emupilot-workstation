@@ -1,6 +1,7 @@
 namespace workstation
 
 pub enum Msg {
+    PollCreation, Ready, User { value: str }, Password { value: str }, Erase, PasswordFocus { active: bool },
     DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
     Install, Media { path: str, suggestion: Option<u64> }, Submit, Failed { reason: str },
     Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
@@ -13,6 +14,10 @@ pub struct State {
     draft: emupilot.Draft = emupilot.Draft {},
     cpus: u64 = 1,
     max_memory: u64 = 512,
+    ready: bool = false,
+    account: emupilot.Account = emupilot.Account {},
+    password_focus: bool = false,
+    busy: bool = false,
     submitting: bool = false,
     installing: bool = false,
     suggestion: Option<u64> = .None,
@@ -207,7 +212,13 @@ fn select(mut s: State, next: Option<u64>) {
     s.viewing = next
 }
 
-fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.busy {
+        if msg is .Quit { s.status = "Finish the current operation before closing." }
+        if msg is .PollCreation { cmds.after(std.time.millis(80), .PollCreation) }
+        return
+    }
+    if msg is .PollCreation { return }
     let old = s.menu
     s.menu = .None
     s.status = ""
@@ -232,14 +243,36 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .DraftName { value } => s.draft.name = move value,
         .Change { control, value } => edit(mut s, control, value),
         .Compressed { value } => s.draft.compressed = value,
+        .Ready => {
+            s.ready = !s.ready
+            s.password_focus = false
+        },
+        .User { value } => s.account.user = move value,
+        .Password { value } => s.account.password.push(value),
+        .PasswordFocus { active } => s.password_focus = active,
+        .Erase => {
+            let password = s.account.password
+            if !password.is_empty() {
+                let i = password.len() - 1
+                while i > 0 && (password.byte(i) & 192) == 128 { i -= 1 }
+                s.account.password = password[0..i].clone()
+            }
+        },
         .Install => s.installing = true,
         .Media { path, suggestion } => {
             s.draft.iso = move path
             s.suggestion = suggestion
         },
+        .PollCreation => {},
         .Submit => {
             s.status = emupilot.name_problem(s.draft.name)
+            if s.status.is_empty() && s.ready { s.status = emupilot.account_problem(s.account) }
             s.submitting = s.status.is_empty()
+            if s.submitting {
+                s.busy = true
+                s.status = "Working…"
+                cmds.after(std.time.millis(80), .PollCreation)
+            }
         },
         .Failed { reason } => s.status = move reason,
         .Settings => s.page = .Settings,
@@ -278,7 +311,19 @@ priv fn probe(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
     std.text.trim(output.stdout)
 }
 
-pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+priv fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, small: bool) -> bool
+    needs { ui.WindowHost } {
+    runner.next(mut state, { _s, mut shell =>
+        let minimum = ui.Size { w: 680.0, h: 460.0 }
+        let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
+        shell.window_with(ui.app.MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
+            ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(minimum), close: .Ask } })
+        shell.on_close(.Quit)
+        shell.on_quit(.Quit)
+    }, { _id, s, mut v => draw(s, mut v) }, on)
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
     let state = State {}
     let folder = session_root()
     if (try restore(mut state, folder)) is .Err(_) {
@@ -316,14 +361,7 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.
     provide { ui.WindowHost } {
         let runner = ui.app.Runner.open<ui.app.Main, Msg>()
         defer runner.close()
-        while runner.next(mut state, { _s, mut shell =>
-            let minimum = ui.Size { w: 680.0, h: 460.0 }
-            let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
-            shell.window_with(ui.app.MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
-                ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(minimum), close: .Ask } })
-            shell.on_close(.Quit)
-            shell.on_quit(.Quit)
-        }, { _id, s, mut v => draw(s, mut v) }, on) {
+        while next_frame(mut runner, mut state, small) {
             if state.closing {
                 state.closing = false
                 if save(state, folder) { return 0u8 }
@@ -331,7 +369,19 @@ pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.
             }
             if state.submitting {
                 state.submitting = false
-                let result = submit(folder, state.draft)
+                let account: Option<emupilot.Account> = if state.ready { .Some(state.account.clone()) } else { .None }
+                if state.ready { state.account = emupilot.Account {} }
+                let draft = state.draft.clone()
+                let result = provide { std.tasks.PoolTasks } {
+                    scope {
+                        let job = fork { submit(folder, draft, account) }
+                        while !job.is_finished() {
+                            if !next_frame(mut runner, mut state, small) { break }
+                        }
+                        job.join_ok()
+                    }
+                }
+                state.busy = false
                 let _ = runner.send(mut state, ui.app.MAIN, move result, on)
             }
             if state.installing {
@@ -439,4 +489,16 @@ test "Desktop pointer and keyboard input reach the rendered workstation controls
 priv fn dispatch(mut state: State, move msg: Msg, move commands: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     on(mut state, move msg, mut commands)
     move commands
+}
+
+test "Busy creation keeps the workstation open and rejects duplicate requests" {
+    let state = State { busy: true }
+    let commands = ui.Cmds.new<Msg>()
+    on(mut state, .Quit, mut commands)
+    assert !state.closing && state.status == "Finish the current operation before closing."
+    on(mut state, .Submit, mut commands)
+    assert !state.submitting
+    state.busy = false
+    on(mut state, .Quit, mut commands)
+    assert state.closing
 }
