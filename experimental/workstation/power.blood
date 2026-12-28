@@ -61,10 +61,15 @@ fn controls(mut v: ui.View<Msg>, s: State, index: u64, menu: bool) -> f32 {
             used += item + 8.0
             end += 1
         }
+        let left = if menu { 165.0 } else { 8.0 }
+        let top = if menu { 40.0 } else { 42.0 }
+        let x = left + used - 18.0 - v.measure_text("Devices", ui.Font.sized(15.0, ui.FACE_REGULAR))
+        let y = top + rows.to_f32() * 34.0 + 28.0
         v.row("controls$rows", ui.Box { gap: 8.0, w: .Hug, h: .Fixed(28.0) }) { mut v =>
             for i in start..end {
                 let label = labels[i]
-                button(mut v, label, label == "Machine" && s.page == .Machine, action_message(label, index))
+                if label == "Devices" { button(mut v, label, false, .Devices { index, x, y }) }
+                else { button(mut v, label, label == "Machine" && s.page == .Machine, action_message(label, index)) }
             }
         }
         rows += 1

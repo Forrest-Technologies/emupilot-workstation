@@ -1,0 +1,158 @@
+namespace emupilot
+
+pub struct Device {
+    id: str,
+    network: str = "",
+    image: str = "",
+    floppy: bool = false,
+    connected: bool = true,
+}
+
+fn device_list(config: str) -> Vec<Device> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(config)
+    let items = Vec.new<Device>()
+    if root.get_field("drives")? is .Some(drives) {
+        let cursor = drives
+        while cursor.next_elem()? is .Some(cd) {
+            let image = ""
+            if cd.get_field("media")? is .Some(media) && media.field("kind")?.as_str()? == "image" {
+                image = media.field("path")?.as_str()?
+            }
+            items.push(Device { id: cd.field("id")?.as_str()?, image: move image,
+                floppy: cd.str_or("kind", "disc")? == "floppy", connected: cd.bool_or("connect_at_power_on", true)? })
+        }
+    }
+    if root.get_field("nics")? is .Some(nics) {
+        let cursor = nics
+        while cursor.next_elem()? is .Some(nic) {
+            let nat = nic.field("network")?.field("kind")?.as_str()? == "nat"
+            items.push(Device { id: nic.field("id")?.as_str()?, network: if nat { "NAT" } else { "Host-only" },
+                connected: nic.bool_or("connect_at_power_on", true)? })
+        }
+    }
+    items
+}
+
+pub fn Vm.devices(vm: Vm) -> Vec<Device> fails { std.json.Bad } { device_list(vm.config)? }
+
+fn Vm.restore_links(mut vm: Vm) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let items = vm.devices()?
+    for item in items {
+        if !item.network.is_empty() && !item.connected { vm.set_link(item.id, false)? }
+    }
+}
+
+priv fn Vm.set_link(mut vm: Vm, id: str, up: bool) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let name = std.json.encode("$id-dev")
+    let _ = vm.execute("set_link", "{\"name\":$name,\"up\":$up}")?
+}
+
+pub fn Vm.screenshot(mut vm: Vm, path: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let file = std.json.encode(path.replace("\\", "/"))
+    let _ = vm.execute("screendump", "{\"filename\":$file,\"format\":\"png\"}")?
+}
+
+pub fn Vm.ctrl_alt_del(mut vm: Vm) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let _ = vm.execute("send-key", "{\"keys\":[{\"type\":\"qcode\",\"data\":\"ctrl\"},{\"type\":\"qcode\",\"data\":\"alt\"},{\"type\":\"qcode\",\"data\":\"delete\"}]}")?
+}
+
+// Copy untouched JSON values verbatim, including newer fields and large integers.
+priv fn replacing(obj: std.json.Cursor, key: str, value: str) -> str fails { std.json.Bad, std.Malformed } {
+    let cursor = obj
+    let result = "{"
+    while cursor.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        if name == key { continue }
+        result.push(std.json.encode(name))
+        result.push(":")
+        result.push(std.text.from_utf8_slice(field.value.raw()?)?)
+        result.push(",")
+    }
+    result.push(std.json.encode(key))
+    result.push(":")
+    result.push(value)
+    result.push("}")
+    result
+}
+
+fn edited_devices(config: str, item: Device) -> str fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(config)
+    let key = if item.network.is_empty() { "drives" } else { "nics" }
+    let list = root.field(key)?
+    let values = Vec.new<str>()
+    let found = false
+    while list.next_elem()? is .Some(entry) {
+        if entry.field("id")?.as_str()? != item.id {
+            values.push(std.text.from_utf8_slice(entry.raw()?)?)
+            continue
+        }
+        if found { fail std.Malformed { at: 0 } }
+        found = true
+        let updated = replacing(entry, "connect_at_power_on", std.json.encode(item.connected))?
+        if key == "drives" {
+            let file = std.json.encode(item.image)
+            let media = if item.connected { "{\"kind\":\"image\",\"path\":$file}" } else { "{\"kind\":\"none\"}" }
+            let next = replacing(std.json.Cursor.new(updated), "media", media)?
+            updated = move next
+        }
+        values.push(move updated)
+    }
+    if !found { fail std.Malformed { at: 0 } }
+    let contents = std.text.join(values, ",")
+    replacing(root, key, "[$contents]")?
+}
+
+priv fn Vm.medium(mut vm: Vm, item: Device, twin: bool) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let id = item.id
+    let name = std.json.encode(if twin { "$id-boot-dev" } else { "$id-dev" })
+    if !item.connected || item.image.is_empty() {
+        let _ = vm.execute("eject", "{\"id\":$name,\"force\":true}")?
+        return
+    }
+    let path = item.image.replace("\\", "/")
+    if !local_path(path) { fail std.Malformed { at: 0 } }
+    let writable = item.floppy && (std.sys.Fs.stat(path)?.mode & 146u16) != 0u16
+    let mode = if writable { "read-write" } else { "read-only" }
+    let file = std.json.encode(path)
+    let _ = vm.execute("blockdev-change-medium",
+        "{\"id\":$name,\"filename\":$file,\"format\":\"raw\",\"force\":true,\"read-only-mode\":\"$mode\"}")?
+}
+
+priv fn Vm.apply_device(mut vm: Vm, item: Device) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if item.network.is_empty() {
+        vm.medium(item, false)?
+        // The optional firmware drive disappears when the guest drivers start.
+        vm.medium(item, true) ?? { return }
+    } else { vm.set_link(item.id, item.connected)? }
+}
+
+pub fn Vm.change_device(mut vm: Vm, index: u64, image: str) -> str needs { std.sys.Fs } {
+    let items = vm.devices() ?? { return "Could not read the machine devices." }
+    if index >= items.len() { return "The device no longer exists." }
+    let item = items[index].clone()
+    item.image = image.clone()
+    item.connected = if item.network.is_empty() { !image.is_empty() } else { !item.connected }
+    let next = edited_devices(vm.config, item) ?? { return "Could not update the machine configuration." }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(vm.path, 16777216) ?? { return "Cannot read the machine file." }
+    if (std.text.from_utf8_slice(raw.view_of()) ?? "") != vm.config { return "The machine file changed. Reopen it before editing devices." }
+    vm.apply_device(item) ?? { return "QEMU could not change the device." }
+    if (try std.sys.Fs.write_atomic(vm.path, next)).is_err() {
+        vm.apply_device(items[index]) ?? { return "Device changed but could not be saved or restored." }
+        return "Could not save the device change."
+    }
+    vm.config = move next
+    ""
+}
+
+test "Media edits retain unrelated JSON and round trip quoted paths" {
+    let source = "{\"future\":18446744073709551615,\"drives\":[{\"id\":\"cd0\",\"flag\":true},{\"id\":\"cd1\"}]}"
+    let path = "/tmp/a \"quoted\" café.iso"
+    let changed = edited_devices(source, Device { id: "cd0", image: path.clone() })?
+    let root = std.json.Cursor.new(changed)
+    assert root.field("future")?.as_u64()? == 18446744073709551615u64
+    assert root.field("drives")?.index(0)?.field("flag")?.as_bool()?
+    let items = device_list(changed)?
+    assert items[0].image == path && items[1].image.is_empty()
+}

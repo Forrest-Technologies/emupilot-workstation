@@ -508,7 +508,76 @@ def check_saved():
             if output != (b"prelaunch\nrunning\npaused\nrunning\n", b""):
                 raise ValueError(f"Unexpected saved lifecycle for {guest}: {output}")
             subprocess.run(["qemu-img", "check", "-q", disk], check=True, timeout=30)
-        return [f"saved-{guest}" for guest in guests]
+        config = profiles["windows-xp"]
+        config.update(drives=[dict(id="cd0", media=dict(kind="none"), connect_at_power_on=True)],
+                      nics=[dict(id="net0", model="e1000", network=dict(kind="host-only"),
+                                 mac="52:54:00:12:34:56", connect_at_power_on=False, forwards=[])],
+                      future={"large": 2**64 - 1})
+        folder = root / "windows-xp"
+        saved = folder / "saved.ftvm"
+        saved.write_text(json.dumps(config), encoding="utf-8")
+        (folder / "café, test.iso").write_bytes(bytes(2048 * 32))
+        for connected in (True, False):
+            png = folder / "screen.png"
+            png.unlink(missing_ok=True)
+            output, _ = run(PROGRAMS[1], "devices", uuid.UUID(config["id"]).hex.encode(), folder)
+            if output != (b"running", b"") or not png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError(f"Device commands or screenshot failed: {output}")
+            config["nics"][0]["connect_at_power_on"] = connected
+            config["drives"][0]["connect_at_power_on"] = False
+            if json.loads(saved.read_bytes()) != config:
+                raise ValueError("Unexpected machine file after device edits")
+        check_device_rollback(folder, config)
+        return [f"saved-{guest}" for guest in guests] + ["devices"]
+
+
+def check_device_rollback(folder, config):
+    # Fail the atomic replacement after QEMU accepts an insert into an empty drive.
+    config["drives"][0].update(kind="floppy", id="floppy0", connect_at_power_on=True)
+    saved = folder / "saved.ftvm"
+    saved.write_text(json.dumps(config), encoding="utf-8")
+    original = saved.read_bytes()
+    image = folder / "café, test.iso"
+    target = image.rename(folder / "readonly.img")
+    target.chmod(0o444)
+    image.symlink_to(target)
+    tool = folder / "qemu-system-x86_64"
+    tool.write_text(f"#!{sys.executable}\n" + r"""
+import json, sys
+from pathlib import Path
+saved = Path("saved.ftvm")
+print('{"QMP":{}}', flush=True)
+for line in sys.stdin:
+    with open("commands", "a", encoding="utf-8") as log:
+        log.write(line)
+    msg = json.loads(line)
+    op, args = msg["execute"], msg["arguments"]
+    key = "return"
+    if op == "blockdev-change-medium":
+        if args["filename"].endswith(".missing") or args["id"].endswith("-boot-dev"):
+            key = "error"
+        else:
+            saved.rename("original")
+            saved.mkdir()
+    if op == "eject" and args["id"] == "floppy0-dev":
+        saved.rmdir()
+        Path("original").rename(saved)
+    print(json.dumps({"id":msg["id"], key:{}}), flush=True)
+    if op == "quit":
+        break
+""", encoding="utf-8")
+    tool.chmod(0o700)
+    proc = subprocess.run([PROGRAMS[1], "devices"], cwd=folder, input=uuid.UUID(config["id"]).hex.encode(),
+                          capture_output=True, check=True, timeout=30,
+                          env=dict(os.environ, PATH=str(folder) + os.pathsep + os.environ["PATH"]))
+    commands = [json.loads(line) for line in (folder / "commands").read_text().splitlines()]
+    ops = [msg["execute"] for msg in commands]
+    if (ops[:3] != ["qmp_capabilities", "set_link", "cont"] or
+            commands[1]["arguments"] != {"name": "net0-dev", "up": False}):
+        raise ValueError("Disconnected link was not restored before guest execution")
+    if (commands[4]["arguments"]["read-only-mode"] != "read-only" or
+            proc.stdout != b"Could not save the device change." or proc.stderr or saved.read_bytes() != original):
+        raise ValueError("Read-only floppy or failed device save rollback mismatch")
 
 
 def check_failed_start(folder, key):

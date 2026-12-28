@@ -135,7 +135,7 @@ priv fn selector(mut v: ui.View<Msg>, title: str, index: u64) {
     v.on_click(.Menu { index })
 }
 
-priv fn checkbox(mut v: ui.View<Msg>, title: str, checked: bool, move action: Msg) {
+fn checkbox(mut v: ui.View<Msg>, title: str, checked: bool, move action: Msg) {
     v.row(title, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 4.0 }) { mut v =>
         v.row("box", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: fill(mut v, if checked { ACTIVE } else { 0x50323d }) }) { mut v =>
             if checked { symbol(mut v, "checkmark", 14.0, TEXT) }

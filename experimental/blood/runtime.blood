@@ -7,16 +7,23 @@ pub linear struct Vm {
     directory: str,
     pending: std.bytes.Bytes,
     seq: u64,
+    path: str,
+    config: str,
 }
 
 pub fn Vm.socket(vm: Vm) -> str { "${vm.directory}/display" }
 
 pub fn Vm.command(mut vm: Vm, operation: str) -> str
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    vm.execute(operation, "{}")?
+}
+
+fn Vm.execute(mut vm: Vm, operation: str, args: str) -> str
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     vm.seq += 1
     let id = vm.seq
     let name = std.json.encode(operation)
-    vm.child.write_all("{\"execute\":$name,\"id\":$id}\n")?
+    vm.child.write_all("{\"execute\":$name,\"arguments\":$args,\"id\":$id}\n")?
     response(mut vm.child, mut vm.pending, id)?
 }
 
@@ -94,7 +101,7 @@ priv fn prepare_vars(folder: str, stem: str, share: str, arm: bool)
     std.os.link(temp, target)?
 }
 
-priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str) -> Result<Vm, str>
+priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str) -> Result<Vm, str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let log = "$directory/errors"
     let options = std.sys.SpawnOptions {
@@ -105,11 +112,17 @@ priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, director
         clear_run(directory)
         return .Err("Could not start QEMU.")
     }
-    let vm = Vm { child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
+    let vm = Vm { path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
     let greeting: Option<str> = try response(mut vm.child, mut vm.pending, 0)
     if greeting.is_some() {
         let caps: Option<str> = try vm.command("qmp_capabilities")
-        if caps.is_some() { return .Ok(move vm) }
+        if caps.is_some() {
+            vm.restore_links() ?? {
+                vm.close()
+                return .Err("Could not restore the network adapter state.")
+            }
+            return .Ok(move vm)
+        }
     }
     let reason = "QEMU did not open its monitor."
     if (try std.sys.Fs.read_regular_bounded_nofollow(log, 16384)) is .Ok(output) {
@@ -120,10 +133,11 @@ priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, director
     .Err(move reason)
 }
 
-priv fn prepare(path: str, expected: str, hvf: bool, audio: str, socket: str) -> (std.sys.Command, str)
+priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str, socket: str) -> (std.sys.Command, str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.json.Bad, std.Malformed, std.sys.Nonzero, std.os.Errno } {
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
+    config = std.text.from_utf8_slice(raw.view_of())?
     let issues = problems(raw.view_of())?
     if !issues.is_empty() { return (std.sys.command(""), move issues) }
     let root = std.json.Cursor.new(raw.view_of())
@@ -171,7 +185,8 @@ pub fn start_vm(path: str, expected: str, hvf: bool, audio: str) -> Result<Vm, s
     let id = new_uuid() ?? { lock.release(); return .Err("Cannot allocate a session identifier.") }
     let directory = "/tmp/ep-$id"
     let socket = "$directory/display"
-    let (cmd, error) = prepare(path, expected, hvf, audio, socket) ?? {
+    let config = ""
+    let (cmd, error) = prepare(mut config, path, expected, hvf, audio, socket) ?? {
         lock.release()
         return .Err("Could not prepare this configuration and its firmware. Check the files and QEMU installation.")
     }
@@ -180,5 +195,5 @@ pub fn start_vm(path: str, expected: str, hvf: bool, audio: str) -> Result<Vm, s
         lock.release()
         return .Err("Could not create a private QEMU session directory.")
     }
-    launch_child(move lock, cmd, directory)
+    launch_child(move lock, cmd, directory, path, config)
 }

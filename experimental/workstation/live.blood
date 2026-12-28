@@ -108,6 +108,8 @@ priv fn poll_agent(mut live: Live) -> str needs { std.sys.Net, std.sys.Clock } {
 fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>)
     needs { ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let requested_device = state.device_action
+    state.device_action = .None
     let operation = state.operation
     state.operation = .None
     if operation is .Some((index, .Start)) {
@@ -169,6 +171,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             let requested = stop || session.asked
             session.close()
             if requested && state.machines[index].close_on_stop { close_tab(mut state, index) }
+            if state.popup is .Some((owner, _, _)) && owner == index { state.popup = .None }
             state.machines[index].power = .Off
             if visible == .Some(index) {
                 clear_frame(mut runner, mut state.console)
@@ -177,6 +180,11 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             if state.decision == .Some(.Force(index)) || state.decision == .Some(.Tab(index)) { state.decision = .None }
             runner.invalidate(ui.app.MAIN)
             continue
+        }
+        if requested_device is .Some((target, action)) && target == index {
+            state.status = device_action(mut sessions[i].vm, mut state.devices, action)
+            if !state.status.is_empty() { state.popup = .None }
+            runner.invalidate(ui.app.MAIN)
         }
         let message = poll_agent(mut sessions[i])
         if !message.is_empty() {

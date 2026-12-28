@@ -1,0 +1,70 @@
+namespace workstation
+
+@derive(Copy, Eq)
+pub enum DeviceAction { List, Insert(u64), Eject(u64), Link(u64), Keys, Capture }
+
+fn device_action(mut vm: emupilot.Vm, mut items: Vec<emupilot.Device>, action: DeviceAction) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    match action {
+        .List => items = vm.devices() ?? { return "Could not read the machine devices." },
+        .Insert(i) => {
+            let .Some(path) = picker("POSIX path of (choose file)") else { return "Could not open the image picker." }
+            if !path.is_empty() { return vm.change_device(i, path) }
+        },
+        .Eject(i) | .Link(i) => return vm.change_device(i, ""),
+        .Keys => { vm.ctrl_alt_del() ?? { return "QEMU could not send Ctrl+Alt+Del." } },
+        .Capture => {
+            let .Some(path) = picker("POSIX path of (choose file name default name \"screen.png\")") else {
+                return "Could not open the screenshot dialog."
+            }
+            if !path.is_empty() { vm.screenshot(path) ?? { return "QEMU could not save the screenshot." } }
+        },
+    }
+    ""
+}
+
+fn device_popup(mut v: ui.View<Msg>, s: State, index: u64, x: f32, y: f32) {
+    v.rect("dismiss-devices", ui.Box { h: .Fill })
+    v.on_click(.Dismiss)
+    let left = if x + 340.0 > v.width() { v.width() - 340.0 } else { x }
+    let height = 142.0 + s.devices.len().to_f32() * 34.0
+    for item in s.devices { if !item.image.is_empty() { height += 21.0 } }
+    let top = if y + height > v.height() { v.height() - height } else { y }
+    if top < 0.0 { top = 0.0; height = v.height() }
+    v.col("device-position", ui.Box { w: .Hug, pad: ui.Insets { left, top } }) { mut v =>
+        v.scroll("devices", ui.Box { w: .Fixed(340.0), h: .Fixed(height), style: fill(mut v, PANEL),
+                 gap: 3.0, pad: ui.Insets.all(6.0) }) { mut v =>
+            for i in 0..s.devices.len() {
+                let item = s.devices[i]
+                let id = item.id
+                if item.network.is_empty() {
+                    v.row("drive$i", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                        text(mut v, id, 15.0, TEXT, ui.FACE_REGULAR)
+                        button(mut v, "Choose image", false, .DeviceAction { index, action: .Insert(i) })
+                        button(mut v, "Eject", false, .DeviceAction { index, action: .Eject(i) })
+                    }
+                    if !item.image.is_empty() { text(mut v, item.image, 12.0, DIM, ui.FACE_REGULAR) }
+                } else {
+                    let network = item.network
+                    checkbox(mut v, "$id · $network", item.connected, .DeviceAction { index, action: .Link(i) })
+                }
+            }
+            button(mut v, "Send Ctrl+Alt+Del", false, .DeviceAction { index, action: .Keys })
+            text(mut v, "Send clipboard image to guest", 15.0, DIM, ui.FACE_REGULAR)
+            button(mut v, "Save screenshot", false, .DeviceAction { index, action: .Capture })
+            button(mut v, "Send files to guest", false, .Pending { name: "Guest file transfer" })
+        }
+    }
+}
+
+test "Devices dismisses on Escape and routes commands to its original machine" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Devices { index: 2, x: 12.0, y: 70.0 }, mut cmds)
+    assert s.popup.is_some() && s.device_action == .Some((2, .List))
+    s.device_action = .None
+    on(mut s, .Dismiss, mut cmds)
+    assert s.popup.is_none() && s.device_action.is_none()
+    on(mut s, .DeviceAction { index: 2, action: .Link(1) }, mut cmds)
+    assert s.device_action == .Some((2, .Link(1)))
+}

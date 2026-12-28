@@ -15,10 +15,7 @@ fn guest_port(tree: str, id: str) -> bool {
 
 pub fn Vm.guest_ports(mut vm: Vm) -> (bool, bool)
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    vm.seq += 1
-    let id = vm.seq
-    vm.child.write_all("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"info qtree\"},\"id\":$id}\n")?
-    let tree = response(mut vm.child, mut vm.pending, id)?
+    let tree = vm.execute("human-monitor-command", "{\"command-line\":\"info qtree\"}")?
     (guest_port(tree, "tools-port"), guest_port(tree, "qga-port"))
 }
 

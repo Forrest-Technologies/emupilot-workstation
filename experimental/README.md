@@ -44,6 +44,10 @@ TCG and ARM64 HVF, a local RFB display, keyboard and pointer input, pause
 and resume (Ctrl+Shift+P), guest shutdown, restart and confirmed forced power off.
 Shutdown and restart try EmuPilot Tools first, then the QEMU guest agent.
 Shutdown can fall back to the virtual power button. Restart needs guest software.
+Devices can insert or eject an image, toggle NAT or host-only adapters,
+send Ctrl+Alt+Del and save a guest PNG. Image and link changes update the
+machine file. Disconnected adapters start with the link down before guest
+execution. Clipboard images and file transfer still require a Tools client.
 Release captured input with Ctrl+Alt. Run in Background keeps the workstation
 process responsible for QEMU. There is no recovery after losing that process.
 Do not run the same VM simultaneously in Rust and Blood. Serial ports,

@@ -2,6 +2,7 @@ namespace workstation
 
 pub enum Msg {
     Console { event: ConsoleEvent }, Tick, Ask { decision: Decision }, Confirm, Background,
+    Devices { index: u64, x: f32, y: f32 }, DeviceAction { index: u64, action: DeviceAction },
     Power { index: u64, op: Operation },
     PollCreation, Ready, User { value: str }, Password { value: str }, Erase, PasswordFocus { active: bool },
     DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
@@ -13,6 +14,9 @@ pub enum Msg {
 }
 @derive(Copy, Eq) pub enum Page { Home, Create, Machine, Agents, Settings }
 pub struct State {
+    devices: Vec<emupilot.Device> = [],
+    popup: Option<(u64, f32, f32)> = .None,
+    device_action: Option<(u64, DeviceAction)> = .None,
     console: Console = Console {},
     displayed: Option<u64> = .None,
     operation: Option<(u64, Operation)> = .None,
@@ -226,6 +230,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         if s.menu is .Some(index) { menu(mut v, s, index) }
+        if s.popup is .Some((index, x, y)) { device_popup(mut v, s, index, x, y) }
         if s.decision is .Some(decision) { confirmation(mut v, s, decision) }
     }
 }
@@ -253,6 +258,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         return
     }
     if msg is .PollCreation { return }
+    s.popup = .None
     let old = s.menu
     s.menu = .None
     s.status = ""
@@ -267,6 +273,12 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Tick | .Confirm | .Background => {},
         .Console { event } => console_event(mut s.console, move event),
+        .Devices { index, x, y } => {
+            ungrab(mut s.console)
+            s.popup = .Some((index, x, y))
+            s.device_action = .Some((index, .List))
+        },
+        .DeviceAction { index, action } => s.device_action = .Some((index, action)),
         .Ask { decision } => s.decision = .Some(decision),
         .Power { index, op } => {
             if index < s.machines.len() {

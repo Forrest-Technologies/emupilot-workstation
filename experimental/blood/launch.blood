@@ -10,7 +10,7 @@ priv fn device(mut args: Vec<str>, value: str) {
 }
 
 // A drive filename must not select a QEMU protocol. Double literal option separators.
-priv fn local_path(path: str) -> bool {
+fn local_path(path: str) -> bool {
     if path.is_empty() || path.contains(":") { return false }
     for i in 0..path.len() {
         if path.byte(i) < 32 { return false }
@@ -242,7 +242,6 @@ priv fn network_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, fi
             boot += 1
             let model = nic.field("model")?.as_str()?
             if (pass == 0) != (model == "ne2k-isa") { continue }
-            if !nic.bool_or("connect_at_power_on", true)? { return "Disconnected adapters are unsupported." }
             if nonempty(nic, "forwards")? { return "Network port forwarding is unsupported." }
             let id = nic.field("id")?.as_str()?
             let mac = nic.field("mac")?.as_str()?
