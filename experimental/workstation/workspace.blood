@@ -92,6 +92,8 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                     button(mut v, "Import a machine", false, action(2))
                     button(mut v, "Connect an AI agent...", false, .Agents)
                     if s.viewing is .Some(i) { button(mut v, "Close Tab    Ctrl+W", false, .Close { index: i }) }
+                    button(mut v, "Refresh library", false, .Refresh)
+                    button(mut v, "Exit", false, .Quit)
                 },
                 1 => button(mut v, "Preferences    Ctrl+P", false, .Settings),
                 2 => {
@@ -151,7 +153,5 @@ fn agents_page(mut v: ui.View<Msg>) {
 
 fn preferences(mut v: ui.View<Msg>, s: State) {
     text(mut v, "Preferences", 20.0, TEXT, ui.FACE_BOLD)
-    button(mut v, "Machines     F9", s.sidebar, .Sidebar)
-    button(mut v, "Tabs", s.show_tabs, .Tabs)
-    button(mut v, "Status Bar", s.show_status, .Status)
+    v.toggle_on("reopen", "Open the tabs from last time when the app starts", s.reopen) { value => Msg.Reopen { value } }
 }

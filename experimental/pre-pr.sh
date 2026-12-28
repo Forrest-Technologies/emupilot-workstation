@@ -31,9 +31,9 @@ elif "preallocation-unsupported" in results["live_qemu"]:
 PYTHON
     if [[ $(uname -s) == Darwin && -z ${CI:-} ]]; then
         if python3 -W error experimental/check-window.py; then
-            echo 'Native workspace geometry and library render comparisons passed.' | tee -a "$report"
+            echo 'Native workspace geometry, library render and restart checks passed.' | tee -a "$report"
         else
-            echo 'Native workspace geometry and library render comparisons failed.' | tee -a "$report"
+            echo 'Native workspace geometry, library render and restart checks failed.' | tee -a "$report"
             outcome=1
         fi
     else

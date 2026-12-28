@@ -1,4 +1,5 @@
 """Exercise the macOS Metal window using private, disposable library fixtures."""
+import json
 import os
 from pathlib import Path
 import struct
@@ -69,10 +70,11 @@ def check_window():
         subprocess.run([BUILD / "blood-bench", "create"], cwd=source, check=True, timeout=30)
         preview = root / "window.png"
 
-        def render(minimum=False):
+        def render(minimum=False, home="", scan=library, args=()):
             preview.unlink(missing_ok=True)
-            subprocess.run([BUILD / "emupilot-blood", "--headless-render", preview, "--frames", "3"],
-                           cwd=root, env={**os.environ, "EMUPILOT_BLOOD_LIBRARY": str(library),
+            subprocess.run([BUILD / "emupilot-blood", *args, "--headless-render", preview, "--frames", "3"],
+                           cwd=root, env={**os.environ, "EMUPILOT_BLOOD_LIBRARY": str(scan),
+                                          "EMUPILOT_BLOOD_HOME": str(home),
                                           "EMUPILOT_BLOOD_MINIMUM": "1" if minimum else "0"},
                            check=True, timeout=30)
             return preview.read_bytes()
@@ -96,7 +98,58 @@ def check_window():
         if len({empty, broken, linked, render()}) != 4:
             raise ValueError("Library view did not distinguish empty, broken and different saved machines")
 
+        home = root / "Blood Home"
+        prefs = home / ".blood-preferences.json"
+        production = home / ".preferences.json"
+        render(home=home)
+        initial = json.loads(prefs.read_text())
+        local = str(selected.resolve())
+        external = str(profile.resolve())
+        if initial != dict(library=[local], open_tabs=[], show_library=True, show_status_bar=True, reopen_tabs=True):
+            raise ValueError("Unexpected fresh workspace")
+        production.write_bytes(b"production preferences must stay untouched")
+        initial.update(library=[external, local, str(root / "missing.ftvm")],
+                       open_tabs=[external, local, external, str(root / "missing.ftvm")],
+                       show_library=False, show_status_bar=False)
+        prefs.write_text(json.dumps(initial))
+        restored = render(home=home)
+        expected = dict(initial, library=[local, external], open_tabs=[external, local])
+        if json.loads(prefs.read_text()) != expected or render(home=home) != restored:
+            raise ValueError("Workspace restart lost preferences, machine identity or tab order")
+        prefs.write_text(json.dumps(dict(expected, reopen_tabs=False)))
+        if render(home=home) == restored or json.loads(prefs.read_text()) != dict(expected, reopen_tabs=False, open_tabs=[]):
+            raise ValueError("Disabling tab restoration did not take effect")
+        for index, payload in enumerate([b"{", b'{"open_tabs":42}']):
+            prefs.write_bytes(payload)
+            render(home=home)
+            suffix = f".{index}" if index else ""
+            if (home / f"{prefs.name}.damaged{suffix}.json").read_bytes() != payload:
+                raise ValueError("Damaged preferences were lost")
+        if production.read_bytes() != b"production preferences must stay untouched":
+            raise ValueError("Blood modified Rust preferences")
+        prefs.unlink()
+        prefs.symlink_to(production)
+        render(home=home)
+        if not prefs.is_symlink() or production.read_bytes() != b"production preferences must stay untouched":
+            raise ValueError("Unreadable preferences should disable saving")
+
+        default = root / "Default"
+        deep = default / "group" / "nested"
+        deep.mkdir(parents=True)
+        visible = deep.parent / "visible.ftvm"
+        visible.write_bytes(profile.read_bytes())
+        (deep / "hidden.ftvm").write_bytes(selected.read_bytes())
+        (default / "ignored.FTVM").write_bytes(selected.read_bytes())
+        render(home=default, scan="")
+        saved = default / ".blood-preferences.json"
+        if json.loads(saved.read_text())["library"] != [str(visible.resolve())]:
+            raise ValueError("Default library must match Rust depth and extension rules")
+        render(home=default, scan="", args=[selected])
+        active = json.loads(saved.read_text())
+        if active["open_tabs"] != [local] or active["library"] != [str(visible.resolve()), local]:
+            raise ValueError("Opening a configuration argument failed to persist its tab")
+
 
 if __name__ == "__main__":
     check_window()
-    print("Blood workspace geometry and library render checks passed")
+    print("Blood workspace geometry, library and restart checks passed")

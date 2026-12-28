@@ -37,7 +37,7 @@ priv fn decode_machine(path: str, raw: [u8]) -> Machine fails { std.json.Bad } {
     }
 }
 
-priv fn read_machine(path: str) -> Machine needs { std.sys.Fs }
+fn read_machine(path: str) -> Machine needs { std.sys.Fs }
     fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let target = std.sys.Fs.resolve(path)?
     if std.sys.Fs.lstat(target)?.kind != .File { fail std.Malformed { at: 0 } }
@@ -50,18 +50,20 @@ priv fn read_machine(path: str) -> Machine needs { std.sys.Fs }
     decode_machine(target, raw.view_of())?
 }
 
-fn load_library(folder: str) -> Vec<Machine> needs { std.sys.Fs, std.os.Libc } {
+fn load_library(folder: str, scan: bool) -> Vec<Machine> needs { std.sys.Fs, std.os.Libc } {
     let files = Vec.new<str>()
-    for path in emupilot.configurations(folder, 6) {
+    for path in emupilot.configurations(folder, if scan { 6 } else { 1 }) {
         if (try std.text.from_utf8_slice(path)) is .Ok(file) { files.push(file.clone()) }
     }
     files.sort()
     let machines = Vec.new<Machine>()
     let seen = Vec.new<str>()
     for path in files {
+        if !scan && !path.ends_with(".ftvm") { continue }
         let parts = path.split("/")
         let file = parts[parts.len() - 1].clone()
         let machine = read_machine(path) ?? Machine { path: path.clone(), name: file, status: "Cannot read configuration" }
+        if !scan && machine.id.is_empty() { continue }
         if !machine.id.is_empty() {
             if seen.contains(machine.id) { continue }
             seen.push(machine.id.clone())
@@ -107,7 +109,7 @@ fn choose(folder: bool) -> Msg needs { std.sys.Process, std.sys.Fs, std.os.Libc 
     let result = std.sys.Process.run(cmd) ?? { return .PickerFailed }
     let .Some(path) = selected_path(result.stdout) else { return .PickerFailed }
     if path.is_empty() { return .Dismiss }
-    if folder { return .Chosen { folder, items: load_library(path) } }
+    if folder { return .Chosen { folder, items: load_library(path, true) } }
     let machine = read_machine(path) ?? { return .Chosen { folder, items: [] } }
     .Chosen { folder, items: [move machine] }
 }

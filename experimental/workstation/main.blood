@@ -1,13 +1,16 @@
 namespace workstation
 
 pub enum Msg {
-    PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
+    Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
     Home, Create, Agents, Settings, Open { index: u64 }, Close { index: u64 },
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
 }
 @derive(Copy, Eq) pub enum Page { Home, Create, Machine, Agents, Settings }
 pub struct State {
+    refreshing: bool = false,
+    closing: bool = false,
+    reopen: bool = true,
     chooser: Option<bool> = .None,
     page: Page = .Home,
     selected: u64 = 0,
@@ -201,6 +204,14 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     s.menu = .None
     s.status = ""
     match move msg {
+        .Refresh => s.refreshing = true,
+        .Refreshed { items } => {
+            accept(mut s, true, items)
+            s.status = ""
+        },
+        .Quit => s.closing = true,
+        .SaveFailed => s.status = "Could not save workspace. Check folder permissions and available space.",
+        .Reopen { value } => s.reopen = value,
         .PickerFailed => s.status = "Could not open the macOS selection dialog. Check permissions and try again.",
         .Choose { folder } => s.chooser = .Some(folder),
         .Chosen { folder, items } => accept(mut s, folder, items),
@@ -245,8 +256,16 @@ priv fn probe(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
     let state = State {}
-    if std.sys.Env.var("EMUPILOT_BLOOD_LIBRARY") is .Some(folder) && !folder.is_empty() {
-        state.machines = load_library(folder)
+    let folder = session_root()
+    if (try restore(mut state, folder)) is .Err(_) {
+        state.status = "Could not read the Blood workspace. Changes will not be saved."
+        folder = ""
+    }
+    if std.sys.Env.arg(0) is .Some(path) && !path.starts_with("-") {
+        let item: Option<Machine> = try read_machine(path)
+        let .Some(machine) = move item else { return 1u8 }
+        accept(mut state, false, [move machine])
+        if state.viewing.is_none() { return 1u8 }
     }
     let profiles = emupilot.catalog()
     for i in 0..profiles.len() { if profiles[i].starts_with("alpine-arm64|") { state.selected = i } }
@@ -272,15 +291,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Proces
             let minimum = ui.Size { w: 680.0, h: 460.0 }
             let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
             shell.window_with(ui.app.MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
-                ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(minimum) } })
+                ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(minimum), close: .Ask } })
+            shell.on_close(.Quit)
+            shell.on_quit(.Quit)
         }, { _id, s, mut v => draw(s, mut v) }, on) {
+            if state.closing {
+                state.closing = false
+                if save(state, folder) { return 0u8 }
+                let _ = runner.send(mut state, ui.app.MAIN, .SaveFailed, on)
+            }
+            if state.refreshing {
+                state.refreshing = false
+                let items = discover(folder)
+                let _ = runner.send(mut state, ui.app.MAIN, .Refreshed { items: move items }, on)
+            }
             if state.chooser is .Some(folder) {
                 state.chooser = .None
                 let result = choose(folder)
                 let _ = runner.send(mut state, ui.app.MAIN, move result, on)
             }
         }
-        0u8
+        if save(state, folder) { 0u8 } else { 1u8 }
     }
 }
 

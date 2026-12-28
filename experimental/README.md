@@ -9,13 +9,21 @@ In an extracted benchmark archive run `python3 compare.py` with Python 3.10 or n
 The macOS ARM64 archive also includes `./emupilot-blood`, a native Blood
 workstation preview. Choose Create a machine and select a guest to inspect defaults.
 Open a machine (Ctrl+O) selects a saved configuration. File → Scan for Virtual
-Machines adds configurations from a folder to the current session. Both use
-the macOS chooser through osascript. To inspect a library at startup, launch with `EMUPILOT_BLOOD_LIBRARY="/path/to/folder" ./emupilot-blood`.
+Machines adds configurations from a folder. Both use the macOS chooser
+through osascript. You can also pass a single configuration path to the window.
+
+The preview keeps its library and preferences under `~/EmuPilot Blood`.
+Override that directory with `EMUPILOT_BLOOD_HOME`. It discovers files in
+the directory and its immediate children, then restores remembered paths
+and open tabs. The Preferences checkbox controls tab restoration. Sidebar
+and status visibility persist. The tab strip starts visible like Rust’s.
+Headless renders skip persistence unless a Blood home is explicitly supplied.
+To scan another library recursively at startup, launch with `EMUPILOT_BLOOD_LIBRARY="/path/to/folder" ./emupilot-blood`.
 This scans six levels deep on startup and opens regular configuration files up
 to 16 MiB read-only. It does not launch or edit the selected VM. Validation is
 partial. Only open trusted folders. File links can point outside the folder.
 On a Mac with Metal, run `python3 experimental/check-window.py` after the build
-to verify native renders of empty, broken, linked and regular configurations. The preview checks the
+to check native renders, restart behavior and preference isolation. The preview checks the
 toolbar, right Machines pane, bottom tabs, status strip and Home cards against
 the geometry in the Rust desktop test at 1180×780 and 680×460. The centered
 600-point cards clip at the minimum width in both builds. Preserve Rust’s
@@ -121,7 +129,7 @@ Each CI host publishes its own gap analysis in the job summary.
 2. Extend imports to other image formats, multipart images and compressed storage.
    Verify name collisions and round trips with unknown JSON fields.
 3. Verify native chooser, cancellation, resizing and keyboard focus in a
-   running window. Implement creation, editing and workspace persistence.
+   running window. Implement creation and editing. Verify native close and save failures.
 4. Compare real launch plans and installed guest sessions before measuring
    startup, responsiveness, CPU and memory on each supported platform.
 5. Keep platform results separate. A native macOS render and an emulated
