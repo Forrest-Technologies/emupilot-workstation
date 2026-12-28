@@ -1,8 +1,11 @@
 //! Workstation for Linux and macOS. All machine operations belong to the same engine as the Windows app.
 #[cfg(unix)]
 mod agents;
+mod clipboard;
+mod closing;
 mod console;
 mod icons;
+mod import;
 mod inspector;
 mod machine;
 mod seamless;
@@ -70,7 +73,7 @@ fn main() -> Result<()> {
         [path] => app.open(path.into())?,
         [flag, path] if flag == "-x" => {
             app.open(path.into())?;
-            app.action(|vm| vm.power_on(false));
+            app.start_machine();
         }
         _ => anyhow::bail!("Usage: emupilot-workstation [-x] [machine.ftvm]"),
     }
@@ -93,6 +96,19 @@ fn main() -> Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn host_acceleration() -> bool {
+    std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.hv_support"])
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.trim_ascii() == b"1")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn host_acceleration() -> bool {
+    true
 }
 
 fn theme(ctx: &Context) {
@@ -127,13 +143,16 @@ enum Page {
 }
 enum Reply {
     Done,
+    Started(Uuid),
+    Stopped(closing::Target),
     Open(PathBuf),
+    Review(Box<Import>),
     Scanned(Vec<PathBuf>),
     Deleted(Uuid),
     Inspection(String),
     Files(String, Vec<emupilot_tools_proto::FileEntry>),
 }
-type Clipboard = Arc<Mutex<Option<(Uuid, String)>>>;
+type Clipboard = Arc<Mutex<Option<(Uuid, clipboard::Content)>>>;
 type Job = Box<dyn FnOnce() -> Result<Reply> + Send>;
 struct Desktop {
     #[cfg(unix)]
@@ -153,6 +172,8 @@ struct Desktop {
     networks: Option<[String; 5]>,
     qemu: String,
     draft: NewVm,
+    import: Option<import::Review>,
+    import_progress: Option<Arc<std::sync::atomic::AtomicU32>>,
     ready: bool,
     account: emupilot_core::setup::Account,
     label: String,
@@ -163,9 +184,12 @@ struct Desktop {
     files: Vec<emupilot_tools_proto::FileEntry>,
     status: String,
     issues: mpsc::Receiver<String>,
+    stopped: mpsc::Receiver<(Uuid, bool)>,
     clipboard: Clipboard,
     pending: Option<mpsc::Receiver<Result<Reply>>>,
     confirm: Option<(String, Job)>,
+    closing: Option<closing::Target>,
+    exit_after_stop: bool,
     console: console::Console,
     seamless: seamless::Shared,
 }
@@ -202,8 +226,9 @@ impl Desktop {
         let seamless = seamless::Shared::default();
         let windows = seamless.clone();
         let (tx, issues) = mpsc::channel();
+        let (off, stopped) = mpsc::channel();
         let mut prefs = Prefs::load(&root.join(".preferences.json"));
-        prefs.vm_folder = Some(root.clone());
+        prefs.vm_folder.get_or_insert_with(|| root.clone());
         if let Some(dir) = std::env::var_os("EMUPILOT_QEMU_BIN") {
             prefs.qemu_dir = Some(dir.into());
         }
@@ -220,11 +245,14 @@ impl Desktop {
             run_dir,
             prefs: Mutex::new(prefs),
             sink: Box::new(move |e| match e {
+                VmEvent::PoweredOff(id, asked) => {
+                    let _ = off.send((id, asked));
+                }
                 VmEvent::Problem { title, detail, .. } => {
                     let _ = tx.send(format!("{title}: {detail}"));
                 }
-                VmEvent::Tools(id, GuestMessage::Clipboard { kind: ClipboardKind::Text }, payload) => {
-                    if let Ok(text) = String::from_utf8(payload) {
+                VmEvent::Tools(id, GuestMessage::Clipboard { kind }, payload) => {
+                    if let Some(text) = clipboard::decode(kind, payload) {
                         *incoming.lock().unwrap() = Some((id, text));
                     }
                 }
@@ -252,6 +280,8 @@ impl Desktop {
             search: String::new(),
             fullscreen: false,
             draft,
+            import: None,
+            import_progress: None,
             ready: false,
             account: Default::default(),
             label: String::new(),
@@ -262,9 +292,12 @@ impl Desktop {
             files: vec![],
             status: String::new(),
             issues,
+            stopped,
             clipboard,
             pending: None,
             confirm: None,
+            closing: None,
+            exit_after_stop: false,
             console: Default::default(),
             seamless,
         };
@@ -285,9 +318,30 @@ impl Desktop {
     }
     fn probe(env: &Env) -> String {
         match env.qemu() {
-            Ok(q) => format!("QEMU {} is installed.", q.version_text()),
+            Ok(q) => {
+                let status = format!("QEMU {} is installed.", q.version_text());
+                #[cfg(unix)]
+                if env.host.resolve_accel(emupilot_core::model::AccelChoice::Hardware, Arch::HOST, &q).is_ok()
+                    && std::process::Command::new(q.system_binary(Arch::HOST))
+                        .args(["-accel", "help"])
+                        .output()
+                        .is_ok_and(|o| {
+                            o.status.success()
+                                && String::from_utf8_lossy(&o.stdout)
+                                    .lines()
+                                    .any(|line| line.trim() == if cfg!(target_os = "macos") { "hvf" } else { "kvm" })
+                        })
+                    && host_acceleration()
+                {
+                    return format!("{status}\n{} acceleration available", Arch::HOST.label());
+                }
+                status
+            }
             Err(e) => e.to_string(),
         }
+    }
+    fn machine_folder(&self) -> PathBuf {
+        self.env.prefs.lock().unwrap().vm_folder()
     }
     fn refresh(&mut self) -> Result<()> {
         for path in library(&self.root)? {
@@ -380,12 +434,75 @@ impl Desktop {
             });
         }
     }
-    fn poll(&mut self) -> Result<()> {
+    fn start_machine(&mut self) {
+        if let Some(vm) = self.vm() {
+            self.run(move || {
+                vm.power_on(false)?;
+                Ok(Reply::Started(vm.id))
+            });
+        }
+    }
+    fn process_stops(&mut self, ctx: &Context) {
+        use emupilot_core::model::OnPowerOff;
+        while self.pending.is_none() {
+            let Ok((id, asked)) = self.stopped.try_recv() else { break };
+            let Some(vm) = self.machines.iter().find(|v| v.id == id).cloned() else { continue };
+            if vm.power().is_live() {
+                continue;
+            }
+            if self.vm().is_some_and(|v| v.id == id) {
+                self.leave_seamless();
+                if self.fullscreen {
+                    self.fullscreen(ctx);
+                }
+            }
+            if !asked || vm.power() != Power::Off {
+                continue;
+            }
+            let config = vm.status().config;
+            if config.options.close_tab_on_power_off {
+                self.close_tab(id);
+            }
+            match config.options.on_power_off {
+                OnPowerOff::RevertToSnapshot => {
+                    if let Some(snapshot) = config.snapshots.current {
+                        self.run(move || {
+                            vm.go_to_snapshot(snapshot)?;
+                            Ok(Reply::Done)
+                        });
+                    }
+                }
+                OnPowerOff::TakeSnapshot => {
+                    let name = config.snapshots.suggest_name();
+                    self.run(move || {
+                        vm.take_snapshot(&name, "", false)?;
+                        Ok(Reply::Done)
+                    });
+                }
+                OnPowerOff::Nothing => {}
+            }
+        }
+    }
+    fn poll(&mut self, ctx: &Context) -> Result<()> {
         if let Some(rx) = &self.pending {
             let reply = rx.try_recv();
             if !matches!(reply, Err(mpsc::TryRecvError::Empty)) {
                 self.pending = None;
+                self.import_progress = None;
                 match reply?? {
+                    Reply::Stopped(target) => match target {
+                        closing::Target::Tab(id) => self.close_tab(id),
+                        closing::Target::App => self.exit_after_stop = true,
+                    },
+                    Reply::Started(id) => {
+                        if !self.fullscreen
+                            && self.vm().is_some_and(|v| {
+                                v.id == id && v.power().is_live() && v.status().config.options.full_screen_on_power_on
+                            })
+                        {
+                            self.fullscreen(ctx);
+                        }
+                    }
                     Reply::Done => self.status = "Done".into(),
                     Reply::Scanned(paths) => {
                         let before = self.machines.len();
@@ -398,6 +515,7 @@ impl Desktop {
                             n => format!("Added {n} virtual machines to the library"),
                         };
                     }
+                    Reply::Review(source) => self.import = Some(import::Review::new(*source, &self.machine_folder())),
                     Reply::Open(path) => self.open(path)?,
                     Reply::Deleted(id) => self.forget(id),
                     Reply::Inspection(text) => self.inspection = text,
@@ -413,10 +531,10 @@ impl Desktop {
     fn choose(&mut self, import: bool) {
         let picker = FileDialog::new().set_directory(&self.root);
         if import {
-            if let Some(path) = picker.pick_file() {
-                let root = self.root.clone();
-                let env = self.env.clone();
-                self.run(move || Ok(Reply::Open(Import::read(&path)?.create(&env.qemu()?, &root, false, &|_| {})?)));
+            let mut formats = emupilot_core::ovf::DISK_EXTENSIONS.to_vec();
+            formats.extend(["vmx", "ovf", "ova"]);
+            if let Some(path) = picker.add_filter("Virtual machines and disks", &formats).pick_file() {
+                self.read_import(path);
             }
         } else if let Some(path) = picker.add_filter("Machine", &["ftvm"]).pick_file()
             && let Err(e) = self.open(path)
@@ -429,8 +547,16 @@ impl Desktop {
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
     }
     fn draw(&mut self, ctx: &Context) {
-        if let Err(e) = self.poll() {
+        if let Err(e) = self.poll(ctx) {
+            self.exit_after_stop = false;
             self.status = format!("{e:#}");
+        }
+        self.process_stops(ctx);
+        if self.exit_after_stop && self.pending.is_none() {
+            self.exit_after_stop = false;
+            if self.machines.iter().all(|v| matches!(v.power(), Power::Off | Power::Suspended)) {
+                self.request_close(ctx, closing::Target::App);
+            }
         }
         for issue in self.issues.try_iter() {
             self.status = issue;
@@ -440,20 +566,17 @@ impl Desktop {
             && ctx.input(|i| i.focused)
             && self.vm().is_some_and(|v| v.id == id && v.status().config.options.copy_paste)
         {
-            ctx.copy_text(text);
+            text.copy(ctx);
         }
         let busy = self.pending.is_some();
-        if ctx.input(|i| i.viewport().close_requested())
-            && let Err(e) = self.save_workspace()
-        {
-            eprintln!("Could not save workspace: {e:#}");
-        }
-        if ctx.input(|i| i.viewport().close_requested())
-            && (busy || self.machines.iter().any(|v| !matches!(v.power(), Power::Off | Power::Suspended)))
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.status =
-                "Wait for operations to finish and suspend or shut down running machines before closing.".into();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if busy || self.machines.iter().any(|v| !matches!(v.power(), Power::Off | Power::Suspended)) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.request_close(ctx, closing::Target::App);
+            } else if let Err(e) = self.save_workspace() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.status = e.to_string();
+            }
         }
         ctx.request_repaint_after(Duration::from_millis(if self.vm().is_some_and(|v| v.power().is_live()) {
             33
@@ -462,7 +585,7 @@ impl Desktop {
         }));
         #[cfg(unix)]
         self.agent_requests(ctx);
-        let enabled = !busy && self.confirm.is_none();
+        let enabled = !busy && self.confirm.is_none() && self.import.is_none() && self.closing.is_none();
         #[cfg(unix)]
         let enabled = enabled && !self.awaiting_permission();
         if enabled {
@@ -471,12 +594,14 @@ impl Desktop {
             if !paths.is_empty() {
                 if self.page == Page::Machine && self.vm().is_some_and(|v| v.power() == Power::Running) {
                     self.action(move |vm| vm.send_files(&paths).map(|_| ()));
-                } else if paths.len() == 1 && paths[0].extension().is_some_and(|ext| ext == "ftvm") {
+                } else if paths.len() == 1 && paths[0].extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ftvm")) {
                     if let Err(e) = self.open(paths[0].clone()) {
                         self.status = format!("{e:#}");
                     }
+                } else if paths.len() == 1 {
+                    self.read_import(paths[0].clone());
                 } else {
-                    self.status = "Drop a saved machine here or drop files onto a running guest.".into();
+                    self.status = "Drop one machine or disk here, or drop files onto a running guest.".into();
                 }
             }
         }
@@ -494,7 +619,13 @@ impl Desktop {
                     let vm = self.vm().unwrap();
                     self.controls(ui, &vm);
                     if let Some(s) = vm.session() {
-                        self.console.stretch = self.env.prefs.lock().unwrap().stretch;
+                        {
+                            let prefs = self.env.prefs.lock().unwrap();
+                            self.console.stretch = prefs.stretch;
+                            self.console.grab_on_click = prefs.grab_on_click;
+                            self.console.grab_on_key = prefs.grab_on_key;
+                            self.console.grab_on_motion = prefs.grab_on_motion;
+                        }
                         self.console.show(ui, &vm, s, &self.seamless);
                     }
                 }
@@ -517,6 +648,8 @@ impl Desktop {
         } else if !enabled {
             self.console.ungrab();
         }
+        self.close_dialog(ctx);
+        self.review_import(ctx);
         if let Some((message, _)) = &self.confirm {
             let message = message.clone();
             Window::new("Confirm").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(

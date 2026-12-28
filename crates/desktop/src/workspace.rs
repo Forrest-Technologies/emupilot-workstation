@@ -25,7 +25,7 @@ impl Desktop {
             match key {
                 Some(Key::W) if command => {
                     if let Some(vm) = self.vm() {
-                        self.close_tab(vm.id);
+                        self.request_close(ctx, closing::Target::Tab(vm.id));
                     }
                 }
                 Some(Key::P) if command && m.shift => {
@@ -43,7 +43,7 @@ impl Desktop {
                     if command && self.vm().is_some_and(|v| matches!(v.power(), Power::Off | Power::Suspended)) =>
                 {
                     self.page = Page::Machine;
-                    self.action(|v| v.power_on(false));
+                    self.start_machine();
                 }
                 Some(Key::G) if command && self.page == Page::Machine => self.console.grab = true,
                 Some(Key::F9) => self.sidebar = !self.sidebar,
@@ -133,13 +133,13 @@ impl Desktop {
                     self.select(Some(i));
                 }
                 if ui.small_button("×").on_hover_text("Close tab (Ctrl+W)").clicked() {
-                    self.close_tab(id);
+                    self.request_close(ui.ctx(), closing::Target::Tab(id));
                 }
             });
         }
     }
     pub(super) fn chrome(&mut self, ctx: &Context, enabled: bool) {
-        TopBottomPanel::top("bar").frame(Frame::new().fill(PANEL).inner_margin(6)).show(ctx, |ui| {
+        TopBottomPanel::top("bar").frame(Frame::new().fill(PANEL).inner_margin(3)).show(ctx, |ui| {
             if !enabled {
                 ui.disable();
             }
@@ -188,7 +188,7 @@ impl Desktop {
                     }
                     if ui.add_enabled(self.selected.is_some(), Button::new("Close Tab    Ctrl+W")).clicked() {
                         if let Some(vm) = self.vm() {
-                            self.close_tab(vm.id);
+                            self.request_close(ctx, closing::Target::Tab(vm.id));
                         }
                         ui.close_menu();
                     }
@@ -199,7 +199,7 @@ impl Desktop {
                         ui.close_menu();
                     }
                     if ui.button("Exit").clicked() {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        self.request_close(ctx, closing::Target::App);
                     }
                 });
                 ui.menu_button("Edit", |ui| {
@@ -292,7 +292,7 @@ impl Desktop {
                 if icons::button(ui, Icon::Machines, "Machines (F9)", self.sidebar) {
                     self.sidebar = !self.sidebar;
                 }
-                if icons::button(ui, Icon::Tabs, "Show or hide tabs", self.tabs_visible) {
+                if icons::button(ui, Icon::Tabs, "Show or hide tabs", false) {
                     self.tabs_visible = !self.tabs_visible;
                 }
                 if icons::button(ui, Icon::Settings, "Preferences", self.page == Page::Preferences) {
@@ -300,12 +300,16 @@ impl Desktop {
                 }
             });
         });
-        if self.env.prefs.lock().unwrap().show_status_bar || !self.status.is_empty() {
-            TopBottomPanel::bottom("status").frame(Frame::new().fill(PANEL).inner_margin(5)).show(ctx, |ui| {
+        if self.env.prefs.lock().unwrap().show_status_bar || !self.status.is_empty() || self.pending.is_some() {
+            TopBottomPanel::bottom("status").frame(Frame::new().fill(PANEL).inner_margin(3)).show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if self.pending.is_some() {
                         ui.spinner();
-                        ui.label("Working…");
+                        if let Some(progress) = &self.import_progress {
+                            ui.label(format!("Importing… {}%", progress.load(std::sync::atomic::Ordering::Relaxed)));
+                        } else {
+                            ui.label("Working…");
+                        }
                     }
                     if let Some(vm) = self.vm() {
                         let s = vm.status();
@@ -322,24 +326,34 @@ impl Desktop {
             });
         }
         if self.sidebar {
-            SidePanel::right("machines").default_width(225.).width_range(150. ..=350.).show(ctx, |ui| {
+            SidePanel::right("machines").default_width(230.).width_range(150. ..=350.).show(ctx, |ui| {
                 if !enabled {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
                     ui.strong("MACHINES");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("×").clicked() {
+                        if ui.add(Button::new("×").frame(false)).clicked() {
                             self.sidebar = false;
                         }
                     });
                 });
-                ui.add(
-                    TextEdit::singleline(&mut self.search)
-                        .hint_text("Type here to search")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.separator();
+                Frame::new().stroke(Stroke::new(1_f32, rgb(0x35465e))).inner_margin(4).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(14.), Sense::hover());
+                        let stroke = Stroke::new(1.4_f32, DIM);
+                        ui.painter().circle_stroke(r.center() - Vec2::splat(2.), 4., stroke);
+                        ui.painter().line_segment([r.center() + Vec2::splat(1.), r.max], stroke);
+                        ui.add(
+                            TextEdit::singleline(&mut self.search)
+                                .background_color(PANEL)
+                                .hint_text(RichText::new("Type here to search").color(DIM))
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                });
+                let list = ui.available_rect_before_wrap();
+                ui.painter().rect_filled(list.expand2(vec2(8., 0.)), 0, Color32::BLACK);
                 ScrollArea::vertical().show(ui, |ui| {
                     for i in 0..self.machines.len() {
                         let vm = &self.machines[i];
@@ -357,24 +371,29 @@ impl Desktop {
         if !self.tabs_visible {
             return;
         }
-        TopBottomPanel::bottom("tabs").show(ctx, |ui| {
+        TopBottomPanel::bottom("tabs").frame(Frame::new().fill(rgb(0x0c121c)).inner_margin(2)).show(ctx, |ui| {
             if !enabled {
                 ui.disable();
             }
             ScrollArea::horizontal().show(ui, |ui| {
+                ui.visuals_mut().selection.bg_fill = BG;
                 ui.horizontal(|ui| self.tabs(ui));
             });
         });
     }
     pub(super) fn home(&mut self, ui: &mut Ui) {
         ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space((ui.available_height() * 0.08).clamp(8., 60.));
+            ui.add_space((ui.available_height() * 0.08).clamp(8., 56.));
             ui.vertical_centered(|ui| {
                 ui.set_max_width(emupilot_workspace_ui::WIDTH);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.colored_label(MINT, emupilot_workspace_ui::BRAND);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(emupilot_workspace_ui::TITLE).size(36.));
+                        ui.label(RichText::new(emupilot_workspace_ui::TITLE).size(if ui.available_width() < 380. {
+                            26.
+                        } else {
+                            36.
+                        }));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             #[cfg(unix)]
                             let ram = self.env.host.memory_mib();
@@ -386,7 +405,8 @@ impl Desktop {
                             );
                         });
                     });
-                    ui.add_space(6.);
+                    ui.add_space(3.);
+                    ui.spacing_mut().item_spacing.y = 5.;
                     for action in emupilot_workspace_ui::HOME {
                         use emupilot_workspace_ui::Action;
                         let (title, detail, shortcut) = (action.title(), action.detail(), action.shortcut());
@@ -437,12 +457,21 @@ impl Desktop {
                         icons::paint(ui.painter(), dot.center(), Icon::Dot);
                         let enabled = self.env.prefs.lock().unwrap().agents.enabled;
                         ui.label(if enabled { "Agent access enabled" } else { "Agent access disabled" });
-                        if ui.link("Review permissions").clicked() {
-                            self.page = Page::Agents;
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.link(RichText::new("Review permissions").color(MINT)).clicked() {
+                                self.page = Page::Agents;
+                            }
+                        });
                     });
                     ui.separator();
-                    ui.label(&self.qemu);
+                    for line in self.qemu.lines() {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(16.), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 6.5, MINT);
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, "i", FontId::proportional(12.), BG);
+                            ui.label(line);
+                        });
+                    }
                 });
             });
         });
@@ -486,16 +515,52 @@ impl Desktop {
             ui.heading("Preferences");
             #[cfg(unix)]
             self.update_options(ui);
-            ui.checkbox(&mut self.env.prefs.lock().unwrap().reopen_tabs, "Reopen tabs at startup");
-            ui.label(format!("Machine folder   {}", self.root.display()));
+            {
+                let mut prefs = self.env.prefs.lock().unwrap();
+                let before =
+                    (prefs.reopen_tabs, prefs.on_close, prefs.grab_on_motion, prefs.grab_on_click, prefs.grab_on_key);
+                ui.checkbox(&mut prefs.reopen_tabs, "Open the tabs from last time when the app starts");
+                use emupilot_core::prefs::OnClose;
+                ui.label("When closing with virtual machines still running");
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut prefs.on_close, OnClose::Ask, "Ask me");
+                    ui.selectable_value(&mut prefs.on_close, OnClose::RunInBackground, "Run in Background");
+                    ui.selectable_value(&mut prefs.on_close, OnClose::PowerOff, "Power Off");
+                });
+                if prefs.on_close == OnClose::PowerOff {
+                    ui.label("Closing will force power off. Unsaved work will be lost.");
+                }
+                ui.heading("Input");
+                ui.checkbox(&mut prefs.grab_on_motion, "Give the guest the keyboard while the pointer is over it");
+                ui.checkbox(&mut prefs.grab_on_click, "Give the guest keyboard and pointer on mouse click");
+                ui.checkbox(&mut prefs.grab_on_key, "Give the guest the keyboard on key press");
+                ui.label("Press Ctrl+Alt to release input. Press Ctrl+G to capture it.");
+                if before
+                    != (prefs.reopen_tabs, prefs.on_close, prefs.grab_on_motion, prefs.grab_on_click, prefs.grab_on_key)
+                    && let Err(e) = prefs.save(&self.root.join(".preferences.json"))
+                {
+                    self.status = format!("Could not save preferences: {e:#}");
+                }
+            }
+            ui.heading("Locations");
+            let folder = self.machine_folder();
+            ui.label(format!("Default location for new virtual machines   {}", folder.display()));
+            if ui.button("Choose machine folder").clicked()
+                && let Some(dir) = FileDialog::new().set_directory(folder).pick_folder()
+            {
+                self.env.prefs.lock().unwrap().vm_folder = Some(dir);
+                if let Err(e) = self.save_workspace() {
+                    self.status = format!("{e:#}");
+                }
+            }
             ui.label(&self.qemu);
             if ui.button("Choose QEMU folder").clicked()
                 && let Some(dir) = FileDialog::new().pick_folder()
             {
                 match emupilot_core::host::Qemu::locate(Some(&dir)) {
-                    Ok(qemu) => {
+                    Ok(_) => {
                         self.env.prefs.lock().unwrap().qemu_dir = Some(dir);
-                        self.qemu = format!("QEMU {} is installed.", qemu.version_text());
+                        self.qemu = Self::probe(&self.env);
                         if let Err(e) = self.save_workspace() {
                             self.status = format!("{e:#}");
                         }
@@ -507,13 +572,14 @@ impl Desktop {
     }
     pub(super) fn create(&mut self, ui: &mut Ui) {
         ui.heading("Create a machine");
+        let root = self.machine_folder();
         let vm = &mut self.draft;
         ComboBox::from_label("Guest OS")
             .selected_text(format!("{} · {}", vm.guest.name, vm.guest.arch.label()))
             .show_ui(ui, |ui| {
                 for g in GUESTS {
                     if ui.selectable_label(g.id == vm.guest.id, format!("{} · {}", g.name, g.arch.label())).clicked() {
-                        *vm = NewVm::recommended(g, g.name, self.root.clone(), self.env.host.cpus());
+                        *vm = NewVm::recommended(g, g.name, root.clone(), self.env.host.cpus());
                         self.ready = false;
                     }
                 }
@@ -603,7 +669,6 @@ impl Desktop {
         if ui.button("Create machine").clicked() {
             let mut spec = vm.clone();
             let env = self.env.clone();
-            let root = self.root.clone();
             let answers = self.ready.then(|| setup::Answers {
                 account: std::mem::take(&mut self.account),
                 locale: "en-US".into(),

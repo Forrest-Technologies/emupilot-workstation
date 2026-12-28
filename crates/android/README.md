@@ -149,7 +149,7 @@ Machines are in the library below the spaces. Tap one to see and change it, **Ne
 
 **New > Ready-made Linux machine** downloads a system that is installed already from the distribution itself, such as Debian, Ubuntu, Fedora or Alpine, checks it, and sets it up with the user and the password that you choose.
 
-To install something else, touch its ISO in the Files app and choose EmuPilot, or share it with EmuPilot, and say whether it is for ARM64 or for x86_64. The app copies it and creates a machine that starts from it. The disk of a machine from elsewhere (.qcow2, .vmdk, .vhdx, .vdi) can be opened the same way. Images can be renamed and deleted there. One that a machine still uses is not deleted.
+Select **New → Choose ISO** to browse Android files and choose ARM64 or x86_64. EmuPilot copies the ISO and creates a machine that boots from it. For an existing powered-off machine, open **Installation media → Choose ISO** and select **Use in** with the machine’s name. To keep a copy without creating a machine, choose the ISO from the Installation media library. Opening or sharing an ISO from Files also works. The disk of a machine from elsewhere (.qcow2, .vmdk, .vhdx, .vdi) can be opened the same way. Images can be renamed and deleted there. One that a machine still uses is not deleted.
 
 ### Settings of a machine
 

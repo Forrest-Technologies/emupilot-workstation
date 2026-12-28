@@ -11,6 +11,10 @@ pub(super) struct Console {
     screen: Option<TextureHandle>,
     captured: bool,
     pub(super) grab: bool,
+    pub(super) grab_on_click: bool,
+    pub(super) grab_on_motion: bool,
+    pub(super) grab_on_key: bool,
+    hovering: bool,
     pub(super) fit: bool,
     pub(super) fit_window: bool,
     last_size: Option<(usize, usize)>,
@@ -52,6 +56,7 @@ impl Console {
                 s.display.pointer(x, y, 0);
             }
         }
+        self.hovering = false;
         self.captured = false;
         self.focus = None;
     }
@@ -178,13 +183,32 @@ impl Console {
             }
             return;
         }
-        if pressed && response.is_pointer_button_down_on() {
+        if self.hovering && !response.hovered() && !ui.input(|i| i.pointer.any_down()) {
+            self.ungrab();
+        }
+        let click = pressed && response.is_pointer_button_down_on() && (window != 0 || self.grab_on_click);
+        let (motion, key) = ui.input(|i| {
+            let moved = i.events.iter().any(|e| matches!(e, Event::PointerMoved(_)));
+            let typed = i.events.iter().any(|e| matches!(e, Event::Key { pressed: true, repeat: false, .. }));
+            (
+                moved && response.hovered() && display.is_absolute() && self.grab_on_motion,
+                typed && self.grab_on_key && !mods.command && !mods.ctrl && !mods.alt && !i.key_pressed(Key::F9),
+            )
+        });
+        if click
+            || (window == 0
+                && !self.captured
+                && !ui.ctx().wants_keyboard_input()
+                && !ui.memory(|m| m.any_popup_open())
+                && (motion || key))
+        {
             if self.focus != Some(window) {
                 self.ungrab();
                 if window != 0 {
                     seamless::activate(vm, window);
                 }
             }
+            self.hovering = !click && motion && !key;
             self.focus = Some(window);
             self.captured = true;
         }

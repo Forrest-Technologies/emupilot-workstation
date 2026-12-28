@@ -351,7 +351,7 @@ impl Machine {
         }
         if self.x64 && self.boot == boot::MEDIA && self.media.is_none() {
             return Some(
-                "A PC needs installation media of its own. Share an x86_64 ISO from Files to EmuPilot, or boot \
+                "A PC needs installation media of its own. Choose an x86_64 ISO under Installation media, or boot \
                  from disk."
                     .into(),
             );

@@ -173,7 +173,7 @@ impl Desktop {
         }
         let now = Instant::now();
         self.bridge.waiting.retain(|q| q.until > now);
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.import.is_some() || self.closing.is_some() {
             return;
         }
         let Some(q) = self.bridge.waiting.front() else { return };

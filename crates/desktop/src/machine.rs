@@ -1,5 +1,26 @@
 use super::*;
-use emupilot_core::model::AccelChoice;
+use emupilot_core::model::{AccelChoice, Adapter, DiskBus, Firmware, OnPowerOff};
+
+const POWER_OFF_ACTIONS: [(OnPowerOff, &str); 3] = [
+    (OnPowerOff::Nothing, "Just power off"),
+    (OnPowerOff::RevertToSnapshot, "Revert to the current snapshot"),
+    (OnPowerOff::TakeSnapshot, "Take a new snapshot"),
+];
+
+pub(super) fn firmware_choices(arch: Arch) -> &'static [(Firmware, &'static str)] {
+    match arch {
+        Arch::Aarch64 => &[(Firmware::Uefi, "UEFI")],
+        Arch::X86_64 => {
+            &[(Firmware::Bios, "BIOS"), (Firmware::Uefi, "UEFI"), (Firmware::UefiSecure, "UEFI with Secure Boot")]
+        }
+    }
+}
+
+fn changed_checkbox(ui: &mut Ui, value: bool, label: &str) -> Option<bool> {
+    let mut value = value;
+    ui.checkbox(&mut value, label).changed().then_some(value)
+}
+
 impl Desktop {
     pub(super) fn controls(&mut self, ui: &mut Ui, vm: &Arc<Vm>) {
         let power = vm.power();
@@ -8,7 +29,7 @@ impl Desktop {
                 Power::Off | Power::Suspended => {
                     if ui.button(if power == Power::Off { "Power on" } else { "Resume" }).clicked() {
                         self.page = Page::Machine;
-                        self.action(|v| v.power_on(false));
+                        self.start_machine();
                     }
                 }
                 Power::Running | Power::Paused => {
@@ -64,6 +85,22 @@ impl Desktop {
                     self.devices(ui, vm);
                     if ui.button("Send Ctrl+Alt+Del").clicked() {
                         self.action(|v| v.send_keys(&["ctrl", "alt", "delete"]));
+                    }
+                    let state = vm.status();
+                    if ui
+                        .add_enabled(
+                            state.guest.tools.is_some() && state.config.options.copy_paste,
+                            Button::new("Send clipboard image to guest"),
+                        )
+                        .on_disabled_hover_text("Requires EmuPilot Tools and clipboard sharing")
+                        .clicked()
+                    {
+                        self.action(|v| {
+                            ensure!(v.status().config.options.copy_paste, "Clipboard sharing is disabled.");
+                            let png = clipboard::host_image().context("No supported image on the clipboard.")?;
+                            v.send_tools(&HostMessage::Clipboard { kind: ClipboardKind::Image }, &png)
+                        });
+                        ui.close_menu();
                     }
                     if ui.button("Save screenshot").clicked()
                         && let Some(path) = FileDialog::new().set_file_name("screen.png").save_file()
@@ -263,11 +300,47 @@ impl Desktop {
                 ));
                 ui.small(vm.file.display().to_string());
                 ui.label(&c.description);
+                ui.heading("Options");
+                if let Some(value) =
+                    changed_checkbox(ui, c.options.full_screen_on_power_on, "Enter full screen after powering on")
+                {
+                    self.action(move |v| v.edit(false, |c| c.options.full_screen_on_power_on = value));
+                }
+                if let Some(value) =
+                    changed_checkbox(ui, c.options.close_tab_on_power_off, "Close the tab after powering off")
+                {
+                    self.action(move |v| v.edit(false, |c| c.options.close_tab_on_power_off = value));
+                }
+                if let Some(value) =
+                    changed_checkbox(ui, c.options.copy_paste, "Share text and images with EmuPilot Tools")
+                {
+                    self.action(move |v| v.edit(false, |c| c.options.copy_paste = value));
+                }
+                if let Some(value) =
+                    changed_checkbox(ui, c.options.autofit_guest, "Fit the guest desktop to the window")
+                {
+                    self.action(move |v| v.edit(false, |c| c.options.autofit_guest = value));
+                }
+                if let Some(value) = changed_checkbox(
+                    ui,
+                    c.options.match_scaling,
+                    "Give the guest the same display scaling as this computer",
+                ) {
+                    self.action(move |v| v.edit(false, |c| c.options.match_scaling = value));
+                }
+                let mut after = c.options.on_power_off;
+                ComboBox::from_label("When powering off")
+                    .selected_text(POWER_OFF_ACTIONS.iter().find(|a| a.0 == after).unwrap().1)
+                    .show_ui(ui, |ui| {
+                        for (choice, label) in POWER_OFF_ACTIONS {
+                            ui.selectable_value(&mut after, choice, label);
+                        }
+                    });
+                if after != c.options.on_power_off {
+                    self.action(move |v| v.edit(false, |c| c.options.on_power_off = after));
+                }
+                self.devices(ui, &vm);
                 ui.add_enabled_ui(s.power.is_editable(), |ui| {
-                    let mut share = c.options.copy_paste;
-                    if ui.checkbox(&mut share, "Share text clipboard with EmuPilot Tools").changed() {
-                        self.action(move |v| v.edit(false, |c| c.options.copy_paste = share));
-                    }
                     ui.heading("Hardware");
                     ui.horizontal_wrapped(|ui| {
                         for delta in [-1, 1] {
@@ -289,21 +362,56 @@ impl Desktop {
                             self.action(move |v| v.edit(true, |c| c.sound = sound));
                         }
                     });
-                    let mut hardware = c.accel == AccelChoice::Hardware;
-                    if ui
-                        .add_enabled(
-                            c.arch == Arch::HOST || hardware,
-                            Checkbox::new(&mut hardware, "Hardware virtualization"),
-                        )
-                        .changed()
-                    {
-                        self.action(move |v| {
-                            v.edit(true, |c| {
-                                c.accel = if hardware { AccelChoice::Hardware } else { AccelChoice::Emulated }
-                            })
+                    let mut accel = c.accel;
+                    ComboBox::from_label("Virtualization engine")
+                        .selected_text(match accel {
+                            AccelChoice::Auto => "Automatic",
+                            AccelChoice::Hardware => "Hardware acceleration only",
+                            AccelChoice::Emulated => "Software emulation",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut accel, AccelChoice::Auto, "Automatic");
+                            ui.add_enabled_ui(c.arch == Arch::HOST || accel == AccelChoice::Hardware, |ui| {
+                                ui.selectable_value(&mut accel, AccelChoice::Hardware, "Hardware acceleration only");
+                            });
+                            ui.selectable_value(&mut accel, AccelChoice::Emulated, "Software emulation");
                         });
+                    if accel != c.accel {
+                        self.action(move |v| v.edit(true, |c| c.accel = accel));
                     }
-                    self.devices(ui, &vm);
+                    let mut adapter = c.display.adapter;
+                    ComboBox::from_label("Graphics adapter").selected_text(adapter.label()).show_ui(ui, |ui| {
+                        for choice in Adapter::choices(c.arch) {
+                            ui.selectable_value(&mut adapter, *choice, choice.label());
+                        }
+                    });
+                    if adapter != c.display.adapter {
+                        self.action(move |v| v.edit(true, |c| c.display.adapter = adapter));
+                    }
+                    ui.label(format!("Display at power on   {} × {}", c.display.width, c.display.height));
+                    let mut firmware = c.firmware;
+                    ComboBox::from_label("Firmware")
+                        .selected_text(
+                            firmware_choices(c.arch).iter().find(|f| f.0 == firmware).map_or("Unknown", |f| f.1),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (choice, label) in firmware_choices(c.arch) {
+                                ui.selectable_value(&mut firmware, *choice, *label);
+                            }
+                        });
+                    if firmware != c.firmware {
+                        self.action(move |v| v.edit(true, |c| c.firmware = firmware));
+                    }
+                    if c.arch == Arch::X86_64 {
+                        let ide = c.disks.iter().any(|disk| disk.bus == DiskBus::Ide);
+                        let mut old_pc = c.is_old_pc();
+                        if ui
+                            .add_enabled(!ide, Checkbox::new(&mut old_pc, "Older PC hardware (Intel 440FX with IDE)"))
+                            .changed()
+                        {
+                            self.action(move |v| v.edit(true, |c| c.options.board.old_pc = old_pc));
+                        }
+                    }
                     for disk in &c.disks {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(&disk.file);
@@ -348,12 +456,32 @@ impl Desktop {
                         ui.add(TextEdit::singleline(&mut self.label).hint_text("Clone name"));
                         ui.checkbox(&mut self.linked, "Linked");
                         if ui.add_enabled(!self.label.trim().is_empty(), Button::new("Clone")).clicked() {
-                            let (name, linked, root) = (self.label.clone(), self.linked, self.root.clone());
+                            let (name, linked, root) = (self.label.clone(), self.linked, self.machine_folder());
                             self.run(move || Ok(Reply::Open(vm.clone_to(None, linked, &name, &root)?)));
                         }
                     });
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn firmware_choices_match_each_architecture() {
+        assert_eq!(firmware_choices(Arch::Aarch64), &[(Firmware::Uefi, "UEFI")]);
+        assert_eq!(firmware_choices(Arch::X86_64).len(), 3);
+        assert!(firmware_choices(Arch::X86_64).iter().any(|f| f.0 == Firmware::UefiSecure));
+    }
+
+    #[test]
+    fn power_off_choices_cover_every_action() {
+        assert_eq!(POWER_OFF_ACTIONS.len(), 3);
+        assert!(POWER_OFF_ACTIONS.iter().any(|a| a.0 == OnPowerOff::Nothing));
+        assert!(POWER_OFF_ACTIONS.iter().any(|a| a.0 == OnPowerOff::RevertToSnapshot));
+        assert!(POWER_OFF_ACTIONS.iter().any(|a| a.0 == OnPowerOff::TakeSnapshot));
     }
 }

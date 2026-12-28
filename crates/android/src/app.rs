@@ -85,6 +85,13 @@ pub enum Live {
     Snapshot(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DiscTarget {
+    New,
+    Library,
+    Machine(Uuid),
+}
+
 /// What the app cannot do itself.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -99,6 +106,7 @@ pub enum Command {
     },
     /// Copies the shared disc into the library.
     Import {
+        target: DiscTarget,
         name: String,
         x64: bool,
     },
@@ -181,7 +189,7 @@ pub enum Report {
     /// The file that others can use.
     Exported(PathBuf),
     Deleted(Uuid),
-    Imported(Iso),
+    Imported(Iso, DiscTarget),
     /// How the work on something new goes on, and how much of it is done out of 1000.
     Making(String, u32),
     /// The space is there.
@@ -308,7 +316,7 @@ pub enum Action {
     MediaMenu(Uuid),
     DeleteMedia(Uuid),
     DeleteDownload(PathBuf),
-    Import(bool),
+    Import(bool, DiscTarget),
     Decline,
     Live(Live),
     ToggleKeyboard,
@@ -547,6 +555,24 @@ impl Painter<'_, '_> {
         self.hit(r, action);
     }
 
+    /// Buttons in stable slots above a guest. Narrow windows use more rows so every slot stays large enough to touch.
+    fn toolbar(&mut self, area: Rect, slots: Vec<Option<(&str, Look, Action)>>) -> Rect {
+        let inset = self.u(4.0);
+        let row = self.u(46.0);
+        let minimum = self.u(44.0).max(1);
+        let columns = ((area.w - 2 * inset).max(1) / minimum).clamp(1, slots.len().max(1) as i32);
+        let rows = (slots.len() as i32 + columns - 1) / columns;
+        let bar = Rect::new(area.x, area.y, area.w, rows * row);
+        self.c.fill(bar, PANEL);
+        let inner = bar.inset(inset);
+        for (i, slot) in slots.into_iter().enumerate() {
+            let Some((label, look, action)) = slot else { continue };
+            let line = Rect::new(inner.x, bar.y + i as i32 / columns * row, inner.w, row);
+            self.button(line.column(i as i32 % columns, columns).inset(self.u(2.0)), label, look, action);
+        }
+        bar
+    }
+
     /// A button with a sign that is drawn as large as a finger needs it.
     fn sign(&mut self, r: Rect, sign: &str, size: f32, action: Action) {
         self.button(r, "", Look::Flat, action);
@@ -593,17 +619,33 @@ impl Painter<'_, '_> {
 
     /// The bar at the top of a screen, with its buttons from the right. Says what is left below it.
     fn header(&mut self, area: Rect, title: &str, back: bool, buttons: Vec<(&str, Look, Action)>) -> Rect {
-        let high = self.u(56.0);
+        let line = self.u(56.0);
+        let gaps = buttons.len().saturating_sub(1) as i32 * self.u(8.0);
+        let button_width: i32 =
+            buttons.iter().map(|(label, ..)| self.c.fonts.width(label, self.u(15.0)) + self.u(30.0)).sum::<i32>()
+                + gaps;
+        let left = self.u(if back { 52.0 } else { 16.0 });
+        let stacked = !buttons.is_empty() && area.w < left + self.u(80.0) + button_width + self.u(12.0);
+        let high = if stacked { line + self.u(48.0) } else { line };
         let bar = Rect::new(area.x, area.y, area.w, high);
-        let mut text = Rect::new(bar.x + self.u(16.0), bar.y, bar.w - self.u(32.0), high);
+        let mut text = Rect::new(bar.x + self.u(16.0), bar.y, bar.w - self.u(32.0), line);
         if back {
-            let arrow = Rect::new(bar.x, bar.y, self.u(52.0), high);
+            let arrow = Rect::new(bar.x, bar.y, self.u(52.0), line);
             if self.is_pressed(arrow) {
                 self.c.round(arrow.inset(self.u(6.0)), self.u(10.0), RAISED);
             }
             self.c.text("‹", arrow, self.u(30.0), TEXT, Align::Center);
             self.hit(arrow, Action::Back);
-            text = Rect::new(arrow.right(), bar.y, bar.w - arrow.w - self.u(16.0), high);
+            text = Rect::new(arrow.right(), bar.y, bar.w - arrow.w - self.u(16.0), line);
+        }
+        if stacked {
+            self.c.text(title, text, self.u(20.0), TEXT, Align::Left);
+            let button_bar = Rect::new(bar.x + self.u(4.0), bar.y + line, bar.w - self.u(8.0), high - line);
+            let count = buttons.len().max(1);
+            for (i, (label, look, action)) in buttons.into_iter().rev().enumerate() {
+                self.button(button_bar.column(i as i32, count as i32).inset(self.u(4.0)), label, look, action);
+            }
+            return Rect::new(area.x, bar.bottom(), area.w, (area.h - high).max(0));
         }
         let mut right = bar.right() - self.u(12.0);
         for (label, look, action) in buttons {
@@ -614,7 +656,7 @@ impl Painter<'_, '_> {
         }
         text.w = right - text.x;
         self.c.text(title, text, self.u(20.0), TEXT, Align::Left);
-        Rect::new(area.x, bar.bottom(), area.w, area.h - high)
+        Rect::new(area.x, bar.bottom(), area.w, (area.h - high).max(0))
     }
 
     /// Something in the library: what it is, how it is, and a button for what one mostly does with it.
@@ -803,7 +845,7 @@ impl App {
                     title: "Import a machine".into(),
                     text: format!("Copy {name} and its disks into the library?"),
                     yes: "Import".into(),
-                    action: Action::Import(false),
+                    action: Action::Import(false, DiscTarget::New),
                 });
                 self.dirty = true;
                 return;
@@ -811,14 +853,34 @@ impl App {
             Image::Disc => format!("Add '{name}' as installation media"),
             Image::Disk => format!("Make a machine from the disk '{name}'"),
         };
-        self.sheet = Some(Sheet::Choice {
-            title,
-            options: vec![
-                ("ARM64".into(), detail(false).into(), Action::Import(false)),
-                ("x86_64 PC".into(), detail(true).into(), Action::Import(true)),
-                ("Do not add it".into(), String::new(), Action::Decline),
-            ],
-        });
+        let mut options = vec![];
+        if image == Image::Disc
+            && let Some(m) = self.machine()
+            && self.runs(m.id).is_none()
+            && !m.frozen(&self.library.dir)
+        {
+            options.push((
+                format!("Use in {}", m.name),
+                format!("Attach as {} installation media and boot from it.", m.arch()),
+                Action::Import(m.x64, DiscTarget::Machine(m.id)),
+            ));
+        }
+        if image == Image::Disc && self.screen == Screen::Media {
+            for (arch, x64) in [("ARM64", false), ("x86_64", true)] {
+                options.push((
+                    format!("Save ISO · {arch}"),
+                    "Keep in Installation media without creating a machine.".into(),
+                    Action::Import(x64, DiscTarget::Library),
+                ));
+            }
+        }
+        let prefix = if options.is_empty() { "" } else { "New machine · " };
+        options.extend([
+            (format!("{prefix}ARM64"), detail(false).into(), Action::Import(false, DiscTarget::New)),
+            (format!("{prefix}x86_64 PC"), detail(true).into(), Action::Import(true, DiscTarget::New)),
+            ("Do not add it".into(), String::new(), Action::Decline),
+        ]);
+        self.sheet = Some(Sheet::Choice { title, options });
         self.dirty = true;
     }
 
@@ -923,7 +985,29 @@ impl App {
                 self.show_machine(id);
                 self.say("Copied. If it does not start, try another way under Boot.");
             }
-            Report::Imported(image) => {
+            Report::Imported(image, DiscTarget::Library) => {
+                self.library.media.push(image);
+                self.library.save();
+                self.say("ISO added to installation media.");
+            }
+            Report::Imported(image, DiscTarget::Machine(id)) => {
+                let (media, x64) = (image.id, image.x64);
+                self.library.media.push(image);
+                let stopped = self.runs(id).is_none();
+                let message = if stopped
+                    && let Some(m) = self.library.machines.iter_mut().find(|m| m.id == id)
+                    && m.x64 == x64
+                    && !m.frozen(&self.library.dir)
+                {
+                    (m.media, m.disc, m.boot) = (Some(media), None, boot::MEDIA);
+                    "ISO attached. The machine will boot from it."
+                } else {
+                    "ISO saved in Installation media. It could not be attached to that machine."
+                };
+                self.library.save();
+                self.say(message);
+            }
+            Report::Imported(image, DiscTarget::New) => {
                 let name = image.name.trim_end_matches(".iso").trim_end_matches(".ISO").to_owned();
                 let mut machine = Machine::blank(&self.library.free_name(&name), image.x64);
                 (machine.media, machine.boot) = (Some(image.id), boot::MEDIA);
@@ -1175,6 +1259,10 @@ impl App {
                         Action::Create { x64: true, alpine: false },
                     ),
                 ];
+                options.insert(
+                    0,
+                    ("Choose ISO…".into(), "Create a machine from a file on this device.".into(), Action::PickImage),
+                );
                 if !self.library.machines.iter().any(|m| m.id == model::ALPINE) {
                     options.push((
                         "Alpine Linux machine".to_owned(),
@@ -1283,11 +1371,14 @@ impl App {
                         Action::Set(Change::Media(Some(image.id))),
                     ));
                 }
-                options.push((
-                    "Add another".to_owned(),
-                    format!("Share an {} ISO from Files or a browser to EmuPilot.", m.arch()),
-                    Action::Close,
-                ));
+                options.insert(
+                    0,
+                    (
+                        "Choose ISO…".to_owned(),
+                        format!("Browse this device for an {} installation image.", m.arch()),
+                        Action::PickImage,
+                    ),
+                );
                 ("Installation media", options)
             }
             (Pick::Adapter, Some(m)) => {
@@ -1446,7 +1537,10 @@ impl App {
                 self.show_machine(id);
             }
             Action::Release => self.commands.push(Command::Release),
-            Action::PickImage => self.commands.push(Command::PickImage),
+            Action::PickImage => {
+                self.sheet = None;
+                self.commands.push(Command::PickImage);
+            }
             Action::ShowMedia => {
                 self.sheet = None;
                 self.screen = Screen::Media;
@@ -1578,12 +1672,12 @@ impl App {
                     Err(e) => self.message("It is still there", &format!("{e:#}")),
                 }
             }
-            Action::Import(x64) => {
+            Action::Import(x64, target) => {
                 self.sheet = None;
                 if let Some((name, image)) = self.incoming.take() {
                     self.busy = Some(format!("Copying {name} into the app"));
                     self.commands.push(match image {
-                        Image::Disc => Command::Import { name, x64 },
+                        Image::Disc => Command::Import { name, x64, target },
                         Image::Appliance => Command::ImportAppliance,
                         Image::Disk => Command::ImportDisk { name, x64 },
                     });
@@ -1775,15 +1869,21 @@ impl App {
             }
             return true;
         }
-        // A physical keyboard uses the desktop shortcuts outside the guest.
-        if self.front.is_none() && press.ctrl && !press.alt && !press.shift {
-            let action = match (self.screen, crate::keys::letter(press.code, false)) {
-                (Screen::Library, Some('n')) => Some(Action::Pick(Pick::New)),
-                (Screen::Library, Some('o')) => Some(Action::Pick(Pick::Machines)),
-                (Screen::Machine(id), Some('b')) => Some(Action::Start(id)),
-                (Screen::Machine(_), Some('w')) => Some(Action::Back),
-                (Screen::Machine(_), Some('m')) => Some(Action::ShowSnapshots),
-                (Screen::Machine(id), Some('i')) if self.runs(id).is_some() => Some(Action::Inspect(Inspect::Open(id))),
+        // A physical keyboard uses the desktop shortcuts outside the guest. Workspace commands stay global, as they
+        // are on desktop, so a machine page does not have to be closed before creating, opening or reaching the menu.
+        if self.front.is_none() && !press.alt && !press.shift {
+            let letter = crate::keys::letter(press.code, false);
+            let action = match (press.ctrl, press.code, self.screen, letter) {
+                (true, _, _, Some('n')) => Some(Action::Pick(Pick::New)),
+                (true, _, _, Some('o')) => Some(Action::Pick(Pick::Machines)),
+                (true, _, _, Some('p')) => Some(Action::Pick(Pick::Menu)),
+                (false, 140, _, _) => Some(Action::Pick(Pick::Machines)),
+                (true, _, Screen::Machine(id), Some('b')) => Some(Action::Start(id)),
+                (true, _, Screen::Machine(_), Some('w')) => Some(Action::Back),
+                (true, _, Screen::Machine(_), Some('m')) => Some(Action::ShowSnapshots),
+                (true, _, Screen::Machine(id), Some('i')) if self.runs(id).is_some() => {
+                    Some(Action::Inspect(Inspect::Open(id)))
+                }
                 _ => None,
             };
             if let Some(action) = action {
@@ -2057,8 +2157,7 @@ impl App {
             let hint = if library.machines.is_empty() {
                 "A machine is a whole computer of its own, for systems that a space cannot hold. New makes one."
             } else {
-                "To install another system, share its ISO from Files or a browser to EmuPilot. The disk of a machine from \
-                 elsewhere can be shared as well."
+                "Use New → Choose ISO to install another system. You can also open a disk or ISO from Files."
             };
             let r = Rect::new(at.x + pad, y + p.u(6.0), at.w - 2 * pad, p.u(60.0));
             y += p.c.paragraph(hint, r, p.u(12.5), DIM) + p.u(20.0);
@@ -2214,7 +2313,7 @@ impl App {
     }
 
     fn paint_media(&mut self, p: &mut Painter, area: Rect) {
-        let rest = p.header(area, "Installation media", true, Vec::new());
+        let rest = p.header(area, "Installation media", true, vec![("Choose ISO…", Look::Primary, Action::PickImage)]);
         let pad = p.u(16.0);
         let library = &self.library;
         Self::scrolled(p, &mut self.list, rest, |p, at| {
@@ -2258,8 +2357,8 @@ impl App {
                 let size = image.size as f64 / (1u64 << 30) as f64;
                 entry(p, &image.name, &format!("Downloaded  ·  {size:.1} GB"), Some(delete));
             }
-            let text = "To add an image, open Files or a browser, share the ISO, and choose EmuPilot. The app keeps its \
-                        own copy, so the original can be deleted afterwards.";
+            let text =
+                "Choose an ISO here or share one from Files. EmuPilot keeps a copy and leaves the original unchanged.";
             let r = Rect::new(at.x + pad, y + p.u(16.0), at.w - 2 * pad, at.h);
             y += p.c.paragraph(text, r, p.u(13.0), DIM) + p.u(32.0);
             y - at.y
@@ -2283,8 +2382,6 @@ impl App {
         let window = &mut self.windows[at];
         let (console, keys) = (&mut window.console, window.keys);
         if self.bars && matches!(window.of, Of::Machine(_)) {
-            let bar = Rect::new(area.x, top, area.w, p.u(46.0));
-            p.c.fill(bar, PANEL);
             let pad = console.is_pad();
             let buttons: [(&str, Look, Action); 7] = [
                 ("Power", Look::Flat, Action::Pick(Pick::Power)),
@@ -2295,18 +2392,21 @@ impl App {
                 (&console.zoom_label(), Look::Flat, Action::NextZoom),
                 ("Hide", Look::Flat, Action::ToggleBars),
             ];
-            let inner = bar.inset(p.u(4.0));
-            for (i, (label, look, action)) in buttons.into_iter().enumerate() {
-                // What only the display has stays in its place, so that the others do not jump around.
-                if console.graphics || !matches!(action, Action::TogglePad | Action::NextZoom) {
-                    p.button(inner.column(i as i32, 7).inset(p.u(2.0)), label, look, action);
-                }
-            }
+            let slots = buttons
+                .into_iter()
+                .map(|(label, look, action)| {
+                    // What only the display has stays in its place, so that the others do not jump around.
+                    if console.graphics || !matches!(action, Action::TogglePad | Action::NextZoom) {
+                        Some((label, look, action))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let bar = p.toolbar(Rect::new(area.x, top, area.w, 0), slots);
             top = bar.bottom();
         } else if self.bars && window.of.display().is_some() {
-            let bar = Rect::new(area.x, top, area.w, p.u(46.0));
-            p.c.fill(bar, PANEL);
-            Self::paint_display_bar(p, console, bar, self.typing, keys);
+            let bar = Self::paint_display_bar(p, console, Rect::new(area.x, top, area.w, 0), self.typing, keys);
             top = bar.bottom();
         }
         let held = [console.ctrl, console.alt, console.shift, console.win];
@@ -2674,6 +2774,32 @@ mod tests {
     }
 
     #[test]
+    fn desktop_workspace_shortcuts_stay_global_at_phone_and_tablet_widths() {
+        for size in [(480, 1200), (2560, 1600)] {
+            let mut phone = Phone::new();
+            phone.size = size;
+            phone.draw();
+            phone.tap(Action::Pick(Pick::Machines));
+            phone.tap(Action::Open(model::ALPINE));
+
+            assert!(phone.app.key(Press { down: true, ctrl: true, code: 42, ..Default::default() }));
+            assert!(matches!(&phone.app.sheet, Some(Sheet::Choice { title, .. }) if title == "New"));
+            assert!(phone.key(4));
+
+            assert!(phone.app.key(Press { down: true, ctrl: true, code: 43, ..Default::default() }));
+            assert!(matches!(&phone.app.sheet, Some(Sheet::Choice { title, .. }) if title == "Open a machine"));
+            assert!(phone.key(4));
+
+            assert!(phone.app.key(Press { down: true, ctrl: true, code: 44, ..Default::default() }));
+            assert!(matches!(&phone.app.sheet, Some(Sheet::Choice { title, .. }) if title == "EmuPilot"));
+            assert!(phone.key(4));
+
+            assert!(phone.app.key(Press { down: true, code: 140, ..Default::default() }));
+            assert!(matches!(&phone.app.sheet, Some(Sheet::Choice { title, .. }) if title == "Open a machine"));
+        }
+    }
+
+    #[test]
     fn tablet_keeps_machines_beside_the_workspace() {
         let mut phone = Phone::new();
         phone.size = (2560, 1600);
@@ -2685,6 +2811,47 @@ mod tests {
         phone.draw();
         phone.tap(Action::Open(model::ALPINE));
         assert!(phone.app.sheet.is_none());
+    }
+
+    #[test]
+    fn narrow_windows_keep_header_and_guest_controls_touchable() {
+        fn assert_separate(phone: &Phone, actions: &[Action]) {
+            let targets: Vec<_> = actions.iter().map(|action| phone.place_of(action)).collect();
+            for target in &targets {
+                assert!(target.x >= 0 && target.right() <= phone.size.0, "target leaves the window: {target:?}");
+                assert!(target.w >= (40.0 * phone.dp) as i32, "target is too narrow to touch: {target:?}");
+                assert!(target.h >= (40.0 * phone.dp) as i32, "target is too short to touch: {target:?}");
+            }
+            for (i, target) in targets.iter().enumerate() {
+                for other in &targets[i + 1..] {
+                    let shared = target.both(*other);
+                    assert!(shared.w == 0 || shared.h == 0, "touch targets overlap: {target:?} and {other:?}");
+                }
+            }
+        }
+
+        let mut phone = Phone::new();
+        phone.size = (480, 1200);
+        phone.draw();
+        phone.tap(Action::Pick(Pick::Machines));
+        phone.tap(Action::Open(model::ALPINE));
+        assert_separate(&phone, &[Action::Back, Action::Pick(Pick::More), Action::Start(model::ALPINE)]);
+
+        phone.app.library.machines[0].boot = boot::DISK;
+        phone.app.starting = Some(model::ALPINE);
+        phone.runs(model::ALPINE);
+        assert_separate(
+            &phone,
+            &[
+                Action::Pick(Pick::Power),
+                Action::ToggleKeyboard,
+                Action::ToggleKeys,
+                Action::ToggleMode,
+                Action::TogglePad,
+                Action::NextZoom,
+                Action::ToggleBars,
+            ],
+        );
     }
 
     #[test]
@@ -2908,18 +3075,62 @@ mod tests {
     }
 
     #[test]
+    fn iso_picker_works_for_new_existing_and_library_media() {
+        let mut phone = Phone::new();
+        phone.tap(Action::Pick(Pick::New));
+        phone.tap(Action::PickImage);
+        assert_eq!(phone.app.take_commands(), [Command::PickImage]);
+        assert!(phone.app.sheet.is_none());
+        phone.tap(Action::Pick(Pick::New));
+        phone.tap(Action::Create { x64: true, alpine: false });
+        let id = phone.machine().id;
+        let count = phone.app.library.machines.len();
+        phone.tap(Action::Pick(Pick::Media));
+        phone.tap(Action::PickImage);
+        assert_eq!(phone.app.take_commands(), [Command::PickImage]);
+        phone.app.incoming("setup.iso", Image::Disc);
+        phone.draw();
+        phone.tap(Action::Import(true, DiscTarget::Machine(id)));
+        assert_eq!(
+            phone.app.take_commands(),
+            [Command::Import { name: "setup.iso".into(), x64: true, target: DiscTarget::Machine(id) }]
+        );
+        let image = Iso { id: Uuid::new_v4(), name: "setup.iso".into(), x64: true };
+        phone.app.report(Report::Imported(image.clone(), DiscTarget::Machine(id)));
+        assert_eq!((phone.machine().media, phone.machine().boot), (Some(image.id), boot::MEDIA));
+        assert_eq!(phone.app.library.machines.len(), count);
+        phone.app.act(Action::ShowMedia);
+        phone.draw();
+        phone.tap(Action::PickImage);
+        assert_eq!(phone.app.take_commands(), [Command::PickImage]);
+        phone.app.incoming("other.iso", Image::Disc);
+        phone.draw();
+        phone.tap(Action::Import(false, DiscTarget::Library));
+        assert_eq!(
+            phone.app.take_commands(),
+            [Command::Import { name: "other.iso".into(), x64: false, target: DiscTarget::Library }]
+        );
+        phone.app.report(Report::Imported(
+            Iso { id: Uuid::new_v4(), name: "other.iso".into(), x64: false },
+            DiscTarget::Library,
+        ));
+        assert_eq!(phone.app.library.media.len(), 2);
+        assert_eq!(phone.app.library.machines.len(), count);
+    }
+
+    #[test]
     fn a_shared_image_becomes_a_machine() {
         let mut phone = Phone::new();
         phone.app.incoming("debian-13-amd64-netinst.iso", Image::Disc);
         phone.draw();
-        phone.tap(Action::Import(true));
+        phone.tap(Action::Import(true, DiscTarget::New));
         assert_eq!(
             phone.app.take_commands(),
-            [Command::Import { name: "debian-13-amd64-netinst.iso".into(), x64: true }]
+            [Command::Import { name: "debian-13-amd64-netinst.iso".into(), x64: true, target: DiscTarget::New }]
         );
         let image = Iso { id: Uuid::new_v4(), name: "debian-13-amd64-netinst.iso".into(), x64: true };
         std::fs::write(phone.dir.join(image.file()), b"image").unwrap();
-        phone.app.report(Report::Imported(image.clone()));
+        phone.app.report(Report::Imported(image.clone(), DiscTarget::New));
         phone.draw();
         let machine = phone.machine().clone();
         assert_eq!(
@@ -2947,7 +3158,7 @@ mod tests {
         // The disk of a machine from elsewhere becomes one here.
         phone.app.incoming("old.vmdk", Image::Disk);
         phone.draw();
-        phone.tap(Action::Import(true));
+        phone.tap(Action::Import(true, DiscTarget::New));
         assert_eq!(phone.app.take_commands(), [Command::ImportDisk { name: "old.vmdk".into(), x64: true }]);
     }
 

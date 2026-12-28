@@ -1065,6 +1065,7 @@ name = "emupilot-desktop"
 version = "0.1.5"
 dependencies = [
  "anyhow",
+ "arboard",
  "eframe",
  "emupilot-core",
  "emupilot-mcp",

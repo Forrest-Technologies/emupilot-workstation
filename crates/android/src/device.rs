@@ -848,11 +848,11 @@ impl Device {
                     let _ = java::keyboard(&self.android, false);
                 }
                 Command::Decline => self.shared = None,
-                Command::Import { name, x64 } => {
+                Command::Import { name, x64, target } => {
                     let Some(shared) = self.shared() else { continue };
                     let dir = self.app.library.dir.clone();
                     self.work(move || match host::import(shared.file, &dir, name, x64) {
-                        Ok(image) => Report::Imported(image),
+                        Ok(image) => Report::Imported(image, target),
                         Err(e) => Report::Failed(format!("{e:#}")),
                     });
                 }

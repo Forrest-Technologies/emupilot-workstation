@@ -71,7 +71,8 @@ impl console::Console {
         let enabled = ui.is_enabled();
         if state.announce {
             let work_area = GuestRect { x: 0, y: 0, w: size.x as i32, h: size.y as i32 };
-            let _ = vm.send_tools(&HostMessage::Unity { enabled: true, work_area, scale: (scale * 100.) as u32 }, &[]);
+            let percent = if vm.status().config.options.match_scaling { (scale * 100.).round() as u32 } else { 0 };
+            let _ = vm.send_tools(&HostMessage::Unity { enabled: true, work_area, scale: percent }, &[]);
             let _ = vm.send_tools(&HostMessage::ListApps, &[]);
         }
         ui.heading("Seamless");

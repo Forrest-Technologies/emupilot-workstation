@@ -1,18 +1,39 @@
 use super::*;
-use emupilot_core::hardware::{Space, parse_address};
+use emupilot_core::hardware::{Hardware, Kind, Property, Region, Space, parse_address};
+use serde_json::Value;
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub(super) struct Inspector {
     cpu: u32,
     register: String,
     value: String,
     address: String,
     virtual_address: bool,
+    read_length: usize,
+    access_width: u8,
+    instruction_count: u32,
     bytes: String,
+}
+
+impl Default for Inspector {
+    fn default() -> Self {
+        Self {
+            cpu: 0,
+            register: String::new(),
+            value: String::new(),
+            address: String::new(),
+            virtual_address: false,
+            read_length: 256,
+            access_width: 1,
+            instruction_count: 24,
+            bytes: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Op {
+    Processors,
     Registers,
     Step,
     Set,
@@ -20,7 +41,146 @@ pub(super) enum Op {
     Write,
     Code,
     Until,
+    Map,
+    Devices,
+    Objects,
+    Firmware,
+    Changes,
 }
+
+fn processors(hardware: &Hardware, vm: &Vm) -> Result<String> {
+    let status = vm.status();
+    let accel = status.accel.map_or("Unavailable", |accel| accel.label());
+    let mut lines = vec![format!("{} processors · {} · {}", hardware.cpus(), hardware.arch().label(), accel)];
+    lines.push(if hardware.has_debugger() {
+        "Instruction stepping and register editing are available.".into()
+    } else {
+        "The active accelerator provides read-only processor state.".into()
+    });
+    for cpu in 0..hardware.cpus() {
+        let registers = hardware.registers(cpu)?;
+        lines.push(format!(
+            "CPU {cpu}  PC {:#018x}  SP {:#018x}  {} registers",
+            registers.position(),
+            registers.stack(),
+            registers.values.len()
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn class_name(class: u64) -> String {
+    match class >> 8 {
+        0 => "Unclassified device".into(),
+        1 => "Storage controller".into(),
+        2 => "Network controller".into(),
+        3 => "Display controller".into(),
+        4 => "Multimedia device".into(),
+        6 => "Bridge".into(),
+        7 => "Communication controller".into(),
+        9 => "Input device".into(),
+        0xC => "Serial bus controller".into(),
+        _ => format!("Device of class {class:04x}"),
+    }
+}
+
+fn devices(devices: &[Value]) -> String {
+    if devices.is_empty() {
+        return "No PCI devices were reported. Devices may instead appear in the memory map.".into();
+    }
+    devices
+        .iter()
+        .map(|device| {
+            let number = |name: &str| device[name].as_u64().unwrap_or(0);
+            let class = number("class_info");
+            let class = device["class_info"]["class"].as_u64().unwrap_or(class);
+            let name = device["class_info"]["desc"].as_str().map_or_else(|| class_name(class), str::to_owned);
+            let id = |name: &str| device["id"][name].as_u64().unwrap_or(0);
+            let qdev = device["qdev_id"].as_str().filter(|id| !id.is_empty()).unwrap_or("unnamed");
+            let regions = device["regions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|region| region["address"].as_u64().is_some_and(|address| address != 0 && address != u64::MAX))
+                .map(|region| {
+                    format!(
+                        "BAR {} {:#x}+{:#x}",
+                        region["bar"].as_u64().unwrap_or(0),
+                        region["address"].as_u64().unwrap_or(0),
+                        region["size"].as_u64().unwrap_or(0)
+                    )
+                })
+                .collect::<Vec<_>>();
+            let regions = if regions.is_empty() { String::new() } else { format!("  {}", regions.join(", ")) };
+            format!(
+                "{:02x}:{:02x}.{}  {:04x}:{:04x}  {name}  {qdev}{regions}",
+                number("bus"),
+                number("slot"),
+                number("function"),
+                id("vendor"),
+                id("device")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn property_text(property: &Property) -> String {
+    let value = match &property.value {
+        Value::Null => String::new(),
+        Value::String(value) => format!(" = {value}"),
+        value => format!(" = {value}"),
+    };
+    format!("{}  {}{value}", property.name, property.kind)
+}
+
+fn hardware_objects(hardware: &Hardware) -> Result<String> {
+    const MOST: usize = 256;
+    let mut pending = vec![("/machine".to_owned(), 0usize)];
+    let mut lines = Vec::new();
+    while lines.len() < MOST
+        && let Some((path, depth)) = pending.pop()
+    {
+        lines.push(format!("{}{path}", "  ".repeat(depth)));
+        if lines.len() >= MOST || depth == 3 {
+            continue;
+        }
+        let properties = hardware.properties(&path)?;
+        for property in properties.iter().filter(|property| !property.kind.starts_with("child<")) {
+            lines.push(format!("{}{}", "  ".repeat(depth + 1), property_text(property)));
+            if lines.len() >= MOST {
+                break;
+            }
+        }
+        for child in properties.iter().rev().filter(|property| property.kind.starts_with("child<")) {
+            pending.push((format!("{path}/{}", child.name), depth + 1));
+        }
+    }
+    if !pending.is_empty() {
+        lines.push("… additional objects omitted".into());
+    }
+    Ok(lines.join("\n"))
+}
+
+fn memory_map(regions: &[Region]) -> String {
+    if regions.is_empty() {
+        return "No memory regions were reported.".into();
+    }
+    regions
+        .iter()
+        .map(|region| {
+            let kind = match region.kind {
+                Kind::Ram => "RAM",
+                Kind::Rom => "ROM",
+                Kind::Flash => "flash",
+                Kind::Device => "device",
+            };
+            format!("{:#018x} - {:#018x}  {:>6}  {}", region.start, region.last, kind, region.name)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl Inspector {
     #[cfg(all(test, unix))]
     pub(super) fn exercise(vm: &Arc<Vm>) -> Result<()> {
@@ -58,6 +218,7 @@ impl Inspector {
             ensure!(vm.power() == Power::Paused, "Pause the guest first.");
         }
         let report = match op {
+            Op::Processors => processors(&hw, vm)?,
             Op::Registers => hw.registers(cpu)?.text,
             Op::Set => {
                 hw.set_register(cpu, self.register.trim(), parse_address(&self.value)?)?;
@@ -73,7 +234,9 @@ impl Inspector {
             },
             Op::Read => {
                 let start = address()?;
-                let bytes = hw.read(space, start, 256, 1)?;
+                ensure!((1..=65_536).contains(&self.read_length), "Read 1 to 65536 bytes at a time.");
+                ensure!(matches!(self.access_width, 1 | 2 | 4 | 8), "Access width must be 1, 2, 4 or 8 bytes.");
+                let bytes = hw.read(space, start, self.read_length, self.access_width)?;
                 bytes
                     .chunks(16)
                     .enumerate()
@@ -85,10 +248,90 @@ impl Inspector {
                 let data =
                     self.bytes.split_whitespace().map(|s| u8::from_str_radix(s, 16)).collect::<Result<Vec<_>, _>>()?;
                 ensure!((1..=256).contains(&data.len()), "Enter 1 to 256 space-separated hex bytes.");
-                hw.write(space, address()?, &data, 1)?;
+                ensure!(matches!(self.access_width, 1 | 2 | 4 | 8), "Access width must be 1, 2, 4 or 8 bytes.");
+                ensure!(
+                    data.len().is_multiple_of(self.access_width.into()),
+                    "Byte count must be a multiple of access width."
+                );
+                hw.write(space, address()?, &data, self.access_width)?;
                 format!("Wrote {} bytes at {:#x}", data.len(), address()?)
             }
-            Op::Code => hw.disassemble(space, address()?, 24)?,
+            Op::Code => {
+                ensure!((1..=256).contains(&self.instruction_count), "Disassemble 1 to 256 instructions at a time.");
+                hw.disassemble(space, address()?, self.instruction_count)?
+            }
+            Op::Map => memory_map(&hw.map(false)?),
+            Op::Devices => devices(&hw.pci_devices()?),
+            Op::Objects => hardware_objects(&hw)?,
+            Op::Firmware => {
+                let variables = vm.firmware_variables();
+                let tables = hw.acpi_tables();
+                let mut lines = tables
+                    .as_ref()
+                    .map(|tables| {
+                        tables
+                            .iter()
+                            .map(|table| {
+                                format!(
+                                    "ACPI {}  revision {}  {} bytes  {}",
+                                    table.signature,
+                                    table.revision,
+                                    table.content.len(),
+                                    table.oem
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                lines.extend(
+                    variables
+                        .as_ref()
+                        .map(|variables| {
+                            variables
+                                .iter()
+                                .map(|variable| {
+                                    let meaning =
+                                        variable.meaning().map(|value| format!("  {value}")).unwrap_or_default();
+                                    format!(
+                                        "{}  {}  {} bytes  {}{}",
+                                        variable.name,
+                                        variable.access(),
+                                        variable.data.len(),
+                                        variable.vendor,
+                                        meaning
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
+                );
+                if lines.is_empty() {
+                    match (variables, tables) {
+                        (Err(error), Err(_)) => return Err(error),
+                        _ => "No firmware tables or variables were reported.".into(),
+                    }
+                } else {
+                    lines.join("\n")
+                }
+            }
+            Op::Changes => {
+                let changes = hw.changes();
+                if changes.is_empty() {
+                    "No hardware changes have been recorded.".into()
+                } else {
+                    changes
+                        .iter()
+                        .map(|change| {
+                            let undone = change.undone_by.map(|id| format!("; undone by #{id}")).unwrap_or_default();
+                            format!(
+                                "#{}  {}  {} -> {}  by {} ({}){}",
+                                change.id, change.path, change.was, change.now, change.who, change.why, undone
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }
         };
         Ok(Reply::Inspection(report))
     }
@@ -115,8 +358,35 @@ impl Desktop {
             }
         });
         ui.horizontal_wrapped(|ui| {
+            if ui.button("Processor overview").clicked() {
+                op = Some(Op::Processors);
+            }
+            if ui.button("Memory map").clicked() {
+                op = Some(Op::Map);
+            }
+            if ui.button("PCI devices").clicked() {
+                op = Some(Op::Devices);
+            }
+            if ui.button("Hardware objects").clicked() {
+                op = Some(Op::Objects);
+            }
+            if ui.button("Firmware").clicked() {
+                op = Some(Op::Firmware);
+            }
+            if ui.button("Change history").clicked() {
+                op = Some(Op::Changes);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             ui.add(TextEdit::singleline(&mut form.address).hint_text("Address (0x...)").desired_width(170.));
             ui.checkbox(&mut form.virtual_address, "Virtual address");
+            ui.label("Bytes");
+            ui.add(DragValue::new(&mut form.read_length).range(1..=65_536));
+            ComboBox::from_label("Width").selected_text(format!("{} byte", form.access_width)).show_ui(ui, |ui| {
+                for width in [1, 2, 4, 8] {
+                    ui.selectable_value(&mut form.access_width, width, format!("{width} byte"));
+                }
+            });
             if ui.button("Read memory").clicked() {
                 op = Some(Op::Read);
             }
@@ -130,6 +400,10 @@ impl Desktop {
             {
                 op = Some(Op::Until);
             }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Instructions");
+            ui.add(DragValue::new(&mut form.instruction_count).range(1..=256));
         });
         ui.horizontal_wrapped(|ui| {
             ui.add(TextEdit::singleline(&mut form.bytes).hint_text("Hex bytes, e.g. 00 FF"));
@@ -157,5 +431,66 @@ impl Desktop {
                 self.run(job);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_map_labels_every_region_kind() {
+        let regions = [
+            Region { start: 0, last: 0xff, kind: Kind::Ram, name: "main".into() },
+            Region { start: 0x100, last: 0x1ff, kind: Kind::Rom, name: "boot".into() },
+            Region { start: 0x200, last: 0x2ff, kind: Kind::Flash, name: "uefi".into() },
+            Region { start: 0x300, last: 0x3ff, kind: Kind::Device, name: "timer".into() },
+        ];
+        let shown = memory_map(&regions);
+        for expected in ["RAM  main", "ROM  boot", "flash  uefi", "device  timer"] {
+            assert!(shown.contains(expected), "{shown}");
+        }
+    }
+
+    #[test]
+    fn pci_devices_include_identity_location_and_bars() {
+        let listed = [serde_json::json!({
+            "bus": 0,
+            "slot": 2,
+            "function": 0,
+            "class_info": { "class": 0x0300, "desc": "VGA compatible controller" },
+            "id": { "vendor": 0x1234, "device": 0x1111 },
+            "qdev_id": "video0",
+            "regions": [
+                { "bar": 0, "type": "memory", "address": 0xfd00_0000_u64, "size": 0x0100_0000_u64 },
+                { "bar": 1, "type": "memory", "address": 0, "size": 0x1000 }
+            ]
+        })];
+        let shown = devices(&listed);
+        assert!(shown.contains("00:02.0  1234:1111"), "{shown}");
+        assert!(shown.contains("VGA compatible controller  video0"), "{shown}");
+        assert!(shown.contains("BAR 0 0xfd000000+0x1000000"), "{shown}");
+        assert!(!shown.contains("BAR 1"), "{shown}");
+    }
+
+    #[test]
+    fn pci_devices_explain_empty_non_pci_machines() {
+        assert!(devices(&[]).contains("memory map"));
+    }
+
+    #[test]
+    fn hardware_property_text_handles_values_and_children() {
+        let value = Property { name: "ram-size".into(), kind: "uint64".into(), value: Value::from(4_294_967_296u64) };
+        let child = Property { name: "peripheral".into(), kind: "child<container>".into(), value: Value::Null };
+        assert_eq!(property_text(&value), "ram-size  uint64 = 4294967296");
+        assert_eq!(property_text(&child), "peripheral  child<container>");
+    }
+
+    #[test]
+    fn inspector_defaults_to_bounded_detailed_reads() {
+        let inspector = Inspector::default();
+        assert_eq!(inspector.read_length, 256);
+        assert_eq!(inspector.access_width, 1);
+        assert_eq!(inspector.instruction_count, 24);
     }
 }

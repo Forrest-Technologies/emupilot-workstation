@@ -89,8 +89,43 @@ fn graphical_guest() -> Result<()> {
     vm.edit(true, |c| c.sound = false)?;
     vm.take_snapshot("before boot", "", false)?;
     frame(&mut app, &ctx, vec![]);
-    vm.power_on(false)?;
+    vm.edit(false, |c| {
+        c.options.full_screen_on_power_on = true;
+        c.options.close_tab_on_power_off = true;
+        c.options.on_power_off = emupilot_core::model::OnPowerOff::TakeSnapshot;
+    })?;
+    app.start_machine();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while app.pending.is_some() {
+        app.poll(&ctx)?;
+        ensure!(std::time::Instant::now() < deadline, "Power-on timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let result = (|| -> Result<()> {
+        ensure!(app.fullscreen, "Power-on did not enter full screen");
+        app.fullscreen(&ctx);
+        app.request_close(&ctx, closing::Target::Tab(vm.id));
+        ensure!(app.closing == Some(closing::Target::Tab(vm.id)), "Missing close prompt");
+        ensure!(app.tabs.contains(&vm.id), "Prompt closed the running guest");
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        ensure!(app.closing.is_none() && app.tabs.contains(&vm.id), "Cancel lost the running tab");
+        app.env.prefs.lock().unwrap().on_close = emupilot_core::prefs::OnClose::RunInBackground;
+        app.request_close(&ctx, closing::Target::App);
+        let saved = emupilot_core::prefs::Prefs::load(&app.root.join(".preferences.json"));
+        ensure!(saved.on_close == emupilot_core::prefs::OnClose::RunInBackground, "Background choice lost");
+        app.request_close(&ctx, closing::Target::Tab(vm.id));
+        ensure!(app.tabs.is_empty() && vm.power().is_live(), "Background close stopped the VM");
+        app.select(Some(0));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             frame(&mut app, &ctx, vec![]);
@@ -100,10 +135,31 @@ fn graphical_guest() -> Result<()> {
             ensure!(std::time::Instant::now() < deadline, "No guest display");
             std::thread::sleep(Duration::from_millis(50));
         }
+        {
+            let mut prefs = app.env.prefs.lock().unwrap();
+            prefs.grab_on_motion = false;
+            prefs.grab_on_click = false;
+            prefs.grab_on_key = false;
+        }
+        let key = |pressed| Event::Key {
+            key: Key::A,
+            physical_key: Some(Key::A),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        click(&mut app, &ctx, pos2(400., 350.));
+        frame(&mut app, &ctx, vec![key(true), key(false)]);
+        ensure!(!app.console.captured(), "Disabled input capture still grabbed the guest");
+        app.env.prefs.lock().unwrap().grab_on_key = true;
+        frame(&mut app, &ctx, vec![key(true), key(false)]);
+        ensure!(app.console.captured(), "Key press did not capture input");
+        app.console.ungrab();
+        app.env.prefs.lock().unwrap().grab_on_click = true;
         click(&mut app, &ctx, pos2(400., 350.));
         ensure!(app.console.captured(), "Click did not capture input");
         let copy = |app: &mut Desktop, id| {
-            *app.clipboard.lock().unwrap() = Some((id, "guest text".into()));
+            *app.clipboard.lock().unwrap() = Some((id, clipboard::Content::Text("guest text".into())));
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 780.))),
                 focused: true,
@@ -119,6 +175,37 @@ fn graphical_guest() -> Result<()> {
         ensure!(copy(&mut app, vm.id), "No text from the captured guest");
         vm.edit(false, |c| c.options.copy_paste = false)?;
         ensure!(!copy(&mut app, vm.id), "Disabled clipboard still accepted text");
+        app.toggle_seamless(&vm);
+        let rect = emupilot_tools_proto::Rect { x: 10, y: 10, w: 240, h: 150 };
+        let window = emupilot_tools_proto::GuestWindow {
+            id: 4,
+            title: "Test guest window".into(),
+            rect,
+            popup: false,
+            minimized: false,
+            maximized: false,
+            resizable: true,
+            owner: 0,
+            icon: 0,
+            app: "test".into(),
+        };
+        seamless::receive(
+            &app.seamless,
+            vm.id,
+            GuestMessage::Windows { active: 4, windows: vec![window], screen: rect, work_area: rect },
+        );
+        let rendered = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = rendered.clone();
+        ctx.set_embed_viewports(false);
+        Context::set_immediate_viewport_renderer(move |_, mut vp| {
+            let child = Context::default();
+            let output = child.run(RawInput::default(), |c| (vp.viewport_ui_cb)(c));
+            seen.set(vp.builder.title.as_deref() == Some("Test guest window") && !output.shapes.is_empty());
+        });
+        frame(&mut app, &ctx, vec![]);
+        ensure!(rendered.get(), "No viewport for the simulated Tools report");
+        app.leave_seamless();
+        ensure!(seamless::snapshot(&app.seamless, vm.id).is_none());
         app.page = Page::Inspector;
         frame(&mut app, &ctx, vec![]);
         ensure!(!app.console.captured(), "Input still captured");
@@ -136,7 +223,9 @@ fn graphical_guest() -> Result<()> {
         vm.pause()?;
         wait(Power::Paused)?;
         ensure!(!vm.hardware()?.ask_monitor(None, "info registers")?.is_empty());
-        Inspector::default().perform(&vm, Op::Registers)?;
+        for op in [Op::Registers, Op::Processors, Op::Devices, Op::Objects, Op::Map, Op::Changes] {
+            Inspector::default().perform(&vm, op)?;
+        }
         Inspector::exercise(&vm)?;
         Inspector::default().perform(&vm, Op::Step)?;
         vm.resume()?;
@@ -145,11 +234,73 @@ fn graphical_guest() -> Result<()> {
     })();
     vm.power_off()?;
     result?;
+    let source = app.root.join("import.img");
+    fs::write(&source, vec![0x5a; 1024 * 1024])?;
+    app.import = Some(import::Review::new(Import::read(&source)?, &app.root));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !app.tabs.is_empty() || app.pending.is_some() {
+        app.poll(&ctx)?;
+        app.process_stops(&ctx);
+        if app.pending.is_some() {
+            app.begin_import(app.root.clone());
+            ensure!(app.import.is_some(), "Shutdown job discarded the reviewed import");
+        }
+        ensure!(std::time::Instant::now() < deadline, "Shutdown actions timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(vm.status().config.snapshots.items.len() == 2, "Shutdown did not take a snapshot");
+    app.select(Some(0));
     app.page = Page::Snapshots;
     frame(&mut app, &ctx, vec![]);
     let id = vm.status().config.snapshots.items[0].id;
     vm.go_to_snapshot(id)?;
     vm.delete_snapshot(id)?;
+    app.begin_import(app.root.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while app.pending.is_some() {
+        app.poll(&ctx)?;
+        ensure!(std::time::Instant::now() < deadline, "Import timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(app.vm().is_some_and(|v| v.name() == "import"), "Imported disk did not open");
+    ensure!(fs::read(source)? == vec![0x5a; 1024 * 1024], "Import changed the source disk");
+    fs::remove_dir_all(&app.root)?;
+    Ok(())
+}
+
+#[test]
+fn import_can_be_cancelled_without_copying_the_disk() -> Result<()> {
+    let (app, ctx) = desktop();
+    let folder = app.root.join("machines");
+    app.env.prefs.lock().unwrap().vm_folder = Some(folder.clone());
+    app.save_workspace()?;
+    let mut app = Desktop::new(app.root.clone())?;
+    assert_eq!(app.machine_folder(), folder);
+    let source = app.root.join("example.img");
+    fs::write(&source, b"unchanged")?;
+    app.read_import(source.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while app.pending.is_some() {
+        app.poll(&ctx)?;
+        ensure!(std::time::Instant::now() < deadline, "Timed out reading import");
+        std::thread::yield_now();
+    }
+    assert!(app.import.is_some());
+    frame(&mut app, &ctx, vec![]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(app.import.is_none());
+    assert!(!folder.exists());
+    assert_eq!(fs::read(source)?, b"unchanged");
     fs::remove_dir_all(&app.root)?;
     Ok(())
 }
