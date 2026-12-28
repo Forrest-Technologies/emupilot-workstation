@@ -15,6 +15,7 @@ name = "emupilot-workstation"
 path = "src/main.rs"
 
 [dependencies]
+emupilot-workspace-ui.workspace = true
 anyhow.workspace = true
 emupilot-core.workspace = true
 emupilot-mcp.workspace = true

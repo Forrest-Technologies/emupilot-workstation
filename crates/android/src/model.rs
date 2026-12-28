@@ -475,6 +475,8 @@ fn new_token() -> String {
 /// What a file is that somebody shares with the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Image {
+    /// A packaged OVF machine, with its disks in the same archive.
+    Appliance,
     /// Something to install from.
     Disc,
     /// The disk of a computer, with what is installed on it.
@@ -487,6 +489,14 @@ impl Image {
 
     /// Looks at the beginning of a file. One that was made smaller is taken for a disk, because discs never are.
     pub fn of(start: &[u8]) -> Option<Self> {
+        if start.get(257..262) == Some(b"ustar")
+            && start[..100]
+                .split(|&b| b == 0)
+                .next()
+                .is_some_and(|name| name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".ovf"))
+        {
+            return Some(Self::Appliance);
+        }
         let blocks = start.get(32768..).unwrap_or_default().as_chunks::<2048>().0;
         if blocks.iter().any(|b| matches!(&b[1..6], b"CD001" | b"NSR02" | b"NSR03")) {
             return Some(Self::Disc);
@@ -907,6 +917,10 @@ mod tests {
     fn shared_files_are_told_apart() {
         let mut start = vec![0; Image::START];
         assert_eq!(Image::of(&start), None);
+        let mut tar = [0; 512];
+        tar[..6].copy_from_slice(b"pc.ovf");
+        tar[257..262].copy_from_slice(b"ustar");
+        assert_eq!(Image::of(&tar), Some(Image::Appliance));
         assert_eq!(Image::of(b"QFI\xfb and more"), Some(Image::Disk));
         assert_eq!(Image::of(&[0xfd, b'7', b'z', b'X', b'Z', 0]), Some(Image::Disk));
         (start[510], start[511]) = (0x55, 0xaa);

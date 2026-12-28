@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/android", "crates/space", "crates/machine", "crates/app", "crates/core", "crates/mcp", "crates/tools", "crates/tools-proto", "crates/winkit"]
+members = ["crates/workspace-ui", "crates/desktop", "crates/android", "crates/space", "crates/machine", "crates/app", "crates/core", "crates/mcp", "crates/tools", "crates/tools-proto", "crates/winkit"]
 
 [workspace.package]
 version = "0.1.5"
@@ -10,6 +10,7 @@ publish = false
 repository = "https://github.com/Forrest-Technologies/emupilot-workstation"
 
 [workspace.dependencies]
+emupilot-workspace-ui = { path = "crates/workspace-ui" }
 emupilot-machine = { path = "crates/machine" }
 emupilot-core = { path = "crates/core" }
 emupilot-mcp = { path = "crates/mcp" }

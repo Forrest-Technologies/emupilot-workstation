@@ -625,6 +625,23 @@ impl Home {
         self.make(name, ready.guest, image, None, Some(&answers))
     }
 
+    /// Android may give us a pipe. The desktop importer needs to seek to the disks.
+    pub fn import_appliance(&self, mut file: impl Read) -> Result<Uuid> {
+        fs::create_dir_all(self.images())?;
+        let arrived = self.images().join(format!("{}.ova", Uuid::new_v4()));
+        let mut out = File::create_new(&arrived)?;
+        let made = (|| {
+            io::copy(&mut file, &mut out).context("The device may be out of space")?;
+            drop(out);
+            let import = emupilot_core::ovf::Import::read(&arrived)?;
+            fs::create_dir_all(self.folder())?;
+            let path = import.create(&self.env.qemu()?, &self.folder(), false, &|_| {})?;
+            Ok(self.add(&path)?.id)
+        })();
+        let _ = fs::remove_file(arrived);
+        made
+    }
+
     /// Makes a machine with a copy of a disk that somebody shared, whatever kind of file that is.
     pub fn import_disk(&self, mut file: impl Read, name: &str, x64: bool) -> Result<Uuid> {
         fs::create_dir_all(self.images())?;
@@ -682,7 +699,7 @@ pub fn kind_of<R: Read>(mut file: R) -> Result<(Image, impl Read + use<R>)> {
     let mut start = Vec::with_capacity(Image::START);
     file.by_ref().take(Image::START as u64).read_to_end(&mut start)?;
     let image = Image::of(&start).context(
-        "This is no image of a disc or a disk. Installation media end in .iso, and disks in .qcow2, .vmdk, .vhdx, .vdi or \
+        "Choose an OVA machine, virtual disk or ISO. Installation media end in .iso, and disks in .qcow2, .vmdk, .vhdx, .vdi or \
          .img.",
     )?;
     Ok((image, io::Cursor::new(start).chain(file)))

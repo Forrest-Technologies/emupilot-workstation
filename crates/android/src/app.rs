@@ -32,13 +32,13 @@ pub use inspecting::{Inspect, Typed};
 pub use spaces::{Act, Allowed, Rights, RightsWork, Way};
 pub use watching::Oversee;
 
-const BG: u32 = 0x0c1018;
-const PANEL: u32 = 0x161f2d;
+const BG: u32 = emupilot_workspace_ui::PAGE;
+const PANEL: u32 = emupilot_workspace_ui::BAR;
 const RAISED: u32 = 0x223046;
 const LINE: u32 = 0x2b3a52;
-const TEXT: u32 = 0xecf2fc;
-const DIM: u32 = 0x9fb0c6;
-const MINT: u32 = 0x68e6c0;
+const TEXT: u32 = emupilot_workspace_ui::TEXT;
+const DIM: u32 = emupilot_workspace_ui::MUTED;
+const MINT: u32 = emupilot_workspace_ui::ACCENT;
 const RED: u32 = 0xff8f9f;
 const AMBER: u32 = 0xffc58a;
 const DISKS: [u64; 9] = [2, 4, 8, 16, 32, 64, 128, 256, 512];
@@ -88,6 +88,7 @@ pub enum Live {
 /// What the app cannot do itself.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    PickImage,
     Keyboard(bool),
     /// Starts a machine, with a screen of that size, or from a snapshot.
     Start {
@@ -100,6 +101,7 @@ pub enum Command {
         name: String,
         x64: bool,
     },
+    ImportAppliance,
     /// Makes a machine with a copy of the shared disk.
     ImportDisk {
         name: String,
@@ -209,6 +211,7 @@ pub enum Field {
 /// A list to choose from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pick {
+    Machines,
     New,
     /// The systems that are installed already.
     Ready,
@@ -272,6 +275,7 @@ pub enum Then {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    PickImage,
     /// Nothing, but what is below does not get the touch either.
     Nothing,
     Back,
@@ -430,6 +434,92 @@ impl Painter<'_, '_> {
         if r.w > 0 && r.h > 0 {
             self.hits.push((r, action));
         }
+    }
+
+    /// Use the desktop cards on a phone as well, with room to touch each row.
+    fn workspace(&mut self, area: Rect, agents: bool) -> i32 {
+        use emupilot_workspace_ui::{Action as Home, BRAND, HOME, TITLE};
+        let pad = self.u(16.);
+        let w = area.w - 2 * pad;
+        let x = area.x + pad;
+        let mut y = area.y + self.u(8.);
+        self.c.text(BRAND, Rect::new(x, y, w, self.u(20.)), self.u(12.), MINT, Align::Left);
+        y += self.u(20.);
+        self.c.text(TITLE, Rect::new(x, y, w, self.u(42.)), self.u(30.), TEXT, Align::Left);
+        y += self.u(50.);
+        for item in HOME {
+            let (action, detail) = match item {
+                Home::Create => (Action::Pick(Pick::New), item.detail()),
+                Home::Open => (Action::Pick(Pick::Machines), item.detail()),
+                Home::Import => (Action::PickImage, "Use an OVA, virtual disk or ISO"),
+                Home::Agent => (Action::Space(Act::ShowAgents), item.detail()),
+            };
+            let r = Rect::new(x, y, w, self.u(if w > self.u(400.) { 73. } else { 58. }));
+            let (paper, ink) = item.colors();
+            self.c.round(r, self.u(7.), if self.is_pressed(r) { RAISED } else { paper });
+            let mid = r.y + r.h / 2;
+            let left = x + self.u(43.);
+            let text = Rect::new(left, mid - self.u(20.), w - self.u(64.), self.u(20.));
+            self.c.text(item.title(), text, self.u(15.), ink, Align::Left);
+            self.c.text(
+                detail,
+                Rect { y: mid, ..text },
+                self.u(if w < self.u(360.) { 11. } else { 12.5 }),
+                DIM,
+                Align::Left,
+            );
+            self.c.text("›", Rect::new(r.right() - self.u(24.), y, self.u(18.), r.h), self.u(18.), DIM, Align::Center);
+            if w > self.u(400.) && !item.shortcut().is_empty() {
+                let badge = Rect::new(r.right() - self.u(94.), mid - self.u(11.), self.u(58.), self.u(22.));
+                self.c.round(badge, self.u(4.), BG);
+                self.c.text(item.shortcut(), badge, self.u(11.), DIM, Align::Center);
+            }
+            let block =
+                |a: f32, b: f32, c: f32, d: f32| Rect::new(x + self.u(22. + a), mid + self.u(b), self.u(c), self.u(d));
+            let icon = match item {
+                Home::Create => vec![
+                    (-10., -7., 17., 12., DIM),
+                    (-8., -5., 13., 8., paper),
+                    (-4., 5., 4., 3., DIM),
+                    (1., 4., 10., 3., MINT),
+                    (5., 1., 3., 10., MINT),
+                ],
+                Home::Open => {
+                    vec![(-10., -7., 8., 4., 0xc79334), (-10., -5., 18., 12., 0xc79334), (-9., -2., 19., 9., 0xf6c252)]
+                }
+                Home::Import => vec![
+                    (-8., 6., 16., 3., DIM),
+                    (-8., 1., 3., 6., DIM),
+                    (5., 1., 3., 6., DIM),
+                    (-1.5, -9., 3., 12., MINT),
+                    (-5., -2., 10., 2., MINT),
+                    (-3., 0., 6., 2., MINT),
+                ],
+                Home::Agent => vec![
+                    (-8., -5., 16., 12., TEXT),
+                    (-1., -9., 2., 5., TEXT),
+                    (-5., -2., 3., 3., PANEL),
+                    (2., -2., 3., 3., PANEL),
+                    (-4., 3., 8., 1., PANEL),
+                    (-11., -2., 2., 5., TEXT),
+                    (9., -2., 2., 5., TEXT),
+                ],
+            };
+            let blocks: Vec<_> = icon.into_iter().map(|(a, b, c, d, color)| (block(a, b, c, d), color)).collect();
+            for (r, color) in blocks {
+                self.c.fill(r, color);
+            }
+            self.hit(r, action);
+            y = r.bottom() + self.u(5.);
+        }
+        let strip = Rect::new(x, y, w, self.u(44.));
+        let label = if agents { "Agent access enabled" } else { "Agent access disabled" };
+        self.c.text(label, strip, self.u(12.), TEXT, Align::Left);
+        if w >= self.u(260.) {
+            self.c.text("Review permissions", strip, self.u(12.), MINT, Align::Right);
+        }
+        self.hit(strip, Action::Agents(Oversee::Show));
+        strip.bottom()
     }
 
     fn is_pressed(&self, r: Rect) -> bool {
@@ -704,6 +794,16 @@ impl App {
             }
         };
         let title = match image {
+            Image::Appliance => {
+                self.sheet = Some(Sheet::Confirm {
+                    title: "Import a machine".into(),
+                    text: format!("Copy {name} and its disks into the library?"),
+                    yes: "Import".into(),
+                    action: Action::Import(false),
+                });
+                self.dirty = true;
+                return;
+            }
             Image::Disc => format!("Add '{name}' as installation media"),
             Image::Disk => format!("Make a machine from the disk '{name}'"),
         };
@@ -1040,6 +1140,14 @@ impl App {
         // What is chosen now is marked with a tab, which the list draws as a dot.
         let mark = |on: bool, text: &str| if on { format!("\t{text}") } else { text.to_owned() };
         let (title, options): (&str, Vec<(String, String, Action)>) = match (pick, &machine) {
+            (Pick::Machines, _) => {
+                let mut choices: Vec<_> =
+                    self.library.machines.iter().map(|m| (m.name.clone(), m.summary(), Action::Open(m.id))).collect();
+                if choices.is_empty() {
+                    choices.push(("Create a machine".into(), "No saved machines yet".into(), Action::Pick(Pick::New)));
+                }
+                ("Open a machine", choices)
+            }
             (Pick::New, _) => {
                 let mut options = vec![
                     (
@@ -1307,7 +1415,10 @@ impl App {
                 }
                 _ => {}
             },
-            Action::Open(id) => self.show_machine(id),
+            Action::Open(id) => {
+                self.sheet = None;
+                self.show_machine(id);
+            }
             Action::Start(id) => {
                 let Some(machine) = self.library.machine(id) else { return };
                 if let Some(window) = self.runs(id) {
@@ -1330,6 +1441,7 @@ impl App {
                 let id = self.library.add(machine);
                 self.show_machine(id);
             }
+            Action::PickImage => self.commands.push(Command::PickImage),
             Action::ShowMedia => {
                 self.sheet = None;
                 self.screen = Screen::Media;
@@ -1467,6 +1579,7 @@ impl App {
                     self.busy = Some(format!("Copying {name} into the app"));
                     self.commands.push(match image {
                         Image::Disc => Command::Import { name, x64 },
+                        Image::Appliance => Command::ImportAppliance,
                         Image::Disk => Command::ImportDisk { name, x64 },
                     });
                 }
@@ -1642,6 +1755,22 @@ impl App {
         if self.sheet.is_some() {
             return false;
         }
+        // A physical keyboard uses the desktop shortcuts outside the guest.
+        if self.front.is_none() && press.ctrl && !press.alt && !press.shift {
+            let action = match (self.screen, crate::keys::letter(press.code, false)) {
+                (Screen::Library, Some('n')) => Some(Action::Pick(Pick::New)),
+                (Screen::Library, Some('o')) => Some(Action::Pick(Pick::Machines)),
+                (Screen::Machine(_), Some('m')) => Some(Action::ShowSnapshots),
+                (Screen::Machine(id), Some('i')) if self.runs(id).is_some() => Some(Action::Inspect(Inspect::Open(id))),
+                _ => None,
+            };
+            if let Some(action) = action {
+                if press.down {
+                    self.act(action);
+                }
+                return true;
+            }
+        }
         if let (Some(at), 66 | 160, true) = (self.front, press.code, press.down)
             && matches!(self.windows[at].ended, Some((_, true)))
         {
@@ -1680,7 +1809,7 @@ impl App {
                 Region::Keys
             } else if inside(&self.tabs) {
                 Region::Tabs
-            } else if inside(&self.list) {
+            } else if self.front.is_none() && inside(&self.list) {
                 Region::List
             } else {
                 Region::None
@@ -1860,9 +1989,23 @@ impl App {
         let mut list = self.list;
         Self::scrolled(p, &mut list, place, |p, at| {
             let library = &self.library;
-            let mut y = self.paint_spaces(p, at, at.y + p.u(4.0));
+            let wide = at.w >= p.u(760.0);
+            let side = if wide { (at.w / 3).min(p.u(340.0)) } else { 0 };
+            let width = (at.w - side).min(p.u(emupilot_workspace_ui::WIDTH) + 2 * pad);
+            let main = Rect::new(at.x + (at.w - side - width) / 2, at.y, width, at.h);
+            let mut y = p.workspace(main, self.library.settings.agents);
+            y = self.paint_spaces(p, main, y + p.u(6.0));
+            let left_bottom = y;
+            let at = if wide {
+                y = at.y;
+                let side = Rect::new(at.right() - side, y, side, at.h);
+                p.c.fill(Rect::new(side.x, place.y, 1, place.h), LINE);
+                side
+            } else {
+                main
+            };
             let title = Rect::new(at.x + pad, y, at.w - 2 * pad, p.u(34.0));
-            p.c.text("Machines", title, p.u(13.5), DIM, Align::Left);
+            p.c.text("MACHINES", title, p.u(13.5), DIM, Align::Left);
             y = title.bottom();
             let (card, gap) = (p.u(96.0), p.u(10.0));
             for m in &library.machines {
@@ -1870,10 +2013,10 @@ impl App {
                 if r.both(place).h > 0 {
                     let (runs, frozen) = (self.runs(m.id).is_some(), m.frozen(&library.dir));
                     let state = match (runs, frozen, m.exists(&library.dir), m.problem(&library.media)) {
-                        (true, ..) => ("Running", MINT),
+                        (true, ..) => ("Powered on", MINT),
                         (_, true, ..) => ("Suspended: continues where it was", AMBER),
                         (.., Some(_)) => ("Needs a look before it can start", AMBER),
-                        (_, _, true, _) => ("Off", DIM),
+                        (_, _, true, _) => ("Powered off", DIM),
                         _ => ("New", MINT),
                     };
                     let label = if runs { "Show" } else { start_label(frozen) };
@@ -1891,7 +2034,7 @@ impl App {
             };
             let r = Rect::new(at.x + pad, y + p.u(6.0), at.w - 2 * pad, p.u(60.0));
             y += p.c.paragraph(hint, r, p.u(12.5), DIM) + p.u(20.0);
-            y - at.y
+            y.max(left_bottom) - at.y
         });
         self.list = list;
     }
@@ -2371,7 +2514,7 @@ fn left_in_shared(file: &std::path::Path) -> String {
 }
 
 fn start_label(frozen: bool) -> &'static str {
-    if frozen { "Resume" } else { "Start" }
+    if frozen { "Resume" } else { "Power on" }
 }
 
 #[cfg(test)]
@@ -2481,6 +2624,39 @@ mod tests {
             self.draw();
             guest
         }
+    }
+
+    #[test]
+    fn workspace_shortcuts_reach_the_picker_and_library() {
+        let mut phone = Phone::new();
+        phone.tap(Action::PickImage);
+        assert_eq!(phone.app.take_commands(), [Command::PickImage]);
+        phone.app.incoming("sample.ova", Image::Appliance);
+        phone.draw();
+        phone.tap(Action::Accept);
+        assert_eq!(phone.app.take_commands(), [Command::ImportAppliance]);
+        phone.app.report(Report::Done(String::new()));
+        phone.draw();
+        phone.tap(Action::Pick(Pick::Machines));
+        phone.tap(Action::Open(model::ALPINE));
+        assert_eq!(phone.app.machine().unwrap().id, model::ALPINE);
+        assert!(phone.app.sheet.is_none());
+        assert!(phone.app.key(Press { down: true, ctrl: true, code: 41, ..Default::default() }));
+        assert!(matches!(phone.app.screen, Screen::Snapshots(_)));
+    }
+
+    #[test]
+    fn tablet_keeps_machines_beside_the_workspace() {
+        let mut phone = Phone::new();
+        phone.size = (2560, 1600);
+        phone.draw();
+        let open = phone.place_of(&Action::Pick(Pick::Machines));
+        let machine = phone.place_of(&Action::Open(model::ALPINE));
+        assert!(machine.x >= open.right() && machine.y < open.bottom());
+        assert!(phone.app.key(Press { down: true, ctrl: true, code: 43, ..Default::default() }));
+        phone.draw();
+        phone.tap(Action::Open(model::ALPINE));
+        assert!(phone.app.sheet.is_none());
     }
 
     #[test]
@@ -2791,6 +2967,7 @@ mod tests {
         assert!(phone.app.console().is_none() && phone.app.windows.len() == 1);
         assert_eq!(phone.app.take_commands(), [Command::Keyboard(false)]);
         phone.keyboard = 0;
+        phone.draw();
         phone.tap(Action::Open(id));
         phone.tap(Action::Step(Field::Processors, 1));
         assert_eq!(phone.machine().cpus, 2);
@@ -3181,9 +3358,14 @@ mod tests {
         let debian = phone.app.library.machines[1].id;
         std::fs::write(phone.dir.join("alpine.qcow2"), b"disk").unwrap();
         save(&mut phone, "1-library");
+        phone.size = (2560, 1600);
+        save(&mut phone, "1-tablet");
+        phone.size = (1080, 2340);
+        phone.draw();
         phone.tap(Action::Pick(Pick::New));
         save(&mut phone, "2-new");
         phone.tap(Action::Close);
+        phone.tap(Action::Pick(Pick::Machines));
         phone.tap(Action::Open(windows));
         save(&mut phone, "3-machine");
         phone.tap(Action::Pick(Pick::Boot));
@@ -3204,6 +3386,8 @@ mod tests {
         phone.tap(Action::ShowMedia);
         save(&mut phone, "8-media");
         phone.key(4);
+        phone.tap(Action::Pick(Pick::Machines));
+        phone.tap(Action::Open(debian));
         phone.tap(Action::Start(debian));
         save(&mut phone, "9-starting");
         let guest = Fake::new(true);

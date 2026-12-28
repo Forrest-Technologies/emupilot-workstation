@@ -5,7 +5,7 @@
 
 EmuPilot Workstation is a cross-platform virtual machine manager, written in Rust on top of QEMU. It has a built-in MCP server, so Claude Code, Cursor, Codex and other MCP clients can use the same VMs you do.
 
-It runs on Windows, Linux, macOS and Android. The desktop app with its windows is for Windows so far. On Linux and macOS, the console runs the machines and serves AI agents, Hardware Inspector tools included. On Android it is also a terminal that runs [whole Linux systems without root](#android), next to Android's own commands and the hardware of the device. It is version 0.1 and still young.
+It runs on Windows, Linux, macOS and Android. Linux and macOS have a desktop preview and a serial console that also serves AI agents. On Android it is also a terminal that runs [whole Linux systems without root](#android), next to Android's own commands and the hardware of the device. It is version 0.1 and still young.
 
 ![The home screen, with buttons to create, open or import a machine and connect an AI agent](docs/screenshots/workspace.png)
 
@@ -178,8 +178,12 @@ It needs an ARM64 device with Android 9 or later. Download the APK from the [lat
 
 | Host | Status |
 | --- | --- |
-| Linux, x86_64 and ARM64 | Console for the machines and for AI agents (`emupilot-console mcp`), emulated. The builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. |
-| macOS, Intel and Apple Silicon | Console for the machines and for AI agents (`emupilot-console mcp`), emulated |
+| Linux, x86_64 and ARM64 | Desktop preview, serial console and MCP server. Optional KVM. The builds need glibc 2.39 or later, as in Ubuntu 24.04 and Debian 13. |
+| macOS, Intel and Apple Silicon | Desktop preview, serial console and MCP server. Optional Hypervisor.framework. |
+
+The Linux and macOS archives include both programs. Install QEMU, unpack the archive, and run `./emupilot-workstation`. On macOS you can also open **EmuPilot Workstation.app** in Finder. To build the desktop from source, run `cargo run --locked -p emupilot-desktop`. Create and import put machines in `~/EmuPilot`. Open accepts a saved `.ftvm` anywhere. Click a running guest to send input and press Ctrl+Alt to release it. Suspend or shut down running guests before exiting. Machines default to software emulation. For a matching guest CPU, turn on **Hardware virtualization** while powered off to request KVM on Linux or Hypervisor.framework on macOS. This requires a compatible QEMU build.
+
+The preview includes snapshots, clones, disk compression, live console controls and read-only hardware views. With EmuPilot Tools running, paste text into the captured guest and copy text back. To disable this, turn off **Share text clipboard with EmuPilot Tools** in the powered-off machine’s settings. Use **Connect an AI agent** to copy the MCP configuration for the running workstation. **Review permissions** controls which requests require your approval. Windows still has the full inspector, seamless windows and automatic updates. The separate serial console has its own MCP mode for headless use. Avoid managing the same VM in two processes.
 
 For the serial console, download `emupilot-console` for your system from the same release. You need `qemu-img` and `qemu-system-x86_64` on your PATH, and an x86_64 ISO that boots from BIOS and has a serial login. Alpine Virt works:
 

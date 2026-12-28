@@ -261,19 +261,29 @@ fn shared(app: &AndroidApp) -> Result<Option<String>> {
             "android.intent.action.SEND" => {
                 let key = env.new_string("android.intent.extra.STREAM")?;
                 let got = "(Ljava/lang/String;)Landroid/os/Parcelable;";
-                env.call_method(intent, "getParcelableExtra", got, &[JValue::Object(&key)])?.l()?
+                env.call_method(&intent, "getParcelableExtra", got, &[JValue::Object(&key)])?.l()?
             }
-            "android.intent.action.VIEW" => env.call_method(intent, "getData", "()Landroid/net/Uri;", &[])?.l()?,
+            "android.intent.action.VIEW" => env.call_method(&intent, "getData", "()Landroid/net/Uri;", &[])?.l()?,
             _ => return Ok(None),
         };
         ensure!(!uri.is_null() && env.is_instance_of(&uri, "android/net/Uri")?, "Share one image at a time.");
         let text = env.call_method(&uri, "toString", "()Ljava/lang/String;", &[])?.l()?;
         let text = String::from(env.get_string(&JString::from(text))?);
+        // Picking the same image twice is intentional. Resuming the same activity is not a new pick.
+        let key = env.new_string("emupilot.pick")?;
+        let pick = env
+            .call_method(&intent, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&key)])?
+            .l()?;
+        let identity = if pick.is_null() {
+            text.clone()
+        } else {
+            format!("{}:{}", text, String::from(env.get_string(&JString::from(pick))?))
+        };
         let mut asked = lock(&ASKED);
-        if *asked == text {
+        if *asked == identity {
             return Ok(None);
         }
-        asked.clone_from(&text);
+        *asked = identity;
         ensure!(
             text.starts_with("content:"),
             "This app cannot read what was shared. Share the file from a file manager."
@@ -804,6 +814,14 @@ impl Device {
         }
         for command in self.app.take_commands() {
             match command {
+                Command::PickImage => {
+                    if let Err(e) = on(&self.android, |env, activity| {
+                        env.call_method(activity, "pickImage", "()V", &[])?;
+                        Ok(())
+                    }) {
+                        self.fail(format!("{e:#}"));
+                    }
+                }
                 Command::Keyboard(true) => {
                     self.keyboard_seen = false;
                     let _ = java::keyboard(&self.android, true);
@@ -818,6 +836,13 @@ impl Device {
                     let dir = self.app.library.dir.clone();
                     self.work(move || match host::import(shared.file, &dir, name, x64) {
                         Ok(image) => Report::Imported(image),
+                        Err(e) => Report::Failed(format!("{e:#}")),
+                    });
+                }
+                Command::ImportAppliance => {
+                    let Some(shared) = self.shared() else { continue };
+                    self.with_home(move |home| match home.import_appliance(shared.file) {
+                        Ok(id) => Report::Arrived(id),
                         Err(e) => Report::Failed(format!("{e:#}")),
                     });
                 }
