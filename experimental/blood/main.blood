@@ -9,6 +9,10 @@ fn codes(values: Option<Vec<u64>>) -> str {
 
 pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random } fails { std.os.Errno, std.Overflow, std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
     let args = std.os.args()
+    if args.len() == 2 && args[0] == "--disk-merge" {
+        provide { Decoder, std.tasks.PoolTasks } { merge_helper(args[1])? }
+        return
+    }
     if args.len() == 2 && args[0] == "--disk-server" {
         provide { Decoder } { disk_helper(args[1])? }
         return

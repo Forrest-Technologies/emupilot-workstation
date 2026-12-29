@@ -1770,6 +1770,82 @@ def compare_packed_exports(profile):
                 (vm / "hidden.brimg").rename(base)
             if base.read_bytes() != image or (vm / disk["file"]).read_bytes() != overlay:
                 raise ValueError("Packed export changed a source disk")
+            # A commit folds the active layer into the frozen overlay. A fork must
+            # stream into both children and preserve the portable NBD backing URI.
+            saved = vm / "saved.ftvm"
+            key = uuid.UUID(config["id"]).hex
+
+            def edit(action, ident="", name=""):
+                result, _ = run(program, "snapshot", "\0".join([key, action, ident, name]).encode(), vm)
+                if result != (b"", b""):
+                    raise ValueError(f"Packed snapshot {action} failed for {program.name}: {result}")
+                return json.loads(saved.read_bytes()).get("snapshots", {}).get("current")
+
+            def write_layer(pattern):
+                # Write a whole cluster to a disposable child without a running NBD server.
+                child = json.loads(saved.read_bytes())["disks"][0]["file"]
+                parent = json.loads(subprocess.check_output(
+                    ["qemu-img", "info", "--output=json", child], cwd=vm, timeout=10))["backing-filename"]
+                tool("qemu-img", "rebase", "-u", "-b", "", child)
+                tool("qemu-io", "-f", "qcow2", "-c", f"write -P {pattern} {3 * block} {block}", child)
+                tool("qemu-img", "rebase", "-u", "-F", "qcow2", "-b", parent, child)
+
+            def verify_layer(pattern):
+                target = vm / f"merged-{pattern}.qcow2"
+                export("disk0", target)
+                expected[3 * block:4 * block] = bytes([pattern]) * block
+                (vm / "merged.raw").write_bytes(expected)
+                tool("qemu-img", "compare", "-q", target, "merged.raw")
+                target.unlink()
+                if base.read_bytes() != image:
+                    raise ValueError("Snapshot deletion modified the compressed base")
+
+            first = edit("take", name="First")
+            write_layer(44)
+            edit("delete", first)
+            verify_layer(44)
+            fork = edit("take", name="Fork")
+            write_layer(55)
+            second = edit("take", name="Second")
+            edit("restore", fork)
+            if program == PROGRAMS[1]:
+                # Interrupt the second stream, then retry with one child already rebased.
+                shim = vm / "qemu-img"
+                trace = vm / "merge-dirs"
+                shim.write_text(f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+trace = Path({str(trace)!r})
+if sys.argv[1] == "rebase" and "-u" not in sys.argv:
+    with trace.open("a") as log:
+        print(os.getcwd(), file=log)
+    if len(trace.read_text().splitlines()) == 2:
+        sys.exit(1)
+real = {shutil.which("qemu-img")!r}
+os.execv(real, [real, *sys.argv[1:]])
+""")
+                shim.chmod(0o700)
+                failed = subprocess.run([program, "snapshot"], cwd=vm, capture_output=True, check=True,
+                                        input="\0".join([key, "delete", fork, ""]).encode(), timeout=30,
+                                        env=dict(os.environ, PATH=str(vm) + os.pathsep + os.environ["PATH"]))
+                dirs = trace.read_text().splitlines()
+                if (failed.stderr or not failed.stdout.startswith(b"The snapshot could not be merged.")
+                        or len(dirs) != 2 or any(Path(name).exists() for name in dirs)):
+                    raise ValueError("Interrupted packed merge did not release its private helpers")
+                shim.unlink()
+            edit("delete", fork)
+            verify_layer(44)
+            edit("restore", second)
+            verify_layer(55)
+            # Repeat one level deeper, rebasing onto a local QCOW2 ancestor.
+            nested = edit("take", name="Nested")
+            write_layer(66)
+            leaf = edit("take", name="Leaf")
+            edit("restore", nested)
+            edit("delete", nested)
+            verify_layer(55)
+            edit("restore", leaf)
+            verify_layer(66)
             if program == PROGRAMS[1]:
                 if (vm / "emupilot.sock").read_bytes() != b"keep":
                     raise ValueError("Packed export touched a pre-existing socket path")

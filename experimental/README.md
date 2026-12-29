@@ -301,7 +301,11 @@ and passes the socket to QEMU without changing any backing filenames. QEMU conve
 the suite checks the resulting QCOW2, VMDK and OVF capacity against a
 resized fixture with guest writes. Launch tests exercise direct overlays and two successive
 snapshots, startup failures and a damaged base. The helper negotiates simple and structured replies, including allocation
-extents and first-extent queries. Multi-client serving and folding writes remain open.
+extents and first-extent queries. Offline snapshot deletion gives QEMU a private helper for up to two
+simultaneous reads of the compressed base while it merges QCOW2 layers.
+The comparison checks guest bytes after commit, branching, restore and
+retry after an interrupted merge. General multi-client serving and folding
+writes into the compressed base remain open.
 
 A full clone converts the source to a temporary sparse raw file in the new
 folder and writes a fresh compressed base. This requires room for the temporary

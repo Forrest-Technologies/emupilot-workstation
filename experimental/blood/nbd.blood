@@ -179,6 +179,29 @@ priv fn serve_disk(fd: std.os.Fd, file: std.os.Fd, image: PackedImage)
     }
 }
 
+priv fn read_connection(fd: std.os.Fd, path: str) -> bool
+    needs { std.sys.Net, std.sys.Fs, Decoder } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock) ?? { return false }
+    defer std.sys.Fs.close_quiet(move file)
+    let image = read_packed_image(file) ?? { return false }
+    (try serve_disk(fd, file, image)).is_ok()
+}
+
+// A safe rebase can read the old and new backing chains simultaneously.
+// The owning operation stops the helper when qemu-img exits.
+pub fn merge_helper(path: str)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, Decoder } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen_with_mode("emupilot.sock", 2, 384)?
+    defer std.sys.Net.close_quiet(move listener)
+    let first = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move first)
+    scope {
+        let job = fork { read_connection(first, path) }
+        if (try std.sys.Unix.accept(listener)) is .Ok(second) { let _ = read_connection(second, path); std.sys.Net.close_quiet(move second) }
+        let _ = job.join_ok()
+    }
+}
+
 pub fn disk_helper(path: str)
     needs { std.sys.Fs, std.sys.Unix, std.sys.Net, Decoder } fails { std.sys.IoError, std.Malformed } {
     let file = std.sys.Fs.open(path, .ReadNonBlock)?
@@ -229,7 +252,7 @@ fn PackedServer.close(move server: PackedServer) needs { std.sys.Fs, std.sys.Pro
     clear_server(dir)
 }
 
-fn start_disk_server(source: PackedSource) -> PackedServer
+fn start_disk_server(source: PackedSource, merge: bool = false) -> PackedServer
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.Malformed } {
     let dir = source.directory
@@ -237,7 +260,7 @@ fn start_disk_server(source: PackedSource) -> PackedServer
     errdefer clear_server(dir)
     let server = std.sys.command(std.sys.Process.self_path()?)
     server.cwd = dir.clone()
-    server.args = ["--disk-server", source.path.clone()]
+    server.args = [if merge { "--disk-merge" } else { "--disk-server" }, source.path.clone()]
     let child = std.sys.spawn_io(server, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
     })?
