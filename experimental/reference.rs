@@ -142,11 +142,11 @@ fn main() {
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
         "inspect-processor" | "inspect-pci" | "inspect-map" | "inspect-property" => print!("{}", inspector::report(&mode, text())),
-        "import-review" | "import-machine" => {
+        "import-review" | "import-machine" | "import-packed" => {
             let spec = emupilot_core::ovf::Import::read(std::path::Path::new(text())).unwrap();
-            if mode == "import-machine" {
+            if mode != "import-review" {
                 let qemu = emupilot_core::host::Qemu::locate(None).unwrap();
-                print!("{}", spec.create(&qemu, &std::env::current_dir().unwrap(), false, &|_| {}).unwrap().display());
+                print!("{}", spec.create(&qemu, &std::env::current_dir().unwrap(), mode == "import-packed", &|_| {}).unwrap().display());
             } else {
                 let buses: Vec<_> = spec.disks.iter().map(|d| d.bus).collect();
                 print!(
@@ -516,7 +516,7 @@ fn main() {
         }
         "disk" => disk_cycle(),
         "vm-arm64" | "vm-x64" => lifecycle(mode == "vm-arm64"),
-        "cloud-cache" | "cloud-install" => {
+        "cloud-cache" | "cloud-install" | "cloud-packed" => {
             use emupilot_core::{
                 cloud, download,
                 library::{NewDisk, NewVm},
@@ -538,6 +538,7 @@ fn main() {
             }
             let mut spec = NewVm::recommended(image.system(), "Cloud test", root.join("Cloud test"), 4);
             spec.disk = NewDisk::Copy { from, min_gib: 2 };
+            spec.compressed = mode == "cloud-packed";
             let account = Account { user: "fixture".into(), password: "fixture \"雪\"".into(), ..Default::default() };
             let answers = Answers { account, locale: "en-US".into(), ..Default::default() };
             setup::build(spec, &Qemu::locate(None).unwrap(), Some(&answers), None).unwrap();

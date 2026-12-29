@@ -1333,33 +1333,47 @@ ethernet1.connectionType = "bridged"
         for source in [raw, vmx, xml, archive, *loose]:
             request = os.fsencode(source)
             compare("import-review", request, cwd=root)
-            configs = []
-            for program in PROGRAMS:
-                target = root / program.name / source.suffix
-                target.mkdir(parents=True)
-                if source == raw:
-                    (target / raw.stem).mkdir()
-                (out, err), _ = run(program, "import-machine", request, target)
-                saved = Path(os.fsdecode(out))
-                if err or saved.parent.parent != target or not saved.is_file():
-                    raise ValueError(f"Unexpected import destination {saved} {err!r}")
-                shutil.copyfile(saved, target / "saved.ftvm")
-                config = json.loads(run(PROGRAMS[0], "snapshot-config", b"", target)[0][0])
-                uuid.UUID(config.pop("id"))
-                for nic in config["nics"]:
-                    del nic["mac"]
-                configs.append(config)
-                expected = {saved.name}
-                for image in config["disks"]:
-                    expected.add(image["file"])
-                    reference = raw if source == raw or source in loose or image["id"] == "disk1" else disk
-                    subprocess.run(["qemu-img", "compare", "-q", "-f", reference.suffix[1:], "-F", "qcow2",
-                                    reference, saved.parent / image["file"]], check=True, timeout=30)
-                if expected != {p.name for p in saved.parent.iterdir()}:
-                    raise ValueError("Unexpected temporary import files")
-            if configs[0] != configs[1]:
-                raise ValueError({k: [c.get(k) for c in configs] for k in configs[0].keys() | configs[1].keys()
-                                  if configs[0].get(k) != configs[1].get(k)})
+            for mode in ("import-machine", "import-packed"):
+                configs = []
+                for program in PROGRAMS:
+                    target = root / program.name / mode / source.suffix
+                    target.mkdir(parents=True)
+                    if source == raw:
+                        (target / raw.stem).mkdir()
+                    (out, err), _ = run(program, mode, request, target)
+                    saved = Path(os.fsdecode(out))
+                    if err or saved.parent.parent != target or not saved.is_file():
+                        raise ValueError(f"Unexpected import destination {saved} {err!r}")
+                    shutil.copyfile(saved, target / "saved.ftvm")
+                    config = json.loads(run(PROGRAMS[0], "snapshot-config", b"", target)[0][0])
+                    identity = uuid.UUID(config.pop("id")).hex
+                    for nic in config["nics"]:
+                        del nic["mac"]
+                    configs.append(config)
+                    expected = {saved.name}
+                    for image in config["disks"]:
+                        expected.add(image["file"])
+                        reference = raw if source == raw or source in loose or image["id"] == "disk1" else disk
+                        converted = saved.parent / image["file"]
+                        if mode == "import-packed":
+                            expected.add(image["compressed"])
+                            converted = target / (image["id"] + ".qcow2")
+                            export = "\0".join([identity, image["id"], str(converted)]).encode()
+                            shutil.copyfile(saved, saved.parent / "saved.ftvm")
+                            result, _ = run(PROGRAMS[1], "export", export, saved.parent)
+                            if result != (b"", b""):
+                                raise ValueError(f"Cannot read compressed import {result}")
+                            (saved.parent / "saved.ftvm").unlink()
+                            (saved.parent / ".saved.ftvm.lock").unlink(missing_ok=True)
+                        subprocess.run(["qemu-img", "compare", "-q", "-f", reference.suffix[1:], "-F", "qcow2",
+                                        reference, converted], check=True, timeout=30)
+                    if mode == "import-packed" and program == PROGRAMS[0] and (saved.parent / "emupilot.sock").is_socket():
+                        expected.add("emupilot.sock")
+                    if expected != {p.name for p in saved.parent.iterdir()}:
+                        raise ValueError(f"Unexpected {program.name} files after {mode} for {source.name}")
+                if configs[0] != configs[1]:
+                    raise ValueError({k: [c.get(k) for c in configs] for k in configs[0].keys() | configs[1].keys()
+                                      if configs[0].get(k) != configs[1].get(k)})
         if any(p.read_bytes() != data for p, data in originals.items()):
             raise ValueError("Import changed the source")
         target = root / "rejected"
@@ -1375,10 +1389,11 @@ ethernet1.connectionType = "bridged"
             raise ValueError("Invalid memory was accepted")
         for name in ["missing.raw", "../outside.raw", "alias.raw", layer.name]:
             xml.write_text(originals[xml].decode().replace(raw.name, name))
-            proc = subprocess.run([PROGRAMS[1], "import-machine"], input=os.fsencode(xml), cwd=target,
-                                  capture_output=True, timeout=30)
-            if proc.returncode <= 0 or any(target.iterdir()):
-                raise ValueError(f"Import did not reject and clean up {name}")
+            for mode in ("import-machine", "import-packed"):
+                proc = subprocess.run([PROGRAMS[1], mode], input=os.fsencode(xml), cwd=target,
+                                      capture_output=True, timeout=30)
+                if proc.returncode <= 0 or any(target.iterdir()):
+                    raise ValueError(f"{mode} did not reject and clean up {name}")
 
 
 def compare_deletions():
@@ -2581,7 +2596,7 @@ def main():
     compare("media", media)
     live = []
     if os.name == "posix" and shutil.which("qemu-img"):
-        live.append("cloud-install")
+        live.extend(["cloud-install", "cloud-packed"])
     for mode, binary in [("vm-arm64", "qemu-system-aarch64"), ("vm-x64", "qemu-system-x86_64")]:
         if not shutil.which(binary):
             if args.require_qemu:
@@ -2611,7 +2626,7 @@ def main():
         live.append(compare_storage())
         live.append("storage")
         compare_imports()
-        live.append("import")
+        live.extend(["import", "import-packed"])
         compare_exports()
         live.append("export")
         compare_clones()

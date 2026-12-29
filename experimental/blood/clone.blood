@@ -125,16 +125,10 @@ priv fn clone_files(request: CloneRequest, original: str, selected: CloneSource,
             let partial = "$target/.${new_uuid()?}.partial"
             let disk = DiskChoice { file: frozen.clone(), id: from[i].id.clone(), packed: true, base: from[i].base.clone() }
             let size = export_disk(source, disk, raw, false, request.qemu, true)?
-            let ranges = snap_image(target, ["map", "--output=json", "-f", "raw", raw.clone()], request.qemu)?
             defer cleanup(partial)
-            let key = pack_raw(raw, partial, size, ranges)?
-            let packed = packed_image(partial)?
-            if packed.key != key || packed.size != size { fail std.Malformed { at: 0 } }
+            cover_raw(raw, size, partial, temp, 0, request.qemu)?
             std.os.link(partial, base)?
             outputs.push(move base)
-            let address = "nbd+unix:///$key?socket=emupilot.sock"
-            let _ = snap_image(target, ["create", "-q", "-u", "-f", "qcow2", "-b", address,
-                "-F", "raw", temp.clone(), "$size"], request.qemu)?
         } else {
             let _ = copy_image(source, frozen, temp, false, request.qemu)?
         }

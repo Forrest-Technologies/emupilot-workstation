@@ -109,7 +109,7 @@ fn pick_iso() -> Msg needs { std.sys.Fs, std.sys.Process } {
 }
 
 fn submit(folder: str, draft: emupilot.Draft, account: Option<emupilot.Account>, qemu_dir: str) -> Msg
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.os.Libc, emupilot.Encoder, emupilot.Decoder } {
     let error = emupilot.create_machine(folder, draft, account, emupilot.Qemu { directory: qemu_dir.clone() }) ?? {
         return .Failed { reason: "Cannot create the machine. Check QEMU, disk space and folder permissions." }
     }

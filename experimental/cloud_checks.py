@@ -73,7 +73,7 @@ case "$1" in
 """
 
 
-def _run(program, root, guest, data, expected, *, install=False, offline=False, damaged=False, reuse=False, reset=None):
+def _run(program, root, guest, data, expected, *, install=False, packed=False, offline=False, damaged=False, reuse=False, reset=None):
     listings, image, digest = _sources(guest, data)
     filename = f"{guest}-{digest[:16]}.qcow2"
     routes = {}
@@ -109,7 +109,7 @@ def _run(program, root, guest, data, expected, *, install=False, offline=False, 
     curl.chmod(0o700)
     log = root / "requests"
     log.write_text("")
-    mode = "cloud-install" if install else "cloud-cache"
+    mode = "cloud-packed" if packed else "cloud-install" if install else "cloud-cache"
     proc = subprocess.run([program, mode], input=guest.encode(), cwd=root, timeout=30, capture_output=True,
                           env={"HOME": str(root), "PATH": str(curl.parent), "TMPDIR": str(root)})
     result = "failed" if damaged or (offline and not expected) else filename
@@ -206,12 +206,12 @@ def _seed(image):
     return uuid.UUID(meta[1]), json.loads(body)
 
 
-def _install(program, guest, qemu, source, identifiers):
+def _install(program, guest, qemu, source, identifiers, packed):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "bin").mkdir()
         (root / "bin" / "qemu-img").symlink_to(qemu)
-        _run(program, root, guest, source, {}, install=True)
+        _run(program, root, guest, source, {}, install=True, packed=packed)
         folder = root / "Cloud test"
         disk = folder / "Cloud test.qcow2"
         config = json.loads((folder / "Cloud test.ftvm").read_bytes())
@@ -220,9 +220,27 @@ def _install(program, guest, qemu, source, identifiers):
             if not re.fullmatch("52:54:00(:[0-9a-f]{2}){3}", nic.pop("mac")):
                 raise ValueError("Invalid cloud MAC")
         info = json.loads(subprocess.check_output([qemu, "info", "--output=json", disk], timeout=30))
-        if info["format"] != "qcow2" or info["virtual-size"] != 2 << 30 or "backing-filename" in info:
-            raise ValueError("Expected a standalone 2 GiB cloud disk")
-        subprocess.run([qemu, "check", "-q", disk], timeout=30, check=True)
+        if info["format"] != "qcow2" or info["virtual-size"] != 2 << 30:
+            raise ValueError("Expected a 2 GiB cloud disk")
+        if packed:
+            base = (folder / config["disks"][0]["compressed"]).read_bytes()
+            if int.from_bytes(base[40:48], "little") != 16 << 20 or len(base) <= 8192:
+                raise ValueError("Compressed cloud base lost its source size or data")
+            if info.get("backing-filename") != f"nbd+unix:///{base[16:32].hex()}?socket=emupilot.sock":
+                raise ValueError("Wrong compressed cloud overlay backing")
+            (folder / "Cloud test.ftvm").rename(folder / "saved.ftvm")
+            copy = root / "export.qcow2"
+            request = "\0".join([machine.hex, config["disks"][0]["id"], str(copy)]).encode()
+            proc = subprocess.run([program, "export"], input=request, cwd=folder, capture_output=True, timeout=30)
+            if proc.returncode or proc.stdout or proc.stderr:
+                raise ValueError(f"{program.name} could not export compressed install")
+            original = root / "original.qcow2"
+            original.write_bytes(source)
+            subprocess.run([qemu, "compare", "-q", original, copy], check=True, timeout=30)
+        else:
+            if "backing-filename" in info:
+                raise ValueError("Expected a standalone cloud disk")
+            subprocess.run([qemu, "check", "-q", disk], timeout=30, check=True)
         instance, cloud = _seed((folder / "Cloud test-setup.img").read_bytes())
         for identifier in (machine, instance):
             if identifier.version != 4 or identifier in identifiers:
@@ -260,10 +278,16 @@ def check_cloud(programs):
         return
     with tempfile.TemporaryDirectory() as tmp:
         disk = Path(tmp) / "source.qcow2"
-        subprocess.run([qemu, "create", "-q", "-f", "qcow2", disk, "16M"], check=True, timeout=30)
+        raw = Path(tmp) / "source.raw"
+        with raw.open("wb") as stream:
+            stream.truncate(16 << 20)
+            stream.seek(131072)
+            stream.write(bytes([55]) * 4096)
+        subprocess.run([qemu, "convert", "-f", "raw", "-O", "qcow2", raw, disk], check=True, timeout=30)
         source = disk.read_bytes()
     identifiers = set()
     for guest in ("alpine-arm64", "debian-x64"):
-        rust, blood = [_install(program, guest, qemu, source, identifiers) for program in programs]
-        if rust != blood:
-            raise ValueError(f"{guest} cloud machine or cloud-config mismatch")
+        for packed in (False, True):
+            rust, blood = [_install(program, guest, qemu, source, identifiers, packed) for program in programs]
+            if rust != blood:
+                raise ValueError(f"{guest} cloud machine or cloud-config mismatch (compressed={packed})")

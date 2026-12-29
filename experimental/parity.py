@@ -47,10 +47,10 @@ def port_units(port):
         "qmp.blood": ["processor.blood", "memory_map.blood", "objects.blood", "pci.blood", "keys.blood", "lan.blood", "hardware.blood", "options.blood", "snapshot.blood", "monitor.blood", "runtime.blood", "rfb.blood", "devices.blood"],
         "iso.blood": ["volume.blood"],
         "library.blood": ["writer.blood", "packed.blood", "nbd.blood", "discovery.blood", "configuration.blood", "clone.blood", "live_clone.blood", "delete.blood", "export.blood", "ovf.blood"],
-        "ovf.blood": ["nbd.blood", "packed.blood", "appliance.blood", "descriptor.blood", "ova.blood", "vmx.blood", "configuration.blood", "model.blood", "snapshot.blood", "export.blood", "hardware.blood", "catalog.blood", "launch.blood", "volume.blood"],
+        "ovf.blood": ["writer.blood", "nbd.blood", "packed.blood", "appliance.blood", "descriptor.blood", "ova.blood", "vmx.blood", "configuration.blood", "model.blood", "snapshot.blood", "export.blood", "hardware.blood", "catalog.blood", "launch.blood", "volume.blood"],
         "image.blood": ["writer.blood", "nbd.blood", "export.blood", "packed.blood", "configuration.blood", "import.blood"],
         "settings.blood": ["binary.blood"],
-        "cloud.blood": ["distribution.blood", "cache.blood"],
+        "cloud.blood": ["configuration.blood", "writer.blood", "packed.blood", "distribution.blood", "cache.blood"],
         "setup.blood": ["seed.blood", "binary.blood", "configuration.blood"],
     }
     return [port, *shared.get(port, [])]

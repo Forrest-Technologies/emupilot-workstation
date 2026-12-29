@@ -19,6 +19,7 @@ pub struct Appliance {
     notes: Vec<str> = [],
     archive: str = "",
     packaged: bool = false,
+    compress: bool = false,
 }
 
 fn matched_profile(text: str) -> str {
@@ -130,7 +131,11 @@ priv fn imported_config(spec: Appliance, name: str) -> str needs { std.sys.Rando
     for i in 0..spec.disks.len() {
         let file = std.json.encode(imported_disk(name, i))
         let bus = std.json.encode(spec.disks[i].bus)
-        disks.push("{\"id\":\"disk$i\",\"file\":$file,\"bus\":$bus,\"independent\":false}")
+        let extra = if spec.compress {
+            let packed = std.json.encode("${snap_stem(imported_disk(name, i))}.brimg")
+            ",\"compressed\":$packed"
+        } else { "" }
+        disks.push("{\"id\":\"disk$i\",\"file\":$file,\"bus\":$bus,\"independent\":false$extra}")
     }
     let nics = Vec.new<str>()
     for i in 0..spec.networks.len() {
@@ -142,12 +147,20 @@ priv fn imported_config(spec: Appliance, name: str) -> str needs { std.sys.Rando
     snap_set(snap_set(cfg, "disks", snap_array(disks))?, "nics", snap_array(nics))?
 }
 
-priv fn import_drive(source: str, target: str, packaged: bool, qemu: Qemu) needs { std.sys.Fs, std.sys.Process }
-    fails { std.Malformed, std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+priv fn import_drive(source: str, target: str, packaged: bool, qemu: Qemu, base: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Encoder, Decoder }
+    fails { std.Malformed, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.os.Errno } {
     let folder = parent_dir(source)
     let parts = source.split("/")
     let file = parts[parts.len() - 1]
-    let _ = copy_image(folder, file, target, false, qemu, packaged)?
+    if base.is_empty() {
+        let _ = copy_image(folder, file, target, false, qemu, packaged)?
+        return
+    }
+    let raw = "$target.raw"
+    defer cleanup(raw)
+    let capacity = copy_image(folder, file, raw, false, qemu, packaged, true)?
+    cover_raw(raw, capacity, base, target, 0, qemu)?
 }
 
 fn ensure_location(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -161,7 +174,7 @@ fn ensure_location(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, st
 }
 
 pub fn import_appliance(spec: Appliance, parent: str, qemu: Qemu = Qemu {}) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, Encoder, Decoder }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero, std.os.Errno } {
     qemu.require_image_tool()?
     let trimmed = std.text.trim(spec.name)
@@ -188,14 +201,21 @@ pub fn import_appliance(spec: Appliance, parent: str, qemu: Qemu = Qemu {}) -> s
         let target = "$folder/${imported_disk(name, i)}"
         let temp = "$folder/.${new_uuid()?}.qcow2"
         defer cleanup(temp)
+        let packed = if spec.compress { "$temp.partial" } else { "" }
+        defer { if spec.compress { cleanup(packed) } }
         if spec.archive.is_empty() {
-            import_drive(disk.file, temp, spec.packaged, qemu)?
+            import_drive(disk.file, temp, spec.packaged, qemu, packed)?
         } else {
             let ext = std.text.rfind(disk.file, ".") ?? disk.file.len()
             let source = "$folder/import-${new_uuid()?}${disk.file[ext..disk.file.len()]}"
             copy_file_range(spec.archive, disk.offset, disk.size, source)?
             defer cleanup(source)
-            import_drive(source, temp, true, qemu)?
+            import_drive(source, temp, true, qemu, packed)?
+        }
+        if spec.compress {
+            let path = "$folder/${snap_stem(target)}.brimg"
+            std.os.link(packed, path)?
+            outputs.push(move path)
         }
         std.os.link(temp, target)?
         outputs.push(target.clone())

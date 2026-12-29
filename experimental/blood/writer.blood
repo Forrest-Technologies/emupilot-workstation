@@ -115,3 +115,32 @@ test "Brotli writer verifies a complete block and falls back when storage is too
         assert pack_bytes(raw, mut small, mut check) == 0
     }
 }
+
+// The overlay may grow beyond the imported base. Encode only the source
+// capacity, so unused space in a new machine does not inflate its base.
+priv fn pack_import(source: str, target: str, disk: str, minimum: u64, qemu: Qemu)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Encoder, Decoder }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.os.Errno } {
+    let format = source_format(source)?
+    if format == "dependent" { fail std.Malformed { at: 0 } }
+    let info = image_command(["info", "--output=json", "-f", format.clone(), source.clone()], qemu)?
+    let root = std.json.Cursor.new(info)
+    if root.get_field("backing-filename")?.is_some() { fail std.Malformed { at: 0 } }
+    let size = root.field("virtual-size")?.as_u64()?
+    let raw = "${parent_dir(target)}/.${new_uuid()?}.raw"
+    defer cleanup(raw)
+    let _ = image_command(["convert", "-O", "raw", "-f", format.clone(), source.clone(), raw.clone()], qemu)?
+    cover_raw(raw, size, target, disk, minimum, qemu)?
+}
+
+priv fn cover_raw(raw: str, size: u64, target: str, disk: str, minimum: u64, qemu: Qemu)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, Encoder, Decoder }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.os.Errno } {
+    let ranges = image_command(["map", "--output=json", "-f", "raw", raw.clone()], qemu)?
+    let key = pack_raw(raw, target, size, ranges)?
+    let base = packed_image(target)?
+    if base.size != size || base.key != key { fail std.Malformed { at: 0 } }
+    let backing = "nbd+unix:///$key?socket=emupilot.sock"
+    let capacity = std.num.max(minimum, size)
+    let _ = image_command(["create", "-q", "-u", "-f", "qcow2", "-b", backing, "-F", "raw", disk.clone(), "$capacity"], qemu)?
+}

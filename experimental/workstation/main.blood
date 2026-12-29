@@ -3,7 +3,7 @@ namespace workstation
 pub enum Msg {
     SearchFocus { focused: bool }, CaptureGuest, CaptureOptions { value: Capture },
     ClosePolicy { choice: OnClose }, Networks, NetworkField { index: u64, value: str }, ApplyNetworks, CloseNetworks,
-    Import, ImportName { value: str }, Location { value: str }, BrowseImport,
+    Import, ImportCompression { value: bool }, ImportName { value: str }, Location { value: str }, BrowseImport,
     ImportGuest { profile: str }, Firmware { value: str }, Convert,
     CloneName { value: str }, Linked { value: bool }, CloneMachine { index: u64 },
     DeleteMachine { index: u64 },
@@ -470,7 +470,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         },
         .Import => s.importing = .Some(.Pick),
-        .ImportName { .. } | .Location { .. } | .BrowseImport | .ImportGuest { .. } | .Firmware { .. } | .Convert => {},
+        .ImportCompression { .. } | .ImportName { .. } | .Location { .. } | .BrowseImport | .ImportGuest { .. } | .Firmware { .. } | .Convert => {},
         .CloneName { value } => s.clone_name = move value,
         .Linked { value } => s.linked = value,
         .CloneMachine { index } => request_clone(mut s, index),
@@ -770,7 +770,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
             }
             if check_destination(mut state) { runner.invalidate(ui.app.MAIN) }
             if state.importing.take() is .Some(action) {
-                provide { std.tasks.PoolTasks } {
+                provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
                     run_import(mut runner, mut state, mut sessions, small, action, folder)
                 }
                 runner.invalidate(ui.app.MAIN)
@@ -877,7 +877,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                 let draft = state.draft.clone()
                 let destination = state.machine_folder.clone()
                 let qemu_dir = state.qemu_dir.clone()
-                let result = provide { std.tasks.PoolTasks } {
+                let result = provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
                     scope {
                         let job = fork { submit(destination, draft, account, qemu_dir) }
                         while !job.is_finished() {

@@ -71,7 +71,7 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         draft.segment = "Lab \"A\""
         draft.nic = "usb-net"
         draft.iso = "/Volumes/Guest 雪.iso"
-        let problem = create_machine(".", draft, .None)?
+        let problem = provide { Encoder, Decoder } { create_machine(".", draft, .None)? }
         if !problem.is_empty() { std.sys.Stdio.write_out(problem)? }
         return
     }
@@ -105,13 +105,15 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         std.sys.Stdio.write_out(ovf_document(input.view_of(), disks)?)?
         return
     }
-    if mode == "import-review" || mode == "import-machine" {
+    if mode == "import-review" || mode == "import-machine" || mode == "import-packed" {
         let cmd = std.sys.command("uname")
         cmd.args = ["-m"]
         let arch = std.text.trim(std.sys.Process.run(cmd)?.stdout)
         let spec = read_appliance(input.to_str()?, arch == "arm64" || arch == "aarch64")?
-        if mode == "import-machine" {
-            std.sys.Stdio.write_out(import_appliance(spec, std.sys.Fs.resolve(".")?)?)?
+        if mode != "import-review" {
+            spec.compress = mode == "import-packed"
+            let path = provide { Encoder, Decoder } { import_appliance(spec, std.sys.Fs.resolve(".")?)? }
+            std.sys.Stdio.write_out(path)?
         } else {
             let buses = Vec.new<str>()
             for disk in spec.disks { buses.push(std.json.encode(disk.bus)) }
@@ -325,7 +327,7 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         std.sys.Stdio.write_out(saved_cycle(input.to_str()?)?)?
         return
     }
-    if mode == "cloud-cache" || mode == "cloud-install" {
+    if mode == "cloud-cache" || mode == "cloud-install" || mode == "cloud-packed" {
         let guest = input.to_str()?
         if mode == "cloud-cache" {
             let (path, _) = cloud_disk(".images", guest)?
@@ -339,7 +341,8 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
             draft.name = "Cloud test"
             draft.gib = 2
             let account = Account { user: "fixture", password: "fixture \"雪\"" }
-            let problem = create_machine(".", draft, .Some(move account))?
+            draft.compressed = mode == "cloud-packed"
+            let problem = provide { Encoder, Decoder } { create_machine(".", draft, .Some(move account))? }
             if !problem.is_empty() { std.sys.Stdio.write_out("failed")? }
             return
         }
@@ -406,7 +409,7 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
             std.sys.Stdio.write_out(result)?
         },
         "type" => std.sys.Stdio.write_out(codes(us_layout(input.to_str()?)))?,
-        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|cloud|cloud-cache|cloud-install|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|cloud|cloud-cache|cloud-install|cloud-packed|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
     }
 }
 

@@ -35,8 +35,8 @@ Keep the workspace and machine destination private. The cloud-init setup disk in
 the guest password in plain text. The masked password field supports typing, cursor
 movement, drag and keyboard selection, deletion and explicit Cmd+V or Ctrl+V
 paste while focused. Copy leaves the clipboard unchanged. Cut removes the
-selection without exporting it. Installed images currently require compression
-to be off.
+selection without exporting it. Select **Compress disk** to store the installed image in a compressed
+base with a writable overlay.
 
 Open a machine (Ctrl+O) selects a saved configuration. File → Scan for Virtual
 Machines adds configurations from a folder. Both use the macOS chooser
@@ -91,11 +91,13 @@ Choose **Import a machine** from Home or File to review a trusted VMX, OVF,
 OVA or loose disk. Check the name, location, guest and firmware before choosing
 **Import**. Escape dismisses the guest list first, then cancels the review.
 Conversion creates a new folder with QCOW2 disks and opens the machine.
+**Keep the disks compressed to save space** creates independent compressed
+bases and writable QCOW2 overlays. Leave it unchecked for standalone disks.
 Keep the source unchanged until conversion finishes. The destination must
 support hard links. The desktop importer supports raw, QCOW2, standalone
 sparse VMDK, VDI, VHD and VHDX. OVF disk references must be plain names.
 The XML reader accepts a subset of XML and the archive reader expects plain
-tar entries. Descriptor reads are limited to 16 MiB. Compression, multipart
+tar entries. Descriptor reads are limited to 16 MiB. Multipart
 disks, external data and packaged backing chains are unsupported.
 
 The powered-off machine view offers **Export** beside each disk and **Export
@@ -103,7 +105,7 @@ to OVF** below the disks. Choose a new filename for a standalone QCOW2 copy
 or a parent folder for a new machine-named folder with an OVF descriptor and
 stream-optimized VMDKs. Local QCOW2 layers are flattened. Raw and standalone
 sparse VMDK, VDI and VHDX sources are also supported. Keep the source
-unchanged during conversion. Packed disks, external data files and split VMDKs
+unchanged during conversion. External data files and split VMDKs
 remain unsupported. Single-disk export needs a destination with hard links.
 
 To make an independent copy, power off the machine, enter a **Clone name**
@@ -263,10 +265,10 @@ network adapters and board options. It does not implement the full saved VM sche
 The `cloud` mode compares the names and sizes of the 13 available installed images.
 On POSIX, `compare.py` uses isolated curl fixtures to exercise `cloud-cache`
 for every image, including offline use, corrupt replacements, range retries
-and cache reuse. With qemu-img, `cloud-install` compares Alpine ARM64 and
+and cache reuse. With qemu-img, `cloud-install` and `cloud-packed` compare Alpine ARM64 and
 Debian x64 configurations, disk size and integrity, and the contents of
 the CIDATA volumes. These checks do not download or boot real operating systems.
-Running either mode directly with a guest ID on stdin contacts the distribution.
+Running these modes directly with a guest ID on stdin contacts the distribution.
 Run them only in a disposable workspace. The installation fixture uses a known
 test account and must stay isolated from networks.
 The `catalog`, `media` and `hardware` modes compare guest defaults, label detection,
@@ -414,7 +416,7 @@ Each CI host publishes its own gap analysis in the job summary.
 1. Fetch the current integration branch and run the pre-PR check above with
    `--require-qemu`. Check the toolchain identities, the branch delta and
    skipped cases in the generated report before interpreting any timings.
-2. Extend appliance import to multipart images, packed storage and live progress.
+2. Extend appliance import to multipart images and live progress.
    Verify name collisions and round trips with unknown JSON fields.
 3. Verify native chooser, cancellation, resizing and keyboard focus in a
    running window. Verify interactive guest login and implement editing. Verify native close and save failures.
