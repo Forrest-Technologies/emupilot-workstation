@@ -126,3 +126,62 @@ pub fn disk_helper(path: str)
     defer std.sys.Net.close_quiet(move fd)
     serve_disk(fd, file, image)?
 }
+
+struct PackedSource {
+    depth: u64,
+    path: str,
+    key: str,
+    directory: str,
+}
+
+fn packed_source(folder: str, disk: DiskChoice, directory: str) -> PackedSource
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !snap_local(disk.base) || !std.text.lower(disk.base).ends_with(".brimg") || !snap_local(disk.file) {
+        fail std.Malformed { at: 0 }
+    }
+    let root = std.sys.Fs.resolve(folder)?
+    let path = "$root/${disk.base}"
+    if std.sys.Fs.lstat(path)?.kind != .File { fail std.Malformed { at: 0 } }
+    let image = packed_image(path)?
+    let expected = "nbd+unix:///${image.key}?socket=emupilot.sock"
+    let depth: u64 = 0
+    if inspect_chain(root, disk.file, expected, mut depth)? != "packed" { fail std.Malformed { at: 0 } }
+    PackedSource { depth, path, key: image.key.clone(), directory: directory.clone() }
+}
+
+linear struct PackedServer {
+    child: std.sys.IoChild,
+    dir: str,
+}
+
+priv fn clear_server(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    cleanup("$dir/emupilot.sock")
+    if (try std.os.rmdir(dir)).is_err() { std.sys.Stdio.eprintln("Could not remove $dir") }
+}
+
+fn PackedServer.close(move server: PackedServer) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let PackedServer { child, dir } = move server
+    child.abort()
+    clear_server(dir)
+}
+
+fn start_disk_server(source: PackedSource) -> PackedServer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed } {
+    let dir = source.directory
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    errdefer clear_server(dir)
+    let server = std.sys.command(std.sys.Process.self_path()?)
+    server.cwd = dir.clone()
+    server.args = ["--disk-server", source.path.clone()]
+    let child = std.sys.spawn_io(server, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    errdefer child.abort()
+    let started = std.sys.Clock.now()
+    while !std.sys.Fs.exists("$dir/emupilot.sock")? {
+        if child.try_wait()?.is_some() || std.sys.Clock.now() - started > 30000000000 { fail std.Malformed { at: 0 } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    PackedServer { child: move child, dir: dir.clone() }
+}

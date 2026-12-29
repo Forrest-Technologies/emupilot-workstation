@@ -36,7 +36,7 @@ PORTS = {
 
 def port_units(port):
     shared = {
-        "launch.blood": ["catalog.blood", "lan.blood", "networks.blood"],
+        "launch.blood": ["nbd.blood", "packed.blood", "export.blood", "runtime.blood", "guest.blood", "catalog.blood", "lan.blood", "networks.blood"],
         "networks.blood": ["model.blood", "launch.blood", "runtime.blood"],
         "lan.blood": ["launch.blood", "runtime.blood", "devices.blood"],
         "model.blood": ["options.blood", "hardware.blood"],

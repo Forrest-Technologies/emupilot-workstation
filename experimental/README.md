@@ -210,8 +210,8 @@ you close a tab or quit while guests are running. Ask me is the default.
 Run in Background keeps the workstation process responsible for QEMU.
 Power Off stops the affected guests without asking and loses unsaved work.
 A failed snapshot or revert cancels the pending close and displays the error. There is no recovery after losing that process.
-Do not run the same VM simultaneously in Rust and Blood. Serial ports,
-custom arguments and compressed disks are unsupported. Guest tools, AutoProtect and hardware editing
+Do not run the same VM simultaneously in Rust and Blood. Serial ports and
+custom arguments are unsupported. Guest tools, AutoProtect and hardware editing
 are incomplete. Only use a disposable copy with networking disabled for boot tests.
 On a Mac with Metal, run `python3 experimental/check-window.py` after the build
 to check native renders, restart behavior and preference isolation. The preview checks the
@@ -288,11 +288,12 @@ checks both header generations, interrupted writes, sparse indexes and
 duplicate records against Rust. Blood verifies block checksums and the Brotli
 window before decoding with macOS Compression or Linux libbrotlidec
 (install libbrotli-dev on Debian or Ubuntu). Block tests compare exact bytes
-and invalid streams. For powered-off export, Blood serves a direct packed
-base over a private read-only NBD socket. QEMU converts the overlay and
+and invalid streams. Blood serves each packed base over its own private read-only
+NBD socket for export and VM launch. It validates the local QCOW2 chain
+and passes the socket to QEMU without changing any backing filenames. QEMU converts the overlay and
 the suite checks the resulting QCOW2, VMDK and OVF capacity against a
-resized fixture with guest writes. Normal VM launch, extra snapshot layers,
-multi-client serving, structured replies and folding writes remain open. Run
+resized fixture with guest writes. Launch tests exercise direct overlays and two successive
+snapshots, startup failures and a damaged base. Multi-client serving, structured replies and folding writes remain open. Run
 creation modes only in private, empty temporary folders.
 
 The storage comparison exercises existing files inside and outside the VM

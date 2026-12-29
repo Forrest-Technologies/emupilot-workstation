@@ -2286,6 +2286,36 @@ def compare_inspector():
         compare("inspect-property", json.dumps(dict(name="test", type="any", value=value)).encode())
 
 
+def check_packed_start(folder, config, key):
+    if run(PROGRAMS[1], "packed", b"", folder)[0] != (b"", b""):
+        raise ValueError("Compressed creation failed")
+    vm = folder / "Custom VM"
+    original = vm / "Custom VM.ftvm"
+    disk = json.loads(original.read_bytes())["disks"][0]
+    original.unlink()
+    disk.update(id="disk0", bus="virtio")
+    saved = vm / "saved.ftvm"
+    saved.write_text(json.dumps(dict(config, disks=[disk])), encoding="utf-8")
+    socket = vm / "emupilot.sock"
+    socket.write_bytes(b"occupied")
+    if config["guest"] == "windows-xp":
+        check_failed_start(vm, key)
+    for layer in range(3):
+        if layer:
+            request = key + b"\0take\0\0Layer " + str(layer).encode()
+            if run(PROGRAMS[1], "snapshot", request, vm)[0] != (b"", b""):
+                raise ValueError("Compressed snapshot failed")
+        before = saved.read_bytes()
+        result, _ = run(PROGRAMS[1], "saved", key, vm)
+        if result != (b"prelaunch\nrunning\npaused\nrunning\n", b""):
+            raise ValueError(f"Compressed boot failed at layer {layer}: {result}")
+        if socket.read_bytes() != b"occupied" or saved.read_bytes() != before:
+            raise ValueError("Compressed boot changed machine files")
+    (vm / disk["compressed"]).write_bytes(b"broken")
+    if run(PROGRAMS[1], "saved", key, vm)[0] != (b"refused", b""):
+        raise ValueError("Accepted a broken compressed base")
+
+
 def check_saved():
     accelerators = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -2308,6 +2338,7 @@ def check_saved():
                           disks=[dict(id="disk0", file=disk.name, independent=False,
                                       bus="ide" if guest == "windows-xp" else "virtio")])
             key = uuid.UUID(config["id"]).hex.encode()
+            check_packed_start(folder, config, key)
             saved = folder / "saved.ftvm"
             saved.write_text(json.dumps(config), encoding="utf-8")
             if run(PROGRAMS[1], "saved", b"0" * 32, folder)[0] != (b"refused", b""):
@@ -2354,7 +2385,7 @@ def check_saved():
             if json.loads(saved.read_bytes()) != config:
                 raise ValueError("Unexpected machine file after device edits")
         check_device_rollback(folder, config)
-        return [f"saved-{guest}" for guest in guests] + ["devices", "inspector-monitor"] + accelerators
+        return [f"saved-{guest}" for guest in guests] + ["devices", "inspector-monitor", "packed-launch"] + accelerators
 
 
 def check_device_rollback(folder, config):
@@ -2416,11 +2447,16 @@ for line in sys.stdin:
 def check_failed_start(folder, key):
     # Keep each mock alive even after replying. The owner must terminate and reap it.
     tool = folder / "qemu-system-x86_64"
-    for phase in ("greeting", "capabilities", "display"):
+    for phase in ("exit", "greeting", "capabilities", "display"):
         tool.write_text(f"""#!{sys.executable}
 import json, os, sys, time
 from pathlib import Path
 Path('pid').write_text(str(os.getpid()))
+if '-blockdev' in sys.argv:
+    node = json.loads(sys.argv[sys.argv.index('-blockdev') + 1])
+    Path('socket-path').write_text(node['server']['path'])
+if '{phase}' == 'exit':
+    sys.exit(1)
 print('{{}}' if '{phase}' == 'greeting' else '{{"QMP":{{}}}}', flush=True)
 for line in sys.stdin:
     msg = json.loads(line)
@@ -2433,6 +2469,12 @@ time.sleep(90)
         tool.chmod(0o700)
         proc = subprocess.run([PROGRAMS[1], "saved"], cwd=folder, input=key, capture_output=True,
                               env=dict(os.environ, PATH=str(folder) + os.pathsep + os.environ["PATH"]), timeout=30)
+        if (folder / "Custom VM.brimg").exists():
+            record = folder / "socket-path"
+            path = Path(record.read_text())
+            if path.parent.exists() or path.parent.parent.exists():
+                raise ValueError(f"Compressed server directory survived failed {phase}")
+            record.unlink()
         pid = folder / "pid"
         try:
             os.kill(int(pid.read_text()), 0)

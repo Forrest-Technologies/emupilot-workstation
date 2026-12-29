@@ -22,7 +22,14 @@ pub fn export_choices(raw: [u8]) -> Vec<DiskChoice> fails { std.json.Bad } {
 
 // Follow only regular local layers. Inspect the header before a converter can
 // open a backing file or external data file on behalf of a machine.
-priv fn export_source(folder: str, file: str, backing: str = "") -> str needs { std.sys.Fs }
+priv fn export_source(folder: str, file: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let depth: u64 = 0
+    inspect_chain(folder, file, "", mut depth)?
+}
+
+// Count local QCOW2 layers so QEMU overrides only the terminal NBD backing.
+priv fn inspect_chain(folder: str, file: str, backing: str, mut depth: u64) -> str needs { std.sys.Fs }
     fails { std.sys.IoError, std.Malformed } {
     let layer = file.clone()
     let seen = Vec.new<str>()
@@ -61,8 +68,8 @@ priv fn export_source(folder: str, file: str, backing: str = "") -> str needs { 
         if offset < 72 || offset > 2097152 || length == 0 || length > 1023 { fail std.Malformed { at: 8 } }
         let name = std.bytes.Bytes.new()
         if std.sys.Fs.read_at(fd, offset, length, mut name)? != length { fail std.Malformed { at: 16 } }
-        if !backing.is_empty() {
-            if std.text.from_utf8_slice(name.view_of())? != backing { fail std.Malformed { at: 8 } }
+        depth += 1
+        if !backing.is_empty() && std.text.from_utf8_slice(name.view_of())? == backing {
             return "packed"
         }
         seen.push(move layer)
@@ -97,36 +104,12 @@ priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool,
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad, std.os.Errno } {
     if !disk.packed { return copy_image(folder, disk.file, target, appliance, qemu)? }
-    if !snap_local(disk.base) || !std.text.lower(disk.base).ends_with(".brimg") || !snap_local(disk.file) {
-        fail std.Malformed { at: 0 }
-    }
+    // Give qemu-img a private working directory for the relative NBD socket.
     let root = std.sys.Fs.resolve(folder)?
-    let path = "$root/${disk.base}"
-    if std.sys.Fs.lstat(path)?.kind != .File { fail std.Malformed { at: 0 } }
-    let image = packed_image(path)?
-    let expected = "nbd+unix:///${image.key}?socket=emupilot.sock"
-    if export_source(root, disk.file, expected)? != "packed" { fail std.Malformed { at: 0 } }
-
-    // The overlay names a relative socket. Give the helper and qemu-img
-    // their own working directory so no VM or existing server is disturbed.
     let dir = "/tmp/emupilot-${new_uuid()?}"
-    std.sys.Fs.create_dir_mode(dir, 448)?
-    defer {
-        cleanup("$dir/emupilot.sock")
-        if (try std.os.rmdir(dir)).is_err() { std.sys.Stdio.eprintln("Could not remove $dir") }
-    }
-    let server = std.sys.command(std.sys.Process.self_path()?)
-    server.cwd = dir.clone()
-    server.args = ["--disk-server", path.clone()]
-    let child = std.sys.spawn_io(server, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
-    })?
-    defer child.abort()
-    let started = std.sys.Clock.now()
-    while !std.sys.Fs.exists("$dir/emupilot.sock")? {
-        if child.try_wait()?.is_some() || std.sys.Clock.now() - started > 30000000000 { fail std.Malformed { at: 0 } }
-        std.sys.Clock.sleep(std.time.millis(5))
-    }
+    let source = packed_source(root, disk, dir)?
+    let server = start_disk_server(source)?
+    defer server.close()
     let args: Vec<str> = ["convert", "-p", "-O", if appliance { "vmdk" } else { "qcow2" }]
     if appliance { args.push("-o"); args.push("subformat=streamOptimized") }
     args.push("-f")
@@ -134,7 +117,7 @@ priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool,
     args.push("$root/${disk.file}")
     args.push(target.clone())
     let _ = snap_image(dir, args, qemu)?
-    if child.wait_within(5000000000)? != .Some(.Code { code: 0 }) { fail std.Malformed { at: 0 } }
+    if server.child.wait_within(5000000000)? != .Some(.Code { code: 0 }) { fail std.Malformed { at: 0 } }
     // A resized overlay can have a different capacity from its base.
     let format = if appliance { "vmdk" } else { "qcow2" }
     let info = snap_image(dir, ["info", "-f", format, "--output=json", target.clone()], qemu)?

@@ -4,6 +4,7 @@ namespace emupilot
 pub linear struct Vm {
     accelerator: str,
     child: std.sys.IoChild,
+    servers: Vec<PackedServer>,
     qemu: Qemu,
     guard: std.sys.Fs.Lock,
     directory: str,
@@ -57,8 +58,9 @@ pub fn Vm.close(move vm: Vm) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio,
             std.sys.Stdio.eprintln("QEMU did not exit after accepting quit.")
         }
     }
-    let Vm { child, guard, directory, .. } = move vm
+    let Vm { child, guard, directory, servers, .. } = move vm
     child.abort()
+    servers.drain_with { move server => server.close() }
     guard.release()
     clear_run(directory)
 }
@@ -122,13 +124,14 @@ priv fn prepare_vars(folder: str, stem: str, binary: str, arm: bool, qemu: Qemu)
     std.os.link(temp, target)?
 }
 
-priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str, qemu: Qemu) -> Result<Vm, str>
+priv fn launch_child(move servers: Vec<PackedServer>, move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str, qemu: Qemu) -> Result<Vm, str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
     let log = "$directory/errors"
     let options = std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .File { path: log.clone() }, own_group: true, reset_sigpipe: true
     }
     let .Ok(child) = try std.sys.spawn_io(cmd, options) else {
+        servers.drain_with { move server => server.close() }
         guard.release()
         clear_run(directory)
         return .Err("Could not start QEMU.")
@@ -136,7 +139,7 @@ priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, director
     let accelerator = for i in 1..cmd.args.len() {
         if cmd.args[i - 1] == "-accel" { break cmd.args[i].split(",")[0].clone() }
     } else { "" }
-    let vm = Vm { accelerator: move accelerator, qemu: qemu.clone(), path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
+    let vm = Vm { servers: move servers, accelerator: move accelerator, qemu: qemu.clone(), path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
     let greeting: Option<str> = try response(mut vm.child, mut vm.pending, mut vm.ports, 0)
     if greeting.is_some() {
         let caps: Option<str> = try vm.command("qmp_capabilities")
@@ -299,7 +302,7 @@ test "Unix automatic preserves TCG and hardware needs the matching host" {
     assert HostAccel.X64Kvm.resolve("hardware", true).is_none()
 }
 
-priv fn prepare(mut config: str, path: str, expected: str, policy: LaunchPolicy, mut audio: AudioDrivers, socket: str, networks: Networks, qemu: Qemu) -> (std.sys.Command, str)
+priv fn prepare(mut bases: Vec<PackedSource>, mut config: str, path: str, expected: str, policy: LaunchPolicy, mut audio: AudioDrivers, socket: str, networks: Networks, qemu: Qemu) -> (std.sys.Command, str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.json.Bad, std.Malformed, std.sys.Nonzero, std.os.Errno } {
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
@@ -342,7 +345,16 @@ priv fn prepare(mut config: str, path: str, expected: str, policy: LaunchPolicy,
     let vars = if code.is_empty() { "" } else { "$stem.nvram" }
     let seed = root.opt_str("setup_volume")? ?? ""
     let present = !seed.is_empty() && own_file(seed, false) && std.sys.Fs.exists("$folder/$seed")?
-    let (args, error) = launch_plan(raw.view_of(), LaunchOptions {
+    for disk in export_choices(raw.view_of())? {
+        if disk.packed {
+            let dir = "${parent_dir(socket)}/disk-${bases.len()}"
+            let base = packed_source(folder, disk, dir) ?? {
+                return (std.sys.command(""), "Cannot open the compressed base for ${disk.file}. Check its index and backing chain.")
+            }
+            bases.push(move base)
+        }
+    }
+    let (args, error) = launch_plan(raw.view_of(), LaunchOptions { bases: bases.clone(),
         accel, networks: networks.clone(), run_dir: lan_root(), code: code.clone(), nvram: vars, display: socket.clone(), channels: socket.clone(), audio: if root.bool_or("sound", false)? { audio.detect(binary) } else { "none" }, seed_present: present
     })?
     if !error.is_empty() { return (std.sys.command(""), move error) }
@@ -375,7 +387,8 @@ pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: Audio
     let directory = "/tmp/ep-$id"
     let socket = "$directory/display"
     let config = ""
-    let (cmd, error) = prepare(mut config, path, expected, policy, mut audio, socket, networks, qemu) ?? {
+    let bases = Vec.new<PackedSource>()
+    let (cmd, error) = prepare(mut bases, mut config, path, expected, policy, mut audio, socket, networks, qemu) ?? {
         lock.release()
         return .Err("Could not prepare this configuration and its firmware. Check the files and QEMU installation.")
     }
@@ -388,7 +401,17 @@ pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: Audio
         lock.release()
         return .Err("Could not create a private QEMU session directory.")
     }
-    launch_child(move lock, cmd, directory, path, config, qemu)
+    let servers = Vec.new<PackedServer>()
+    for base in bases {
+        let server = start_disk_server(base) ?? {
+            servers.drain_with { move started => started.close() }
+            clear_run(directory)
+            lock.release()
+            return .Err("Could not start the compressed disk server.")
+        }
+        servers.push(move server)
+    }
+    launch_child(move servers, move lock, cmd, directory, path, config, qemu)
 }
 
 pub struct Qemu {

@@ -86,7 +86,6 @@ priv fn inspect_launch(mut hw: Hardware, root: std.json.Cursor) -> str fails { s
     if root.get_field("disks")? is .Some(disks) {
         let cursor = disks
         while cursor.next_elem()? is .Some(disk) {
-            if disk.opt_field("compressed")?.is_some() { return "Compressed disks are unsupported." }
             match disk.field("bus")?.as_str()? {
                 "sata" => hw.sata = true,
                 "scsi" => hw.scsi = true,
@@ -133,7 +132,8 @@ priv fn controllers(mut args: Vec<str>, hw: Hardware, usb: bool) {
 }
 
 priv fn storage_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, serial: str,
-                     seed: str, mut boot: u64) -> str fails { std.json.Bad } {
+                     seed: str, mut boot: u64, bases: Vec<PackedSource>) -> str fails { std.json.Bad } {
+    let packed: u64 = 0
     let sata: u64 = 0
     let ide: u64 = 0
     let port = hw.storage
@@ -145,7 +145,19 @@ priv fn storage_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, se
             if !local_path(path) { return "Expected a local disk image." }
             let file = escaped_path(path)
             let format = disk_format(path)
-            pair(mut args, "-drive", "if=none,id=$id,format=$format,file=$file,discard=unmap")
+            let backing = ""
+            if disk.opt_field("compressed")?.is_some() {
+                if packed >= bases.len() || format != "qcow2" { return "A compressed base is unavailable." }
+                let node = "epbase$packed"
+                let socket = std.json.encode("${bases[packed].directory}/emupilot.sock")
+                let key = std.json.encode(bases[packed].key)
+                pair(mut args, "-blockdev", "{\"driver\":\"nbd\",\"node-name\":\"$node\",\"read-only\":true,\"server\":{\"type\":\"unix\",\"path\":$socket},\"export\":$key}")
+                backing = ",backing"
+                for _ in 1..bases[packed].depth { backing.push(".backing") }
+                backing.push("=$node")
+                packed += 1
+            }
+            pair(mut args, "-drive", "if=none,id=$id,format=$format,file=$file,discard=unmap$backing")
             let model = match disk.field("bus")?.as_str()? {
                 "nvme" => "nvme",
                 "virtio" => "virtio-blk-pci,iothread=disks",
@@ -339,6 +351,7 @@ pub struct LaunchOptions {
     audio: str = "none",
     seed_present: bool = true,
     run_dir: str = "/run",
+    bases: Vec<PackedSource> = [],
     networks: Networks = Networks {},
 }
 
@@ -427,7 +440,7 @@ pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails {
     }
     controllers(mut args, hw, root.bool_or("usb", true)?)
     let boot: u64 = 1
-    let disk_error = storage_args(mut args, root, hw, serial, seed, mut boot)?
+    let disk_error = storage_args(mut args, root, hw, serial, seed, mut boot, options.bases)?
     if !disk_error.is_empty() { return ([], disk_error) }
     let net_error = network_args(mut args, root, hw, boot, options)?
     if !net_error.is_empty() { return ([], net_error) }
