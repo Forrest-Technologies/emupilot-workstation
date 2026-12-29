@@ -84,6 +84,13 @@ fn main() {
         emupilot_machine::lan::serve(&socket).unwrap();
         return;
     }
+    if mode == "mac-audio" || mode == "linux-audio" {
+        for arch in ["aarch64", "x86_64", "aarch64", "x86_64"] {
+            let binary = format!("qemu-system-{arch}");
+            println!("{}", emupilot_machine::host::audio(std::path::Path::new(&binary)));
+        }
+        return;
+    }
     if mode == "workspace" {
         println!("{BRAND}|{TITLE}|{WIDTH}|{PAGE}|{BAR}|{TEXT}|{MUTED}|{HEADING}|{ACCENT}");
         for action in HOME {
@@ -343,7 +350,7 @@ fn main() {
                 Err(error) => print!("{error}"),
             }
         }
-        "plan" | "problems" | "subnet-plan" => {
+        "plan" | "problems" | "subnet-plan" | "hvf-plan" | "kvm-plan" | "whpx-plan" => {
             use emupilot_machine::model::VmConfig;
             let path = std::path::Path::new("fixture.ftvm");
             std::fs::File::create_new(path).unwrap().write_all(&input).unwrap();
@@ -365,14 +372,23 @@ fn main() {
                     networks.nat = Subnet::parse("172.31.3.0", "239").unwrap();
                     networks.host_only = Subnet::parse("10.0.1.0", "4").unwrap();
                 }
+                let (accel, audio) = match mode.as_str() {
+                    #[cfg(target_os = "macos")]
+                    "hvf-plan" => (Accel::Hvf, "coreaudio"),
+                    #[cfg(target_os = "linux")]
+                    "kvm-plan" => (Accel::Kvm, "pa"),
+                    "whpx-plan" => (Accel::Whpx, "dsound"),
+                    "plan" | "subnet-plan" => (Accel::Tcg, "none"),
+                    _ => panic!("Unavailable host accelerator"),
+                };
                 let args = plan::command_line(&PlanInput {
                     config: &config,
                     qemu: &qemu,
-                    accel: Accel::Tcg,
+                    accel,
                     sockets: &sockets,
                     run_dir,
                     networks: &networks,
-                    audio: "none",
+                    audio,
                     nvram: Some("machine.nvram"),
                     seed: config.setup_volume.as_deref(),
                     restore: false,

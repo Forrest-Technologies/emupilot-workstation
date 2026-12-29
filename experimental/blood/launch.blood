@@ -348,8 +348,10 @@ pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails {
     let audio = options.audio
     let code = options.code
     let nvram = options.nvram
-    if accel != "hvf" && accel != "tcg" { return ([], "Unsupported accelerator.") }
-    if audio != "none" && audio != "coreaudio" { return ([], "Unsupported audio backend.") }
+    let accels: Vec<str> = ["hvf", "kvm", "whpx", "tcg"]
+    if !accels.contains(accel) { return ([], "Unsupported accelerator.") }
+    let audios: Vec<str> = ["none", "coreaudio", "sdl", "pa", "pipewire", "alsa", "dsound"]
+    if !audios.contains(audio) { return ([], "Unsupported audio backend.") }
     let root = std.json.Cursor.new(raw)
     let arm = root.field("arch")?.as_str()? == "aarch64"
     let guest = guest_fields(root.field("guest")?.as_str()?, arm)
@@ -392,8 +394,8 @@ pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails {
     else if secure { machine = "q35,smm=on,vmport=off" }
     if sound && !arm { machine.push(",pcspk-audiodev=snd0") }
     pair(mut args, "-M", machine)
-    if accel == "hvf" {
-        pair(mut args, "-accel", "hvf")
+    if accel != "tcg" {
+        pair(mut args, "-accel", accel)
         pair(mut args, "-cpu", "host")
     } else {
         pair(mut args, "-accel", "tcg,thread=multi,tb-size=1024")
@@ -412,6 +414,7 @@ pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails {
     if windows && !arm { rtc = "base=localtime,driftfix=slew" }
     else if windows || guest[13] == "true" { rtc = "base=localtime" }
     pair(mut args, "-rtc", rtc)
+    if arm && accel == "whpx" { args.push("-no-reboot") }
     if firmware == "bios" {
         if !code.is_empty() || !nvram.is_empty() { return ([], "BIOS does not use UEFI flash images.") }
     } else {

@@ -24,6 +24,8 @@ def code(path):
 # These checks cover specific behavior only. Keep them outside PORTS so
 # changes still flag unmapped files and never increase the mapping count.
 PARTIAL_CHECKS = {
+    "crates/core/src/unix_host.rs": ("automatic TCG and explicit hardware selection", "experimental/blood/runtime.blood"),
+    "crates/machine/src/host.rs": ("Unix audio driver selection and caching", "experimental/blood/runtime.blood"),
     "crates/core/src/vm.rs": ("guest port open state", "experimental/blood/guest.blood"),
     "crates/desktop/src/tests.rs": ("Home and Create geometry", "experimental/check-window.py"),
     "crates/desktop/src/clipboard.rs": ("two translucent RGBA pixels", "experimental/check-window.py"),

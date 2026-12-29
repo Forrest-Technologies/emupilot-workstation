@@ -637,6 +637,28 @@ def compare_guest_power():
             power_exchange(program, "agent", "reboot", case)
 
 
+def check_host_audio():
+    mac = platform.system() == "Darwin"
+    mode = "mac-audio" if mac else "linux-audio"
+    preferred, second = ("coreaudio", "sdl") if mac else ("pa", "pipewire")
+    for listing, expected in [(f"none\n{second}\n {preferred} \r\n", preferred),
+                              (f"AVAILABLE AUDIO DRIVERS:\n{second}\n", second),
+                              ("unexpected output", preferred)]:
+        for program in PROGRAMS:
+            with tempfile.TemporaryDirectory() as folder:
+                for arch, drivers in [("aarch64", listing), ("x86_64", "none\nwav\n")]:
+                    shim = Path(folder) / f"qemu-system-{arch}"
+                    shim.write_text('#!/bin/sh\n[ "$*" = "-audiodev help" ] || exit 2\n'
+                                    f'echo {arch} >> calls\nprintf "%s" \'{drivers}\'\n')
+                    shim.chmod(0o700)
+                result = subprocess.run([program, mode], cwd=folder, env={**os.environ, "PATH": folder},
+                                        timeout=15, capture_output=True, check=True)
+                calls = (Path(folder) / "calls").read_text().splitlines()
+                if (result.stderr or result.stdout != f"{expected}\nnone\n".encode() * 2
+                        or calls != ["aarch64", "x86_64"]):
+                    raise ValueError(f"{program.name} host audio selection or caching failed")
+
+
 def compare_plan(raw, directory, mode="plan"):
     """Compare ordered arguments, allowing only the two monitor transports and initial pause."""
     config = json.loads(raw)
@@ -830,6 +852,9 @@ def compare_creation(ids, sizes=None):
                 configs[path.name] = doc
                 if program == PROGRAMS[1]:
                     compare_plan(raw, directory)
+                    if not sizes:
+                        compare_plan(raw, directory, "whpx-plan")
+                        compare_plan(raw, directory, {"Darwin": "hvf-plan", "Linux": "kvm-plan"}[platform.system()])
                     status, _ = run(PROGRAMS[0], "problems", raw, directory)
                     if status != (b"", b""):
                         raise ValueError(f"Rust failed to load Blood VM {path.name}: {status}")
@@ -1771,7 +1796,38 @@ def check_snapshot_faults(folder, key, config, snapshot):
         raise ValueError("Lost QMP acknowledgement left a stale disk chain")
 
 
+def check_acceleration(folder, config, key):
+    """Trace the actual accelerator and CPU used for the disposable ARM64 guest."""
+    binary = shutil.which("qemu-system-aarch64")
+    shim = folder / "qemu-system-aarch64"
+    shim.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> calls\nexec "$REAL_QEMU" "$@"\n')
+    shim.chmod(0o700)
+    env = {**os.environ, "PATH": str(folder) + os.pathsep + os.environ["PATH"], "REAL_QEMU": binary}
+    modes = {"auto": "tcg", "emulated": "tcg"}
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        support = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.hv_support"], capture_output=True, timeout=5)
+        listed = subprocess.check_output([binary, "-accel", "help"], timeout=5).splitlines()
+        if support.stdout.strip() == b"1" and b"hvf" in listed:
+            modes["hardware"] = "hvf"
+    saved = folder / "saved.ftvm"
+    for choice, accelerator in modes.items():
+        (folder / "calls").unlink(missing_ok=True)
+        saved.write_text(json.dumps(dict(config, accel=choice)))
+        result = subprocess.run([PROGRAMS[1], "saved"], input=key, cwd=folder, env=env,
+                                timeout=60, capture_output=True, check=True)
+        if result.stderr or result.stdout != b"prelaunch\nrunning\npaused\nrunning\n":
+            raise ValueError(f"Failed ARM64 guest lifecycle for {choice}: {result.stdout!r}")
+        lines = (folder / "calls").read_text().splitlines()
+        args = lines[lines.index("-nodefaults"):]
+        expected_cpu = "host" if accelerator == "hvf" else "max,pauth-impdef=on"
+        if (args[args.index("-accel") + 1].split(",")[0] != accelerator
+                or args[args.index("-cpu") + 1] != expected_cpu):
+            raise ValueError(f"Wrong accelerator or CPU for {choice}")
+    return ["arm64-" + mode for mode in modes]
+
+
 def check_saved():
+    accelerators = []
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         if run(PROGRAMS[0], "create", b"", tmp)[0] != (b"", b""):
@@ -1815,6 +1871,8 @@ def check_saved():
             output, _ = run(PROGRAMS[1], "saved", key, folder)
             if output != (b"prelaunch\nrunning\npaused\nrunning\n", b""):
                 raise ValueError(f"Unexpected saved lifecycle for {guest}: {output}")
+            if guest == "alpine-arm64":
+                accelerators = check_acceleration(folder, config, key)
             subprocess.run(["qemu-img", "check", "-q", disk], check=True, timeout=30)
         config = profiles["windows-xp"]
         config.update(drives=[dict(id="cd0", media=dict(kind="none"), connect_at_power_on=True)],
@@ -1836,7 +1894,7 @@ def check_saved():
             if json.loads(saved.read_bytes()) != config:
                 raise ValueError("Unexpected machine file after device edits")
         check_device_rollback(folder, config)
-        return [f"saved-{guest}" for guest in guests] + ["devices"]
+        return [f"saved-{guest}" for guest in guests] + ["devices"] + accelerators
 
 
 def check_device_rollback(folder, config):
@@ -1974,6 +2032,7 @@ def main():
     check_cloud(PROGRAMS)
     rows = run(PROGRAMS[0], "catalog", b"", None)[0][0].decode().splitlines()
     ids = [row.split("|")[0] for row in rows]
+    check_host_audio()
     compare_creation(ids)
     compare_guest_power()
     check_creation_failure()
@@ -2058,7 +2117,8 @@ def main():
             for firmware in ["arm", "x86", "bios", "arm bios"]:
                 compare("settings", (firmware + available).encode(), cwd=directory)
     payload = rng.randbytes(4 * 1024 * 1024)
-    report = {"live_qemu": live, "guest_profiles": len(ids), "platform": platform.platform(), "samples": args.samples, "median_wall_ms": {}}
+    report = {"hardware_plans": ["WHPX", "HVF" if platform.system() == "Darwin" else "KVM"],
+              "live_qemu": live, "guest_profiles": len(ids), "platform": platform.platform(), "samples": args.samples, "median_wall_ms": {}}
     for mode, data in [("encode", payload), ("decode", base64.b64encode(payload)),
                        ("keys", keys * 128), ("type", printable * 2048), ("media", media)]:
         report["median_wall_ms"][mode] = compare(mode, data, args.samples)

@@ -47,6 +47,12 @@ Power on (Ctrl+B) runs the selected VM with QEMU from PATH. Running a VM
 can change its disks and create UEFI variables. The macOS preview supports
 TCG and ARM64 HVF, a local RFB display, keyboard and pointer input, pause
 and resume (Ctrl+Shift+P), guest shutdown, restart and confirmed forced power off.
+Automatic on Unix keeps TCG so saved CPU state stays compatible with Rust.
+Select hardware explicitly on a matching host. Older Blood previews could
+use HVF automatically. Resume those saved guests with their original build
+and shut them down before changing builds.
+When sound is enabled, the Mac preview checks the selected QEMU binary for
+CoreAudio, then SDL. It caches the choice per binary for this session.
 Machine Settings (Ctrl+D) saves options in the machine file. The power-off
 menu can leave disks as they are, take a named snapshot or revert to the
 current snapshot. **Revert discards changes made since the snapshot.**
@@ -234,6 +240,9 @@ Use only trusted standalone images. The new-machine storage helper treats non-QC
 external data files and packed storage still need separate support.
 
 Install QEMU including `qemu-img` and `qemu-io`, then pass `--require-qemu` to include mandatory live comparisons.
+The diskless comparisons check TCG, WHPX and the host platform's hardware
+accelerator arguments for each profile. They do not exercise a hypervisor.
+Temporary QEMU substitutes check Unix audio driver selection and caching.
 The runner uses temporary directories for `disk`, `vm-arm64` and `vm-x64`.
 Without that flag, missing tools are reported as skipped. CI requires all three.
 The Rust reference uses its Unix socket monitor. Blood uses QMP over child

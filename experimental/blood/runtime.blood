@@ -160,7 +160,124 @@ test "QEMU stream reconnect units change at 9.2" {
     assert !seconds_reconnect("QEMU emulator version 10.1.0")
 }
 
-priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str, socket: str, networks: Networks) -> (std.sys.Command, str)
+@derive(Copy, Eq)
+pub enum AudioHost { Silent, Mac, Linux }
+
+priv fn audio_driver(host: AudioHost, listed: str) -> str {
+    if host == .Silent { return "none" }
+    let preferred: Vec<str> = if host == .Mac { ["coreaudio", "sdl"] } else { ["pa", "pipewire", "alsa", "sdl"] }
+    let names = Vec.new<str>()
+    let recognized = false
+    for line in listed.split("\n") {
+        let name = line.trim()
+        if name == "none" || std.text.lower(name) == "available audio drivers:" { recognized = true }
+        names.push(move name)
+    }
+    if !recognized { return preferred[0].clone() }
+    for driver in preferred { if names.contains(driver) { return driver.clone() } }
+    "none"
+}
+
+pub struct AudioDrivers {
+    host: AudioHost = .Silent,
+    known: Vec<(str, str)> = [],
+}
+
+fn AudioDrivers.detect(mut audio: AudioDrivers, binary: str) -> str needs { std.sys.Process } {
+    let host = audio.host
+    if host == .Silent { return "none" }
+    for (path, name) in audio.known {
+        if path == binary { return name.clone() }
+    }
+    let cmd = std.sys.command(binary)
+    cmd.args = ["-audiodev", "help"]
+    cmd.timeout_ns = 3000000000
+    let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let listed = if output is .Some(result) { result.stdout.clone() } else { "" }
+    let driver = audio_driver(host, listed)
+    audio.known.push((binary.clone(), driver.clone()))
+    move driver
+}
+
+test "host audio uses QEMU's advertised drivers in Rust preference order" {
+    assert audio_driver(.Silent, "none\ncoreaudio") == "none"
+    assert audio_driver(.Mac, "none\nsdl\n coreaudio\r\n") == "coreaudio"
+    assert audio_driver(.Mac, "AVAILABLE AUDIO DRIVERS:\nsdl") == "sdl"
+    assert audio_driver(.Mac, "none\npa") == "none"
+    assert audio_driver(.Mac, "unrecognized output") == "coreaudio"
+    assert audio_driver(.Linux, "none\nsdl\nalsa\npipewire\npa") == "pa"
+    assert audio_driver(.Linux, "none\nalsa\npipewire") == "pipewire"
+    assert audio_driver(.Linux, "none\npa-extra\nalsa") == "alsa"
+    assert audio_driver(.Linux, "none\nSDL") == "none"
+    assert audio_driver(.Linux, "") == "pa"
+}
+
+@derive(Copy, Eq)
+pub enum HostAccel { Software, ArmHvf, ArmKvm, X64Kvm }
+
+@derive(Copy, Eq)
+pub enum LaunchPolicy { SoftwareOnly, Native }
+
+priv fn kvm_accessible() -> bool needs { std.os.Libc } {
+    let fd = std.os.open("/dev/kvm", std.os.O_RDWR | std.os.O_CLOEXEC, 0) ?? { return false }
+    (try std.os.close(move fd)).is_ok()
+}
+
+pub fn probe_output(binary: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(binary)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 3000000000
+    let output = std.sys.Process.run(cmd) ?? { return "" }
+    output.stdout.trim()
+}
+
+// The home status is informational. Recheck the resolved executable and host at every hardware launch.
+pub fn available_accelerator(binary: str) -> HostAccel needs { std.sys.Process, std.os.Libc, std.sys.Env } {
+    let .Some(arch) = std.os.uname_arch() else { return .Software }
+    let arm = std.os.machine_arch("aarch64") == .Some(arch)
+    let linux = std.os.linux()
+    let wanted = if linux { "kvm" } else { "hvf" }
+    for line in probe_output(binary, ["-accel", "help"]).split("\n") {
+        if line.trim() != wanted { continue }
+        if linux && kvm_accessible() {
+            if arm { return .ArmKvm }
+            if std.os.machine_arch("x86_64") == .Some(arch) { return .X64Kvm }
+        } else if std.os.macos() && arm && probe_output("/usr/sbin/sysctl", ["-n", "kern.hv_support"]) == "1" {
+            return .ArmHvf
+        }
+        break
+    }
+    .Software
+}
+
+// Existing Automatic guests may have saved TCG state. Never switch their CPU implicitly.
+fn HostAccel.resolve(host: HostAccel, choice: str, arm: bool) -> Option<str> {
+    if choice == "auto" || choice == "emulated" { return .Some("tcg") }
+    if choice != "hardware" { return .None }
+    if arm && host == .ArmHvf { return .Some("hvf") }
+    if (arm && host == .ArmKvm) || (!arm && host == .X64Kvm) { return .Some("kvm") }
+    .None
+}
+
+test "Unix automatic preserves TCG and hardware needs the matching host" {
+    for host in [HostAccel.Software, HostAccel.ArmHvf, HostAccel.ArmKvm, HostAccel.X64Kvm] {
+        for arm in [true, false] {
+            assert host.resolve("auto", arm) == .Some("tcg")
+            assert host.resolve("emulated", arm) == .Some("tcg")
+            assert host.resolve("invalid", arm).is_none()
+        }
+    }
+    assert HostAccel.Software.resolve("hardware", true).is_none()
+    assert HostAccel.Software.resolve("hardware", false).is_none()
+    assert HostAccel.ArmHvf.resolve("hardware", true) == .Some("hvf")
+    assert HostAccel.ArmHvf.resolve("hardware", false).is_none()
+    assert HostAccel.ArmKvm.resolve("hardware", true) == .Some("kvm")
+    assert HostAccel.ArmKvm.resolve("hardware", false).is_none()
+    assert HostAccel.X64Kvm.resolve("hardware", false) == .Some("kvm")
+    assert HostAccel.X64Kvm.resolve("hardware", true).is_none()
+}
+
+priv fn prepare(mut config: str, path: str, expected: str, policy: LaunchPolicy, mut audio: AudioDrivers, socket: str, networks: Networks) -> (std.sys.Command, str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.json.Bad, std.Malformed, std.sys.Nonzero, std.os.Errno } {
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
@@ -182,10 +299,12 @@ priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str
     let firmware = root.field("firmware")?.as_str()?
     let arm = arch == "aarch64"
     let choice = root.opt_str("accel")? ?? "auto"
-    if choice == "hardware" && !(arm && hvf) { return (std.sys.command(""), "Hardware acceleration unavailable.") }
-    let accel = if arm && hvf && choice != "emulated" { "hvf" } else { "tcg" }
     let .Some(binary) = std.sys.which("qemu-system-$arch", .BinaryOnly) else {
         return (std.sys.command(""), "QEMU for $arch is missing.")
+    }
+    let host: HostAccel = if choice == "hardware" && policy == .Native { available_accelerator(binary) } else { .Software }
+    let .Some(accel) = host.resolve(choice, arm) else {
+        return (std.sys.command(""), "Hardware acceleration unavailable for this guest.")
     }
     let folder = parent_dir(path)
     let file = path.split("/")
@@ -199,7 +318,7 @@ priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str
     let seed = root.opt_str("setup_volume")? ?? ""
     let present = !seed.is_empty() && own_file(seed, false) && std.sys.Fs.exists("$folder/$seed")?
     let (args, error) = launch_plan(raw.view_of(), LaunchOptions {
-        accel, networks: networks.clone(), run_dir: lan_root(), code: code.clone(), nvram: vars, display: socket.clone(), channels: socket.clone(), audio: audio.clone(), seed_present: present
+        accel, networks: networks.clone(), run_dir: lan_root(), code: code.clone(), nvram: vars, display: socket.clone(), channels: socket.clone(), audio: if root.bool_or("sound", false)? { audio.detect(binary) } else { "none" }, seed_present: present
     })?
     if !error.is_empty() { return (std.sys.command(""), move error) }
     let checked = false
@@ -222,7 +341,7 @@ priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str
     (move command, "")
 }
 
-pub fn start_vm(path: str, expected: str, hvf: bool, audio: str, networks: Networks) -> Result<Vm, str>
+pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: AudioDrivers, networks: Networks) -> Result<Vm, str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Unix, std.sys.Net } {
     let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
     let .Some(lock) = move guard else { return .Err("The virtual machine is already powered on.") }
@@ -230,7 +349,7 @@ pub fn start_vm(path: str, expected: str, hvf: bool, audio: str, networks: Netwo
     let directory = "/tmp/ep-$id"
     let socket = "$directory/display"
     let config = ""
-    let (cmd, error) = prepare(mut config, path, expected, hvf, audio, socket, networks) ?? {
+    let (cmd, error) = prepare(mut config, path, expected, policy, mut audio, socket, networks) ?? {
         lock.release()
         return .Err("Could not prepare this configuration and its firmware. Check the files and QEMU installation.")
     }

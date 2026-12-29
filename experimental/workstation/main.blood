@@ -56,7 +56,7 @@ pub struct State {
     stop_all: bool = false,
     close_after_stop: Option<Decision> = .None,
     hide: bool = false,
-    hvf: bool = false,
+    audio: emupilot.AudioDrivers = emupilot.AudioDrivers {},
     number: Option<NumberEdit> = .None,
     draft: emupilot.Draft = emupilot.Draft {},
     cpus: u64 = 1,
@@ -544,12 +544,14 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-priv fn probe(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command(program)
-    cmd.args = args.clone()
-    cmd.timeout_ns = 3000000000
-    let output = std.sys.Process.run(cmd) ?? { return "" }
-    std.text.trim(output.stdout)
+priv fn host_memory() -> u64 needs { std.sys.Process } {
+    if std.os.linux() {
+        let pages = std.text.parse_u64(emupilot.probe_output("/usr/bin/getconf", ["_PHYS_PAGES"])) ?? 0
+        let size = std.text.parse_u64(emupilot.probe_output("/usr/bin/getconf", ["PAGESIZE"])) ?? 0
+        if size == 0 || pages > 18446744073709551615u64 / size { return 0 }
+        return pages * size
+    }
+    std.text.parse_u64(emupilot.probe_output("/usr/sbin/sysctl", ["-n", "hw.memsize"])) ?? 0
 }
 
 fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, small: bool) -> bool
@@ -587,24 +589,27 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
     let profiles = emupilot.catalog()
     for i in 0..profiles.len() { if profiles[i].starts_with("alpine-arm64|") { state.selected = i } }
     let cpus = std.os.cpu_count()
-    let bytes = std.text.parse_u64(probe("/usr/sbin/sysctl", ["-n", "hw.memsize"])) ?? 0
+    let bytes = host_memory()
     state.cpus = cpus
     let mib = bytes >> 20
     state.max_memory = if mib > 8192 { mib - 4096 } else if mib < 1024 { 512 } else { mib / 2 }
     change_guest(mut state, state.selected)
     if std.sys.Env.var("EMUPILOT_BLOOD_CREATE") == .Some("1") { state.page = .Create }
-    let gb = (bytes + 1073741823) >> 30
+    let gb = if bytes == 0 { 0 } else { ((bytes - 1) >> 30) + 1 }
     state.host = if gb == 0 { "$cpus CPUs" } else { "$cpus CPUs    /    $gb GB RAM" }
-    state.host_arm = probe("/usr/bin/uname", ["-m"]) == "arm64"
-    let version = probe("qemu-system-aarch64", ["--version"]).split("\n")[0].split(" ")
+    let machine = emupilot.probe_output("/usr/bin/uname", ["-m"])
+    state.host_arm = machine == "arm64" || machine == "aarch64"
+    let linux = std.os.linux()
+    state.audio.host = if linux { .Linux } else { .Mac }
+    let binary = if state.host_arm { "qemu-system-aarch64" } else { "qemu-system-x86_64" }
+    let version = emupilot.probe_output(binary, ["--version"]).split("\n")[0].split(" ")
     state.qemu = "QEMU not found."
     if version.len() >= 4 {
         let number = version[3].clone()
         state.qemu = "QEMU $number is installed."
-        if probe("/usr/sbin/sysctl", ["-n", "kern.hv_support"]) == "1" &&
-           probe("qemu-system-aarch64", ["-accel", "help"]).split("\n").contains("hvf") {
-            state.hvf = true
-            state.qemu.push("\nARM64 acceleration available")
+        if emupilot.available_accelerator(binary) != .Software {
+            let label = if state.host_arm { "ARM64" } else { "x64" }
+            state.qemu.push("\n$label acceleration available")
         }
     }
     let small = std.sys.Env.var("EMUPILOT_BLOOD_MINIMUM") == .Some("1")

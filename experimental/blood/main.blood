@@ -27,6 +27,15 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         std.sys.Stdio.write_out(disk_cycle()?)?
         return
     }
+    if mode == "mac-audio" || mode == "linux-audio" {
+        let audio = AudioDrivers { host: if mode == "mac-audio" { .Mac } else { .Linux } }
+        for arch in ["aarch64", "x86_64", "aarch64", "x86_64"] {
+            let .Some(binary) = std.sys.which("qemu-system-$arch", .BinaryOnly) else { fail std.Malformed { at: 0 } }
+            let name = audio.detect(binary)
+            std.sys.Stdio.write_out("$name\n")?
+        }
+        return
+    }
     if mode == "workspace" {
         std.sys.Stdio.write_out(workspace())?
         return
@@ -216,7 +225,8 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         }
         return
     }
-    if mode == "plan" || mode == "subnet-plan" {
+    let modes: Vec<str> = ["plan", "subnet-plan", "hvf-plan", "kvm-plan", "whpx-plan"]
+    if modes.contains(mode) {
         let networks = Networks {}
         if mode == "subnet-plan" {
             let fields = networks.fields()
@@ -237,7 +247,9 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         let code = if firmware == "bios" { "" } else { "/fixture/bin/../share/qemu/edk2-$arch$suffix-code.fd" }
         let nvram = if firmware == "bios" { "" } else { "machine.nvram" }
         let (args, issue) = launch_plan(input.view_of(), LaunchOptions {
-            accel: "tcg", networks: move networks, code, nvram, display: "/run/$key.vnc", channels: "/run/$key"
+            accel: match mode { "hvf-plan" => "hvf", "kvm-plan" => "kvm", "whpx-plan" => "whpx", _ => "tcg" },
+            audio: match mode { "hvf-plan" => "coreaudio", "kvm-plan" => "pa", "whpx-plan" => "dsound", _ => "none" },
+            networks: move networks, code, nvram, display: "/run/$key.vnc", channels: "/run/$key"
         })?
         if !issue.is_empty() { fail std.Malformed { at: 0 } }
         for arg in args { std.sys.Stdio.write_out("$arg\0")? }
