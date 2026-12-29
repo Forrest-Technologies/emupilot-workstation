@@ -103,6 +103,7 @@ priv fn options(nic: bool, arm: bool) -> Vec<str> {
 fn menu_top(index: u64, height: f32, s: State) -> f32 {
     if index < 6 { return 32.0 }
     if index == 6 { return 97.0 }
+    if index == 9 { return if height < 510.0 { height - 124.0 } else { 386.0 } }
     let arm = s.draft.profile.split("|")[3] == "Aarch64"
     let top = if arm { 267.0 } else { 301.0 }
     if index == 8 {
@@ -125,7 +126,7 @@ fn choices(mut v: ui.View<Msg>, s: State, nic: bool) {
     }
 }
 
-priv fn selector(mut v: ui.View<Msg>, title: str, index: u64) {
+fn selector(mut v: ui.View<Msg>, title: str, index: u64) {
     let style = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(0x6e2035)), radius: 3.0 })
     v.row(title, ui.Box { w: if index == 7 { .Fixed(100.0) } else { .Hug }, h: .Fixed(28.0), align: .Center, gap: if index == 8 { 1.0 } else { 2.0 }, style, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
         text(mut v, title, 15.0, TEXT, ui.FACE_REGULAR)

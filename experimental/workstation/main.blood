@@ -1,6 +1,8 @@
 namespace workstation
 
 pub enum Msg {
+    Fullscreen,
+    MachineSettings { index: u64 }, Options { index: u64, value: emupilot.MachineOptions },
     Snapshots { index: u64 }, SnapshotName { value: str },
     Snapshot { index: u64, action: emupilot.SnapAction, id: str },
     Files { index: u64 }, Folder { index: u64, path: str }, Browse { index: u64, path: str },
@@ -16,8 +18,10 @@ pub enum Msg {
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
 }
-@derive(Copy, Eq) pub enum Page { Home, Create, Machine, Snapshots, Files, Agents, Settings }
+@derive(Copy, Eq) pub enum Page { MachineSettings, Home, Create, Machine, Snapshots, Files, Agents, Settings }
 pub struct State {
+    fullscreen: bool = false,
+    option_edit: Option<(u64, emupilot.MachineOptions)> = .None,
     suspending: Option<u64> = .None,
     snapshots: Snapshots = Snapshots {},
     devices: Vec<emupilot.Device> = [],
@@ -181,12 +185,15 @@ priv fn tabs(mut v: ui.View<Msg>, s: State) {
     }
 }
 
+fn State.chrome(s: State) -> bool { !s.fullscreen || s.page != .Machine }
+
 fn State.status_visible(s: State) -> bool { s.show_status || !s.status.is_empty() }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
     if !s.console.grab {
         v.key(.F { n: 9 }, ui.Mods {}, .Sidebar)
-        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Enter, ui.Mods { ctrl: true, opt: true }, .Fullscreen)
+        v.key(.Escape, ui.Mods {}, if s.fullscreen && s.menu.is_none() && s.decision.is_none() && s.popup.is_none() { .Fullscreen } else { .Dismiss })
         v.key(.Char { ch: 110 }, ui.Mods { ctrl: true }, .Create)
         v.key(.Char { ch: 111 }, ui.Mods { ctrl: true }, .Choose { folder: false })
         v.key(.Char { ch: 112 }, ui.Mods { ctrl: true }, .Settings)
@@ -194,6 +201,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Cycle { reverse: true })
         if s.viewing is .Some(i) { v.key(.Char { ch: 119 }, ui.Mods { ctrl: true }, .Close { index: i }) }
         if s.viewing is .Some(index) {
+            v.key(.Char { ch: 100 }, ui.Mods { ctrl: true }, .MachineSettings { index })
             let power = s.machines[index].power
             if !power.is_live() { v.key(.Char { ch: 98 }, ui.Mods { ctrl: true }, .Power { index, op: .Start }) }
             else {
@@ -204,7 +212,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     }
     v.stack("desktop", ui.Box { h: .Fill, style: fill(mut v, BG) }) { mut v =>
         v.col("chrome", ui.Box { h: .Fill }) { mut v =>
-            toolbar(mut v, s)
+            if s.chrome() { toolbar(mut v, s) }
             v.row("body", ui.Box { h: .Fill }) { mut v =>
                 v.col("work", ui.Box { h: .Fill }) { mut v =>
                     if active(s) is .Some(i) {
@@ -218,18 +226,18 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                                 .Home => workspace(mut v, s),
                                 .Snapshots => { if s.viewing is .Some(i) { snapshots_view(mut v, s, i) } },
                                 .Files => { if s.viewing is .Some(i) { files_view(mut v, s, i) } },
-                                .Machine => { if s.viewing is .Some(i) { machine_details(mut v, s, i) } },
+                                .Machine | .MachineSettings => { if s.viewing is .Some(i) { machine_details(mut v, s, i) } },
                                 .Create => create_page(mut v, s),
                                 .Agents => agents_page(mut v),
                                 .Settings => preferences(mut v, s),
                             }
                         }
                     }
-                    if s.show_tabs { tabs(mut v, s) }
+                    if s.chrome() && s.show_tabs { tabs(mut v, s) }
                 }
-                if s.sidebar { machines(mut v, s) }
+                if s.chrome() && s.sidebar { machines(mut v, s) }
             }
-            if s.status_visible() {
+            if s.chrome() && s.status_visible() {
                 v.row("status", ui.Box { style: fill(mut v, PANEL), h: .Fixed(34.0), pad: ui.Insets.all(3.0), gap: 8.0, align: .Center }) { mut v =>
                     if s.viewing is .Some(i) { text(mut v, power_label(s.machines[i].power), 15.0, RED, ui.FACE_REGULAR) }
                     text(mut v, s.status, 15.0, TEXT, ui.FACE_REGULAR)
@@ -255,6 +263,12 @@ fn select(mut s: State, next: Option<u64>) {
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if msg is .Tick { return }
+    if msg is .Fullscreen {
+        s.menu = .None
+        s.fullscreen = !s.fullscreen
+        cmds.fullscreen()
+        return
+    }
     if s.decision is .Some(decision) {
         if msg is .Dismiss { s.decision = .None }
         if msg is .Confirm { decide(mut s, decision, false) }
@@ -279,6 +293,17 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.snapshots = Snapshots { reload: true }
             }
         },
+        .MachineSettings { index } => {
+            if index < s.machines.len() {
+                select(mut s, .Some(index))
+                s.page = .MachineSettings
+            }
+        },
+        .Options { index, value } => {
+            if s.viewing == .Some(index) && (s.page == .MachineSettings || s.page == .Machine) {
+                s.option_edit = .Some((index, value))
+            }
+        },
         .SnapshotName { value } => s.snapshots.name = move value,
         .Snapshot { index, action, id } => request_snapshot(mut s, index, action, id),
         .Refresh => s.refreshing = true,
@@ -289,7 +314,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Quit => {
             if running(s) { s.decision = .Some(.Exit) } else { s.closing = true }
         },
-        .Tick | .Confirm | .Background => {},
+        .Fullscreen | .Tick | .Confirm | .Background => {},
         .Console { event } => console_event(mut s.console, move event),
         .Files { index } => {
             if index < s.machines.len() && s.machines[index].power.is_live() {
@@ -471,6 +496,11 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Ra
         defer sessions.drain_with { move session => session.close() }
         while next_frame(mut runner, mut state, small) {
             step_machines(mut runner, mut state, mut sessions)
+            if state.option_edit is .Some((index, value)) {
+                state.option_edit = .None
+                state.status = apply_options(mut state.machines[index], index, value, mut sessions)
+                runner.invalidate(ui.app.MAIN)
+            }
             if state.suspending is .Some(index) {
                 provide { std.tasks.PoolTasks } {
                     live_job(mut runner, mut state, mut sessions, small, index, .None)
@@ -486,6 +516,12 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Ra
             if state.snapshots.reload || state.snapshots.pending.is_some() {
                 provide { std.tasks.PoolTasks } {
                     step_snapshots(mut runner, mut state, mut sessions, small)
+                }
+                runner.invalidate(ui.app.MAIN)
+            }
+            if has_stops(state) {
+                provide { std.tasks.PoolTasks } {
+                    process_stops(mut runner, mut state, mut sessions, small)
                 }
                 runner.invalidate(ui.app.MAIN)
             }

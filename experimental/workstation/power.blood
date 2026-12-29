@@ -25,7 +25,7 @@ fn running(s: State) -> bool {
     false
 }
 
-priv fn actions(power: Power) -> Vec<str> {
+fn actions(power: Power) -> Vec<str> {
     let titles: Vec<str> = match power {
         .Off => ["Power on"],
         .Suspended => ["Resume"],
@@ -47,6 +47,7 @@ priv fn action_message(title: str, index: u64) -> Msg {
         "Power off" => .Ask { decision: .Force(index) },
         "Snapshots" => .Snapshots { index },
         "Files" => .Files { index },
+        "Settings" => .MachineSettings { index },
         "Machine" => .Open { index },
         "Restart" => .Power { index, op: .Restart },
         _ => .Pending { name: title.clone() },
@@ -54,7 +55,7 @@ priv fn action_message(title: str, index: u64) -> Msg {
 }
 
 fn controls(mut v: ui.View<Msg>, s: State, index: u64, menu: bool) -> f32 {
-    let width = if menu { v.width() - 178.0 } else { v.width() - 16.0 - (if s.sidebar { s.panel } else { 0.0 }) }
+    let width = if menu { v.width() - 178.0 } else { v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 }) }
     let labels = actions(s.machines[index].power)
     let start: u64 = 0
     let rows: u64 = 0
@@ -68,14 +69,14 @@ fn controls(mut v: ui.View<Msg>, s: State, index: u64, menu: bool) -> f32 {
             end += 1
         }
         let left = if menu { 165.0 } else { 8.0 }
-        let top = if menu { 40.0 } else { 42.0 }
+        let top = if menu { 40.0 } else if s.chrome() { 42.0 } else { 8.0 }
         let x = left + used - 18.0 - v.measure_text("Devices", ui.Font.sized(15.0, ui.FACE_REGULAR))
         let y = top + rows.to_f32() * 34.0 + 28.0
         v.row("controls$rows", ui.Box { gap: 8.0, w: .Hug, h: .Fixed(28.0) }) { mut v =>
             for i in start..end {
                 let label = labels[i]
                 if label == "Devices" { button(mut v, label, false, .Devices { index, x, y }) }
-                else { button(mut v, label, (label == "Machine" && s.page == .Machine) || (label == "Snapshots" && s.page == .Snapshots) || (label == "Files" && s.page == .Files), action_message(label, index)) }
+                else { button(mut v, label, (label == "Machine" && s.page == .Machine) || (label == "Snapshots" && s.page == .Snapshots) || (label == "Files" && s.page == .Files) || (label == "Settings" && s.page == .MachineSettings), action_message(label, index)) }
             }
         }
         rows += 1

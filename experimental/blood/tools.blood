@@ -98,6 +98,12 @@ pub fn GuestLink.power(mut link: GuestLink, reboot: bool) -> bool {
     true
 }
 
+pub fn GuestLink.resolution(mut link: GuestLink, width: u64, height: u64) -> bool {
+    if !link.ready || link.tx.len() > 4096 { return false }
+    append_frame(mut link.tx, "{\"type\":\"set_resolution\",\"width\":$width,\"height\":$height}", "")
+    true
+}
+
 pub fn GuestLink.image(mut link: GuestLink, png: [u8]) -> bool {
     if !link.ready || png.len() > 67108864 || png.is_empty() || link.tx.len() > 4096 { return false }
     append_frame(mut link.tx, "{\"type\":\"clipboard\",\"kind\":\"image\"}", png)

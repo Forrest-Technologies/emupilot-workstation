@@ -49,6 +49,10 @@ pub fn main() needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, s
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "power-options" {
+        std.sys.Stdio.write_out(options_cycle(input.to_str()?)?)?
+        return
+    }
     if mode == "live-delete" {
         std.sys.Stdio.write_out(live_delete_cycle(input.to_str()?.split("\x00"))?)?
         return
@@ -56,6 +60,13 @@ pub fn main() needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, s
     if mode == "snapshot" {
         let fields = input.to_str()?.split("\x00")
         if fields.len() != 4 { fail std.Malformed { at: 0 } }
+        if fields[1] == "power-off" {
+            let config = std.sys.Fs.read_text("saved.ftvm")?
+            let problem = check_identity(config, fields[0])
+            if !problem.is_empty() { std.sys.Stdio.write_out(problem)?; return }
+            std.sys.Stdio.write_out(after_power_off("saved.ftvm", config))?
+            return
+        }
         if fields[1] == "list" {
             for snap in snapshot_list(std.sys.Fs.read_text("saved.ftvm")?)? {
                 std.sys.Stdio.write_out("${snap.id}|${snap.name}|${snap.date}|${snap.current}\n")?
@@ -139,7 +150,7 @@ pub fn main() needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, s
         while std.sys.Clock.now() - started < 8000000000 {
             link.poll()?
             if link.ready && !queued {
-                if !link.image(input.view_of()) || !link.power(true) { fail std.Malformed { at: 0 } }
+                if !link.resolution(1280, 720) || !link.image(input.view_of()) || !link.power(true) { fail std.Malformed { at: 0 } }
                 queued = true
             }
             if queued && link.tx.is_empty() { return }

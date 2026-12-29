@@ -21,6 +21,7 @@ pub linear struct Display {
     offset: u64 = 0,
     full: bool = true,
     resized: bool = false,
+    resizable: bool = false,
 }
 
 pub fn Display.close(move d: Display) needs { std.sys.Net } {
@@ -117,13 +118,30 @@ pub fn connect_display(path: str) -> Display needs { std.sys.Unix, std.sys.Net, 
     let name = std.bytes.load_u32_be(d.rx.view_of(), 20).to_u64()
     if name > 1048576 { fail std.Malformed { at: 20 } }
     d.exchange(name, start)?
-    // Little-endian BGRX, then Raw and DesktopSize (-223).
+    // Little-endian BGRX, then Raw, ExtendedDesktopSize (-308) and DesktopSize (-223).
     let setup: Vec<u8> = [0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
-                          2, 0, 0, 2, 0, 0, 0, 0, 255, 255, 255, 33]
+                          2, 0, 0, 3, 0, 0, 0, 0, 255, 255, 254, 204, 255, 255, 255, 33]
     d.tx.push_bytes(setup)
     d.request()
     d.exchange(0, start)?
     move d
+}
+
+pub fn Display.request_size(mut d: Display, w: u64, h: u64) -> bool {
+    if !d.resizable || d.tx.len() > 65512 || w == 0 || h == 0 || w > 16384 || h > 16384 || w * h > 33554432 {
+        return false
+    }
+    d.tx.push_byte(251)
+    d.tx.push_byte(0)
+    d.tx.push_u16_be(w.to_u16())
+    d.tx.push_u16_be(h.to_u16())
+    d.tx.push_u16_be(256)
+    d.tx.push_u32_be(0)
+    d.tx.push_u32_be(0)
+    d.tx.push_u16_be(w.to_u16())
+    d.tx.push_u16_be(h.to_u16())
+    d.tx.push_u32_be(0)
+    true
 }
 
 pub fn Display.pointer(mut d: Display, x: u64, y: u64, buttons: u8)
@@ -188,8 +206,18 @@ fn Display.decode(mut d: Display, mut screen: Screen) -> bool fails { std.Malfor
             let w = std.bytes.load_u16_be(d.rx.view_of(), at + 4).to_u64()
             let h = std.bytes.load_u16_be(d.rx.view_of(), at + 6).to_u64()
             let encoding = std.bytes.load_u32_be(d.rx.view_of(), at + 8)
+            let extended = encoding == 0xfffffecc
+            if extended {
+                if left < 16 { break }
+                let layout = 4 + d.rx.byte(at + 12).to_u64() * 16
+                if left < 12 + layout { break }
+                at += layout
+                d.resizable = true
+            }
             d.rectangles -= 1
-            if encoding == 0xffffff21 {
+            if extended && x == 1 && y != 0 {
+                // Rejected requests leave the existing framebuffer intact.
+            } else if extended || encoding == 0xffffff21 {
                 d.dimensions(w, h)?
                 d.resized = true
                 screen.blank(w, h)
@@ -281,5 +309,31 @@ test "RFB fragmented resize and raw rows preserve neighboring pixels" {
         d.rx.push_bytes(raw)
         d.rx.set(5, 2)
         assert !(try d.decode(mut screen)).is_ok()
+    }
+}
+
+test "Extended DesktopSize negotiates requests and preserves a rejected frame" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let d = Display { fd }
+        defer d.close()
+        let screen = Screen {}
+        assert !d.request_size(1280, 720)
+        let layout: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 0, 0, 4, 0, 2, 255, 255, 254, 204, 1, 0, 0, 0,
+                              0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 2, 0, 0, 0, 0]
+        for i in 0..layout.len() {
+            d.rx.push_byte(layout[i])
+            assert d.refresh(mut screen)? == (i == layout.len() - 1)
+        }
+        assert d.resizable && screen.width == 4 && screen.height == 2
+        assert d.request_size(1280, 720)
+        let expected: Vec<u8> = [251, 0, 5, 0, 2, 208, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 2, 208, 0, 0, 0, 0]
+        assert d.tx.view_of() == expected
+        d.rx.push_bytes(layout)
+        d.rx.set(5, 1)
+        d.rx.set(7, 3)
+        d.rx.set(9, 32)
+        assert !d.refresh(mut screen)? && screen.width == 4 && screen.height == 2
     }
 }

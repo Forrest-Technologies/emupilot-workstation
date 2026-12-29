@@ -62,6 +62,10 @@ fn saved_cycle(expected: str) -> str
     if screen.width == 0 || screen.height == 0 || screen.pixels.len() != screen.width * screen.height * 4 {
         fail std.Malformed { at: 2 }
     }
+    if display.resizable {
+        if !display.request_size(1280, 720) { fail std.Malformed { at: 4 } }
+        let _ = display.refresh(mut screen)?
+    }
     display.pointer(0, 0, 0)?
     display.key(0xffe1, true)?
     display.key(0xffe1, false)?
@@ -162,4 +166,31 @@ fn live_delete_cycle(fields: Vec<str>) -> str
     if !issue.is_empty() { return issue }
     let after = vm.command("query-status")?
     "$before|$after"
+}
+
+fn options_cycle(expected: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.sys.Fs.resolve("saved.ftvm")?
+    let original = machine_options(std.sys.Fs.read_text(path)?)?
+    let edited = MachineOptions { clipboard: false, after: .Revert, close_tab: true }
+    let problem = update_options(path, expected, original, edited)
+    if !problem.is_empty() { return problem }
+    let result = start_vm(path, expected, false, "none")
+    let vm = match move result {
+        .Err(reason) => { return reason },
+        .Ok(session) => move session,
+    }
+    defer vm.close()
+    let _ = vm.begin_execution()?
+    if vm.clipboard_allowed()? || update_options(path, expected, edited, original).is_empty() {
+        return "The offline edit did not respect session ownership."
+    }
+    let next = MachineOptions { after: .Take, scaling: false, autofit: false, fullscreen: true }
+    let issue = vm.update_options(edited, next)
+    if !issue.is_empty() { return issue }
+    if !vm.clipboard_allowed()? || vm.update_options(edited, original).is_empty() {
+        return "Stale edits or clipboard permissions were not handled."
+    }
+    vm.command("query-status")?
 }

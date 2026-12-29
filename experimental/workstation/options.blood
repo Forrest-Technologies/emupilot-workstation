@@ -1,0 +1,117 @@
+namespace workstation
+
+priv fn policy_title(action: emupilot.OnPowerOff) -> str {
+    match action {
+        .Nothing => "Just power off",
+        .Revert => "Revert to the current snapshot",
+        .Take => "Take a new snapshot",
+    }
+}
+
+fn policy_menu(mut v: ui.View<Msg>, index: u64, opts: emupilot.MachineOptions) {
+    let choices: Vec<emupilot.OnPowerOff> = [.Nothing, .Revert, .Take]
+    for choice in choices {
+        button(mut v, policy_title(choice), opts.after == choice,
+            .Options { index, value: emupilot.MachineOptions { after: choice, ..opts } })
+    }
+}
+
+fn options_view(mut v: ui.View<Msg>, index: u64, opts: emupilot.MachineOptions) {
+    text(mut v, "Options", 18.0, TEXT, ui.FACE_BOLD)
+    checkbox(mut v, "Enter full screen after powering on", opts.fullscreen,
+        .Options { index, value: emupilot.MachineOptions { fullscreen: !opts.fullscreen, ..opts } })
+    checkbox(mut v, "Close the tab after powering off", opts.close_tab,
+        .Options { index, value: emupilot.MachineOptions { close_tab: !opts.close_tab, ..opts } })
+    checkbox(mut v, "Share text and images with EmuPilot Tools", opts.clipboard,
+        .Options { index, value: emupilot.MachineOptions { clipboard: !opts.clipboard, ..opts } })
+    checkbox(mut v, "Fit the guest desktop to the window", opts.autofit,
+        .Options { index, value: emupilot.MachineOptions { autofit: !opts.autofit, ..opts } })
+    checkbox(mut v, "Give the guest the same display scaling as this computer", opts.scaling,
+        .Options { index, value: emupilot.MachineOptions { scaling: !opts.scaling, ..opts } })
+    v.row("power-policy", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+        selector(mut v, policy_title(opts.after), 9)
+        text(mut v, "When powering off", 15.0, TEXT, ui.FACE_REGULAR)
+    }
+}
+
+fn apply_options(mut machine: Machine, index: u64, value: emupilot.MachineOptions, mut sessions: Vec<Live>) -> str
+    needs { std.sys.Fs } {
+    let problem = if machine.power.is_live() {
+        for i in 0..sessions.len() {
+            if sessions[i].index == index { break sessions[i].vm.update_options(machine.options, value) }
+        } else { "Could not find the running machine." }
+    } else { emupilot.update_options(machine.path, machine.id, machine.options, value) }
+    if problem.is_empty() {
+        let scaling_changed = machine.options.scaling != value.scaling
+        machine.options = value
+        if scaling_changed { return "Saved. Display scaling applies in seamless mode, which is unavailable in this preview." }
+    }
+    problem
+}
+
+fn has_stops(state: State) -> bool {
+    for machine in state.machines { if !machine.stopped.is_empty() { return true } }
+    false
+}
+
+fn process_stops(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>, small: bool)
+    needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    state.busy = true
+    let failures = Vec.new<str>()
+    while has_stops(state) {
+        for i in 0..state.machines.len() {
+            if state.machines[i].stopped.is_empty() { continue }
+            let previous = state.machines[i].stopped.clone()
+            state.machines[i].stopped = ""
+            if state.machines[i].power != .Off { continue }
+            let path = state.machines[i].path.clone()
+            state.status = "Working…"
+            let issue = scope {
+                let job = fork { emupilot.after_power_off(path, previous) }
+                while !job.is_finished() {
+                    if !next_frame(mut runner, mut state, small) { break }
+                    step_machines(mut runner, mut state, mut sessions)
+                }
+                job.join_ok()
+            }
+            if !issue.is_empty() {
+                failures.push("${state.machines[i].name}: $issue")
+                continue
+            }
+            state.status = ""
+            reload_machine(mut state, mut sessions, i)
+            if !state.status.is_empty() { failures.push(state.status.clone()) }
+            if state.page == .Snapshots && state.viewing == .Some(i) { state.snapshots.reload = true }
+        }
+    }
+    state.busy = false
+    state.status = std.text.join(failures, "\n")
+}
+
+fn reload_machine(mut state: State, mut sessions: Vec<Live>, index: u64)
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let refreshed = read_machine(state.machines[index].path) ?? {
+        state.status = "Snapshot saved, but the machine could not be reloaded."
+        return
+    }
+    if refreshed.id != state.machines[index].id {
+        state.status = "The machine identity changed."
+        return
+    }
+    state.machines[index] = move refreshed
+    if state.machines[index].power == .Suspended && !state.closing { start(mut sessions, mut state, index) }
+}
+
+test "Settings use the selected machine and do not redirect global preferences" {
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", status: "" }] }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .MachineSettings { index: 0 }, mut cmds)
+    assert s.page == .MachineSettings && s.viewing == .Some(0)
+    let value = emupilot.MachineOptions { after: .Take }
+    on(mut s, .Options { index: 0, value }, mut cmds)
+    assert s.option_edit == .Some((0, value))
+    on(mut s, .Settings, mut cmds)
+    assert s.page == .Settings
+}

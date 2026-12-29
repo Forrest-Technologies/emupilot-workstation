@@ -270,13 +270,14 @@ def tools_session(program, payload):
                     if program == PROGRAMS[1]:
                         # Force full-duplex pressure while the outgoing image is still queued.
                         conn.sendall(frame(b'{"type":"addresses","ips":[]}', payload))
+                    resolution = read(stream)
                     image = read(stream)
                     power = read(stream)
                     if image[1] != payload or stream.read(1):
                         raise ValueError("Unexpected Tools image or trailing bytes")
                 if proc.communicate(timeout=10) != (b"", b"") or proc.returncode:
                     raise ValueError("Unexpected Tools client diagnostics")
-                return hello, image, power
+                return hello, resolution, image, power
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -288,7 +289,7 @@ def compare_tools_session():
     payload = bytes(range(256)) * 8192
     rust, blood = [tools_session(p, payload) for p in PROGRAMS]
     if rust != blood:
-        raise ValueError("Different Tools greeting, clipboard or restart frames")
+        raise ValueError("Different Tools greeting, resolution, clipboard or restart frames")
 
 
 def file_session(program, scenario):
@@ -928,7 +929,7 @@ def snapshot_trace(program, folder):
         state = json.loads(data)
         tree = state.get("snapshots", {})
         items = tree.get("items", [])
-        if action == "take" and not reject:
+        if (action == "take" or (action == "power-off" and label)) and not reject:
             new_id = items[-1]["id"]
             if new_id in ids.values() or uuid.UUID(new_id).version != 4:
                 raise ValueError(f"{program.name} invalid new snapshot id")
@@ -1016,6 +1017,29 @@ def snapshot_trace(program, folder):
     step("restore", "left", reject=True)
     step("delete", "left")
     step("list")
+    checkpoint()
+
+    def policy(action):
+        doc = json.loads(saved.read_bytes())
+        doc.setdefault("options", {})["on_power_off"] = action
+        saved.write_text(json.dumps(doc), encoding="utf-8")
+
+    for action in ("nothing", "revert-to-snapshot"):
+        policy(action)
+        before = contents()
+        step("power-off")
+        if contents() != before:
+            raise ValueError(f"{program.name} changed disks or configuration during {action} without snapshots")
+    policy("take-snapshot")
+    step("take", "collision", "Snapshot 2")
+    write(70)
+    state = step("power-off", "automatic")
+    if state["snapshots"]["items"][-1]["name"] != "Snapshot 3":
+        raise ValueError("Power-off snapshot name collided with an existing name")
+    checkpoint()
+    write(80)
+    policy("revert-to-snapshot")
+    step("power-off")
     checkpoint()
     return trace
 
@@ -1443,6 +1467,14 @@ def check_saved():
                 raise ValueError("Accepted a changed VM identity")
             if guest == "windows-xp":
                 check_failed_start(folder, key)
+                before = saved.read_bytes()
+                result, _ = run(PROGRAMS[1], "power-options", key, folder)
+                options = json.loads(saved.read_bytes())["options"]
+                expected = dict(config["options"], on_power_off="take-snapshot", full_screen_on_power_on=True,
+                                autofit_guest=False, match_scaling=False, close_tab_on_power_off=False, copy_paste=True)
+                if result != (b"running", b"") or options != expected:
+                    raise ValueError(f"Power settings mismatch {result}")
+                saved.write_bytes(before)
             output, _ = run(PROGRAMS[1], "saved", key, folder)
             if output != (b"prelaunch\nrunning\npaused\nrunning\n", b""):
                 raise ValueError(f"Unexpected saved lifecycle for {guest}: {output}")
@@ -1646,7 +1678,7 @@ def main():
         live.append(compare_storage())
         live.append("storage")
         compare_snapshots()
-        live.append("snapshot")
+        live.extend(["snapshot", "power-off-policy"])
         results = []
         for program in PROGRAMS:
             with tempfile.TemporaryDirectory() as tmp:

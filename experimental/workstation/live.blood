@@ -5,7 +5,11 @@ linear struct Live {
     vm: emupilot.Vm,
     display: emupilot.Display,
     screen: emupilot.Screen = emupilot.Screen {},
-    asked: bool = false,
+    fit_width: f32 = 0.0,
+    fit_power: Power = .Off,
+    fit_controls: f32 = 0.0,
+    display_size: Option<(u64, u64)> = .None,
+    tools_size: Option<(u64, u64)> = .None,
     display_lost: Option<u64> = .None,
     pending: Vec<emupilot.Agent>,
     tools: Vec<emupilot.GuestLink>,
@@ -51,6 +55,7 @@ fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
                 state.status = "QEMU could not start the guest."
                 return
             }
+            state.machines[index].options = emupilot.machine_options(vm.config) ?? state.machines[index].options
             sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>(), tools: Vec.new<emupilot.GuestLink>(),
                 syncing: Vec.new<emupilot.Agent>(), file_link: Vec.new<emupilot.GuestLink>() })
             state.machines[index].power = .Running
@@ -80,7 +85,6 @@ priv fn fallback(mut live: Live, reboot: bool) -> str {
     if reboot { return "Restarting the guest needs EmuPilot Tools or the QEMU guest agent. Use Reset instead." }
     let result: Option<str> = try live.vm.command("system_powerdown")
     if result.is_none() { return "QEMU did not complete the requested operation." }
-    live.asked = true
     ""
 }
 
@@ -90,11 +94,9 @@ priv fn request_power(mut live: Live, reboot: bool) -> str
     let (tools, agent) = live.vm.guest_ports() ?? (false, false)
     let prefix = live.vm.socket()
     if tools && !live.tools.is_empty() && live.tools[0].power(reboot) {
-        live.asked = !reboot
         return ""
     }
     if tools && live.tools.is_empty() && (try emupilot.tools_power("$prefix.ftt", reboot)).is_ok() {
-        live.asked = !reboot
         return ""
     }
     if agent {
@@ -115,7 +117,6 @@ priv fn poll_agent(mut live: Live) -> str needs { std.sys.Net, std.sys.Clock } {
     let reboot = agent.reboot
     defer agent.close()
     if result == .Some(true) && (try agent.power()).is_ok() {
-        live.asked = !reboot
         return ""
     }
     fallback(mut live, reboot)
@@ -151,6 +152,10 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
     state.operation = .None
     if operation is .Some((index, .Start)) {
         start(mut sessions, mut state, index)
+        if !state.fullscreen && state.viewing == .Some(index) && state.machines[index].power.is_live() &&
+            state.machines[index].options.fullscreen {
+            let _ = runner.send(mut state, ui.app.MAIN, .Fullscreen, on)
+        }
         runner.invalidate(ui.app.MAIN)
     }
     let visible = active(state)
@@ -206,10 +211,18 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             if session.display_lost.is_some() && state.status == "The guest display disconnected." {
                 state.status = ""
             }
-            let requested = stop || session.asked || session.vm.ports.guest_shutdown
-            session.close()
             let suspended = operation == .Some((index, .Suspend))
-            if requested && !suspended && state.machines[index].close_on_stop { close_tab(mut state, index) }
+            let restoring = state.snapshots.pending is .Some((target, .Restore, _)) && target == index
+            let requested = (stop || session.vm.ports.guest_shutdown) && !suspended && !restoring && !session.vm.switch_pending
+            let options = state.machines[index].options
+            if requested && options.after != .Nothing {
+                state.machines[index].stopped = session.vm.config.clone()
+            }
+            session.close()
+            if state.fullscreen && state.viewing == .Some(index) {
+                let _ = runner.send(mut state, ui.app.MAIN, .Fullscreen, on)
+            }
+            if requested && options.close_tab { close_tab(mut state, index) }
             if state.popup is .Some((owner, _, _)) && owner == index { state.popup = .None }
             state.machines[index].files = emupilot.Files {}
             state.machines[index].picker = .None
@@ -230,6 +243,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
         let generation = sessions[i].generation
         let enabled = poll_tools(mut sessions[i])
         let lost_tools = generation != sessions[i].generation || sessions[i].tools.is_empty()
+        if lost_tools { sessions[i].tools_size = .None }
         let ports = sessions[i].vm.ports
         let lost_agent = sessions[i].agent_generation != ports.agent_generation || !ports.agent
         sessions[i].agent_generation = ports.agent_generation
@@ -260,6 +274,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             runner.invalidate(ui.app.MAIN)
         }
         if visible == .Some(index) {
+            fit_guest(mut runner, state, mut sessions[i])
             let refresh: Option<bool> = try poll_screen(mut sessions[i])
             // QEMU closes RFB just before it exits. Give the process a chance
             // to finish before treating EOF as a lost display.

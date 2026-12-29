@@ -53,6 +53,20 @@ fn snapshot(input: &str) -> Result<(), String> {
     let images = Images { qemu: &qemu, folder: &folder };
     let snapshots = Snapshots { images: &images, live: None, save: &|c| c.save(&path), progress: &|_| {} };
     match action {
+        "power-off" => {
+            use emupilot_machine::model::OnPowerOff;
+            match config.options.on_power_off {
+                OnPowerOff::Nothing => Ok(()),
+                OnPowerOff::TakeSnapshot => {
+                    let label = config.snapshots.suggest_name();
+                    snapshots.take(&mut config, &label, "", false, Default::default()).map(|_| ())
+                }
+                OnPowerOff::RevertToSnapshot => match config.snapshots.current {
+                    Some(current) => snapshots.go_to(&mut config, current, Some("saved.nvram")),
+                    None => Ok(()),
+                },
+            }
+        }
         "take" => snapshots.take(&mut config, name, "", false, Default::default()).map(|_| ()),
         "restore" => snapshots.go_to(&mut config, parse()?, Some("saved.nvram")),
         "delete" => snapshots.delete(&mut config, parse()?),
@@ -132,6 +146,7 @@ fn main() {
             )
             .unwrap();
             while !matches!(read_frame::<GuestMessage>(&mut wire).unwrap().0, GuestMessage::Hello { .. }) {}
+            write_frame(&mut wire, &HostMessage::SetResolution { width: 1280, height: 720 }, &[]).unwrap();
             write_frame(&mut wire, &HostMessage::Clipboard { kind: ClipboardKind::Image }, &input).unwrap();
             write_frame(&mut wire, &HostMessage::Shutdown { reboot: true }, &[]).unwrap();
         }

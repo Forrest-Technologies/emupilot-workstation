@@ -5,7 +5,9 @@ pub struct Machine {
     picker: Option<FileChoice> = .None,
     send_image: bool = false,
     power: Power = .Off,
-    close_on_stop: bool = false,
+    options: emupilot.MachineOptions = emupilot.MachineOptions {},
+    description: str = "",
+    stopped: str = "",
     id: str = "",
     name: str,
     path: str,
@@ -30,9 +32,8 @@ priv fn decode_machine(path: str, raw: [u8]) -> Machine fails { std.json.Bad } {
     if issues == "invalid" { return Machine { path: path.clone(), name: path.clone(), status: "Cannot read configuration" } }
     Machine {
         power: if root.opt_field("saved_state")?.is_some() { .Suspended } else { .Off },
-        close_on_stop: if root.opt_field("options")? is .Some(opts) {
-            opts.bool_or("close_tab_on_power_off", false)?
-        } else { false },
+        options: emupilot.machine_options(raw)?,
+        description: root.str_or("description", "")?,
         id: uuid_key(root.field("id")?.as_str()?),
         name: root.field("name")?.as_str()?,
         path: path.clone(),
@@ -89,11 +90,14 @@ fn machine_details(mut v: ui.View<Msg>, s: State, index: u64) {
         let _ = controls(mut v, s, index, false)
         v.rect("rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
         let cpus = m.sockets * m.cores
-        text(mut v, "${m.guest}    ${m.arch}    $cpus CPUs    ${m.memory} MiB", 15.0, TEXT, ui.FACE_REGULAR)
+        let arch = if m.arch == "aarch64" { "ARM64" } else { "x64" }
+        text(mut v, "${m.guest}    $arch    $cpus CPUs    ${m.memory} MiB", 15.0, TEXT, ui.FACE_REGULAR)
     }
     text(mut v, m.path, 12.0, DIM, ui.FACE_REGULAR)
     if m.guest.is_empty() { text(mut v, m.status, 15.0, RED, ui.FACE_REGULAR) }
     if !m.guest.is_empty() {
+        text(mut v, m.description, 15.0, TEXT, ui.FACE_REGULAR)
+        options_view(mut v, index, m.options)
         text(mut v, "Firmware    ${m.firmware}", 15.0, TEXT, ui.FACE_REGULAR)
         text(mut v, "CPU sockets    ${m.sockets}    Cores per socket    ${m.cores}", 15.0, TEXT, ui.FACE_REGULAR)
     }

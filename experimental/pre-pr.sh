@@ -21,13 +21,13 @@ from pathlib import Path
 results = json.loads(Path("target/experimental/results.json").read_text())
 print(f"Passed on this host for {results['guest_profiles']} guest profiles, diskless configuration creation and Rust loading, library discovery, media detection, hardware defaults, VM names, filenames, MAC validation, VM startup checks, "
       "ISO and Joliet files, Base64, keyboard input, firmware settings and home data.")
-for case in ["vm-arm64", "vm-x64", "saved-windows-xp", "saved-alpine-x64", "saved-alpine-arm64", "devices", "disk", "create-disks", "draft", "packed", "cloud-install", "storage", "snapshot", "snapshot-memory", "suspend-resume", "snapshot-live-delete"]:
+for case in ["vm-arm64", "vm-x64", "saved-windows-xp", "saved-alpine-x64", "saved-alpine-arm64", "devices", "disk", "create-disks", "draft", "packed", "cloud-install", "storage", "snapshot", "power-off-policy", "snapshot-memory", "suspend-resume", "snapshot-live-delete"]:
     status = "passed" if case in results["live_qemu"] else "skipped, required tools, firmware or platform unavailable"
     print(f"- {case} {status}")
 print("Tools power frames and guest-agent requests matched Rust. Rejection, malformed reply and timeout cases passed.")
 print("File names and paths matched Rust. Nine simulated Tools sessions passed and Rust accepted the message transcripts.")
 print("Guest file routing and Desktop lookup matched Rust. Eight simulated QEMU guest-agent file sessions passed.")
-print("Tools greeting, clipboard payload and restart matched Rust. Clock sync, fragmented frames and simultaneous transfers passed.")
+print("Tools greeting, resolution, clipboard payload and restart matched Rust. Clock sync, fragmented frames and simultaneous transfers passed.")
 print("Ordered TCG plans matched for diskless profiles. Monitor transports and initial pause were checked separately.")
 if "create-disks" in results["live_qemu"]:
     print("Ordered TCG plans also matched for profiles with disks and setup media.")

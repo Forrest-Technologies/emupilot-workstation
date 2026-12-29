@@ -63,10 +63,16 @@ priv fn guest_size(w: f32, h: f32, width: u64, height: u64) -> ui.Size {
     ui.Size { w: width.to_f32() * scale, h: height.to_f32() * scale }
 }
 
-fn console_view(mut v: ui.View<Msg>, s: State, controls_height: f32) {
-    let w = v.width() - (if s.sidebar { s.panel } else { 0.0 }) - 16.0
-    let h = v.height() - 50.0 - controls_height - (if s.show_tabs { 32.0 } else { 0.0 }) -
+priv fn available(s: State, width: f32, height: f32, controls_height: f32) -> (f32, f32) {
+    if !s.chrome() { return (width - 16.0, height - 16.0 - controls_height) }
+    let w = width - (if s.sidebar { s.panel } else { 0.0 }) - 16.0
+    let h = height - 50.0 - controls_height - (if s.show_tabs { 32.0 } else { 0.0 }) -
         (if s.status_visible() { 34.0 } else { 0.0 })
+    (w, h)
+}
+
+fn console_view(mut v: ui.View<Msg>, s: State, controls_height: f32) {
+    let (w, h) = available(s, v.width(), v.height(), controls_height)
     v.col("console", ui.Box { h: .Fill, align: .Center, justify: .Center, style: fill(mut v, 0) }) { mut v =>
         if !s.console.image.is_none() && w > 0.0 && h > 0.0 {
             let size = guest_size(w, h, s.console.width, s.console.height)
@@ -234,4 +240,56 @@ test "Guest image receives focused keyboard and pointer events in a Blood scene"
     assert state.console.inputs[0] == GuestInput.Pointer { x: 320, y: 240, buttons: 1 }
     scene.input_with(mut state, .Key { key: .Enter }, guest_draw, guest_dispatch)
     assert state.console.inputs[2] == GuestInput.Key { symbol: 0xff0d, down: true }
+}
+
+priv fn fit_size(w: f32, h: f32, scale: f32) -> (u64, u64) {
+    if w <= 0.0 || h <= 0.0 || scale <= 0.0 { return (0, 0) }
+    let width = (w * scale).to_u64()
+    let height = (h * scale).to_u64()
+    (width - width % 16, height - height % 2)
+}
+
+fn fit_guest(mut runner: ui.app.Runner<ui.app.Main, Msg>, state: State, mut live: Live) needs { ui.WindowHost } {
+    let machine = state.machines[live.index]
+    if !machine.options.autofit {
+        live.display_size = .None
+        live.tools_size = .None
+        return
+    }
+    let .Some(info) = runner.window(ui.app.MAIN) else { return }
+    let (w, _) = available(state, info.w, info.h, 0.0)
+    if live.fit_width != w || live.fit_power != machine.power {
+        let rows: f32 = 1.0
+        let _ = runner.with_window(ui.app.MAIN) { mut window =>
+            let used: f32 = 0.0
+            for label in actions(machine.power) {
+                let item = window.measure_text(label, 15.0, 0, "") + 10.0
+                if used > 0.0 && used + item > w { rows += 1.0; used = 0.0 }
+                used += item + 8.0
+            }
+        }
+        live.fit_width = w
+        live.fit_power = machine.power
+        live.fit_controls = rows * 34.0
+    }
+    let (_, h) = available(state, info.w, info.h, live.fit_controls)
+    let (width, height) = fit_size(w, h, info.scale)
+    if width == 0 || height == 0 || width > 16384 || height > 16384 || width * height > 33554432 { return }
+    let target: Option<(u64, u64)> = .Some((width, height))
+    if live.screen.width == width && live.screen.height == height {
+        live.display_size = target
+        live.tools_size = target
+        return
+    }
+    if live.display_size != target && live.display.request_size(width, height) { live.display_size = target }
+    if live.tools_size != target && !live.tools.is_empty() && live.tools[0].resolution(width, height) {
+        live.tools_size = target
+    }
+}
+
+test "RFB autofit uses backing pixels, sixteen-pixel columns and even rows" {
+    assert fit_size(951.5, 593.5, 2.0) == (1888, 1186)
+    assert fit_size(0.0, 600.0, 1.0) == (0, 0)
+    let s = State { fullscreen: true, page: .Machine }
+    assert available(s, 1180.0, 780.0, 34.0) == (1164.0, 730.0)
 }

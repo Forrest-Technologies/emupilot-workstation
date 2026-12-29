@@ -13,7 +13,7 @@
       "rust": "435ca8207c4d673ec7419e2886d129213a27cc98cc2d91b06959ff2185b1bb2b"
     },
     "crates/core/src/remote.rs": {
-      "blood": "a445538fb9bf1264d7406af52899247ebc78358a92ce25227b6c97702aa9af54",
+      "blood": "609941fccf70e02a011bdd98e2169002fddeca093c077b2f3005ad01b1066d6d",
       "rust": "58ce85ded47f1a20ffe51b85e6816a6cd534057c2ea6564434977fae9c891a8b"
     },
     "crates/core/src/setup.rs": {
@@ -21,7 +21,7 @@
       "rust": "8c690844cbdfc22755dee16b457d27b4d4ae2c6244f2e04b2719fc08e8fa1438"
     },
     "crates/core/src/transfer.rs": {
-      "blood": "a445538fb9bf1264d7406af52899247ebc78358a92ce25227b6c97702aa9af54",
+      "blood": "609941fccf70e02a011bdd98e2169002fddeca093c077b2f3005ad01b1066d6d",
       "rust": "80002ac50fa84be3a926ef3f51aa89871d01f12efd4d72be3658bc1566564248"
     },
     "crates/machine/src/base64.rs": {
@@ -33,7 +33,7 @@
       "rust": "cf67d10435ffa40c7968fad1a157a6a352c8d57e791c4ee3896c371bb374a97f"
     },
     "crates/machine/src/guest.rs": {
-      "blood": "d169d253604e784b6e7daab301641c37a8ede962b32a54371c77cbe5adafae7e",
+      "blood": "502683b3ad8f977fe75b9e71102135891cc9dd0b7a755126bd5cd86f26b5f134",
       "rust": "b9af469dfe2e25b1b48f99e6e48409b5debdd553e4f96b01d6bc997180ad08f7"
     },
     "crates/machine/src/image.rs": {
@@ -49,7 +49,7 @@
       "rust": "b8ca3326f742ea66a28d95757e01f2e0530aa2d09323d3d3273ce0316f4b9255"
     },
     "crates/machine/src/model.rs": {
-      "blood": "2be6375ba725b38dc7dd396f6b821ae7e475353c01ff704fbb1056e80842c00a",
+      "blood": "eea1c6d136da975d9b291b44984d9c12fc3abd797f021a3ce17a19a9bb786ba1",
       "rust": "99656283f0e0caf39acded26cda34db05209201a4d5c77cd8ebf417b7d340926"
     },
     "crates/machine/src/plan.rs": {
@@ -57,7 +57,7 @@
       "rust": "18620b82d29cc3b9e9216636e0bd0364d33f96899c47c49e5e2f050d6be41aa1"
     },
     "crates/machine/src/qmp.rs": {
-      "blood": "44ec561daa189053ed37491a08e8cd31afc6b846439ab1b61ce66b3c458ce74f",
+      "blood": "69d950d036cd340ae2e76b9b9fa439caf64934ce60d0e050b07c208432b43d1d",
       "rust": "c0ee11dcb0bfed045554f9e3fb9ee41126bc44fe3419d0d324d655222c62f7eb"
     },
     "crates/machine/src/settings.rs": {
@@ -65,11 +65,11 @@
       "rust": "ec96ad39eb3acf95d7a37b2a43938047e0085f85dcde51cf5091f4746173ab7b"
     },
     "crates/machine/src/snapshot.rs": {
-      "blood": "75efcf80e3e1421b77336393bae7f24e0f45370c334cda891def0e6d88ab6036",
+      "blood": "075dcf874f715ab29548ce1260363276b27d91268c9e5575de68a4ecc737b414",
       "rust": "e5c4ec80f59b917634b525829e82524d59d32f60d99777c6d14efba358dadd7e"
     },
     "crates/tools-proto/src/lib.rs": {
-      "blood": "d169d253604e784b6e7daab301641c37a8ede962b32a54371c77cbe5adafae7e",
+      "blood": "502683b3ad8f977fe75b9e71102135891cc9dd0b7a755126bd5cd86f26b5f134",
       "rust": "465bef7648bd249d92fb4d5f46de101e8c6a8c11c5dd2f071a9655ae52145a0d"
     },
     "crates/workspace-ui/src/lib.rs": {
@@ -82,8 +82,8 @@
     "app": "d36c8dca79b72d1160bd3bbc4c74b7f82ed4059701c618c7222a195606edd468",
     "core": "7d531cc7080786a8d8114b17379274bdc1c94f722d38e269c70a1bc948351bfb",
     "desktop": "62bef46da352d9fec922a700d567e8d70090f70f76c4aad5be95959f59757779",
-    "experimental/blood": "0728efbcf926ed7b98c9f10eedccdb8af406b8c5b20104c7bbd28d3bc2c0929e",
-    "experimental/workstation": "6a9d8d10a05521383a0271a0e907e501f2bc6c13341f090cf7e565b42eeb2852",
+    "experimental/blood": "f7465072af077ef02ba411179926fbf02a0408a7162f9593e6fe024ba25ff83a",
+    "experimental/workstation": "177a645e70e28928a03087ff9876f3417b57043279a51d0a05b2eaf5c7b3f78b",
     "machine": "bda6305d99bfb0876e58760fa1115fd75a236b7cb9c2647f348f2249f4acbf30",
     "mcp": "760199a05dfe2d3cb9d4b19baa7636e002d7c9c043ef19b88ae66fcbf396bbbd",
     "space": "f042f73d79b6712dc7f47131d2030b32809f5f8c64ef04f0eb9f5aaf9cd8a627",

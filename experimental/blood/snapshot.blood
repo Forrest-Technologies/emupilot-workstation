@@ -562,10 +562,16 @@ pub fn snapshot_edit(path: str, expected: str, action: SnapAction, id: str, name
     let .Some(lock) = move guard else { return "The virtual machine is already powered on." }
     defer lock.release()
     let config = snap_read(path) ?? { return "Cannot read the machine file." }
+    let problem = check_identity(config, expected)
+    if !problem.is_empty() { return problem }
+    offline_edit(path, config, action, id, name)
+}
+
+fn check_identity(config: str, expected: str) -> str {
     let uid = snap_id(config) ?? { return "Missing machine identity." }
     let key = std.text.lower(uid).replace("urn:uuid:", "").replace("{", "").replace("}", "").replace("-", "")
     if expected != key || !valid_uuid(uid) { return "The virtual machine identity changed." }
-    offline_edit(path, config, action, id, name)
+    ""
 }
 
 fn Vm.wait_memory(mut vm: Vm) -> bool needs { std.sys.Clock }

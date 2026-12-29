@@ -42,6 +42,18 @@ Power on (Ctrl+B) runs the selected VM with QEMU from PATH. Running a VM
 can change its disks and create UEFI variables. The macOS preview supports
 TCG and ARM64 HVF, a local RFB display, keyboard and pointer input, pause
 and resume (Ctrl+Shift+P), guest shutdown, restart and confirmed forced power off.
+Machine Settings (Ctrl+D) saves options in the machine file. The power-off
+menu can leave disks as they are, take a named snapshot or revert to the
+current snapshot. **Revert discards changes made since the snapshot.**
+Restoring a snapshot that includes memory can restart the guest. Suspension
+and unexpected exits skip these actions. A changed machine file cancels
+a queued snapshot action.
+
+Full screen (Ctrl+Alt+Enter) keeps the console controls visible. Autofit
+requests a resolution through EmuPilot Tools and, when supported, the RFB
+server. The guest decides whether to accept it. Display scaling is saved
+for seamless mode, which the Blood preview does not yet implement.
+
 Shutdown and restart try EmuPilot Tools first, then the QEMU guest agent.
 Shutdown can fall back to the virtual power button. Restart needs guest software.
 Devices can insert or eject an image, toggle NAT or host-only adapters,
@@ -76,7 +88,7 @@ Release captured input with Ctrl+Alt. Run in Background keeps the workstation
 process responsible for QEMU. There is no recovery after losing that process.
 Do not run the same VM simultaneously in Rust and Blood. Serial ports,
 custom arguments, compressed disks, LAN segments and port
-forwarding are unsupported. Guest tools, AutoProtect and advanced power policies
+forwarding are unsupported. Guest tools, AutoProtect and hardware editing
 are incomplete. Only use a disposable copy with networking disabled for boot tests.
 On a Mac with Metal, run `python3 experimental/check-window.py` after the build
 to check native renders, restart behavior and preference isolation. The preview checks the
