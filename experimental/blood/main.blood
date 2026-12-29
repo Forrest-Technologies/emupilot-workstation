@@ -62,6 +62,18 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "inspect-pci" || mode == "inspect-map" || mode == "inspect-property" {
+        let raw = input.to_str()?
+        let result = if mode == "inspect-pci" { pci_report(raw)? }
+            else if mode == "inspect-map" { memory_map_report(raw) }
+            else {
+                let item = std.json.Cursor.new(raw)
+                let value = std.text.from_utf8_slice(item.field("value")?.raw()?)?
+                property_line(item.field("name")?.as_str()?, item.field("type")?.as_str()?, value)?
+            }
+        std.sys.Stdio.write_out(result)?
+        return
+    }
     if mode == "power-options" {
         std.sys.Stdio.write_out(options_cycle(input.to_str()?)?)?
         return

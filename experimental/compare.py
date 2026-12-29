@@ -2102,6 +2102,52 @@ def check_acceleration(folder, config, key):
     return ["arm64-" + mode for mode in modes]
 
 
+def compare_live_reports(binary, machine, cwd):
+    """Feed one paused QEMU's replies to both implementations."""
+    commands = [
+        {"execute": "qmp_capabilities"},
+        {"execute": "query-pci"},
+        {"execute": "human-monitor-command", "arguments": {"command-line": "info mtree -f"}},
+        {"execute": "quit"},
+    ]
+    proc = subprocess.run(
+        [binary, "-machine", f"{machine},accel=tcg", "-S", "-smp", "2", "-nodefaults",
+         "-display", "none", "-nic", "none", "-qmp", "stdio"],
+        input="".join(json.dumps(command) + "\n" for command in commands).encode(),
+        cwd=cwd, capture_output=True, check=True, timeout=30)
+    replies = [obj["return"] for obj in map(json.loads, proc.stdout.splitlines()) if "return" in obj]
+    if proc.stderr or len(replies) != len(commands) or not replies[1] or "FlatView #" not in replies[2]:
+        raise ValueError(f"Unexpected inspector replies or diagnostics from {binary}: {proc.stderr[:180]!r}")
+    compare("inspect-pci", json.dumps(replies[1]).encode(), cwd=cwd)
+    compare("inspect-map", replies[2].encode(), cwd=cwd)
+
+
+def compare_inspector():
+    """Apply both inspectors to the same transport replies."""
+    compare("inspect-pci", b"[]")
+    devices = [
+        dict(bus=1, slot=i, function=2, class_info={"class": code}, qdev_id="",
+             id=dict(vendor=0x1234, device=0xabcd), regions=[
+                 dict(bar=0, address=0xfd000000, size=1 << 24), dict(bar=1, address=0),
+                 dict(bar=2, address=-1), dict(bar=3, address=2**64 - 1),
+                 dict(bar=4, address=0x100000000, size=4096)])
+        for i, code in enumerate([0, 256, 512, 768, 1024, 1536, 1792, 2304, 3072, 0xff00])
+    ]
+    bridge = dict(class_info={"desc": "Bridge 雪"}, qdev_id="root", pci_bridge=dict(devices=devices))
+    compare("inspect-pci", json.dumps([dict(devices=[bridge]), dict(devices=[{}])]).encode())
+    ports = 'FlatView #0\n AS "I/O", root: io\n  0-7 (prio 0, i/o): dma\n'
+    compare("inspect-map", ports.encode())
+    regions = ['FlatView #1', ' AS "memory", root: system',
+               "  ffff0000-ffffffff (prio 0, container): pcie-mmcfg-mmio",
+               "  1-2 (prio 0, container): unused", "  a-f (prio 0, container): ecam",
+               "  1-ffffffffffffffff (prio 0, i/o): device @0"]
+    for kind in ["ram", "ramd", "nv-ram", "rom", "nv-rom", "romd"]:
+        regions.append(f"  0000000a-000fffff (prio 1, {kind}): {kind} @0001")
+    compare("inspect-map", (ports + "\r\n".join(regions)).encode())
+    for value in [None, False, 2**64 - 1, "name 雪", {"z": False, "a": [1, None, "quoted \"text\""]}]:
+        compare("inspect-property", json.dumps(dict(name="test", type="any", value=value)).encode())
+
+
 def check_saved():
     accelerators = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -2303,6 +2349,7 @@ def main():
     compare_configs()
     compare_discs()
     compare("workspace", b"")
+    compare_inspector()
     compare("catalog", b"")
     compare("cloud", b"")
     check_cloud(PROGRAMS)
@@ -2336,6 +2383,8 @@ def main():
             if states[:3] != [b"prelaunch", b"running", b"paused"] or len(states) != 4:
                 raise ValueError(f"Unexpected QEMU states: {states}")
             live.append(mode)
+            compare_live_reports(binary, "virt" if mode == "vm-arm64" else "pc", tmp)
+            live.append(mode + "-reports")
     if shutil.which("qemu-img") and shutil.which("qemu-io"):
         if os.name == "posix" and shutil.which("qemu-system-x86_64"):
             compare_networks()

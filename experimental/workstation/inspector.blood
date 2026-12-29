@@ -44,9 +44,15 @@ fn inspector_view(mut v: ui.View<Msg>, s: State, index: u64) {
         }
         button(mut v, "Read registers", false, .ReadCpu { index })
     }
+    let wrap = width < v.measure_text("Memory map", ui.Font.sized(15.0, ui.FACE_REGULAR)) +
+        v.measure_text("PCI devices", ui.Font.sized(15.0, ui.FACE_REGULAR)) +
+        v.measure_text("Hardware objects", ui.Font.sized(15.0, ui.FACE_REGULAR)) + 46.0
     v.row("inspection-overview", ui.Box { gap: 8.0, h: .Fixed(28.0) }) { mut v =>
+        button(mut v, "Memory map", false, .Inspect { index, view: .MemoryMap })
         button(mut v, "PCI devices", false, .Inspect { index, view: .PciDevices })
+        if !wrap { button(mut v, "Hardware objects", false, .Inspect { index, view: .Objects }) }
     }
+    if wrap { button(mut v, "Hardware objects", false, .Inspect { index, view: .Objects }) }
     let cell = v.measure_text("M", ui.Font.sized(14.0, ui.FACE_MONO))
     let columns: u64 = 1
     if cell > 0.0 {

@@ -46,6 +46,10 @@ priv fn check_inspector(mut vm: Vm, expected: str) fails { std.sys.IoError, std.
             fail std.Malformed { at: 5 }
         }
     }
+    let objects = vm.inspect_hardware(.Objects)
+    if !objects.starts_with("/machine\n") || objects.split("\n").len() > 257 { fail std.Malformed { at: 10 } }
+    let map = vm.inspect_hardware(.MemoryMap)
+    if !map.starts_with("0x") || !map.contains(" RAM  ") { fail std.Malformed { at: 9 } }
     let devices = vm.inspect_hardware(.PciDevices)
     if !devices.contains("00:") { fail std.Malformed { at: 8 } }
     let h = hardware(vm.config)?

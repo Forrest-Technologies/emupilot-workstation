@@ -75,6 +75,32 @@ fn snapshot(input: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+mod inspector {
+    use emupilot_core::hardware::{Kind, Property, Region};
+    use serde_json::Value;
+
+    include!(concat!(env!("OUT_DIR"), "/inspector.rs"));
+
+    pub fn report(mode: &str, input: &str) -> String {
+        if mode == "inspect-map" {
+            return memory_map(&parse_map(input, false));
+        }
+        let raw: Value = serde_json::from_str(input).unwrap();
+        if mode == "inspect-pci" {
+            let mut found = Vec::new();
+            for bus in raw.as_array().unwrap() {
+                collect_devices(&bus["devices"], &mut found);
+            }
+            return devices(&found);
+        }
+        property_text(&Property {
+            name: raw["name"].as_str().unwrap().to_owned(),
+            kind: raw["type"].as_str().unwrap().to_owned(),
+            value: raw["value"].clone(),
+        })
+    }
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     if mode == "--lan-switch" {
@@ -103,6 +129,7 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "inspect-pci" | "inspect-map" | "inspect-property" => print!("{}", inspector::report(&mode, text())),
         "import-review" | "import-machine" => {
             let spec = emupilot_core::ovf::Import::read(std::path::Path::new(text())).unwrap();
             if mode == "import-machine" {

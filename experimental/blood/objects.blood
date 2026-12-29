@@ -1,0 +1,80 @@
+namespace emupilot
+
+// QEMU returns JSON with transport whitespace. Show top-level strings as
+// text, and retain JSON quoting and compact formatting for nested values.
+priv fn property_value(value: std.json.Cursor, level: u64) -> str fails { std.json.Bad, std.Malformed } {
+    if level > 128 { fail std.Malformed { at: 0 } }
+    let raw = value.raw()?
+    if raw[0] == 34 {
+        let text = value.as_str()?
+        return if level == 0 { text.clone() } else { std.json.encode(text) }
+    }
+    let parts = Vec.new<str>()
+    if raw[0] == 123 {
+        let fields = value
+        while fields.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            let child = property_value(field.value, level + 1)?
+            parts.push("${std.json.encode(key)}:$child")
+        }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    if raw[0] == 91 {
+        let cursor = value
+        while cursor.next_elem()? is .Some(item) {
+            parts.push(property_value(item, level + 1)?)
+        }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    std.text.from_utf8_slice(raw)?
+}
+
+fn property_line(name: str, kind: str, raw: str) -> str fails { std.json.Bad, std.Malformed } {
+    let prefix = "$name  $kind"
+    if raw == "null" { return move prefix }
+    let value = property_value(std.json.Cursor.new(raw), 0)?
+    "$prefix = $value"
+}
+
+priv fn inspect_node(mut vm: Vm, path: str, depth: u64, indent: str, mut lines: Vec<str>) -> bool
+    fails { std.json.Bad, std.Malformed, std.sys.IoError } {
+    if lines.len() >= 256 { return true }
+    lines.push("$indent$path")
+    if depth == 3 || lines.len() == 256 { return false }
+    let encoded = std.json.encode(path)
+    let raw = vm.request("qom-list", "{\"path\":$encoded}", true)?
+    let properties = std.json.Cursor.new(raw)
+    let children = Vec.new<str>()
+    while properties.next_elem()? is .Some(item) {
+        let name = item.field("name")?.as_str()?
+        let kind = item.field("type")?.as_str()?
+        if kind.starts_with("child<") {
+            children.push("$path/$name")
+        } else if lines.len() < 256 {
+            let args = "{\"path\":$encoded,\"property\":${std.json.encode(name)}}"
+            let reply = vm.request("qom-get", args, true) ?? {
+                if !vm.ports.rejected { fail std.Malformed { at: 0 } }
+                "null"
+            }
+            let label = property_line(name, kind, reply)?
+            lines.push("$indent  $label")
+        }
+    }
+    for child in children {
+        if inspect_node(mut vm, child, depth + 1, "$indent  ", mut lines)? { return true }
+    }
+    false
+}
+
+fn hardware_objects(mut vm: Vm) -> str fails { std.json.Bad, std.Malformed, std.sys.IoError } {
+    let lines = Vec.new<str>()
+    if inspect_node(mut vm, "/machine", 0, "", mut lines)? { lines.push("… additional objects omitted") }
+    std.text.join(lines, "\n")
+}
+
+test "Hardware object reports distinguish unavailable properties from strings and nested JSON" {
+    assert property_line("child", "child<bus>", "null")? == "child  child<bus>"
+    assert property_line("label", "str", "\"a b\"")? == "label  str = a b"
+    assert property_line("active", "bool", "true")? == "active  bool = true"
+    assert property_line("slots", "dict", "{\"z\": false, \"a\": [null, \"x\", 2]}")? == "slots  dict = {\"z\":false,\"a\":[null,\"x\",2]}"
+}

@@ -443,10 +443,12 @@ fn Qemu.require_image_tool(qemu: Qemu) needs { std.sys.Process }
 }
 
 @derive(Copy, Eq)
-pub enum Inspection { PciDevices, CpuRegisters(u64), Registers, Processors, Devices, Pci, Memory, Disks, Network }
+pub enum Inspection { Objects, MemoryMap, PciDevices, CpuRegisters(u64), Registers, Processors, Devices, Pci, Memory, Disks, Network }
 
 pub fn Vm.inspect_hardware(mut vm: Vm, view: Inspection) -> str {
     let command = match view {
+        .Objects => { return hardware_objects(mut vm) ?? "Hardware inspection failed." },
+        .MemoryMap => "info mtree -f",
         .PciDevices => {
             let reply = vm.request("query-pci", "{}", true) ?? { return "Hardware inspection failed." }
             if vm.ports.rejected { return "Hardware inspection failed." }
@@ -465,5 +467,6 @@ pub fn Vm.inspect_hardware(mut vm: Vm, view: Inspection) -> str {
     }
     let result = vm.execute("human-monitor-command", "{\"command-line\":\"$command\"}") ?? { return "Hardware inspection failed." }
     if vm.ports.rejected { return "Hardware inspection failed." }
+    if view == .MemoryMap { return memory_map_report(result.replace("\r", "")) }
     std.text.trim_end(result.replace("\r", ""))
 }
