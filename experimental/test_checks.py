@@ -1,3 +1,5 @@
+import contextlib
+import io
 import subprocess
 import tempfile
 import unittest
@@ -5,10 +7,31 @@ from pathlib import Path
 from unittest.mock import patch
 
 import diagnostics
+import gaps
 import toolchain
 
 
 class Checks(unittest.TestCase):
+    def test_target_drift_distinguishes_unmapped_and_overlapping_changes(self):
+        output = io.StringIO()
+        changed = {"crates/desktop/src/console.rs", "crates/machine/src/display/rfb.rs",
+                   "crates/android/src/host.rs", "Cargo.toml", "README.md"}
+        with (patch("gaps.paths", return_value=changed) as diff, patch("gaps.git", return_value="2"),
+              contextlib.redirect_stdout(output)):
+            gaps.target_changes("shared", "tip", {"crates/desktop/src/console.rs"})
+        diff.assert_called_once_with("diff", "--name-only", "--no-renames", "-z", "shared", "tip", "--")
+        text = output.getvalue()
+        for expected in ("2 commits", "also changed on this branch", "rfb.blood", "keys.blood",
+                         "no mapped Blood comparison", "Cargo.toml"):
+            self.assertIn(expected, text)
+        self.assertNotIn("README.md", text)
+
+    def test_target_already_included(self):
+        with patch("gaps.paths") as diff, contextlib.redirect_stdout(io.StringIO()) as output:
+            gaps.target_changes("tip", "tip", set())
+        diff.assert_not_called()
+        self.assertIn("includes the target tip", output.getvalue())
+
     def test_desktop_account_order(self):
         # Exercise the Rust selector against synthetic guest data only.
         # compare.py also checks the exact script sent by Blood over QGA.

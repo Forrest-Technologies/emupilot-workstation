@@ -21,23 +21,52 @@ def code(path):
     return "`" + path.replace("`", "'").replace("\n", " ") + "`"
 
 
+def target_changes(start, tip, delta):
+    if start == tip:
+        print("The working branch includes the target tip.\n")
+        return
+    upstream = paths("diff", "--name-only", "--no-renames", "-z", start, tip, "--")
+    commits = git("rev-list", "--count", "HEAD.." + tip)
+    print(f"**The target has {commits} commits outside this branch.** "
+          "Local comparisons exercise the working tree. Recheck against the target before opening a PR.\n")
+    for path in sorted(upstream):
+        if path in delta:
+            impact = "also changed on this branch, compare both versions"
+        elif path in PORTS:
+            impact = "rerun comparisons for " + ", ".join(map(code, port_units(PORTS[path])))
+        elif path.startswith("crates/") and path.endswith(".rs"):
+            impact = "no mapped Blood comparison"
+        elif path.startswith(("experimental/", ".github/", ".cargo/", "crates/")) or path in {
+            "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build.ps1"
+        }:
+            impact = "review build, benchmark or resource changes"
+        else:
+            continue
+        print(f"- Target change {code(path)} — {impact}")
+    print()
+
+
 def report(base):
-    start = git("merge-base", base, "HEAD")
+    tip = git("rev-parse", "--verify", base + "^{commit}")
+    start = git("merge-base", tip, "HEAD")
     delta = paths("diff", "--name-only", "--no-renames", "-z", start, "--")
     delta.update(paths("ls-files", "-z", "--others", "--exclude-standard"))
     files = paths("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates")
     rust = {p for p in files if p.endswith(".rs") and (ROOT / p).is_file()}
     counts = collections.Counter(p.split("/")[1] for p in rust)
-    mapped = {p for p in rust.intersection(PORTS) if (ROOT / "experimental/blood" / PORTS[p]).is_file()}
+    mapped = {p for p in rust.intersection(PORTS) if all(
+        (ROOT / "experimental/blood" / unit).is_file() for unit in port_units(PORTS[p])
+    )}
     changed = {p for p in delta if p.startswith("crates/")
                or p in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build.ps1"} or p.startswith(".cargo/")}
     print("## EmuPilot Blood gap analysis\n")
     print(f"Compared working tree at {code(git('rev-parse', '--short', 'HEAD'))} "
-          f"against {code(base)} from {code(start[:12])}.\n")
+          f"against {code(base)} at {code(tip[:12])}, with merge base {code(start[:12])}.\n")
     print(f"**{len(mapped)} of {len(rust)} Rust files have mapped comparisons. "
           f"{len(rust - mapped)} remain unmapped.** Counts include tests and do not measure feature parity.\n")
     print("### Impact of this change\n")
     print(f"Comparison host {code(platform.system() + ' ' + platform.machine())}.\n")
+    target_changes(start, tip, delta)
     release = sorted(p for p in delta if p.startswith((".github/workflows/", ".github/package-release")))
     if release:
         print("Release or CI changes require separate verification of artifact names, signing and updater isolation.")

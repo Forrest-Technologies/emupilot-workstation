@@ -243,6 +243,9 @@ Fetch the target branch, then run `bash experimental/pre-pr.sh origin/develop`
 (substitute the actual target). Read `target/experimental/GAPS.md` before
 opening the PR. Report affected behavior, unmapped files, comparison results
 and platform limitations to Steven first. Include the findings in the PR.
+The report identifies the target tip and merge base separately. When the
+target has moved ahead, review the listed upstream changes and rerun the
+comparisons after integrating them. Results apply to the tested working tree.
 For a quick inventory without building, run `python3 experimental/gaps.py`.
 A branch push runs the comparison against develop. A PR uses its own base.
 Each CI host publishes its own gap analysis in the job summary.
