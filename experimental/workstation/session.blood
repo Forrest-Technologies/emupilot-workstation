@@ -1,6 +1,7 @@
 namespace workstation
 
 struct Session {
+    agents: emupilot.Agents = emupilot.Agents {},
     configured_qemu: str = "",
     machine_folder: str = "",
     stretch: Stretch = .KeepAspect,
@@ -21,6 +22,78 @@ priv fn path_list(root: std.json.Cursor, name: str) -> Vec<str> fails { std.json
         while cursor.next_elem()? is .Some(item) { paths.push(item.as_str()?) }
     }
     paths
+}
+
+priv fn choice(code: str) -> emupilot.Permission fails { std.Malformed } {
+    match code {
+        "ask" => .Ask, "allow" => .Allow, "deny" => .Deny,
+        _ => { fail std.Malformed { at: 0 } },
+    }
+}
+
+priv fn read_agents(root: std.json.Cursor) -> emupilot.Agents fails { std.json.Bad, std.Malformed } {
+    let .Some(doc) = root.get_field("agents")? else { return emupilot.Agents {} }
+    let a = emupilot.Agents {
+        enabled: doc.bool_or("enabled", true)?,
+        operate: choice(doc.str_or("operate", "ask")?)?,
+        hardware: choice(doc.str_or("hardware", "ask")?)?,
+        create: choice(doc.str_or("create", "ask")?)?,
+        delete: choice(doc.str_or("delete", "ask")?)?,
+    }
+    if doc.get_field("machines")? is .Some(map) {
+        let entries = map
+        while entries.next_field()? is .Some(item) {
+            let id = item.key_str()?
+            let grant = item.value
+            let key = emupilot.machine_key(id)
+            if key.is_empty() { fail std.Malformed { at: 0 } }
+            for existing in a.machines { if existing.id == key { fail std.Malformed { at: 0 } } }
+            let g = emupilot.MachineGrant { id: move key }
+            if grant.opt_str("operate")? is .Some(code) { g.operate = .Some(choice(code)?) }
+            if grant.opt_str("hardware")? is .Some(code) { g.hardware = .Some(choice(code)?) }
+            if grant.opt_str("delete")? is .Some(code) { g.delete = .Some(choice(code)?) }
+            a.machines.push(move g)
+        }
+    }
+    if doc.get_field("folders")? is .Some(items) {
+        let list = items
+        while list.next_elem()? is .Some(item) {
+            let path = item.field("path")?.as_str()?
+            if !path.starts_with("/") || path.contains(std.text.from_scalar(0)) { fail std.Malformed { at: 0 } }
+            a.folders.push(emupilot.FolderGrant { path: move path, write: item.bool_or("write", false)? })
+        }
+    }
+    if doc.get_field("http")? is .Some(settings) { a.http = std.text.from_utf8_slice(settings.raw()?)? }
+    move a
+}
+
+priv fn permission_code(p: emupilot.Permission) -> str {
+    match p { .Allow => "\"allow\"", .Ask => "\"ask\"", .Deny => "\"deny\"" }
+}
+
+priv fn grant_code(p: Option<emupilot.Permission>) -> str {
+    if p is .Some(value) { return permission_code(value) }
+    "null"
+}
+
+priv fn encode_agents(a: emupilot.Agents) -> str {
+    let doc = "{\"enabled\":${a.enabled},\"operate\":${permission_code(a.operate)},\"hardware\":${permission_code(a.hardware)},"
+    doc.push("\"create\":${permission_code(a.create)},\"delete\":${permission_code(a.delete)},\"machines\":{")
+    for i in 0..a.machines.len() {
+        if i != 0 { doc.push(",") }
+        let g = a.machines[i]
+        let key = g.id
+        let id = "${key[0..8]}-${key[8..12]}-${key[12..16]}-${key[16..20]}-${key[20..32]}"
+        doc.push("\"$id\":{\"operate\":${grant_code(g.operate)},\"hardware\":${grant_code(g.hardware)},\"delete\":${grant_code(g.delete)}}")
+    }
+    doc.push("},\"folders\":[")
+    for i in 0..a.folders.len() {
+        if i != 0 { doc.push(",") }
+        let f = a.folders[i]
+        doc.push("{\"path\":${std.json.encode(f.path)},\"write\":${f.write}}")
+    }
+    doc.push("],\"http\":${a.http}}")
+    doc
 }
 
 priv fn read_networks(root: std.json.Cursor) -> emupilot.Networks fails { std.json.Bad, std.Malformed } {
@@ -75,6 +148,7 @@ priv fn decode_session(raw: [u8]) -> Session fails { std.json.Bad, std.Malformed
             click: root.bool_or("grab_on_click", true)?,
             key: root.bool_or("grab_on_key", true)?,
         },
+        agents: read_agents(root)?,
         networks: read_networks(root)?,
         library: path_list(root, "library")?,
         tabs: path_list(root, "open_tabs")?,
@@ -100,6 +174,7 @@ fn encode_session(s: State) -> str {
     let paths = std.json.encode(library)
     let open = std.json.encode(tabs)
     let doc = "{\"library\":$paths,\"open_tabs\":$open,"
+    doc.push("\"agents\":${encode_agents(s.agents)},")
     if !s.configured_qemu.is_empty() { doc.push("\"qemu_dir\":${std.json.encode(s.configured_qemu)},") }
     if !s.machine_folder.is_empty() { doc.push("\"vm_folder\":${std.json.encode(s.machine_folder)},") }
     let stretch = match s.stretch { .None => "none", .KeepAspect => "keep-aspect", .Free => "free" }
@@ -116,6 +191,7 @@ priv fn restore_tabs(mut s: State, prefs: Session) {
     if !prefs.machine_folder.is_empty() { s.machine_folder = prefs.machine_folder.clone() }
     s.stretch = prefs.stretch
     s.capture = prefs.capture
+    s.agents = prefs.agents.clone()
     s.networks = prefs.networks.clone()
     s.sidebar = prefs.sidebar
     s.show_status = prefs.status_bar
@@ -269,5 +345,27 @@ test "QEMU selection persists only a confirmed choice and is independent of VM s
     restore_tabs(mut restored, decode_session(encode_session(s))?)
     assert restored.configured_qemu == s.qemu_dir && !restored.reopen
     let bad: Option<Session> = try decode_session(r#"{"qemu_dir":"relative"}"#)
+    assert bad.is_none()
+}
+
+test "Agent settings round trip global choices without losing machine and folder grants" {
+    let s = State { page: .Agents }
+    let id = "abcdef01-2345-6789-abcd-ef0123456789"
+    let raw = r#"{"agents":{"machines":{"abcdef01-2345-6789-abcd-ef0123456789":{"operate":"deny","hardware":"allow","delete":null}},"folders":[{"path":"/Work"}],"http":{"enabled":false,"port":7337}}}"#
+    restore_tabs(mut s, decode_session(raw)?)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .AgentRule { index: 2, value: .Allow }, mut cmds)
+    on(mut s, .AgentEnabled { value: false }, mut cmds)
+    assert s.save_preferences
+    let prefs = decode_session(encode_session(s))?
+    assert !prefs.agents.enabled && prefs.agents.create == .Allow
+    assert prefs.agents.decide(.Create, "") == .Deny
+    let restored = State { page: .Agents }
+    restore_tabs(mut restored, prefs)
+    on(mut restored, .AgentEnabled { value: true }, mut cmds)
+    assert restored.agents.decide(.Hardware, id) == .Deny
+    assert restored.agents.folders[0].path == "/Work" && !restored.agents.folders[0].write
+    assert restored.agents.http == s.agents.http
+    let bad: Option<Session> = try decode_session(r#"{"agents":{"operate":"sometimes"}}"#)
     assert bad.is_none()
 }

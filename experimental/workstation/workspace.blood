@@ -155,10 +155,27 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
     }
 }
 
-fn agents_page(mut v: ui.View<Msg>) {
+fn agents_page(mut v: ui.View<Msg>, s: State) {
     text(mut v, "Connect an AI agent", 20.0, TEXT, ui.FACE_BOLD)
-    text(mut v, "Agent access disabled", 15.0, TEXT, ui.FACE_REGULAR)
     text(mut v, "MCP is unavailable in this experimental build.", 15.0, DIM, ui.FACE_REGULAR)
+    text(mut v, "Agent permissions", 20.0, TEXT, ui.FACE_BOLD)
+    v.toggle_on("agent-enable", "Enable agent access", s.agents.enabled) { value => Msg.AgentEnabled { value } }
+    let width = v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 })
+    for i in 0..4 {
+        let label = match i {
+            0 => "Use machines", 1 => "Inspect and change hardware", 2 => "Create machines", _ => "Delete machines",
+        }
+        let current = match i {
+            0 => s.agents.operate, 1 => s.agents.hardware, 2 => s.agents.create, _ => s.agents.delete,
+        }
+        if width < 510.0 { text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR) }
+        v.row("agent-rule-$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            if width >= 510.0 { text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR) }
+            for p in [emupilot.Permission.Allow, emupilot.Permission.Ask, emupilot.Permission.Deny] {
+                button(mut v, p.label(), current == p, .AgentRule { index: i, value: p })
+            }
+        }
+    }
 }
 
 fn preferences(mut v: ui.View<Msg>, s: State) {

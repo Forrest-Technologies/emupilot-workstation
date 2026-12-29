@@ -296,6 +296,34 @@ def power_exchange(program, channel, mode, case="ok"):
                     proc.wait()
 
 
+def compare_agent_policy():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        grant = root / "Work"
+        grant.mkdir()
+        (grant / "file").touch()
+        (root / "outside").mkdir()
+        (grant / "redirect").symlink_to(root / "outside")
+        (grant / "dangling").symlink_to(root / "missing")
+        (grant / "loop").symlink_to(grant / "loop")
+        (root / "alias").symlink_to(grant)
+        files = [str(grant), str(root / "Workshop"), str(root / "work"), str(root / "alias" / "new"),
+                 "relative", *[f"{grant}/{name}" for name in (
+                     "file", "file/new", "folder/new", "redirect/new", "dangling", "dangling/new",
+                     "loop", "../outside", "/folder//new", ".", "file/", "file/.", "漢字")]]
+        # Rust can retain non-UTF-8 target bytes. Blood must refuse a target it
+        # cannot represent, even when the symlink itself has a Unicode name.
+        if sys.platform.startswith("linux"):
+            raw = os.fsencode(grant) + b"/bad-\xff"
+            os.mkdir(raw)
+            os.symlink(raw, os.fsencode(grant / "opaque"))
+            payload = f"{grant}\n{grant}/opaque".encode()
+            reply = run(PROGRAMS[1], "agent-policy", payload, tmp)[0][0]
+            if not reply.endswith(b"Do not allowDo not allow"):
+                raise ValueError("Undecodable grant target was accepted")
+        compare("agent-policy", "\n".join(files).encode(), cwd=tmp)
+
+
 def compare_seamless():
     def frame(value):
         header = json.dumps(value).encode()
@@ -753,6 +781,7 @@ def compare_guest_power():
         agent_file_session(PROGRAMS[1], scenario)
     compare_files()
     compare_tools_session()
+    compare_agent_policy()
     compare_seamless()
     for channel in ["agent", "tools"]:
         for mode in ["reboot", "powerdown"]:

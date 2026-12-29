@@ -80,6 +80,38 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "agent-policy" {
+        let a = Agents {}
+        let id = "abcdef01-2345-6789-abcd-ef0123456789"
+        let other = "abcdef01-2345-6789-abcd-ef0123456780"
+        for step in 0..7 {
+            if step == 1 { a.remember(.Hardware, id, .Allow) }
+            if step == 2 { a.remember(.Operate, id, .Deny) }
+            if step == 3 { a.adopt(id) }
+            if step == 4 { a.remember(.Create, "", .Deny) }
+            if step == 5 { a.remember(.Delete, other, .Allow) }
+            if step == 6 { a.enabled = false }
+            for vm in [id.clone(), other.clone()] {
+                for action in [AgentAction.Operate, AgentAction.Hardware, AgentAction.Delete, AgentAction.Create] {
+                    std.sys.Stdio.write_out(a.decide(action, vm).label())?
+                }
+            }
+        }
+        a.enabled = true
+        let lines = input.to_str()?.split("\n")
+        provide { HostPaths } {
+            if !a.grant_folder(lines[0], false) { fail std.Malformed { at: 0 } }
+            for pass in 0..2 {
+                if pass == 1 && !a.grant_folder(lines[0], true) { fail std.Malformed { at: 0 } }
+                std.sys.Stdio.write_out("${a.folders.len()}")?
+                for path in lines {
+                    std.sys.Stdio.write_out(a.files(path, false).label())?
+                    std.sys.Stdio.write_out(a.files(path, true).label())?
+                }
+            }
+        }
+        return
+    }
     if mode == "inspect-processor" {
         std.sys.Stdio.write_out(processor_line(0, input.to_str()?))?
         return

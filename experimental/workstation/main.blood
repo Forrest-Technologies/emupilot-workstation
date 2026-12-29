@@ -30,12 +30,14 @@ pub enum Msg {
     ChooseQemu, QemuFolder { path: str, status: str },
     ChooseMachineFolder, MachineFolder { path: str },
     Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
+    AgentEnabled { value: bool }, AgentRule { index: u64, value: emupilot.Permission },
     Home, Create, Agents, Settings, Open { index: u64 }, Close { index: u64 },
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
 }
 @derive(Copy, Eq) pub enum Page { Networks, MachineSettings, Home, Create, Machine, Snapshots, Inspector, Files, Agents, Settings }
 pub struct State {
+    agents: emupilot.Agents = emupilot.Agents {},
     networks: emupilot.Networks = emupilot.Networks {},
     network_fields: Vec<str> = [],
     apply_networks: bool = false,
@@ -340,7 +342,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                                 .Files => { if s.viewing is .Some(i) { files_view(mut v, s, i) } },
                                 .Machine | .MachineSettings => { if s.viewing is .Some(i) { machine_details(mut v, s, i) } },
                                 .Create => create_page(mut v, s),
-                                .Agents => agents_page(mut v),
+                                .Agents => agents_page(mut v, s),
                                 .Networks => network_editor(mut v, s),
                                 .Settings => preferences(mut v, s),
                             }
@@ -583,6 +585,14 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         },
         .SaveFailed => s.status = "Could not save workspace. Check folder permissions and available space.",
+        .AgentEnabled { value } => { s.agents.enabled = value; s.save_preferences = true },
+        .AgentRule { index, value } => {
+            match index {
+                0 => { s.agents.operate = value }, 1 => { s.agents.hardware = value },
+                2 => { s.agents.create = value }, _ => { s.agents.delete = value },
+            }
+            s.save_preferences = true
+        },
         .Reopen { value } => { s.reopen = value; s.save_preferences = true },
         .ClosePolicy { choice } => { s.on_close = choice; s.save_preferences = true },
         .PickerFailed => s.status = "Could not open the selection dialog. Check permissions and try again.",

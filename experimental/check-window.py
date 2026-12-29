@@ -334,7 +334,9 @@ def check_window():
         external = str(profile.resolve())
         defaults = dict(nat=dict(base="192.168.80.0", dhcp_first=128),
                         host_only=dict(base="192.168.81.0", dhcp_first=128), segments=[])
-        if initial != dict(vm_folder=str(home.resolve()), library=[local], open_tabs=[], show_library=True, show_status_bar=True,
+        agents = dict(enabled=True, operate="ask", hardware="ask", create="ask", delete="ask",
+                      machines={}, folders=[], http={})
+        if initial != dict(agents=agents, vm_folder=str(home.resolve()), library=[local], open_tabs=[], show_library=True, show_status_bar=True,
                            reopen_tabs=True, on_close="ask", networks=defaults,
                            stretch="keep-aspect", grab_on_motion=True, grab_on_click=True, grab_on_key=True):
             raise ValueError("Unexpected fresh workspace")

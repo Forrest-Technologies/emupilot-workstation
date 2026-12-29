@@ -3,6 +3,14 @@
 Rust remains the application and the reference for behavior. The Blood executable is a
 benchmark tool. Use disposable guest copies for all tests, including the native workstation. It cannot replace an installed copy of EmuPilot.
 
+## Agent permissions
+
+Review permissions saves the four workstation choices in the Blood workspace.
+The settings take effect only when a client connection is available. The preview
+has no MCP listener yet. The comparison suite exercises the policy locally with
+temporary files and machine IDs. On Unix, Blood refuses resolved paths that
+cannot be represented as UTF-8.
+
 ## Run
 
 In an extracted benchmark archive run `python3 compare.py` with Python 3.10 or newer.

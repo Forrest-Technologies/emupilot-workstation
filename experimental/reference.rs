@@ -318,6 +318,40 @@ fn main() {
                 }
             }
         }
+        "agent-policy" => {
+            use emupilot_machine::agents::{Agents, Permission, Right, real_path};
+            let mut a = Agents::default();
+            let id = "abcdef01-2345-6789-abcd-ef0123456789".parse().unwrap();
+            let other = "abcdef01-2345-6789-abcd-ef0123456780".parse().unwrap();
+            for step in 0..7 {
+                match step {
+                    1 => a.remember(&Right::Hardware(id), Permission::Allow),
+                    2 => a.remember(&Right::Operate(id), Permission::Deny),
+                    3 => a.adopt(id),
+                    4 => a.remember(&Right::Create, Permission::Deny),
+                    5 => a.remember(&Right::Delete(other), Permission::Allow),
+                    6 => a.enabled = false,
+                    _ => {}
+                }
+                for vm in [id, other] {
+                    for action in [Right::Operate(vm), Right::Hardware(vm), Right::Delete(vm), Right::Create] {
+                        print!("{}", a.decide(&action).label());
+                    }
+                }
+            }
+            a.enabled = true;
+            let root = real_path(text().lines().next().unwrap()).unwrap();
+            for write in [false, true] {
+                a.remember(&Right::Files { path: root.clone(), write }, Permission::Allow);
+                print!("{}", a.folders.len());
+                for file in text().lines() {
+                    for write in [false, true] {
+                        let p = real_path(file).map_or(Permission::Deny, |path| a.decide(&Right::Files { path, write }));
+                        print!("{}", p.label());
+                    }
+                }
+            }
+        }
         "seamless-session" => {
             use emupilot_tools_proto::{GuestMessage, HostMessage, PROTOCOL, Rect, WindowAction, read_frame, write_frame};
             let mut wire = std::os::unix::net::UnixStream::connect("guest.sock").unwrap();

@@ -28,6 +28,10 @@
       "blood": "736cd84139541872356895c91850040c86538a8a222817d41f43e490c4ed43d0",
       "rust": "80002ac50fa84be3a926ef3f51aa89871d01f12efd4d72be3658bc1566564248"
     },
+    "crates/machine/src/agents.rs": {
+      "blood": "7a2156fced3c034b5a275c6d1933ba3d43f2dbdef21bd5228a60d8445841a666",
+      "rust": "e2df55f71df60f94260cf4cebca48a45279ebb06d24e5051b40f92781cd53a1f"
+    },
     "crates/machine/src/base64.rs": {
       "blood": "eba9e6fe19f8e2f2243487cbceb9b3e1da56cfcf6912b754ca4df12e96bbe6b2",
       "rust": "d9dc3e8995a4c65ac679ed607d2c807a594434dc55982a17bdf1ed07a7cd74ab"
@@ -98,8 +102,8 @@
     "app": "d36c8dca79b72d1160bd3bbc4c74b7f82ed4059701c618c7222a195606edd468",
     "core": "7d531cc7080786a8d8114b17379274bdc1c94f722d38e269c70a1bc948351bfb",
     "desktop": "5350c6f339630317beac219181001019a69a43cec9a23675d8b93262015b8e8d",
-    "experimental/blood": "da9e206ebfca27fdc7202419b2e5102e22566d63aea0a8e69390eb74829d776f",
-    "experimental/workstation": "51d037826759db49dd55e010078acf0ddbd7c5d1c73bf7e0d84836e458ef31e1",
+    "experimental/blood": "61a4cea7887f05bf5093849f7bfcdeda2dca2897cbb5ab0abb51d45145765af1",
+    "experimental/workstation": "ded5d9650a500660d905d958f6321615ca5fd8c00335108b038fa002c96e7667",
     "machine": "bda6305d99bfb0876e58760fa1115fd75a236b7cb9c2647f348f2249f4acbf30",
     "mcp": "760199a05dfe2d3cb9d4b19baa7636e002d7c9c043ef19b88ae66fcbf396bbbd",
     "space": "f042f73d79b6712dc7f47131d2030b32809f5f8c64ef04f0eb9f5aaf9cd8a627",

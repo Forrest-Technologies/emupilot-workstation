@@ -2,7 +2,7 @@ Package {
     name: "emupilot"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["compression_encode_buffer", "compression_decode_buffer", "BrotliDecoderDecompress", "BrotliEncoderCompress"]
+        symbols: ["realpath", "compression_encode_buffer", "compression_decode_buffer", "BrotliDecoderDecompress", "BrotliEncoderCompress"]
         linux: Link { libs: ["brotlidec", "brotlienc"] }
         macos: Link { libs: ["compression"] }
     }
