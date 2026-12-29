@@ -296,6 +296,60 @@ def power_exchange(program, channel, mode, case="ok"):
                     proc.wait()
 
 
+def compare_seamless():
+    def frame(value):
+        header = json.dumps(value).encode()
+        return b"\xf1FTV" + struct.pack("<II", len(header), 0) + header
+
+    def read(stream):
+        magic, size, payload = struct.unpack("<4sII", stream.read(12))
+        if magic != b"\xf1FTV" or size > 1048576 or payload:
+            raise ValueError("Invalid Seamless frame")
+        return stream.read(size)
+
+    def session(program):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(Path(tmp) / "guest.sock"))
+            server.listen(1)
+            server.settimeout(10)
+            with subprocess.Popen([program, "seamless-session"], cwd=tmp, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    conn, _ = server.accept()
+                    with conn, conn.makefile("rb") as stream:
+                        conn.settimeout(10)
+                        hello = read(stream)
+                        if json.loads(read(stream))["type"] != "set_time":
+                            raise ValueError("Expected Tools clock synchronization")
+                        conn.sendall(frame(dict(type="hello", protocol=1, version="guest", os="Windows",
+                                                hostname="test", unity=True, gpu_driver=False)))
+                        enable = read(stream)
+                        apps = read(stream)
+                        screen = dict(x=0, y=0, w=1280, h=720)
+                        window = dict(id=2**63 + 7, title="Bücher", rect=dict(x=-20, y=10, w=600, h=520),
+                                      popup=False, minimized=True, maximized=False, resizable=True, owner=0, icon=3)
+                        report = frame(dict(type="windows", screen=screen, work_area=screen,
+                                            active=window["id"], windows=[window]))
+                        app = dict(name="编辑", folder="Tools", path='C:\\Tools\\Menu "1".lnk')
+                        conn.sendall(report[:-1])
+                        conn.sendall(report[-1:] + frame(dict(type="apps", apps=[app])))
+                        actions = [read(stream) for _ in range(5)]
+                        if stream.read(1):
+                            raise ValueError("Unexpected extra Seamless message")
+                    out, err = proc.communicate(timeout=10)
+                    if proc.returncode or err or out != f"{window['id']} Bücher -20 编辑 Tools\n".encode():
+                        raise ValueError(f"Unexpected guest window or application state from {program.name}")
+                    return [hello, enable, apps, *actions]
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
+    rust, blood = [session(p) for p in PROGRAMS]
+    if rust != blood:
+        raise ValueError(f"Different Seamless protocol messages: {rust!r} vs {blood!r}")
+
+
 def tools_session(program, payload):
     def frame(header, body=b""):
         return b"\xf1FTV" + len(header).to_bytes(4, "little") + len(body).to_bytes(4, "little") + header + body
@@ -699,6 +753,7 @@ def compare_guest_power():
         agent_file_session(PROGRAMS[1], scenario)
     compare_files()
     compare_tools_session()
+    compare_seamless()
     for channel in ["agent", "tools"]:
         for mode in ["reboot", "powerdown"]:
             rust, blood = [power_exchange(p, channel, mode) for p in PROGRAMS]
@@ -1691,6 +1746,44 @@ def compare_clones():
         raise ValueError(f"Clone configuration differs from Rust {results}")
 
 
+def compare_configured_raw(profile):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        key = uuid.UUID(profile["id"]).hex.encode()
+        for program in PROGRAMS:
+            folder = root / program.name
+            folder.mkdir()
+            for suffix in ("raw", "img"):
+                source = folder / f"Contents.{suffix}"
+                config = dict(profile, disks=[dict(id="disk0", file=source.name, bus="virtio")])
+                saved = folder / "saved.ftvm"
+                saved.write_text(json.dumps(config))
+                # A complete image within the guest must remain opaque on the host.
+                subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", source, "1M"],
+                               check=True, capture_output=True, timeout=30)
+                original = source.read_bytes().ljust(3 * 1024 * 1024 + 1536, b"z")
+                source.write_bytes(original)
+                for mode in ("export", "compress-disk", "decompress-disk"):
+                    if mode == "export":
+                        target = folder / "out.qcow2"
+                        request = "\0".join([key.decode(), "disk0", str(target)]).encode()
+                    else:
+                        request = key
+                    if run(program, mode, request, folder)[0] != (b"", b""):
+                        raise ValueError(f"{program.name} rejected configured raw contents during {mode}")
+                    if mode == "compress-disk":
+                        continue
+                    if mode == "decompress-disk":
+                        target = folder / json.loads(saved.read_bytes())["disks"][0]["file"]
+                    actual = root / "actual.raw"
+                    subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", target, actual],
+                                   capture_output=True, check=True, timeout=30)
+                    if actual.read_bytes() != original:
+                        raise ValueError(f"{program.name} reinterpreted guest bytes during {mode}")
+                    target.unlink()
+                    actual.unlink()
+
+
 def compare_store_changes(profile):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2168,6 +2261,7 @@ def compare_exports():
         config = next(p for p in profiles if p["guest"] == "alpine-x64")
         compare_disk_conversion(config)
         compare_conversion_formats(config)
+        compare_configured_raw(config)
         compare_conversion_conflicts(config)
         compare_store_changes(config)
         compare_packed_exports(config)

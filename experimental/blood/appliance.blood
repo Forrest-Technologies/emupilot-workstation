@@ -154,12 +154,12 @@ priv fn import_drive(source: str, target: str, packaged: bool, qemu: Qemu, base:
     let parts = source.split("/")
     let file = parts[parts.len() - 1]
     if base.is_empty() {
-        let _ = copy_image(folder, file, target, false, qemu, packaged)?
+        let _ = copy_image(folder, file, target, false, qemu, packaged, false, false)?
         return
     }
     let raw = "$target.raw"
     defer cleanup(raw)
-    let capacity = copy_image(folder, file, raw, false, qemu, packaged, true)?
+    let capacity = copy_image(folder, file, raw, false, qemu, packaged, true, false)?
     cover_raw(raw, capacity, base, target, 0, qemu)?
 }
 

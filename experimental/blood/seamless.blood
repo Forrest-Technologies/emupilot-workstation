@@ -1,0 +1,155 @@
+namespace emupilot
+
+@derive(Copy)
+pub struct GuestRect {
+    x: i64 = 0,
+    y: i64 = 0,
+    w: i64 = 0,
+    h: i64 = 0,
+}
+
+pub struct GuestWindow {
+    id: u64,
+    title: str,
+    rect: GuestRect,
+    visible: Option<GuestRect>,
+    popup: bool,
+    minimized: bool,
+    maximized: bool,
+    resizable: bool,
+    owner: u64,
+    icon: u64,
+    app: str = "",
+}
+
+pub struct GuestApp {
+    name: str,
+    folder: str,
+    path: str,
+}
+
+pub struct Seamless {
+    available: bool = false,
+    enabled: bool = false,
+    announce: bool = false,
+    active: u64 = 0,
+    revision: u64 = 0,
+    windows: Vec<GuestWindow> = [],
+    apps: Vec<GuestApp> = [],
+}
+
+// Use signed wide coordinates until clipping is complete. Guest windows can
+// extend past any edge of the framebuffer, including the top and left.
+pub fn GuestRect.region(rect: GuestRect, width: u64, height: u64) -> Option<GuestRect> {
+    let x = std.num.max(rect.x, 0)
+    let y = std.num.max(rect.y, 0)
+    let right = std.num.min(rect.x + rect.w, width.to_i64())
+    let bottom = std.num.min(rect.y + rect.h, height.to_i64())
+    if right <= x || bottom <= y { return .None }
+    .Some(GuestRect { x, y, w: right - x, h: bottom - y })
+}
+
+priv fn coordinate(value: std.json.Cursor) -> i64 fails { std.json.Bad, std.Malformed } {
+    let n = value.as_i64()?
+    if n < -2147483648 || n > 2147483647 { fail std.Malformed { at: 0 } }
+    n
+}
+
+priv fn guest_rect(value: std.json.Cursor) -> GuestRect fails { std.json.Bad, std.Malformed } {
+    GuestRect { x: coordinate(value.field("x")?)?, y: coordinate(value.field("y")?)?,
+        w: coordinate(value.field("w")?)?, h: coordinate(value.field("h")?)? }
+}
+
+fn receive_windows(mut s: Seamless, header: [u8]) fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(header)
+    let kind = root.field("type")?.as_str()?
+    if kind != "windows" && kind != "apps" { return }
+    let check = root
+    check.skip_value()?
+    if !check.at_end() { return }
+    if kind == "apps" {
+        let apps = Vec.new<GuestApp>()
+        let items = root.field("apps")?
+        while items.next_elem()? is .Some(item) {
+            apps.push(GuestApp { name: item.field("name")?.as_str()?, folder: item.field("folder")?.as_str()?,
+                path: item.field("path")?.as_str()? })
+        }
+        s.apps = move apps
+    } else {
+        let screen = guest_rect(root.field("screen")?)?
+        if screen.w < 0 || screen.h < 0 { fail std.Malformed { at: 0 } }
+        let _ = guest_rect(root.field("work_area")?)?
+        let active = root.field("active")?.as_u64()?
+        let windows = Vec.new<GuestWindow>()
+        let items = root.field("windows")?
+        while items.next_elem()? is .Some(item) {
+            let rect = guest_rect(item.field("rect")?)?
+            let window = GuestWindow { id: item.field("id")?.as_u64()?, title: item.field("title")?.as_str()?,
+                rect, visible: rect.region(screen.w.to_u64(), screen.h.to_u64()), popup: item.field("popup")?.as_bool()?,
+                minimized: item.field("minimized")?.as_bool()?, maximized: item.field("maximized")?.as_bool()?,
+                resizable: item.field("resizable")?.as_bool()?, owner: item.field("owner")?.as_u64()?,
+                icon: item.field("icon")?.as_u64()?, app: item.opt_str("app")? ?? "" }
+            if windows.len() <= 512 { windows.push(move window) }
+        }
+        s.active = active
+        if windows.len() > 512 { windows.clear() }
+        s.windows = move windows
+    }
+    s.revision += 1
+}
+
+@derive(Copy)
+pub enum WindowAction { Activate, Close, Minimize, Maximize, Restore }
+
+pub fn GuestLink.unity(mut link: GuestLink, enabled: bool, width: u64, height: u64, percent: u64) -> bool {
+    if !link.ready || link.agent || (enabled && !link.seamless.available) || link.tx.len() > 67112960 ||
+        width > 2147483647 || height > 2147483647 || percent > 4294967295 { return false }
+    let area = "{\"x\":0,\"y\":0,\"w\":$width,\"h\":$height}"
+    append_frame(mut link.tx, "{\"type\":\"unity\",\"enabled\":$enabled,\"work_area\":$area,\"scale\":$percent}", "")
+    if enabled { append_frame(mut link.tx, "{\"type\":\"list_apps\"}", "") }
+    else {
+        link.seamless.windows.clear()
+        link.seamless.apps.clear()
+        link.seamless.active = 0
+        link.seamless.revision += 1
+    }
+    link.seamless.enabled = enabled
+    link.seamless.announce = false
+    true
+}
+
+pub fn GuestLink.window_action(mut link: GuestLink, id: u64, action: WindowAction) -> bool {
+    if !link.seamless.enabled || link.tx.len() > 67112960 { return false }
+    let name = match action {
+        .Activate => "activate", .Close => "close", .Minimize => "minimize", .Maximize => "maximize", .Restore => "restore",
+    }
+    for window in link.seamless.windows {
+        if window.id == id {
+            append_frame(mut link.tx, "{\"type\":\"window_action\",\"id\":$id,\"action\":\"$name\"}", "")
+            return true
+        }
+    }
+    false
+}
+
+pub fn GuestLink.launch_app(mut link: GuestLink, path: str) -> bool {
+    if !link.seamless.enabled || link.tx.len() > 67112960 { return false }
+    for app in link.seamless.apps {
+        if app.path == path {
+            let encoded = std.json.encode(path)
+            let header = "{\"type\":\"launch\",\"path\":$encoded}"
+            if header.len() > 1048576 { return false }
+            append_frame(mut link.tx, header, "")
+            return true
+        }
+    }
+    false
+}
+
+
+test "Guest regions clip before translating window coordinates" {
+    let r = GuestRect { x: -100, y: 32, w: 125, h: 240 }
+    let .Some(area) = r.region(640, 128) else { assert false; return }
+    assert area.x == 0 && area.y == 32 && area.w == 25 && area.h == 96
+    assert (GuestRect { x: 640, w: 32, h: 24 }).region(640, 128).is_none()
+}

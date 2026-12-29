@@ -1,6 +1,7 @@
 namespace workstation
 
 pub enum Msg {
+    Seamless { index: u64 }, Applications, Mirror { epoch: u64, action: MirrorAction }, MirrorEvent { epoch: u64, id: u64, event: ConsoleEvent },
     SearchFocus { focused: bool }, CaptureGuest, CaptureOptions { value: Capture },
     ClosePolicy { choice: OnClose }, Networks, NetworkField { index: u64, value: str }, ApplyNetworks, CloseNetworks,
     Import, ImportCompression { value: bool }, ImportName { value: str }, Location { value: str }, BrowseImport,
@@ -60,6 +61,8 @@ pub struct State {
     popup: Option<(u64, f32, f32)> = .None,
     device_action: Option<(u64, DeviceAction)> = .None,
     console: Console = Console {},
+    mirrors: Mirrors = Mirrors {},
+    next_mirror: u64 = 1,
     input_pending: bool = false,
     display_pending: bool = false,
     capture: Capture = Capture {},
@@ -325,7 +328,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     if active(s) is .Some(i) {
                         v.col("live", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
                             let height = controls(mut v, s, i, false)
-                            console_view(mut v, s, height)
+                            if s.mirrors.owner == .Some(i) { mirror_list(mut v, s) }
+                            else { console_view(mut v, s, height) }
                         }
                     } else {
                         v.scroll("surface", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
@@ -504,6 +508,25 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Fullscreen | .Tick | .Confirm | .Background => {},
         .Console { .. } | .SearchFocus { .. } => {},
+        .Seamless { index } => {
+            ungrab(mut s.console)
+            if s.mirrors.owner.is_some() { s.mirrors = Mirrors {} }
+            else if index < s.machines.len() && s.machines[index].unity && s.machines[index].power.is_live() {
+                select(mut s, .Some(index))
+                s.mirrors = Mirrors { owner: .Some(index), epoch: s.next_mirror }
+                s.next_mirror += 1
+            }
+        },
+        .Applications => s.mirrors.expanded = !s.mirrors.expanded,
+        .Mirror { epoch, action } => {
+            if epoch == s.mirrors.epoch && s.mirrors.owner.is_some() && s.mirrors.owner == active(s) {
+                s.mirrors.expanded = false
+                s.mirrors.pending.push(move action)
+            }
+        },
+        .MirrorEvent { epoch, id, event } => {
+            if epoch == s.mirrors.epoch { mirror_input(mut s, id, move event, mut cmds) }
+        },
         .CaptureGuest => {
             if active(s).is_some() && can_capture(s) {
                 s.console.grab = true
@@ -669,7 +692,7 @@ priv fn host_memory() -> u64 needs { std.sys.Process } {
     std.text.parse_u64(emupilot.probe_output("/usr/sbin/sysctl", ["-n", "hw.memsize"])) ?? 0
 }
 
-fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, small: bool) -> bool
+fn next_frame(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, small: bool) -> bool
     needs { ui.WindowHost } {
     runner.next(mut state, { s, mut shell =>
         if s.display_pending { shell.every("frame", std.time.millis(1), .Tick) }
@@ -677,11 +700,12 @@ fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, sma
         else if running(s) || s.picking || s.busy || s.storing || !s.pending_storage.is_empty() { shell.every("console", std.time.millis(33), .Tick) }
         let minimum = ui.Size { w: 680.0, h: 460.0 }
         let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
-        shell.window_with(ui.app.MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
+        shell.window_with(MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
             ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(minimum), close: .Ask } })
         shell.on_close(.Quit)
         shell.on_quit(.Quit)
-    }, { _id, s, mut v => draw(s, mut v) }, on)
+        mirror_windows(s, mut shell)
+    }, draw_surface, on)
 }
 
 pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
@@ -741,7 +765,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
     }
     let small = std.sys.Env.var("EMUPILOT_BLOOD_MINIMUM") == .Some("1")
     provide { ui.WindowHost } {
-        let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+        let runner = ui.app.Runner.open<Surface, Msg>()
         defer runner.close()
         let sessions = Vec.new<Live>()
         defer sessions.drain_with { move session => session.close() }
@@ -758,7 +782,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                     if !jobs.is_empty() && (jobs[0].is_finished() || stop_storage.load(.Acquire)) {
                         if (try jobs.pop()) is .Ok(job) {
                             let issue = job.join_ok()
-                            if !issue.is_empty() { state.status = move issue; runner.invalidate(ui.app.MAIN) }
+                            if !issue.is_empty() { state.status = move issue; runner.invalidate(MAIN) }
                         }
                         state.storing = false
                     }
@@ -785,20 +809,20 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         }
                     }
                     if !state.password_pending.is_empty() {
-                        if password_active(state) && runner.window(ui.app.MAIN) is .Some(info) && info.focused {
+                        if password_active(state) && runner.window(MAIN) is .Some(info) && info.focused {
                             let clipboard: Option<str> = .None
-                            let _ = runner.with_window(ui.app.MAIN) { mut window =>
+                            let _ = runner.with_window(MAIN) { mut window =>
                                 clipboard = window.clipboard_read()
                             }
                             finish_password_input(mut state, clipboard)
-                            runner.invalidate(ui.app.MAIN)
+                            runner.invalidate(MAIN)
                         } else { focus_password(mut state, false) }
                     }
                     if state.preview_delete.is_some() || state.deleting.is_some() {
                         provide { std.tasks.PoolTasks } {
                             step_deletion(mut runner, mut state, mut sessions, small)
                         }
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if state.save_preferences || state.hide {
                         state.save_preferences = false
@@ -806,41 +830,41 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                             state.hide = false
                             state.status = "Could not save preferences."
                         } else if state.hide {
-                            let _ = runner.with_window(ui.app.MAIN) { mut window =>
+                            let _ = runner.with_window(MAIN) { mut window =>
                                 if !window.hide_to_app(0) { state.status = "Guests are running. Minimize this window to continue in the background." }
                             }
                             state.hide = false
                         }
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if state.apply_networks {
                         apply_networks(mut state, folder)
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
-                    if check_destination(mut state) { runner.invalidate(ui.app.MAIN) }
+                    if check_destination(mut state) { runner.invalidate(MAIN) }
                     if state.importing.take() is .Some(action) {
                         provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
                             run_import(mut runner, mut state, mut sessions, small, action, folder)
                         }
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if state.cloning.take() is .Some(request) {
                         provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
                             run_clone(mut runner, mut state, mut sessions, small, request)
                         }
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if state.converting.take() is .Some((index, disk)) {
                         provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
                             run_conversion(mut runner, mut state, mut sessions, small, index, disk)
                         }
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if state.exporting.take() is .Some(request) {
                         provide { std.tasks.PoolTasks } {
                             run_export(mut runner, mut state, mut sessions, small, request)
                         }
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if state.hardware_edit.take() is .Some((index, edit)) {
                         if index < state.machines.len() && state.machines[index].power == .Off && state.machines[index].stopped.is_empty() {
@@ -852,13 +876,13 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                                     state.machines[index] = move machine
                                 } else { state.status = "Hardware saved. Reopen the machine to refresh its settings." }
                             }
-                            runner.invalidate(ui.app.MAIN)
+                            runner.invalidate(MAIN)
                         }
                     }
                     if state.option_edit is .Some((index, value)) {
                         state.option_edit = .None
                         state.status = apply_options(mut state.machines[index], index, value, mut sessions)
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if state.inspecting is .Some((index, view)) {
                         state.inspecting = .None
@@ -866,7 +890,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                             live_job(mut runner, mut state, mut sessions, small, index, .Inspect(view))
                         }
                         state.busy = false
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if state.suspending is .Some(index) {
                         provide { std.tasks.PoolTasks } {
@@ -878,23 +902,23 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         }
                         state.suspending = .None
                         state.busy = false
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if state.snapshots.reload || state.snapshots.pending.is_some() {
                         provide { std.tasks.PoolTasks } {
                             step_snapshots(mut runner, mut state, mut sessions, small)
                         }
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if has_stops(state) {
                         provide { std.tasks.PoolTasks } {
                             process_stops(mut runner, mut state, mut sessions, small)
                         }
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     if state.close_after_stop.is_some() {
                         finish_close(mut state)
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                     }
                     for index in 0..state.machines.len() {
                         let .Some(choice) = state.machines[index].picker.clone() else { continue }
@@ -913,13 +937,13 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         state.picking = false
                         finish_picker(mut state.machines[index], result)
                         if result.is_none() { state.status = state.machines[index].files.problem.clone() }
-                        runner.invalidate(ui.app.MAIN)
+                        runner.invalidate(MAIN)
                         break
                     }
                     if state.closing {
                         state.closing = false
                         if save(state, folder) { saved = true; break }
-                        let _ = runner.send(mut state, ui.app.MAIN, .SaveFailed, on)
+                        let _ = runner.send(mut state, MAIN, .SaveFailed, on)
                     }
                     if state.submitting {
                         state.submitting = false
@@ -942,7 +966,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                             }
                         }
                         state.busy = false
-                        let _ = runner.send(mut state, ui.app.MAIN, move result, on)
+                        let _ = runner.send(mut state, MAIN, move result, on)
                     }
                     if state.chooser.take() is .Some(choice) {
                         let arm = state.host_arm
@@ -959,12 +983,12 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                             }
                         }
                         state.busy = false
-                        let _ = runner.send(mut state, ui.app.MAIN, move result, on)
+                        let _ = runner.send(mut state, MAIN, move result, on)
                     }
                     if state.refreshing {
                         state.refreshing = false
                         let items = discover(folder)
-                        let _ = runner.send(mut state, ui.app.MAIN, .Refreshed { items: move items }, on)
+                        let _ = runner.send(mut state, MAIN, .Refreshed { items: move items }, on)
                     }
                 }
                 stop_storage.store(true, .Release)

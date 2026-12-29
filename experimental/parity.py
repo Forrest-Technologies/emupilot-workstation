@@ -41,7 +41,7 @@ def port_units(port):
         "lan.blood": ["launch.blood", "runtime.blood", "devices.blood"],
         "model.blood": ["options.blood", "hardware.blood"],
         "files.blood": ["agent_files.blood", "base64.blood", "guest.blood", "tools.blood", "launch.blood", "catalog.blood"],
-        "guest.blood": ["agent_files.blood", "files.blood", "monitor.blood", "runtime.blood", "tools.blood"],
+        "guest.blood": ["agent_files.blood", "files.blood", "monitor.blood", "runtime.blood", "seamless.blood", "tools.blood"],
         "snapshot.blood": ["options.blood", "configuration.blood", "devices.blood", "runtime.blood", "monitor.blood", "launch.blood"],
         "rfb.blood": ["keys.blood"],
         "qmp.blood": ["processor.blood", "memory_map.blood", "objects.blood", "pci.blood", "keys.blood", "lan.blood", "hardware.blood", "options.blood", "snapshot.blood", "monitor.blood", "runtime.blood", "rfb.blood", "devices.blood"],

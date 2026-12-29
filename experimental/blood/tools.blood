@@ -11,7 +11,7 @@ fn append_frame(mut bytes: std.bytes.Bytes, header: str, payload: [u8]) {
     bytes.push_bytes(payload)
 }
 
-priv fn greeting(header: [u8]) -> bool fails { std.json.Bad } {
+priv fn greeting(header: [u8], mut seamless: Seamless) -> bool fails { std.json.Bad } {
     let root = std.json.Cursor.new(header)
     let check = root
     check.skip_value()?
@@ -20,8 +20,14 @@ priv fn greeting(header: [u8]) -> bool fails { std.json.Bad } {
     let _ = root.field("version")?.as_str()?
     let _ = root.field("hostname")?.as_str()?
     let _ = root.field("os")?.as_str()?
-    let _ = root.field("unity")?.as_bool()?
+    let available = root.field("unity")?.as_bool()?
     let _ = root.bool_or("gpu_driver", false)?
+    seamless.windows.clear()
+    seamless.apps.clear()
+    seamless.active = 0
+    seamless.available = available
+    seamless.announce = seamless.enabled
+    seamless.revision += 1
     true
 }
 
@@ -78,7 +84,7 @@ priv fn guest_clipboard(header: [u8], data: [u8]) -> Option<GuestClipboard> fail
     }
 }
 
-priv fn read_frames(mut rx: std.bytes.Bytes, mut call: GuestCall, mut incoming: Option<GuestClipboard>, ready: bool, accept: bool) -> bool {
+priv fn read_frames(mut rx: std.bytes.Bytes, mut call: GuestCall, mut incoming: Option<GuestClipboard>, mut seamless: Seamless, ready: bool, accept: bool) -> bool {
     let found = false
     let at: u64 = 0
     while at < rx.len() {
@@ -92,8 +98,11 @@ priv fn read_frames(mut rx: std.bytes.Bytes, mut call: GuestCall, mut incoming: 
         let end = at + 12 + header
         if end + payload > data.len() { break }
         let json = data[at + 12..end]
-        if greeting(json) ?? false { found = true }
-        else if accept && (ready || found) && (guest_clipboard(json, data[end..end + payload]) ?? .None) is .Some(content) {
+        if greeting(json, mut seamless) ?? false { found = true }
+        else if seamless.enabled && (ready || found) {
+            receive_windows(mut seamless, json) ?? { at = end + payload; continue }
+        }
+        if accept && (ready || found) && (guest_clipboard(json, data[end..end + payload]) ?? .None) is .Some(content) {
             // Leave later frames in the receive buffer until this image
             // has decoded. A bad successor must not displace a valid PNG.
             match move content {
@@ -121,6 +130,7 @@ pub linear struct GuestLink {
     files: Vec<std.os.Fd>,
     temporary: str = "",
     ready: bool = false,
+    seamless: Seamless = Seamless {},
     incoming: Option<GuestClipboard> = .None,
     call: GuestCall = GuestCall {},
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -229,7 +239,7 @@ pub fn GuestLink.poll_clipboard(mut link: GuestLink, mode: ClipboardMode)
             if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Tools" } }
         }
         if link.rx.is_empty() { continue }
-        if read_frames(mut link.rx, mut link.call, mut link.incoming, link.ready, accept) { link.ready = true }
+        if read_frames(mut link.rx, mut link.call, mut link.incoming, mut link.seamless, link.ready, accept) { link.ready = true }
         if link.call.received || link.incoming is .Some(.Image { .. }) { return }
     }
 }
@@ -243,6 +253,7 @@ pub fn Vm.clipboard_allowed(vm: Vm) -> bool fails { std.json.Bad } {
 test "Tools skips corrupt frames and preserves partial payloads" {
     let rx = std.bytes.Bytes.new()
     let call = GuestCall {}
+    let seamless = Seamless {}
     let incoming: Option<GuestClipboard> = .None
     rx.push_str("discard")
     rx.push_byte(241)
@@ -255,7 +266,7 @@ test "Tools skips corrupt frames and preserves partial payloads" {
     append_frame(mut message, "{\"type\":\"hello\",\"protocol\":1,\"version\":\"v\",\"os\":\"Linux\",\"hostname\":\"guest\",\"unity\":false}", "test")
     for i in 0..message.len() {
         rx.push_byte(message.view_of()[i])
-        assert read_frames(mut rx, mut call, mut incoming, false, true) == (i + 1 == message.len())
+        assert read_frames(mut rx, mut call, mut incoming, mut seamless, false, true) == (i + 1 == message.len())
     }
     assert rx.is_empty()
 }
@@ -282,28 +293,29 @@ test "Guest text paste requires a ready Tools connection with room in the queue"
 test "Guest clipboard waits for greeting and full text frames and keeps only the latest value" {
     let rx = std.bytes.Bytes.new()
     let call = GuestCall { waiting: true }
+    let seamless = Seamless {}
     let incoming: Option<GuestClipboard> = .None
     let text = "{\"type\":\"clipboard\",\"kind\":\"text\"}"
     append_frame(mut rx, text, "before handshake")
-    assert !read_frames(mut rx, mut call, mut incoming, false, true) && incoming.is_none()
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, false, true) && incoming.is_none()
     append_frame(mut rx, "{\"type\":\"hello\",\"protocol\":1,\"version\":\"v\",\"os\":\"Linux\",\"hostname\":\"guest\",\"unity\":false}", "")
     append_frame(mut rx, text, "old")
-    assert read_frames(mut rx, mut call, mut incoming, false, true)
+    assert read_frames(mut rx, mut call, mut incoming, mut seamless, false, true)
     assert (incoming is .Some(.Text { value }) && value == "old")
     let update = std.bytes.Bytes.new()
     append_frame(mut update, text, "Étage 🩸")
     for i in 0..update.len() {
         rx.push_byte(update.byte(i))
-        assert !read_frames(mut rx, mut call, mut incoming, true, true)
+        assert !read_frames(mut rx, mut call, mut incoming, mut seamless, true, true)
         if i + 1 < update.len() { assert (incoming is .Some(.Text { value }) && value == "old") }
     }
     append_frame(mut rx, "{\"type\":\"clipboard\",\"kind\":\"files\"}", "files")
     append_frame(mut rx, "{\"type\":\"clipboard\",\"kind\":\"text\"} trailing", "invalid")
-    assert !read_frames(mut rx, mut call, mut incoming, true, true) && !call.received
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, true, true) && !call.received
     assert (incoming.take() is .Some(.Text { value }) && value == "Étage 🩸")
     append_frame(mut rx, text, "one")
     append_frame(mut rx, text, "")
-    assert !read_frames(mut rx, mut call, mut incoming, true, true) && (incoming is .Some(.Text { value }) && value == "")
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, true, true) && (incoming is .Some(.Text { value }) && value == "")
 }
 
 test "Guest clipboard validates PNG bounds and integrity and strips metadata" {
@@ -318,6 +330,7 @@ test "Guest clipboard validates PNG bounds and integrity and strips metadata" {
     ]
     let rx = std.bytes.Bytes.new()
     let call = GuestCall {}
+    let seamless = Seamless {}
     let incoming: Option<GuestClipboard> = .None
     let header = "{\"type\":\"clipboard\",\"kind\":\"image\"}"
     append_frame(mut rx, "{\"type\":\"clipboard\",\"kind\":\"text\"}", "previous")
@@ -330,17 +343,17 @@ test "Guest clipboard validates PNG bounds and integrity and strips metadata" {
     damaged.push_u32_be(idat_crc)
     damaged.push_bytes(sample[78..sample.len()])
     for _ in 0..2 { append_frame(mut rx, header, damaged.view_of()) }
-    assert !read_frames(mut rx, mut call, mut incoming, true, true)
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, true, true)
     let .Some(.Image { png, previous }) = incoming.take() else { assert false; return }
     assert png.byte(41) == 120 && !rx.is_empty()
     for _ in 0..2 {
-        assert !read_frames(mut rx, mut call, mut incoming, true, true)
+        assert !read_frames(mut rx, mut call, mut incoming, mut seamless, true, true)
         let .Some(.Image { png: bad, .. }) = incoming.take() else { assert false; return }
         assert bad.byte(41) == 0
     }
     assert rx.is_empty()
     append_frame(mut rx, header, sample)
-    assert !read_frames(mut rx, mut call, mut incoming, true, false)
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, true, false)
     assert rx.is_empty() && incoming.is_none()
     assert previous == .Some("previous")
     assert png.len() == sample.len() - 20

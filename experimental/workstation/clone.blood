@@ -32,14 +32,14 @@ fn request_clone(mut s: State, index: u64) {
         qemu: emupilot.Qemu { directory: s.qemu_dir.clone() } })
 }
 
-fn run_clone(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>, small: bool,
+fn run_clone(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut sessions: Vec<Live>, small: bool,
              request: emupilot.CloneRequest)
     needs { emupilot.Encoder, emupilot.Decoder, std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
     state.busy = true
     defer { state.busy = false }
     state.status = "Cloning…"
-    runner.invalidate(ui.app.MAIN)
+    runner.invalidate(MAIN)
     let result = scope {
         let job = fork { emupilot.clone_machine(request) }
         while !job.is_finished() {

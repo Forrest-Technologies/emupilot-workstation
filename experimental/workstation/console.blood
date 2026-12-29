@@ -56,7 +56,7 @@ fn can_capture(s: State) -> bool {
         s.review.is_none() && !s.busy && !s.picking && !s.hide && !s.closing && s.close_after_stop.is_none()
 }
 
-priv fn starts_capture(s: State, e: ui.InputEvent) -> bool {
+fn starts_capture(s: State, e: ui.InputEvent) -> bool {
     if !can_capture(s) || (e.mods.ctrl && e.mods.opt) { return false }
     if e.kind is .Down { .. } { return s.capture.click }
     if s.search_focused { return false }
@@ -86,7 +86,7 @@ fn guest_crop(mode: Stretch, width: u64, height: u64, w: f32, h: f32, scale: f32
     Crop { x: (width - cw) / 2, y: (height - ch) / 2, width: cw, height: ch }
 }
 
-priv fn rgba_frame(pixels: [u8], width: u64, crop: Crop) -> Vec<u8> {
+fn rgba_frame(pixels: [u8], width: u64, crop: Crop) -> Vec<u8> {
     let rgba = Vec.with_capacity<u8>(crop.width * crop.height * 4)
     for y in 0..crop.height {
         let row = ((crop.y + y) * width + crop.x) * 4
@@ -102,11 +102,11 @@ priv fn rgba_frame(pixels: [u8], width: u64, crop: Crop) -> Vec<u8> {
     move rgba
 }
 
-fn upload_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut c: Console, frame: emupilot.Screen, crop: Crop)
+fn upload_frame(mut runner: ui.app.Runner<Surface, Msg>, mut c: Console, frame: emupilot.Screen, crop: Crop)
     needs { ui.WindowHost } {
     if crop.width == 0 || crop.height == 0 || crop.x + crop.width > frame.width ||
         crop.y + crop.height > frame.height || frame.pixels.len() != frame.width * frame.height * 4 { return }
-    let _ = runner.with_window(ui.app.MAIN) { mut window =>
+    let _ = runner.with_window(MAIN) { mut window =>
         let rgba = rgba_frame(frame.pixels, frame.width, crop)
         let image = if c.image.is_none() { window.upload_image(rgba, crop.width, crop.height) }
             else { window.replace_image(c.image, rgba, crop.width, crop.height) }
@@ -119,9 +119,9 @@ fn upload_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut c: Console, fra
     }
 }
 
-fn clear_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut c: Console) needs { ui.WindowHost } {
+fn clear_frame(mut runner: ui.app.Runner<Surface, Msg>, mut c: Console) needs { ui.WindowHost } {
     if !c.image.is_none() {
-        let _ = runner.with_window(ui.app.MAIN) { mut window => window.release_image(c.image) }
+        let _ = runner.with_window(MAIN) { mut window => window.release_image(c.image) }
     }
     c = Console {}
 }
@@ -365,11 +365,11 @@ priv fn fit_size(w: f32, h: f32, scale: f32) -> (u64, u64) {
     (width - width % 16, height - height % 2)
 }
 
-priv fn controls_height(mut runner: ui.app.Runner<ui.app.Main, Msg>, power: Power, w: f32) -> f32 needs { ui.WindowHost } {
+priv fn controls_height(mut runner: ui.app.Runner<Surface, Msg>, power: Power, w: f32, unity: bool) -> f32 needs { ui.WindowHost } {
     let rows: f32 = 1.0
-    let _ = runner.with_window(ui.app.MAIN) { mut window =>
+    let _ = runner.with_window(MAIN) { mut window =>
         let used: f32 = 0.0
-        for label in actions(power) {
+        for label in actions(power, unity) {
             let item = window.measure_text(label, 15.0, 0, "") + 10.0
             if used > 0.0 && used + item > w { rows += 1.0; used = 0.0 }
             used += item + 8.0
@@ -389,23 +389,23 @@ priv fn backing_scale(info: ui.WindowInfo, pixels: ui.PixelSize) -> f32 {
     info.scale
 }
 
-fn fit_guest(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut live: Live) needs { ui.WindowHost } {
+fn fit_guest(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut live: Live) needs { ui.WindowHost } {
     let machine = state.machines[live.index]
-    let .Some(info) = runner.window(ui.app.MAIN) else { return }
+    let .Some(info) = runner.window(MAIN) else { return }
     let scale = info.scale
-    let _ = runner.with_window(ui.app.MAIN) { mut window =>
+    let _ = runner.with_window(MAIN) { mut window =>
         if window.window_display().is_none() { scale = backing_scale(info, window.pixel_size()) }
     }
     if scale <= 0.0 { return }
     if state.console.scale != scale {
         state.console.scale = scale
-        runner.invalidate(ui.app.MAIN)
+        runner.invalidate(MAIN)
     }
     let (w, _) = available(state, info.w, info.h, 0.0)
     if live.fit_width != w || live.fit_power != machine.power {
         live.fit_width = w
         live.fit_power = machine.power
-        live.fit_controls = controls_height(mut runner, machine.power, w)
+        live.fit_controls = controls_height(mut runner, machine.power, w, machine.unity)
     }
     let (_, h) = available(state, info.w, info.h, live.fit_controls)
     if state.fit == .Some((live.index, .Window)) {
@@ -414,12 +414,12 @@ fn fit_guest(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut 
         let wanted = info.w - w + live.screen.width.to_f32() / scale
         let ww = std.num.max(680u32, std.num.min(16384u32, wanted.to_u32())).to_f32()
         let (next_w, _) = available(state, ww, info.h, 0.0)
-        let rows = controls_height(mut runner, machine.power, next_w)
+        let rows = controls_height(mut runner, machine.power, next_w, machine.unity)
         let (_, next_h) = available(state, ww, info.h, rows)
         let height = info.h - next_h + live.screen.height.to_f32() / scale
         let wh = std.num.max(460u32, std.num.min(16384u32, height.to_u32()))
         let posted = false
-        let _ = runner.with_window(ui.app.MAIN) { mut window =>
+        let _ = runner.with_window(MAIN) { mut window =>
             // Standard windows suppress the resize event for set_logical_size.
             // Update the scene in the window protocol's sixteenths of a point.
             posted = window.post_event(ui.engine.EV_RESIZE, 0, ww.to_i32() * 16, wh.to_i32() * 16)

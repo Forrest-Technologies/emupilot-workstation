@@ -81,7 +81,7 @@ priv fn read_snapshots(path: str) -> Vec<emupilot.SnapInfo> needs { std.sys.Fs }
 
 pub enum LiveWork { AutoProtect, Inspect(emupilot.Inspection), Suspend, Snapshot(emupilot.SnapAction, str, str) }
 
-fn live_job(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool,
+fn live_job(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool,
             index: u64, work: LiveWork)
     needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
@@ -126,7 +126,7 @@ fn live_job(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessi
     }
 }
 
-fn step_snapshots(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool)
+fn step_snapshots(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool)
     needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
     s.snapshots.reload = false
@@ -204,7 +204,7 @@ test "Only confirmed restore powers off the selected guest" {
     assert s.operation == .Some((0, .Off)) && s.snapshots.pending == .Some((0, .Restore, "a"))
 }
 
-fn scheduled_captures(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool)
+fn scheduled_captures(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool)
     needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
     // live_job temporarily removes its session and continues polling the others.
@@ -222,6 +222,6 @@ fn scheduled_captures(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State,
         if s.status.is_empty() { s.status = move previous }
         else { s.status = "Scheduled snapshot failed. ${s.status}" }
         if s.page == .Snapshots && s.viewing == .Some(index) { s.snapshots.reload = true }
-        runner.invalidate(ui.app.MAIN)
+        runner.invalidate(MAIN)
     }
 }

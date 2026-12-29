@@ -7,7 +7,7 @@ export PYTHONWARNINGS=error
 # Resolve the native UI against this exact compiler in a fresh workspace.
 stage="$tool/workspace"
 mkdir -p "$stage"/{blood,workstation}
-cp experimental/blood/{agent_files,appliance,delete,descriptor,ova,vmx,base64,binary,cache,catalog,clone,cloud,configuration,devices,discovery,distribution,export,files,guest,hardware,home,import,keys,lan,launch,memory_map,model,monitor,nbd,networks,objects,options,ovf,packed,pci,processor,rfb,runtime,seed,settings,setup,snapshot,tools,volume,writer}.blood "$stage/blood/"
+cp experimental/blood/{agent_files,appliance,delete,descriptor,ova,vmx,base64,binary,cache,catalog,clone,cloud,configuration,devices,discovery,distribution,export,files,guest,hardware,home,import,keys,lan,launch,memory_map,model,monitor,nbd,networks,objects,options,ovf,packed,pci,processor,rfb,runtime,seed,settings,setup,snapshot,seamless,tools,volume,writer}.blood "$stage/blood/"
 sed "/entry:/d" experimental/blood/package.blood > "$stage/blood/package.blood"
 cp experimental/workstation/*.blood "$stage/workstation/"
 echo 'Workspace { members: ["blood", "workstation"] }' > "$stage/workspace.blood"

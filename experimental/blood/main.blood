@@ -254,6 +254,32 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         }
         fail std.Malformed { at: 0 }
     }
+    if mode == "seamless-session" {
+        let link = open_tools("guest.sock", "test")?
+        defer link.close()
+        let started = std.sys.Clock.now()
+        let sent = false
+        while std.sys.Clock.now() - started < 8000000000 {
+            link.poll()?
+            if !sent && link.seamless.available && !link.seamless.enabled {
+                if !link.unity(true, 1280, 720, 200) { fail std.Malformed { at: 0 } }
+            }
+            if !sent && !link.seamless.windows.is_empty() && !link.seamless.apps.is_empty() {
+                let window = link.seamless.windows[0]
+                let app = link.seamless.apps[0]
+                let id = window.id
+                let path = app.path.clone()
+                std.sys.Stdio.write_out("${link.seamless.active} ${window.title} ${window.rect.x} ${app.name} ${app.folder}\n")?
+                if window.minimized && !link.window_action(id, .Restore) { fail std.Malformed { at: 1 } }
+                if !link.window_action(id, .Activate) || !link.window_action(id, .Close) ||
+                    !link.launch_app(path) || !link.unity(false, 0, 0, 100) { fail std.Malformed { at: 2 } }
+                sent = true
+            }
+            if sent && link.tx.is_empty() { return }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        fail std.Malformed { at: 0 }
+    }
     if mode == "tools-session" {
         let link = open_tools("guest.sock", "test")?
         defer link.close()

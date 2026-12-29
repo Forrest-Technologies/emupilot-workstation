@@ -44,7 +44,7 @@ fn apply_options(mut machine: Machine, index: u64, value: emupilot.MachineOption
     if problem.is_empty() {
         let scaling_changed = machine.options.scaling != value.scaling
         machine.options = value
-        if scaling_changed { return "Saved. Display scaling applies in seamless mode, which is unavailable in this preview." }
+        if scaling_changed { return "Saved. Reopen Seamless to apply display scaling." }
     }
     problem
 }
@@ -54,7 +54,7 @@ fn has_stops(state: State) -> bool {
     false
 }
 
-fn process_stops(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>, small: bool)
+fn process_stops(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut sessions: Vec<Live>, small: bool)
     needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
     state.busy = true

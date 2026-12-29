@@ -1,0 +1,270 @@
+namespace workstation
+
+@derive(Copy, Eq)
+pub enum Surface { Desk, Guest { epoch: u64, id: u64 } }
+
+pub const MAIN: Surface = .Desk
+
+pub struct Mirror {
+    id: u64,
+    title: str,
+    popup: bool,
+    minimized: bool,
+    crop: Crop,
+    image: ui.ImageId = ui.ImageId.none(),
+}
+
+pub enum MirrorAction {
+    Activate { id: u64 }, Close { id: u64 }, Launch { path: str },
+}
+
+pub struct Mirrors {
+    epoch: u64 = 0,
+    owner: Option<u64> = .None,
+    revision: Option<u64> = .None,
+    active: u64 = 0,
+    focus: Option<u64> = .None,
+    windows: Vec<Mirror> = [],
+    apps: Vec<(str, str)> = [],
+    expanded: bool = false,
+    pending: Vec<MirrorAction> = [],
+    dirty: bool = false,
+    width: u64 = 0,
+    height: u64 = 0,
+}
+
+fn mirror_windows(s: State, mut shell: ui.app.Shell<Surface, Msg>) {
+    if s.mirrors.owner.is_none() || s.mirrors.owner != active(s) { return }
+    let scale = s.console.scale
+    if scale <= 0.0 { return }
+    let n = s.mirrors.windows.len()
+    for i in 0..n {
+        let window = s.mirrors.windows[n - 1 - i]
+        let area = window.crop
+        if window.minimized || area.width == 0 || area.height == 0 { continue }
+        let size = ui.Size { w: area.width.to_f32() / scale, h: area.height.to_f32() / scale }
+        let origin = ui.app.Point { x: area.x.to_f32() / scale, y: area.y.to_f32() / scale }
+        shell.window_with(.Guest { epoch: s.mirrors.epoch, id: window.id }, window.title, ui.app.WindowSpec {
+            kind: .FloatingPanel { size, origin: .Some(origin), close: .Ask }
+        })
+        shell.on_close(.Mirror { epoch: s.mirrors.epoch, action: .Close { id: window.id } })
+    }
+}
+
+fn mirror_list(mut v: ui.View<Msg>, s: State) {
+    text(mut v, "Seamless", 20.0, TEXT, ui.FACE_BOLD)
+    text(mut v, "Guest windows open on your desktop. Select Seamless again to return to the guest screen.", 15.0, TEXT, ui.FACE_REGULAR)
+    button(mut v, "Applications", s.mirrors.expanded, .Applications)
+    if s.mirrors.expanded {
+        v.scroll("applications", ui.Box { h: .Fixed(320.0), gap: 4.0 }) { mut v =>
+            for app in s.mirrors.apps {
+                let (title, path) = app
+                button(mut v, title, false, .Mirror { epoch: s.mirrors.epoch, action: .Launch { path: path.clone() } })
+            }
+        }
+    }
+    v.scroll("windows", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+        for window in s.mirrors.windows {
+            if window.popup { continue }
+            let id = window.id
+            v.row("window$id", ui.Box { gap: 8.0 }) { mut v =>
+                button(mut v, window.title, s.mirrors.active == id, .Mirror { epoch: s.mirrors.epoch, action: .Activate { id } })
+                button(mut v, "Close", false, .Mirror { epoch: s.mirrors.epoch, action: .Close { id } })
+            }
+        }
+    }
+}
+
+fn draw_surface(surface: Surface, s: State, mut v: ui.View<Msg>) {
+    let .Guest { epoch, id } = surface else { draw(s, mut v); return }
+    if epoch != s.mirrors.epoch { return }
+    for window in s.mirrors.windows {
+        if window.id != id || window.minimized || window.image.is_none() { continue }
+        v.image("guest", ui.Size { w: v.width(), h: v.height() }, window.image)
+        v.on_input({ move input =>
+            if s.console.grab || starts_capture(s, input) {
+                .Send(Msg.MirrorEvent { epoch, id, event: ConsoleEvent { input: move input } })
+            } else { .Pass }
+        })
+        return
+    }
+}
+
+fn mirror_input(mut s: State, id: u64, move event: ConsoleEvent, mut cmds: ui.Cmds<Msg>) {
+    if s.mirrors.owner.is_none() || s.mirrors.owner != active(s) || !can_capture(s) { return }
+    for window in s.mirrors.windows {
+        if window.id != id || window.minimized || window.image.is_none() { continue }
+        if s.mirrors.focus != .Some(id) {
+            ungrab(mut s.console)
+            if !starts_capture(s, event.input) { return }
+            s.mirrors.focus = .Some(id)
+            s.mirrors.pending.push(.Activate { id })
+        }
+        let crop = s.console.crop
+        let w = s.console.width
+        let h = s.console.height
+        s.console.crop = window.crop
+        s.console.width = window.crop.width
+        s.console.height = window.crop.height
+        route_console(mut s, move event, mut cmds)
+        s.console.crop = crop
+        s.console.width = w
+        s.console.height = h
+        return
+    }
+}
+
+// The guest owns the window list. Only this machine's active Tools
+// connection can populate its mirrors or receive actions from them.
+fn update_mirrors(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut live: Live) needs { ui.WindowHost } {
+    let index = live.index
+    let connected = !live.tools.is_empty() && live.tools[0].ready
+    let available = connected && live.tools[0].seamless.available
+    if s.machines[index].unity != available {
+        s.machines[index].unity = available
+        runner.invalidate(MAIN)
+    }
+    let selected = s.mirrors.owner == .Some(index)
+    if !selected || active(s) != .Some(index) || !available {
+        if connected && live.tools[0].seamless.enabled { let _ = live.tools[0].unity(false, 0, 0, 100) }
+        if selected { s.mirrors = Mirrors {}; ungrab(mut s.console); runner.invalidate(MAIN) }
+        return
+    }
+    // A new Tools hello starts a new window namespace, even with
+    // the same machine and socket. Drop old actions and held input.
+    if s.mirrors.revision.is_some() && (!live.tools[0].seamless.enabled || live.tools[0].seamless.announce) {
+        ungrab(mut s.console)
+        s.mirrors = Mirrors { owner: .Some(index), epoch: s.next_mirror }
+        s.next_mirror += 1
+        runner.invalidate(MAIN)
+    }
+    let w = live.screen.width
+    let h = live.screen.height
+    if w == 0 || h == 0 { return }
+    if !live.tools[0].seamless.enabled || live.tools[0].seamless.announce || w != s.mirrors.width || h != s.mirrors.height {
+        let percent = if s.machines[index].options.scaling { (s.console.scale * 100.0 + 0.5).to_u64() } else { 0 }
+        if !live.tools[0].unity(true, w, h, percent) { return }
+        s.mirrors.width = w
+        s.mirrors.height = h
+        s.mirrors.revision = .None
+    }
+    let revision = live.tools[0].seamless.revision
+    if s.mirrors.revision != .Some(revision) {
+        let next = Vec.new<Mirror>()
+        let focused = false
+        let pixels: u64 = 0
+        for window in live.tools[0].seamless.windows {
+            let crop = Crop {}
+            if window.rect.region(w, h) is .Some(area) {
+                crop = Crop { x: area.x.to_u64(), y: area.y.to_u64(), width: area.w.to_u64(), height: area.h.to_u64() }
+            }
+            let image = ui.ImageId.none()
+            let duplicate = for item in next { if item.id == window.id { break true } } else { false }
+            if duplicate { continue }
+            if !window.minimized && crop.width > 0 && crop.height > 0 {
+                // Bound aggregate textures to the display decoder's
+                // maximum pixel count, including overlapping windows.
+                pixels += crop.width * crop.height
+                if pixels > 33554432 {
+                    ungrab(mut s.console)
+                    s.mirrors = Mirrors {}
+                    s.status = "Guest windows exceed the display limit. Returned to the guest screen."
+                    runner.invalidate(MAIN)
+                    return
+                }
+                if s.mirrors.focus == .Some(window.id) { focused = true }
+                for old in s.mirrors.windows {
+                    if old.id == window.id { image = old.image; break }
+                }
+            }
+            next.push(Mirror { id: window.id, title: window.title.clone(), popup: window.popup, minimized: window.minimized, crop, image })
+        }
+        if !focused { s.mirrors.focus = .None; ungrab(mut s.console) }
+        s.mirrors.windows = move next
+        s.mirrors.active = live.tools[0].seamless.active
+        s.mirrors.apps.clear()
+        for app in live.tools[0].seamless.apps { s.mirrors.apps.push((app.name.clone(), app.path.clone())) }
+        s.mirrors.revision = .Some(revision)
+        s.mirrors.dirty = true
+        runner.invalidate(MAIN)
+    }
+    for action in s.mirrors.pending {
+        match action {
+            .Activate { id } => {
+                for window in s.mirrors.windows {
+                    if window.id == id && window.minimized { let _ = live.tools[0].window_action(id, .Restore) }
+                }
+                let _ = live.tools[0].window_action(id, .Activate)
+            },
+            .Close { id } => { let _ = live.tools[0].window_action(id, .Close) },
+            .Launch { path } => { let _ = live.tools[0].launch_app(path) },
+        }
+    }
+    s.mirrors.pending.clear()
+}
+
+fn paint_mirrors(mut runner: ui.app.Runner<Surface, Msg>, mut mirrors: Mirrors, screen: emupilot.Screen, paint: bool)
+    needs { ui.WindowHost } {
+    if screen.width == 0 || screen.height == 0 || screen.pixels.len() != screen.width * screen.height * 4 { return }
+    let retry = false
+    for i in 0..mirrors.windows.len() {
+        let crop = mirrors.windows[i].crop
+        if mirrors.windows[i].minimized || crop.width == 0 || crop.height == 0 ||
+            crop.x + crop.width > screen.width || crop.y + crop.height > screen.height { continue }
+        let id = Surface.Guest { epoch: mirrors.epoch, id: mirrors.windows[i].id }
+        let previous = mirrors.windows[i].image
+        if !paint && !mirrors.dirty && !previous.is_none() { continue }
+        let image = ui.ImageId.none()
+        let _ = runner.with_window(id) { mut window =>
+            let rgba = rgba_frame(screen.pixels, screen.width, crop)
+            image = if previous.is_none() { window.upload_image(rgba, crop.width, crop.height) }
+                else { window.replace_image(previous, rgba, crop.width, crop.height) }
+        }
+        if image.is_none() { retry = true; continue }
+        mirrors.windows[i].image = image
+        runner.invalidate(id)
+    }
+    mirrors.dirty = retry
+}
+
+
+priv fn mirror_draw(s: State, mut v: ui.View<Msg>) {
+    draw_surface(.Guest { epoch: s.mirrors.epoch, id: 99 }, s, mut v)
+}
+
+priv fn mirror_dispatch(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    move cmds
+}
+
+test "Seamless panels translate scaled input and release held keys before returning to the machine" {
+    let scene = ui.Scene.open<Msg>(128, 320.0, 240.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let s = State { viewing: .Some(0), page: .Machine, displayed: .Some(0),
+        machines: [Machine { name: "Desk", status: "", path: "/Desk.ftvm", power: .Running, unity: true }],
+        console: Console { image: ui.ImageId { raw: 1 }, width: 1280, height: 720, scale: 2.0 } }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Seamless { index: 0 }, mut cmds)
+    assert s.mirrors.owner == .Some(0)
+    s.mirrors.windows.push(Mirror { id: 99, title: "Guest", minimized: false, popup: false,
+        crop: Crop { x: 200, y: 100, width: 640, height: 480 }, image: ui.ImageId { raw: 2 } })
+    let _ = scene.step_with(s, mut window, font, mirror_draw)
+    scene.input_with(mut s, .Down { x: 160.0, y: 120.0 }, mirror_draw, mirror_dispatch)
+    scene.input_with(mut s, .Up { x: 160.0, y: 120.0 }, mirror_draw, mirror_dispatch)
+    assert s.console.grab && s.console.inputs.len() == 2 && s.mirrors.focus == .Some(99)
+    assert s.console.inputs[0] == GuestInput.Pointer { x: 520, y: 340, buttons: 1 }
+    assert s.console.width == 1280 && s.console.height == 720 && s.mirrors.pending.len() == 1
+    scene.input_with(mut s, .Key { key: .Enter }, mirror_draw, mirror_dispatch)
+    assert s.console.inputs[2] == GuestInput.Key { symbol: 0xff0d, down: true }
+    on(mut s, .Seamless { index: 0 }, mut cmds)
+    assert !s.console.grab && s.mirrors.owner.is_none() && s.mirrors.windows.is_empty()
+    assert s.console.inputs[3] == GuestInput.Key { symbol: 0xff0d, down: false }
+    on(mut s, .Seamless { index: 0 }, mut cmds)
+    assert s.mirrors.epoch == 2
+    on(mut s, .Mirror { epoch: 1, action: .Close { id: 99 } }, mut cmds)
+    assert s.mirrors.pending.is_empty()
+    on(mut s, .Mirror { epoch: 2, action: .Close { id: 99 } }, mut cmds)
+    assert s.mirrors.pending.len() == 1
+}

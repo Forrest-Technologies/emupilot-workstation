@@ -22,7 +22,7 @@ fn forget_deleted(mut s: State, index: u64) {
     s.save_preferences = true
 }
 
-fn step_deletion(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool)
+fn step_deletion(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool)
     needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
     if s.deleting.take() is .Some(index) {
@@ -32,7 +32,7 @@ fn step_deletion(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut 
         s.busy = true
         defer { s.busy = false }
         s.status = "Deleting…"
-        runner.invalidate(ui.app.MAIN)
+        runner.invalidate(MAIN)
         let result = scope {
             let job = fork { emupilot.delete_machine(plan) }
             while !job.is_finished() {

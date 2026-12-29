@@ -144,8 +144,13 @@ axes. One pixel per pixel centers the guest and clips any excess at the edges.
 Fit Window Now resizes the workstation around the guest. Fit Guest Now makes
 a single resolution request even with automatic fitting disabled. Autofit
 requests a resolution through EmuPilot Tools and, when supported, the RFB
-server. The guest decides whether to accept it. Display scaling is saved
-for seamless mode, which the Blood preview does not yet implement.
+server. The guest decides whether to accept it. When Tools reports window support, **Seamless** appears between **Files**
+and **Devices**. The desktop sends the display scale when matching is enabled.
+It lists the guest applications and windows, and opens a floating panel for
+each visible guest window. Selecting Seamless again returns to the console.
+Only the active guest can supply panel input and actions. Overlapping panels
+that exceed the display decoder's combined pixel limit fall back to the
+console. Native focus, stacking, and guest-side interaction still need testing.
 
 Shutdown and restart try EmuPilot Tools first, then the QEMU guest agent.
 Shutdown can fall back to the virtual power button. Restart needs guest software.

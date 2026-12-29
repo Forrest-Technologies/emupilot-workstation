@@ -318,6 +318,41 @@ fn main() {
                 }
             }
         }
+        "seamless-session" => {
+            use emupilot_tools_proto::{GuestMessage, HostMessage, PROTOCOL, Rect, WindowAction, read_frame, write_frame};
+            let mut wire = std::os::unix::net::UnixStream::connect("guest.sock").unwrap();
+            write_frame(&mut wire, &HostMessage::Hello { protocol: PROTOCOL, version: "test".into() }, &[]).unwrap();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+            write_frame(
+                &mut wire,
+                &HostMessage::SetTime { secs: now.as_secs() as i64, nanos: now.subsec_nanos() },
+                &[],
+            )
+            .unwrap();
+            while !matches!(read_frame::<GuestMessage>(&mut wire).unwrap().0, GuestMessage::Hello { unity: true, .. }) {}
+            let work_area = Rect { x: 0, y: 0, w: 1280, h: 720 };
+            write_frame(&mut wire, &HostMessage::Unity { enabled: true, work_area, scale: 200 }, &[]).unwrap();
+            write_frame(&mut wire, &HostMessage::ListApps, &[]).unwrap();
+            let GuestMessage::Windows { active, windows, .. } = read_frame(&mut wire).unwrap().0 else {
+                panic!("expected guest windows")
+            };
+            let GuestMessage::Apps { apps } = read_frame(&mut wire).unwrap().0 else {
+                panic!("expected guest applications")
+            };
+            let window = &windows[0];
+            let app = &apps[0];
+            println!("{active} {} {} {} {}", window.title, window.rect.x, app.name, app.folder);
+            if window.minimized {
+                write_frame(&mut wire, &HostMessage::WindowAction { id: window.id, action: WindowAction::Restore }, &[])
+                    .unwrap();
+            }
+            for action in [WindowAction::Activate, WindowAction::Close] {
+                write_frame(&mut wire, &HostMessage::WindowAction { id: window.id, action }, &[]).unwrap();
+            }
+            write_frame(&mut wire, &HostMessage::Launch { path: app.path.clone() }, &[]).unwrap();
+            let off = HostMessage::Unity { enabled: false, work_area: Rect::default(), scale: 100 };
+            write_frame(&mut wire, &off, &[]).unwrap();
+        }
         "tools-session" => {
             use emupilot_tools_proto::{ClipboardKind, GuestMessage, HostMessage, PROTOCOL, read_frame, write_frame};
             let mut wire = std::os::unix::net::UnixStream::connect("guest.sock").unwrap();
