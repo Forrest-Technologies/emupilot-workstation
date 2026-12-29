@@ -137,17 +137,25 @@ fn close_tab(mut s: State, index: u64) {
 
 fn decide(mut s: State, decision: Decision, background: bool) {
     s.decision = .None
+    if !background && (decision == .Exit || decision is .Tab(_)) {
+        for i in 0..s.machines.len() {
+            if (decision == .Exit || decision == .Tab(i)) && s.machines[i].power.is_live() && !files_idle(s.machines[i]) {
+                s.status = "Wait for machine operations to finish before powering off."
+                return
+            }
+        }
+    }
     if decision is .Snapshot(index, row, action) {
         if !background && s.page == .Snapshots && s.viewing == .Some(index) {
             let id = s.snapshots.items[row].id.clone()
             queue_snapshot(mut s, index, action, id)
         }
     } else if decision == .Exit {
-        if background { s.hide = true }
-        else { s.stop_all = true }
+        if background { ungrab(mut s.console); s.hide = true }
+        else { s.stop_all = true; s.close_after_stop = .Some(.Exit) }
     } else if decision is .Tab(index) {
-        if !background { s.operation = .Some((index, .Off)) }
-        close_tab(mut s, index)
+        if background { close_tab(mut s, index) }
+        else { s.operation = .Some((index, .Off)); s.close_after_stop = .Some(.Tab(index)) }
     } else if decision is .Force(index) && !background {
         s.operation = .Some((index, .Off))
     }
@@ -190,4 +198,76 @@ test "Suspended machines resume from disk without keeping the workstation alive"
     s.machines[0].power = .Paused
     on(mut s, action_message("Suspend", 0), mut cmds)
     assert s.suspending == .Some(0) && s.busy && s.operation.is_none()
+}
+
+@derive(Copy, Eq)
+pub enum OnClose { Ask, Background, PowerOff }
+
+fn OnClose.code(choice: OnClose) -> str {
+    match choice { .Ask => "ask", .Background => "run-in-background", .PowerOff => "power-off" }
+}
+
+fn request_close(mut s: State, decision: Decision) {
+    if s.operation.is_some() || s.picking || s.suspending.is_some() || s.snapshots.pending.is_some() || has_stops(s) {
+        s.status = "Finish the current operation before closing."
+        return
+    }
+    if decision is .Tab(index) {
+        if index >= s.machines.len() { return }
+        if !s.machines[index].power.is_live() { close_tab(mut s, index); return }
+    } else if !running(s) { s.closing = true; return }
+    match s.on_close {
+        .Ask => s.decision = .Some(decision),
+        .Background => decide(mut s, decision, true),
+        .PowerOff => decide(mut s, decision, false),
+    }
+}
+
+test "Saved close policy applies separately to tabs and the application" {
+    let cmds = ui.Cmds.new<Msg>()
+    for power in [Power.Running, Power.Paused] {
+        let machine = Machine { name: "Test", guest: "alpine-arm64", path: "Test.ftvm", status: "", power }
+        let s = State { machines: [machine.clone()], tabs: [0], on_close: .Background }
+        on(mut s, .Close { index: 0 }, mut cmds)
+        assert s.operation.is_none() && s.tabs.is_empty() && !s.hide
+        on(mut s, .Quit, mut cmds)
+        assert s.hide && !s.stop_all && !s.closing && s.decision.is_none()
+        let t = State { machines: [machine], tabs: [0], on_close: .PowerOff }
+        t.picking = true
+        on(mut t, .Quit, mut cmds)
+        assert !t.stop_all && t.tabs.len() == 1
+        t.picking = false
+        on(mut t, .Close { index: 0 }, mut cmds)
+        assert t.operation == .Some((0, .Off)) && t.tabs.len() == 1 && !t.stop_all
+        t.operation = .None
+        t.machines[0].power = .Off
+        finish_close(mut t)
+        assert t.tabs.is_empty()
+        t.machines[0].power = power
+        on(mut t, .Quit, mut cmds)
+        assert t.stop_all && t.decision.is_none()
+    }
+}
+
+fn finish_close(mut s: State) {
+    if has_stops(s) || s.stop_all || s.operation.is_some() { return }
+    let .Some(target) = s.close_after_stop.take() else { return }
+    if target == .Exit && !running(s) { s.closing = true; return }
+    if target is .Tab(index) && index < s.machines.len() && !s.machines[index].power.is_live() {
+        close_tab(mut s, index)
+        return
+    }
+    s.status = "The virtual machine did not stop."
+}
+
+test "A live guest or unfinished disk work prevents a pending close" {
+    let m = Machine { name: "Test", path: "Test.ftvm", status: "", power: .Running }
+    let s = State { machines: [m], tabs: [0], close_after_stop: .Some(.Exit) }
+    finish_close(mut s)
+    assert !s.closing && s.close_after_stop.is_none()
+    s.machines[0].power = .Off
+    s.machines[0].stopped = "pending"
+    s.close_after_stop = .Some(.Tab(0))
+    finish_close(mut s)
+    assert s.tabs.len() == 1 && s.close_after_stop == .Some(.Tab(0))
 }

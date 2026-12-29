@@ -222,7 +222,8 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             if state.fullscreen && state.viewing == .Some(index) {
                 let _ = runner.send(mut state, ui.app.MAIN, .Fullscreen, on)
             }
-            if requested && options.close_tab { close_tab(mut state, index) }
+            if requested && options.close_tab && state.close_after_stop != .Some(.Tab(index)) &&
+                (state.close_after_stop != .Some(.Exit) || options.after == .Nothing) { close_tab(mut state, index) }
             if state.popup is .Some((owner, _, _)) && owner == index { state.popup = .None }
             state.machines[index].files = emupilot.Files {}
             state.machines[index].picker = .None
@@ -298,13 +299,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
         i += 1
     }
     if sessions.is_empty() && state.decision == .Some(.Exit) { state.decision = .None }
-    if state.stop_all { state.stop_all = false; state.closing = true }
-    if state.hide {
-        state.hide = false
-        let _ = runner.with_window(ui.app.MAIN) { mut window =>
-            if !window.hide_to_app(0) { state.status = "Guests are running. Minimize this window to continue in the background." }
-        }
-    }
+    state.stop_all = false
 }
 
 priv fn poll_screen(mut live: Live) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {

@@ -82,10 +82,12 @@ fn process_stops(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             state.status = ""
             reload_machine(mut state, mut sessions, i)
             if !state.status.is_empty() { failures.push(state.status.clone()) }
+            else if state.close_after_stop == .Some(.Exit) && state.machines[i].options.close_tab { close_tab(mut state, i) }
             if state.page == .Snapshots && state.viewing == .Some(i) { state.snapshots.reload = true }
         }
     }
     state.busy = false
+    if !failures.is_empty() { state.close_after_stop = .None }
     state.status = std.text.join(failures, "\n")
 }
 
@@ -101,7 +103,7 @@ fn reload_machine(mut state: State, mut sessions: Vec<Live>, index: u64)
         return
     }
     state.machines[index] = move refreshed
-    if state.machines[index].power == .Suspended && !state.closing { start(mut sessions, mut state, index) }
+    if state.machines[index].power == .Suspended && !state.closing && state.close_after_stop != .Some(.Exit) { start(mut sessions, mut state, index) }
 }
 
 test "Settings use the selected machine and do not redirect global preferences" {

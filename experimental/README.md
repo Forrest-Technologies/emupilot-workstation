@@ -123,8 +123,11 @@ without guests. Rust and Blood use separate socket directories. On QEMU 8.x
 and 9.0–9.1, Blood uses `reconnect=1` at launch for the same one-second
 retry as `reconnect-ms=1000` in the Rust plan.
 
-Release captured input with Ctrl+Alt. Run in Background keeps the workstation
-process responsible for QEMU. There is no recovery after losing that process.
+Release captured input with Ctrl+Alt. Preferences controls what happens when
+you close a tab or quit while guests are running. Ask me is the default.
+Run in Background keeps the workstation process responsible for QEMU.
+Power Off stops the affected guests without asking and loses unsaved work.
+A failed snapshot or revert cancels the pending close and displays the error. There is no recovery after losing that process.
 Do not run the same VM simultaneously in Rust and Blood. Serial ports,
 custom arguments and compressed disks are unsupported. Guest tools, AutoProtect and hardware editing
 are incomplete. Only use a disposable copy with networking disabled for boot tests.

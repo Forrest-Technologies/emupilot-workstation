@@ -1,7 +1,7 @@
 namespace workstation
 
 pub enum Msg {
-    Networks, NetworkField { index: u64, value: str }, ApplyNetworks, CloseNetworks,
+    ClosePolicy { choice: OnClose }, Networks, NetworkField { index: u64, value: str }, ApplyNetworks, CloseNetworks,
     Import, ImportName { value: str }, Location { value: str }, BrowseImport,
     ImportGuest { profile: str }, Firmware { value: str }, Convert,
     Export { index: u64, disk: Option<str> },
@@ -47,6 +47,7 @@ pub struct State {
     operation: Option<(u64, Operation)> = .None,
     decision: Option<Decision> = .None,
     stop_all: bool = false,
+    close_after_stop: Option<Decision> = .None,
     hide: bool = false,
     hvf: bool = false,
     draft: emupilot.Draft = emupilot.Draft {},
@@ -63,6 +64,8 @@ pub struct State {
     refreshing: bool = false,
     closing: bool = false,
     reopen: bool = true,
+    on_close: OnClose = .Ask,
+    save_preferences: bool = false,
     chooser: Option<bool> = .None,
     page: Page = .Home,
     selected: u64 = 0,
@@ -300,7 +303,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         if msg is .Background { decide(mut s, decision, true) }
         return
     }
-    if s.busy {
+    if s.busy || s.close_after_stop.is_some() || s.hide || s.closing {
         if msg is .Quit { s.status = "Finish the current operation before closing." }
         if msg is .PollCreation { cmds.after(std.time.millis(80), .PollCreation) }
         return
@@ -347,7 +350,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.status = ""
         },
         .Quit => {
-            if running(s) { s.decision = .Some(.Exit) } else { s.closing = true }
+            request_close(mut s, .Exit)
         },
         .Fullscreen | .Tick | .Confirm | .Background => {},
         .Console { event } => console_event(mut s.console, move event),
@@ -396,7 +399,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         },
         .SaveFailed => s.status = "Could not save workspace. Check folder permissions and available space.",
-        .Reopen { value } => s.reopen = value,
+        .Reopen { value } => { s.reopen = value; s.save_preferences = true },
+        .ClosePolicy { choice } => { s.on_close = choice; s.save_preferences = true },
         .PickerFailed => s.status = "Could not open the macOS selection dialog. Check permissions and try again.",
         .Choose { folder } => s.chooser = .Some(folder),
         .Chosen { folder, items } => accept(mut s, folder, items),
@@ -466,8 +470,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Menu { index } => { if old != .Some(index) { s.menu = .Some(index) } },
         .Pending { name } => s.status = "$name is unavailable in this experimental build.",
         .Close { index } => {
-            if index < s.machines.len() && s.machines[index].power.is_live() { s.decision = .Some(.Tab(index)) }
-            else { close_tab(mut s, index) }
+            request_close(mut s, .Tab(index))
         },
         .Cycle { reverse } => {
             let current: u64 = 0
@@ -549,6 +552,19 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
         defer sessions.drain_with { move session => session.close() }
         while next_frame(mut runner, mut state, small) {
             step_machines(mut runner, mut state, mut sessions)
+            if state.save_preferences || state.hide {
+                state.save_preferences = false
+                if folder.is_empty() || !save(state, folder) {
+                    state.hide = false
+                    state.status = "Could not save preferences."
+                } else if state.hide {
+                    let _ = runner.with_window(ui.app.MAIN) { mut window =>
+                        if !window.hide_to_app(0) { state.status = "Guests are running. Minimize this window to continue in the background." }
+                    }
+                    state.hide = false
+                }
+                runner.invalidate(ui.app.MAIN)
+            }
             if state.apply_networks {
                 apply_networks(mut state, folder)
                 runner.invalidate(ui.app.MAIN)
@@ -606,6 +622,10 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                 provide { std.tasks.PoolTasks } {
                     process_stops(mut runner, mut state, mut sessions, small)
                 }
+                runner.invalidate(ui.app.MAIN)
+            }
+            if state.close_after_stop.is_some() {
+                finish_close(mut state)
                 runner.invalidate(ui.app.MAIN)
             }
             for index in 0..state.machines.len() {

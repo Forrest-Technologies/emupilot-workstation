@@ -7,6 +7,7 @@ struct Session {
     sidebar: bool = true,
     status_bar: bool = true,
     reopen: bool = true,
+    on_close: OnClose = .Ask,
 }
 
 priv fn path_list(root: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
@@ -56,6 +57,12 @@ priv fn decode_session(raw: [u8]) -> Session fails { std.json.Bad, std.Malformed
         tabs: path_list(root, "open_tabs")?,
         sidebar: root.bool_or("show_library", true)?,
         status_bar: root.bool_or("show_status_bar", true)?,
+        on_close: match root.str_or("on_close", "ask")? {
+            "ask" => .Ask,
+            "run-in-background" => .Background,
+            "power-off" => .PowerOff,
+            _ => { fail std.Malformed { at: 0 } },
+        },
         reopen: root.bool_or("reopen_tabs", true)?,
     }
 }
@@ -70,6 +77,7 @@ fn encode_session(s: State) -> str {
     let paths = std.json.encode(library)
     let open = std.json.encode(tabs)
     let doc = "{\"library\":$paths,\"open_tabs\":$open,"
+    doc.push("\"on_close\":${std.json.encode(s.on_close.code())},")
     doc.push("\"networks\":${encode_networks(s.networks)},")
     doc.push("\"show_library\":${s.sidebar},\"show_status_bar\":${s.show_status},\"reopen_tabs\":${s.reopen}}\n")
     doc
@@ -79,6 +87,7 @@ priv fn restore_tabs(mut s: State, prefs: Session) {
     s.networks = prefs.networks.clone()
     s.sidebar = prefs.sidebar
     s.show_status = prefs.status_bar
+    s.on_close = prefs.on_close
     s.reopen = prefs.reopen
     if !s.reopen { return }
     for path in prefs.tabs {
@@ -163,4 +172,16 @@ test "Workspace round trip restores tab order on Home and ignores stale paths" {
     assert state.tabs.len() == 2 && state.tabs[0] == 1 && state.tabs[1] == 0
     assert state.page == .Home && state.viewing.is_none()
     assert !state.sidebar && !state.show_status && state.show_tabs
+}
+
+test "Close preferences default to asking and preserve the selected policy" {
+    assert decode_session("{}")?.on_close == .Ask
+    for choice in [OnClose.Ask, OnClose.Background, OnClose.PowerOff] {
+        let session = decode_session(encode_session(State { on_close: choice }))?
+        let s = State {}
+        restore_tabs(mut s, session)
+        assert s.on_close == choice
+    }
+    let unknown: Option<Session> = try decode_session(r#"{"on_close":"unknown"}"#)
+    assert unknown.is_none()
 }

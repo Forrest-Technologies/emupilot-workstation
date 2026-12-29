@@ -150,4 +150,15 @@ fn agents_page(mut v: ui.View<Msg>) {
 fn preferences(mut v: ui.View<Msg>, s: State) {
     text(mut v, "Preferences", 20.0, TEXT, ui.FACE_BOLD)
     v.toggle_on("reopen", "Open the tabs from last time when the app starts", s.reopen) { value => Msg.Reopen { value } }
+    text(mut v, "When closing with virtual machines still running", 15.0, TEXT, ui.FACE_REGULAR)
+    let width = v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 })
+    v.row("close choices", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        button(mut v, "Ask me", s.on_close == .Ask, .ClosePolicy { choice: .Ask })
+        button(mut v, "Run in Background", s.on_close == .Background, .ClosePolicy { choice: .Background })
+        if width >= 310.0 { button(mut v, "Power Off", s.on_close == .PowerOff, .ClosePolicy { choice: .PowerOff }) }
+    }
+    if width < 310.0 { button(mut v, "Power Off", s.on_close == .PowerOff, .ClosePolicy { choice: .PowerOff }) }
+    if s.on_close == .PowerOff {
+        text(mut v, "Closing will force power off. Unsaved work will be lost.", 15.0, TEXT, ui.FACE_REGULAR)
+    }
 }
