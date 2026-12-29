@@ -267,3 +267,21 @@ test "Windows guests require Tools for file access" {
     assert agent_quote("/data/O'Brien") == "'/data/O'\\''Brien'"
     assert agent_quote("-folder") == "'./-folder'"
 }
+
+test "A deadline between agent polling and file advancement preserves the close request" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let link = GuestLink { fd, agent: true, files: Vec.new<std.os.Fd>(),
+            rpc: FileRpc { phase: .Transfer, handle: 40 }, call: GuestCall { waiting: true, deadline: 0 } }
+        let files = Files { step: .Read }
+        files.advance(mut link)
+        let pending = files.step == .Read && link.call.waiting
+        link.close()
+        assert pending
+        let reply = std.bytes.Bytes.new()
+        let expected = "{\"execute\":\"guest-file-close\",\"arguments\":{\"handle\":40}}\n"
+        while std.sys.Net.recv_upto(peer, mut reply, 256)? > 0 {}
+        assert std.text.from_utf8_lossy(reply.view_of()) == expected
+    }
+}

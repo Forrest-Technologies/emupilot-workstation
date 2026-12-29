@@ -395,7 +395,9 @@ pub fn Files.advance(mut files: Files, mut link: GuestLink) needs { std.sys.Fs, 
     if files.step == .Idle { return }
     let problem = ""
     if link.call.waiting {
-        if !link.call.received && std.sys.Clock.now() < link.call.deadline { return }
+        // Only poll_files expires QGA requests. The deadline can pass between
+        // polling and this call. Leave the handle for cancel_rpc on disconnect.
+        if !link.call.received && (link.agent || std.sys.Clock.now() < link.call.deadline) { return }
         let call = link.call.clone()
         link.call = GuestCall {}
         if files.step == .Remove { files.step = .Idle }
