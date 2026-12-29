@@ -140,6 +140,7 @@ fn run_conversion(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut
     state.status = move result
     let refreshed = read_machine(path) ?? { return }
     if refreshed.id == key && index < state.machines.len() && state.machines[index].id == key {
+        state.machines[index].settings = move refreshed.settings
         state.machines[index].disks = move refreshed.disks
     }
 }

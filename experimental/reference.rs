@@ -242,7 +242,7 @@ fn main() {
             vm.set_media("cd0", Media::None, false).unwrap();
             vm.set_nic_connected("net0", true).unwrap();
         }
-        "compress-disk" | "decompress-disk" | "store-changes" => {
+        "compress-disk" | "decompress-disk" | "store-changes" | "disk-usage" => {
             use emupilot_core::{
                 host::Host,
                 vm::{Env, Vm},
@@ -254,6 +254,17 @@ fn main() {
             let vm = Vm::open(env.into(), &path).unwrap();
             assert_eq!(vm.id.simple().to_string(), text());
             let result = match mode.as_str() {
+                "disk-usage" => {
+                    let config = vm.status().config;
+                    let disk = &config.disks[0];
+                    let info = vm.disk_info(&disk.file).unwrap();
+                    print!("{}", serde_json::json!({
+                        "size_gb": info.virtual_size >> 30,
+                        "compressed": disk.compressed.is_some(),
+                        "used_gb": (info.actual_size as f64 / f64::from(1 << 30) * 10.0).round() / 10.0,
+                    }));
+                    return;
+                }
                 "compress-disk" => vm.compress_disk("disk0"),
                 "decompress-disk" => vm.decompress_disk("disk0"),
                 _ => vm.store_changes(),

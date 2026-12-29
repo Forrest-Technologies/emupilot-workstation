@@ -149,6 +149,13 @@ fn step_snapshots(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut ses
         } else {
             live_job(mut runner, mut s, mut sessions, small, index, .Snapshot(action, id.clone(), name.clone()))
         }
+        if s.status.is_empty() {
+            let saved: Option<Machine> = try read_machine(s.machines[index].path)
+            if saved is .Some(refreshed) && refreshed.id == s.machines[index].id {
+                s.machines[index].settings = refreshed.settings.clone()
+                s.machines[index].disks = refreshed.disks.clone()
+            }
+        }
         if action == .Delete && s.status.is_empty() { queue_storage(mut s, index) }
         if action == .Restore && s.status.is_empty() {
             reload_machine(mut s, mut sessions, index)

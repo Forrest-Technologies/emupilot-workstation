@@ -417,6 +417,16 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         }
         return
     }
+    if mode == "disk-usage" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let disks = export_choices(std.sys.Fs.read_text(path)?)?
+        let request = UsageRequest { folder: parent_dir(path), disks: move disks, qemu: Qemu {} }
+        let results = request.measure()
+        if results.len() != 1 || results[0].is_empty() { fail std.Malformed { at: 0 } }
+        let fields = results[0]
+        std.sys.Stdio.write_out("{${fields[1..fields.len()]}}")?
+        return
+    }
     if mode == "store-changes" {
         let path = std.sys.Fs.resolve("saved.ftvm")?
         provide { Encoder, Decoder } { std.sys.Stdio.write_out(store_changes(path, input.to_str()?))? }

@@ -17,6 +17,7 @@ struct AgentRequest {
 struct Conversation {
     caller: str = "An agent",
     question: Option<AgentRequest> = .None,
+    measuring: Option<AgentRequest> = .None,
     screen: Option<AgentRequest> = .None,
     approved: Option<AgentRequest> = .None,
     notice: str = "",

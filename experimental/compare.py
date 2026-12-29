@@ -1840,6 +1840,14 @@ def compare_configured_raw(profile):
                         request = key
                     if run(program, mode, request, folder)[0] != (b"", b""):
                         raise ValueError(f"{program.name} rejected configured raw contents during {mode}")
+                    measured = []
+                    for reader in PROGRAMS:
+                        data, errors = run(reader, "disk-usage", key, folder)[0]
+                        if errors:
+                            raise ValueError(f"{reader.name} emitted disk diagnostics {errors!r}")
+                        measured.append(json.loads(data))
+                    if measured[0] != measured[1] or measured[0]["compressed"] != (mode == "compress-disk"):
+                        raise ValueError(f"Disk usage differs after {mode} for {suffix}: {measured}")
                     if mode == "compress-disk":
                         continue
                     if mode == "decompress-disk":

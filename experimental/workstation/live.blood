@@ -63,6 +63,8 @@ fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
                 return
             }
             state.machines[index].devices = vm.devices() ?? []
+            state.machines[index].settings = stored_settings(std.json.Cursor.new(vm.config)) ?? StoredSettings {}
+            state.machines[index].disks = emupilot.export_choices(vm.config) ?? []
             state.machines[index].hardware = emupilot.hardware(vm.config) ?? state.machines[index].hardware
             state.machines[index].options = emupilot.machine_options(vm.config) ?? state.machines[index].options
             sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>(), tools: Vec.new<emupilot.GuestLink>(),

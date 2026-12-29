@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import shutil
 import struct
 import time
 import sys
@@ -286,6 +287,14 @@ def check_agents(program, source, reference=None):
             file = name + ".ftvm"
             config = json.loads((source / file).read_bytes())
             if not machines:
+                config["disks"] = [{"id": "disk0", "bus": "virtio", "file": "data.raw"}]
+                with (library / "data.raw").open("wb") as disk:
+                    disk.write(b"QFI\xfb")
+                    disk.truncate(3 << 30)
+                if reference and shutil.which("qemu-img"):
+                    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", library / "test.qcow2", "7G"],
+                                   timeout=10, check=True)
+                    config["disks"].append({"id": "disk1", "bus": "nvme", "file": "test.qcow2"})
                 config["nics"] = [{"id": "net0", "model": "virtio", "mac": "52:54:00:01:02:03",
                                    "network": {"kind": "nat"}, "connect_at_power_on": False,
                                    "forwards": [{"host_port": 8200, "guest_port": 80, "udp": True}]}]
@@ -401,7 +410,7 @@ def check_agents(program, source, reference=None):
                             raise ValueError("Incorrect inventory argument validation")
                     for idx, row in enumerate(extra_answers[inventory_count:]):
                         if row["result"]["isError"] != (not enabled or idx < 8):
-                            raise ValueError(f"Incorrect settings result for {detail_args[idx]}")
+                            raise ValueError(f"Incorrect settings result for {detail_args[idx]} {row}")
                     answers = answers[:first_extra]
                     hello, listing = [row["result"] for row in answers[:2]]
                     if enabled and policy == "allow":
@@ -440,6 +449,10 @@ def check_agents(program, source, reference=None):
                             raise ValueError("Settings exposed a shared machine log")
                         other.rename(home / "hidden.ftvm")
                         details = request_settings()
+                        if reference and shutil.which("qemu-img"):
+                            disks = json.loads(details["content"][0]["text"])["disks"]
+                            if [d.get("size_gb") for d in disks] != [3, 7] or any(d["compressed"] for d in disks):
+                                raise ValueError(f"Missing disk measurements: {disks}")
                         if details["isError"] or details["content"][1]["text"] != "\n".join(lines[-2:]):
                             raise ValueError("Incorrect settings log length")
                         result = subprocess.run([program, "mcp"], cwd=home, env=env, timeout=10, check=True,

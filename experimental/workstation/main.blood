@@ -823,10 +823,14 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
             let frames = std.sync.Channel.new<str>(1)
             defer frames.release()
             let screen = ScreenJob {}
+            let usage = UsageJob {}
+            let requests = std.sync.Channel.new<emupilot.UsageRequest>(1)
+            defer requests.release()
             let storage = std.sync.Channel.new<(str, str, str)>(1)
             defer storage.release()
             let stop_storage = std.sync.Atomic.new(false)
             scope {
+                let probes = Vec.new<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
                 let captures = Vec.new<std.tasks.Task<str, std.tasks.NoError>>()
                 let jobs = Vec.new<std.tasks.Task<str, std.tasks.NoError>>()
                 while next_frame(mut runner, mut state, small) {
@@ -844,7 +848,18 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         screen.encoding = false
                         screen.done = true
                     }
-                    if !bridges.is_empty() && bridges[0].step(mut state, mut sessions, mut screen) { runner.invalidate(MAIN) }
+                    if !probes.is_empty() && probes[0].is_finished() && (try probes.pop()) is .Ok(probe) {
+                        usage.results = probe.join_ok()
+                        usage.done = true
+                    }
+                    if !bridges.is_empty() && bridges[0].step(mut state, mut sessions, mut screen, mut usage) { runner.invalidate(MAIN) }
+                    if usage.request.take() is .Some(request) {
+                        let _ = requests.try_send(move request)
+                        let task = fork {
+                            if requests.try_recv() is .Ok(work) { work.measure() } else { Vec.new<str>() }
+                        }
+                        probes.push(move task)
+                    }
                     if screen.encode {
                         screen.encode = false
                         screen.encoding = true
@@ -1068,6 +1083,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                     }
                 }
                 stop_storage.store(true, .Release)
+                probes.drain_with { move task => let _ = task.join_ok() }
                 captures.drain_with { move task => let _ = task.join_ok() }
                 jobs.drain_with { move job => let _ = job.join_ok() }
             }

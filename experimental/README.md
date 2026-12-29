@@ -1,5 +1,7 @@
 # Experimental Blood benchmarks
 
+See the [checkpoint, gaps and resume checklist](STATUS.md).
+
 Rust remains the application and the reference for behavior. The Blood executable is a
 benchmark tool. Use disposable guest copies for all tests, including the native workstation. It cannot replace an installed copy of EmuPilot.
 
@@ -11,8 +13,10 @@ socket. If you set `EMUPILOT_BLOOD_HOME`, pass the same variable to the client.
 The preview supports read-only inventory (`list_vms`), machine settings
 (`get_vm`), machine summaries, QEMU logs and screenshots. Use `log_lines`
 with `get_vm` to include the end of the log. Blood refuses offline log
-requests if multiple machine files share the directory. Disk usage, suspension
-blockers and older files that depend on Rust adding devices remain gaps.
+requests if multiple machine files share the directory. A background worker
+measures local disk sizes and space used with qemu-img. A missing or unreadable
+image still appears without measurements. Only one disk inquiry runs at a time.
+External disk paths, suspension blockers and legacy device defaults remain gaps.
 As in Rust, machines set to Ask appear by name and ID. A settings or
 resource read prompts for one-time approval. Deny hides the machine. Disable agent access
 to hide all machines. Blood disables access after setting damaged preferences

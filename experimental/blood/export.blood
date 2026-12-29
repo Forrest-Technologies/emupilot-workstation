@@ -1,5 +1,6 @@
 namespace emupilot
 
+@derive(Eq)
 pub struct DiskChoice {
     id: str,
     file: str,
@@ -204,4 +205,52 @@ pub fn export_machine(path: str, expected: str, disk_id: Option<str>, destinatio
     let .Some(lock) = move guard else { return "Power off the virtual machine before exporting it." }
     defer lock.release()
     export_locked(path, expected, disk_id, destination, qemu) ?? "Export failed. Check the disk chain, destination and available space."
+}
+
+// Match the desktop's read-only size query. Keep guest-controlled raw bytes
+// opaque, and inspect other image headers before handing them to qemu-img.
+priv fn disk_usage(folder: str, disk: DiskChoice, qemu: Qemu) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
+    let depth: u64 = 0
+    let expected = ""
+    let extra: u64 = 0
+    if disk.packed && snap_local(disk.base) && std.text.lower(disk.base).ends_with(".brimg") {
+        let path = "$folder/${disk.base}"
+        let meta = std.sys.Fs.lstat(path)?
+        if meta.kind != .File { fail std.Malformed { at: 0 } }
+        let image = packed_image(path)?
+        expected = "nbd+unix:///${image.key}?socket=emupilot.sock"
+        extra = meta.len
+    }
+    let kind = inspect_chain(folder, disk.file, expected, mut depth)?
+    let format = if kind == "packed" { "qcow2" } else { kind.clone() }
+    let cmd = std.sys.command(qemu.program("qemu-img"))
+    cmd.args = ["info", "-U", "--output=json", "-f", format, disk.file.clone()]
+    cmd.cwd = folder.clone()
+    cmd.timeout_ns = 3000000000
+    let info = std.sys.Process.run(cmd)?.stdout
+    let root = std.json.Cursor.new(info)
+    let size = root.field("virtual-size")?.as_u64()? >> 30
+    let actual = root.field("actual-size")?.as_u64()?
+    if kind != "packed" || depth != 1 { extra = 0 }
+    if actual > std.u64.MAX - extra { fail std.Malformed { at: 0 } }
+    let bytes = actual + extra
+    let tenths = (bytes >> 30) * 10 + (((bytes & 1073741823) * 10 + 536870912) >> 30)
+    ",\"size_gb\":$size,\"compressed\":${disk.packed},\"used_gb\":${tenths / 10}.${tenths % 10}"
+}
+
+pub struct UsageRequest {
+    folder: str,
+    disks: Vec<DiskChoice>,
+    qemu: Qemu,
+}
+
+pub fn UsageRequest.measure(request: UsageRequest) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let results = Vec.new<str>()
+    for disk in request.disks {
+        if std.sys.Clock.now() - start > 5000000000 { break }
+        results.push(disk_usage(request.folder, disk, request.qemu) ?? "")
+    }
+    results
 }

@@ -57,10 +57,18 @@ priv fn device_settings(devices: Vec<emupilot.Device>) -> str fails { std.json.B
 
 struct StoredSettings {
     storage: str = "",
+    disks: Vec<str> = [],
     snapshots: Vec<(str, str)> = [],
 }
 
-fn StoredSettings.render(settings: StoredSettings, offset: i64) -> str {
+fn StoredSettings.render(settings: StoredSettings, offset: i64, usage: Vec<str> = []) -> str {
+    let items_with_sizes = Vec.new<str>()
+    for i in 0..settings.disks.len() {
+        let row = settings.disks[i]
+        let metrics = if i < usage.len() { usage[i].clone() } else { "" }
+        items_with_sizes.push("${row[0..row.len()-1]}$metrics}")
+    }
+    let disks = std.text.join(items_with_sizes, ",")
     let history = Vec.new<str>()
     for (row, stamp) in settings.snapshots {
         let created = if (try std.time.parse_rfc3339(stamp)) is .Ok(time) {
@@ -69,7 +77,7 @@ fn StoredSettings.render(settings: StoredSettings, offset: i64) -> str {
         history.push("$row,\"created\":${std.json.encode(created)}}")
     }
     let items = std.text.join(history, ",")
-    "${settings.storage},\"snapshots\":[$items]"
+    "\"disks\":[$disks],${settings.storage},\"snapshots\":[$items]"
 }
 
 // Only project fields that the Rust read-only tool exposes. In particular,
@@ -125,15 +133,14 @@ fn stored_settings(root: std.json.Cursor) -> StoredSettings fails { std.json.Bad
             snapshots.push((move row, move stamp))
         }
     }
-    let storage = std.text.join(disks, ",")
     let folders = std.text.join(shares, ",")
-    StoredSettings { storage: "\"disks\":[$storage],\"shared_folders\":[$folders]", snapshots: move snapshots }
+    StoredSettings { disks: move disks, storage: "\"shared_folders\":[$folders]", snapshots: move snapshots }
 }
 
-fn mcp_details(m: Machine, sessions: Vec<Live>) -> str needs { std.sys.Clock } fails { std.json.Bad } {
+fn mcp_details(m: Machine, sessions: Vec<Live>, usage: Vec<str>) -> str needs { std.sys.Clock } fails { std.json.Bad } {
     if m.settings.storage.is_empty() { return "" }
     let offset = if m.settings.snapshots.is_empty() { 0i64 } else { std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0i64 }
-    let settings = m.settings.render(offset)
+    let settings = m.settings.render(offset, usage)
     let summary = mcp_summary(m, emupilot.catalog())
     let result = summary[0..summary.len()-1].clone()
     let h = m.hardware
@@ -229,4 +236,15 @@ test "Settings expose only public snapshot fields and enabled folders" {
     assert data.contains("2025-12-31 20:01")
     assert !data.contains("secret") && data.contains("NVMe")
     assert data.contains("\"after\":\"First\"") && data.contains("\"with_memory\":true") && data.contains("\"current\":true")
+}
+
+test "Disk sizes are attached only to their own row" {
+    let config = r#"{"disks":[{"id":"a","file":"missing.raw","bus":"ide"},{"id":"b","file":"data.qcow2","bus":"sata"}]}"#
+    let data = stored_settings(std.json.Cursor.new(config))?.render(0, ["", ",\"size_gb\":12"])
+    let doc = "{$data}"
+    let rows = std.json.Cursor.new(doc).field("disks")?
+    let .Some(first) = rows.next_elem()? else { assert false; return }
+    assert first.get_field("size_gb")?.is_none()
+    let .Some(second) = rows.next_elem()? else { assert false; return }
+    assert second.field("size_gb")?.as_u64()? == 12
 }

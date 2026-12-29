@@ -64,7 +64,17 @@ priv fn read_tail(path: str, header: str, lines: u64) -> str needs { std.sys.Fs 
     log_tail(bytes.view_of(), lines)
 }
 
-fn answer_resource(s: State, mut client: Conversation, reply: str, mut sessions: Vec<Live>, mut screen: ScreenJob, now: u64) -> str needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+struct UsageJob {
+    directory: str = "",
+    request: Option<emupilot.UsageRequest> = .None,
+    working: bool = false,
+    done: bool = false,
+    deadline: u64 = 0,
+    results: Vec<str> = [],
+    disks: Vec<emupilot.DiskChoice> = [],
+}
+
+fn answer_resource(s: State, mut client: Conversation, reply: str, mut sessions: Vec<Live>, mut screen: ScreenJob, mut usage: UsageJob, now: u64, measured: bool = false) -> str needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
     let .Some(q) = client.approved.take() else { return reply.clone() }
     let uri = std.json.encode(q.uri)
     let fields = ""
@@ -73,7 +83,21 @@ fn answer_resource(s: State, mut client: Conversation, reply: str, mut sessions:
     if settings {
         for m in s.machines {
             if m.id == q.machine && m.path == q.path && m.name == q.name {
-                let details = mcp_details(m, sessions) ?? ""
+                if !measured && !m.disks.is_empty() && s.qemu_dir.starts_with("/") {
+                    if usage.working { return tool_failure(q.rpc_id, "Disk inspection is busy.") }
+                    usage.working = true
+                    usage.directory = s.qemu_dir.clone()
+                    usage.deadline = now + 10000000000
+                    usage.disks = m.disks.clone()
+                    usage.request = .Some(emupilot.UsageRequest { folder: emupilot.parent_dir(m.path),
+                        disks: m.disks.clone(), qemu: emupilot.Qemu { directory: s.qemu_dir.clone() } })
+                    client.measuring = .Some(move q)
+                    return ""
+                }
+                let metrics = if measured { usage.results.clone() } else { [] }
+                if measured && (usage.disks != m.disks || usage.directory != s.qemu_dir) { return tool_failure(q.rpc_id, "The disks have changed.") }
+                if measured && metrics.len() != usage.disks.len() { return tool_failure(q.rpc_id, "Disk inspection timed out.") }
+                let details = mcp_details(m, sessions, metrics) ?? ""
                 if !details.is_empty() { content = "{\"type\":\"text\",\"text\":${std.json.encode(details)}}" }
                 break
             }
@@ -177,4 +201,22 @@ fn screen_response(s: State, q: AgentRequest, sessions: Vec<Live>, job: ScreenJo
         }
     }
     read_error(q.rpc_id, q.uri, "The screen is not ready.")
+}
+
+test "A disk deadline between two images cannot return partial settings" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = State { qemu_dir: "/tools" }
+        let disks: Vec<emupilot.DiskChoice> = [emupilot.DiskChoice { id: "a", file: "first.raw", packed: false },
+            emupilot.DiskChoice { id: "b", file: "second.raw", packed: false }]
+        s.machines.push(Machine { id: "1", path: "/one", name: "Studio", status: "", disks: disks.clone() })
+        let usage = UsageJob { directory: "/tools", disks: move disks, working: true, done: true, results: [",\"size_gb\":1"] }
+        let c = Conversation {}
+        c.approved = .Some(AgentRequest { ticket: 1, generation: s.permissions_epoch, caller: "Test", machine: "1",
+            name: "Studio", path: "/one", uri: "", rpc_id: "8", until: 0, part: "settings" })
+        let sessions = Vec.new<Live>()
+        defer sessions.drain_with { move live => live.close() }
+        let screen = ScreenJob {}
+        let result = answer_resource(s, mut c, "", mut sessions, mut screen, mut usage, 1, true)
+        assert result.contains("Disk inspection timed out.") && !result.contains("size_gb")
+    }
 }
