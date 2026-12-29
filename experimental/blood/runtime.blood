@@ -383,6 +383,8 @@ pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: Audio
     if !qemu.ready() { return .Err("Could not verify qemu-img in the selected folder.") }
     let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
     let .Some(lock) = move guard else { return .Err("The virtual machine is already powered on.") }
+    let correction = reconcile_conversion(path, expected) ?? "Cannot inspect the machine configuration."
+    if !correction.is_empty() { lock.release(); return .Err(correction) }
     let id = new_uuid() ?? { lock.release(); return .Err("Cannot allocate a session identifier.") }
     let directory = "/tmp/ep-$id"
     let socket = "$directory/display"

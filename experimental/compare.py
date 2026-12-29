@@ -1691,6 +1691,108 @@ def compare_clones():
         raise ValueError(f"Clone configuration differs from Rust {results}")
 
 
+def compare_disk_conversion(profile):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for program in PROGRAMS:
+            folder = root / program.name
+            folder.mkdir()
+            disk = dict(id="disk0", file="Data café.qcow2", bus="virtio")
+            config = dict(profile, disks=[disk])
+            key = uuid.UUID(config["id"]).hex.encode()
+            saved = folder / "saved.ftvm"
+            saved.write_text(json.dumps(config))
+            source = folder / disk["file"]
+            duplicate = folder / "Data café.brimg"
+            duplicate.write_bytes(b"keep")
+            raw = root / "data.raw"
+            raw.write_bytes(bytes(range(256)) * 1024 + bytes(131072) + random.Random(414).randbytes(131072))
+
+            def tool(*args):
+                subprocess.run(args, cwd=folder, check=True, capture_output=True, timeout=30)
+
+            def convert(mode, reject=False):
+                (out, err), _ = run(program, mode + "-disk", key, folder)
+                if err or bool(out) != reject:
+                    raise ValueError(f"Unexpected {mode} result from {program.name}: {out!r} {err!r}")
+
+            tool("qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, source)
+            original = source.read_bytes()
+            shared = folder / "Other.ftvm"
+            shared.write_text(json.dumps(dict(config, id=str(uuid.uuid4()))))
+            convert("compress", True)
+            shared.unlink()
+            if source.read_bytes() != original:
+                raise ValueError("Compression changed a shared disk")
+            if program == PROGRAMS[1]:
+                before = saved.read_bytes()
+                # Interrupt conversion before publication. The original pair must survive.
+                shim = folder / "qemu-img"
+                shim.write_text(f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+if sys.argv[1] == "convert":
+    Path("failed-convert").touch()
+    sys.exit(1)
+real = {shutil.which("qemu-img")!r}
+os.execv(real, [real, *sys.argv[1:]])
+""")
+                shim.chmod(0o700)
+                failed = subprocess.run([program, "compress-disk"], cwd=folder, capture_output=True, check=True,
+                                        input=key, timeout=30, env=dict(os.environ, PATH=str(folder) + os.pathsep + os.environ["PATH"]))
+                shim.unlink()
+                if (failed.stderr or not failed.stdout or not (folder / "failed-convert").exists()
+                        or saved.read_bytes() != before or source.read_bytes() != original
+                        or list(folder.glob(".convert-*"))):
+                    raise ValueError("Failed conversion changed a source or leaked staging files")
+                child = folder / "child.qcow2"
+                tool("qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", source.name, child)
+                convert("compress", True)
+                child.unlink()
+                if saved.read_bytes() != before or source.read_bytes() != original:
+                    raise ValueError("Compression modified a disk with a dependent overlay")
+            convert("compress")
+            packed = json.loads(saved.read_bytes())["disks"][0]
+            if packed["file"] != source.name or packed["compressed"] != "Data café-2.brimg":
+                raise ValueError(f"Wrong compressed filenames: {packed}")
+            target = root / f"{program.name}.qcow2"
+            request = "\0".join([key.decode(), "disk0", str(target)]).encode()
+            if run(PROGRAMS[0], "export", request, folder)[0] != (b"", b""):
+                raise ValueError("Rust could not read the compressed disk")
+            tool("qemu-img", "compare", "-q", target, raw)
+            if program == PROGRAMS[1]:
+                # Interrupted after publishing the compressed overlay but before saving its metadata.
+                committed = saved.read_bytes()
+                saved.write_text(json.dumps(config))
+                copy = folder / "copy.brimg"
+                shutil.copyfile(folder / packed["compressed"], copy)
+                if run(program, "recover-conversion", key, folder)[0] != (b"", b"") or json.loads(saved.read_bytes()) != config:
+                    raise ValueError("Ambiguous compressed bases must not be adopted")
+                copy.unlink()
+                if run(program, "recover-conversion", key, folder)[0] != (b"", b"") or saved.read_bytes() != committed:
+                    raise ValueError("Could not recover interrupted compression")
+                # Write a whole cluster into the overlay. Decompression must merge it.
+                address = json.loads(subprocess.check_output(
+                    ["qemu-img", "info", "--output=json", source], cwd=folder, timeout=10))["backing-filename"]
+                tool("qemu-img", "rebase", "-u", "-b", "", source)
+                tool("qemu-io", "-f", "qcow2", "-c", "write -P 99 131072 131072", source)
+                tool("qemu-img", "rebase", "-u", "-F", "raw", "-b", address, source)
+                with raw.open("r+b") as stream:
+                    stream.seek(131072)
+                    stream.write(bytes([99]) * 131072)
+            convert("decompress")
+            if program == PROGRAMS[1]:
+                decompressed = saved.read_bytes()
+                saved.write_bytes(committed)
+                if run(program, "recover-conversion", key, folder)[0] != (b"", b"") or saved.read_bytes() != decompressed:
+                    raise ValueError("Could not recover interrupted decompression")
+            if (folder / packed["compressed"]).exists() or duplicate.read_bytes() != b"keep":
+                raise ValueError("Conversion left a private base or modified an unrelated file")
+            if json.loads(saved.read_bytes())["disks"][0].get("compressed") is not None:
+                raise ValueError("The machine still refers to a compressed base")
+            tool("qemu-img", "compare", "-q", source, raw)
+
+
 def compare_packed_exports(profile):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1892,6 +1994,7 @@ def compare_exports():
         vm = root / "VM"
         vm.mkdir()
         config = next(p for p in profiles if p["guest"] == "alpine-x64")
+        compare_disk_conversion(config)
         compare_packed_exports(config)
         disks = [dict(id=f"disk{i}", file=name, bus="virtio", independent=i == 1)
                  for i, name in enumerate(["active, café.qcow2", "independent.raw"])]
@@ -2877,7 +2980,7 @@ def main():
         compare_imports()
         live.extend(["import", "import-packed"])
         compare_exports()
-        live.append("export")
+        live.extend(["export", "disk-conversion"])
         if os.name == "posix" and shutil.which("qemu-system-x86_64"):
             live.append("packed-live-merge")
         compare_clones()

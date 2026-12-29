@@ -319,6 +319,20 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         for arg in args { std.sys.Stdio.write_out("$arg\0")? }
         return
     }
+    if mode == "recover-conversion" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let .Some(lock) = std.sys.Fs.try_lock_path(path)? else { fail std.Malformed { at: 0 } }
+        defer lock.release()
+        std.sys.Stdio.write_out(reconcile_conversion(path, input.to_str()?)?)?
+        return
+    }
+    if mode == "compress-disk" || mode == "decompress-disk" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let disks = export_choices(std.sys.Fs.read_text(path)?)?
+        if disks.is_empty() || disks[0].packed != (mode == "decompress-disk") { fail std.Malformed { at: 0 } }
+        provide { Encoder, Decoder } { std.sys.Stdio.write_out(convert_disk(path, input.to_str()?, disks[0]))? }
+        return
+    }
     if mode == "offline-devices" {
         let key = input.to_str()?
         let path = std.sys.Fs.resolve("saved.ftvm")?

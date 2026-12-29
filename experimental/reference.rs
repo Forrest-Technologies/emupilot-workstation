@@ -185,6 +185,22 @@ fn main() {
             vm.set_media("cd0", Media::None, false).unwrap();
             vm.set_nic_connected("net0", true).unwrap();
         }
+        "compress-disk" | "decompress-disk" => {
+            use emupilot_core::{
+                host::Host,
+                vm::{Env, Vm},
+            };
+            let folder = std::env::current_dir().unwrap();
+            let path = folder.join("saved.ftvm");
+            assert!(path.symlink_metadata().unwrap().is_file());
+            let env = Env { host: Host, run_dir: folder, prefs: Default::default(), sink: Box::new(|_| {}) };
+            let vm = Vm::open(env.into(), &path).unwrap();
+            assert_eq!(vm.id.simple().to_string(), text());
+            let result = if mode == "compress-disk" { vm.compress_disk("disk0") } else { vm.decompress_disk("disk0") };
+            if let Err(error) = result {
+                print!("{error}");
+            }
+        }
         "delete-fixture" => {
             use emupilot_core::{
                 host::Host,

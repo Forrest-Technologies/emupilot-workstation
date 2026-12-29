@@ -9,13 +9,18 @@ pub struct ExportRequest {
 fn export_view(mut v: ui.View<Msg>, m: Machine, index: u64, width: f32) {
     for disk in m.disks {
         let font = ui.Font.sized(15.0, ui.FACE_REGULAR)
-        let wrap = v.measure_text(disk.file, font) + v.measure_text("Export", font) + 18.0 > width
+        let label = if disk.packed { "Decompress" } else { "Compress" }
+        let wrap = v.measure_text(disk.file, font) + v.measure_text("Export", font) + v.measure_text(label, font) + 36.0 > width
         if wrap { text(mut v, disk.file, 15.0, TEXT, ui.FACE_REGULAR) }
         v.row(disk.id, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
             if !wrap { text(mut v, disk.file, 15.0, TEXT, ui.FACE_REGULAR) }
             if m.power == .Off {
+                button(mut v, label, false, .ConvertDisk { index, id: disk.id.clone() })
                 button(mut v, "Export", false, .Export { index, disk: .Some(disk.id.clone()) })
-            } else { text(mut v, "Export", 15.0, DIM, ui.FACE_REGULAR) }
+            } else {
+                text(mut v, label, 15.0, DIM, ui.FACE_REGULAR)
+                text(mut v, "Export", 15.0, DIM, ui.FACE_REGULAR)
+            }
         }
     }
     v.rect("disk-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
@@ -97,4 +102,44 @@ test "Disk export targets a specific offline machine and disk" {
     assert request.expected == "chosen" && request.path == "Test.ftvm" && request.disk == .Some("disk0")
     on(mut s, .Export { index: 0, disk: .None }, mut cmds)
     assert s.exporting.is_some()
+}
+
+fn request_conversion(mut s: State, index: u64, id: str) {
+    if s.viewing != .Some(index) || index >= s.machines.len() || s.converting.is_some() ||
+        (s.page != .MachineSettings && s.page != .Machine) { return }
+    let m = s.machines[index]
+    if m.power != .Off || !m.stopped.is_empty() { return }
+    for disk in m.disks {
+        if disk.id != id { continue }
+        s.converting = .Some((index, emupilot.DiskChoice { id: disk.id.clone(), file: disk.file.clone(),
+            packed: disk.packed, base: disk.base.clone() }))
+        return
+    }
+}
+
+fn run_conversion(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>, small: bool,
+                  index: u64, disk: emupilot.DiskChoice)
+    needs { emupilot.Encoder, emupilot.Decoder, std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs,
+            std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    if index >= state.machines.len() || state.machines[index].power != .Off || !state.machines[index].stopped.is_empty() { return }
+    state.busy = true
+    defer { state.busy = false }
+    state.status = if disk.packed { "Decompressing disk…" } else { "Compressing disk…" }
+    runner.invalidate(ui.app.MAIN)
+    let path = state.machines[index].path.clone()
+    let key = state.machines[index].id.clone()
+    let qemu_dir = state.qemu_dir.clone()
+    let result = scope {
+        let job = fork { emupilot.convert_disk(path, key, disk, emupilot.Qemu { directory: qemu_dir.clone() }) }
+        while !job.is_finished() {
+            if !next_frame(mut runner, mut state, small) { break }
+            step_machines(mut runner, mut state, mut sessions)
+        }
+        job.join_ok()
+    }
+    state.status = move result
+    let refreshed = read_machine(path) ?? { return }
+    if refreshed.id == key && index < state.machines.len() && state.machines[index].id == key {
+        state.machines[index].disks = move refreshed.disks
+    }
 }

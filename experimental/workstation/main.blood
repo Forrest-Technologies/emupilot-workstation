@@ -7,6 +7,7 @@ pub enum Msg {
     ImportGuest { profile: str }, Firmware { value: str }, Convert,
     CloneName { value: str }, Linked { value: bool }, CloneMachine { index: u64 },
     DeleteMachine { index: u64 },
+    ConvertDisk { index: u64, id: str },
     Export { index: u64, disk: Option<str> },
     Dropdown { index: u64, rect: ui.Rect },
     Hardware { index: u64, edit: emupilot.HardwareEdit },
@@ -45,6 +46,7 @@ pub struct State {
     preview_delete: Option<u64> = .None,
     deletion: Option<emupilot.Deletion> = .None,
     deleting: Option<u64> = .None,
+    converting: Option<(u64, emupilot.DiskChoice)> = .None,
     exporting: Option<ExportRequest> = .None,
     fullscreen: bool = false,
     menu_anchor: Option<ui.Rect> = .None,
@@ -475,6 +477,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Linked { value } => s.linked = value,
         .CloneMachine { index } => request_clone(mut s, index),
         .DeleteMachine { index } => s.preview_delete = .Some(index),
+        .ConvertDisk { index, id } => request_conversion(mut s, index, id),
         .Export { index, disk } => request_export(mut s, index, disk),
         .Hardware { index, edit } => {
             if s.viewing == .Some(index) && (s.page == .MachineSettings || s.page == .Machine) &&
@@ -793,6 +796,12 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
             if state.cloning.take() is .Some(request) {
                 provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
                     run_clone(mut runner, mut state, mut sessions, small, request)
+                }
+                runner.invalidate(ui.app.MAIN)
+            }
+            if state.converting.take() is .Some((index, disk)) {
+                provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+                    run_conversion(mut runner, mut state, mut sessions, small, index, disk)
                 }
                 runner.invalidate(ui.app.MAIN)
             }

@@ -322,6 +322,16 @@ identifies QEMU’s outer QCOW2 layer and checks the private NBD node before
 streaming onto a compressed base. Tests verify power state and restored data. General multi-client serving and folding
 writes into the compressed base remain open.
 
+**Compress** and **Decompress** operate on a powered-off machine with no
+snapshots. The initial implementation handles standalone local QCOW2 disks.
+It needs space for a temporary raw file and a replacement disk. It refuses
+shared overlays, stages the replacement beside the original, and keeps a
+backup until the machine file is saved. After an interruption, starting the
+machine checks for a standalone disk or a direct overlay with one matching
+compressed base. Ambiguous references are left untouched. An interruption
+can leave a private backup directory or an unused base. General conversion
+of external disks and automatic folding of guest writes remain open.
+
 A full clone converts the source to a temporary sparse raw file in the new
 folder and writes a fresh compressed base. This requires room for the temporary
 file as well as the clone. Blood verifies each encoded block before storing it
