@@ -126,7 +126,7 @@ fn check_destination(mut s: State) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn perform_import(job: ImportJob, review: Option<Review>, root: str, arm: bool) -> (Option<Review>, Option<Machine>, str)
+priv fn perform_import(job: ImportJob, review: Option<Review>, root: str, destination_root: str, arm: bool) -> (Option<Review>, Option<Machine>, str)
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     if job == .Pick {
         let .Some(path) = picker(.Import, root)
@@ -134,7 +134,7 @@ priv fn perform_import(job: ImportJob, review: Option<Review>, root: str, arm: b
         if path.is_empty() { return (.None, .None, "") }
         let spec: Option<emupilot.Appliance> = try emupilot.read_appliance(path, arm)
         let .Some(source) = move spec else { return (.None, .None, "Could not read the machine or disk.") }
-        return (.Some(Review { source: move source, folder: root.clone() }), .None, "")
+        return (.Some(Review { source: move source, folder: destination_root.clone() }), .None, "")
     }
     let .Some(r) = review else { return (.None, .None, "") }
     let next = r.clone()
@@ -157,11 +157,12 @@ fn run_import(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut
     state.busy = true
     defer { state.busy = false }
     let review = state.review.clone()
+    let destination_root = state.machine_folder.clone()
     let arm = state.host_arm
     if action == .Convert { state.review = .None; state.status = "Importing…" }
     runner.invalidate(ui.app.MAIN)
     let (next, item, message) = scope {
-        let job = fork { perform_import(action, review, folder, arm) }
+        let job = fork { perform_import(action, review, folder, destination_root, arm) }
         while !job.is_finished() {
             if !next_frame(mut runner, mut state, small) { break }
             step_machines(mut runner, mut state, mut sessions)

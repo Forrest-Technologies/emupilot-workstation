@@ -212,12 +212,17 @@ def check_window():
         external = str(profile.resolve())
         defaults = dict(nat=dict(base="192.168.80.0", dhcp_first=128),
                         host_only=dict(base="192.168.81.0", dhcp_first=128), segments=[])
-        if initial != dict(library=[local], open_tabs=[], show_library=True, show_status_bar=True,
+        if initial != dict(vm_folder=str(home.resolve()), library=[local], open_tabs=[], show_library=True, show_status_bar=True,
                            reopen_tabs=True, on_close="ask", networks=defaults,
                            stretch="keep-aspect", grab_on_motion=True, grab_on_click=True, grab_on_key=True):
             raise ValueError("Unexpected fresh workspace")
         production.write_bytes(b"production preferences must stay untouched")
-        initial.update(library=[external, local, str(root / "missing.ftvm")],
+        destination = root / 'VMs "雪"'
+        destination.mkdir()
+        untouched = destination / "outside.ftvm"
+        original = (source / "Debian 64-bit.ftvm").read_bytes()
+        untouched.write_bytes(original)
+        initial.update(vm_folder=str(destination.resolve()), library=[external, local, str(root / "missing.ftvm")],
                        open_tabs=[external, local, external, str(root / "missing.ftvm")],
                        show_library=False, show_status_bar=False, on_close="run-in-background",
                        stretch="free", grab_on_motion=False, grab_on_click=False, grab_on_key=False,
@@ -231,7 +236,9 @@ def check_window():
         prefs.write_text(json.dumps(dict(expected, reopen_tabs=False)))
         if render(home=home) == restored or json.loads(prefs.read_text()) != dict(expected, reopen_tabs=False, open_tabs=[]):
             raise ValueError("Disabling tab restoration did not take effect")
-        for index, payload in enumerate([b"{", b'{"open_tabs":42}']):
+        if set(destination.iterdir()) != {untouched} or untouched.read_bytes() != original:
+            raise ValueError("Changing the machine folder moved existing files or preferences")
+        for index, payload in enumerate([b"{", b'{"open_tabs":42}', b'{"vm_folder":"relative"}']):
             prefs.write_bytes(payload)
             render(home=home)
             suffix = f".{index}" if index else ""

@@ -1,6 +1,7 @@
 namespace workstation
 
 struct Session {
+    machine_folder: str = "",
     stretch: Stretch = .KeepAspect,
     capture: Capture = Capture {},
     networks: emupilot.Networks = emupilot.Networks {},
@@ -53,7 +54,12 @@ priv fn decode_session(raw: [u8]) -> Session fails { std.json.Bad, std.Malformed
     let cursor = root
     cursor.skip_value()?
     if !cursor.at_end() { fail std.Malformed { at: 0 } }
+    let location = root.str_or("vm_folder", "")?
+    if location.contains(std.text.from_scalar(0)) || (!location.is_empty() && !location.starts_with("/")) {
+        fail std.Malformed { at: 0 }
+    }
     Session {
+        machine_folder: move location,
         stretch: match root.str_or("stretch", "keep-aspect")? {
             "none" => .None, "keep-aspect" => .KeepAspect, "free" => .Free,
             _ => { fail std.Malformed { at: 0 } },
@@ -88,6 +94,7 @@ fn encode_session(s: State) -> str {
     let paths = std.json.encode(library)
     let open = std.json.encode(tabs)
     let doc = "{\"library\":$paths,\"open_tabs\":$open,"
+    if !s.machine_folder.is_empty() { doc.push("\"vm_folder\":${std.json.encode(s.machine_folder)},") }
     let stretch = match s.stretch { .None => "none", .KeepAspect => "keep-aspect", .Free => "free" }
     doc.push("\"stretch\":\"$stretch\",")
     doc.push("\"grab_on_motion\":${s.capture.motion},\"grab_on_click\":${s.capture.click},\"grab_on_key\":${s.capture.key},")
@@ -98,6 +105,7 @@ fn encode_session(s: State) -> str {
 }
 
 priv fn restore_tabs(mut s: State, prefs: Session) {
+    if !prefs.machine_folder.is_empty() { s.machine_folder = prefs.machine_folder.clone() }
     s.stretch = prefs.stretch
     s.capture = prefs.capture
     s.networks = prefs.networks.clone()
@@ -155,6 +163,7 @@ fn restore(mut s: State, folder: str) needs { std.sys.Env, std.sys.Fs, std.os.Li
     if folder.is_empty() { return }
     if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 448)? }
     let prefs = read_session("$folder/.blood-preferences.json")?
+    s.machine_folder = std.sys.Fs.resolve(folder)?
     for path in prefs.library {
         let item: Option<Machine> = try read_machine(path)
         if move item is .Some(m) && !m.id.is_empty() {
@@ -210,4 +219,28 @@ test "Guest stretch defaults to aspect fit and persists independently of tab res
         restore_tabs(mut state, saved)
         assert state.stretch == mode && !state.reopen
     }
+}
+
+test "Machine location changes independently from workspace, scan and open dialogs" {
+    let s = State { page: .Settings, machine_folder: "/workspace", reopen: false }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .ChooseMachineFolder, mut cmds)
+    assert s.chooser.take() == .Some(.Location)
+    on(mut s, .Dismiss, mut cmds)
+    assert !s.save_preferences && s.machine_folder == "/workspace"
+    on(mut s, .MachineFolder { path: "invalid" }, mut cmds)
+    assert !s.save_preferences && s.machine_folder == "/workspace"
+    let external = "/VMs \"雪\"\nfolder"
+    on(mut s, .MachineFolder { path: external.clone() }, mut cmds)
+    assert s.save_preferences && s.machine_folder == external
+    let restored = State { machine_folder: "/workspace" }
+    restore_tabs(mut restored, decode_session(encode_session(s))?)
+    assert restored.machine_folder == external && !restored.reopen
+    on(mut restored, .Choose { folder: true }, mut cmds)
+    assert restored.chooser.take() == .Some(.Scan)
+    on(mut restored, .Choose { folder: false }, mut cmds)
+    assert restored.chooser.take() == .Some(.Open) && restored.machine_folder == external
+    let legacy = State { machine_folder: "/workspace" }
+    restore_tabs(mut legacy, decode_session("{}")?)
+    assert legacy.machine_folder == "/workspace"
 }

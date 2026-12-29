@@ -21,6 +21,7 @@ pub enum Msg {
     StepNumber { control: u64, up: bool }, Number { control: u64, value: str }, EndNumber { control: u64, clear: bool },
     DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
     Install, Media { path: str, suggestion: Option<u64> }, Submit, Failed { reason: str },
+    ChooseMachineFolder, MachineFolder { path: str },
     Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
     Home, Create, Agents, Settings, Open { index: u64 }, Close { index: u64 },
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
@@ -69,14 +70,14 @@ pub struct State {
     busy: bool = false,
     picking: bool = false,
     submitting: bool = false,
-    installing: bool = false,
+    machine_folder: str = "",
     suggestion: Option<u64> = .None,
     refreshing: bool = false,
     closing: bool = false,
     reopen: bool = true,
     on_close: OnClose = .Ask,
     save_preferences: bool = false,
-    chooser: Option<bool> = .None,
+    chooser: Option<Chooser> = .None,
     page: Page = .Home,
     selected: u64 = 0,
     machines: Vec<Machine> = [],
@@ -511,7 +512,14 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Reopen { value } => { s.reopen = value; s.save_preferences = true },
         .ClosePolicy { choice } => { s.on_close = choice; s.save_preferences = true },
         .PickerFailed => s.status = "Could not open the selection dialog. Check permissions and try again.",
-        .Choose { folder } => s.chooser = .Some(folder),
+        .Choose { folder } => s.chooser = .Some(if folder { Chooser.Scan } else { Chooser.Open }),
+        .ChooseMachineFolder => { if s.page == .Settings { s.chooser = .Some(.Location) } },
+        .MachineFolder { path } => {
+            if s.page == .Settings && path.starts_with("/") && !path.contains(std.text.from_scalar(0)) {
+                s.machine_folder = move path
+                s.save_preferences = true
+            }
+        },
         .Chosen { folder, items } => accept(mut s, folder, items),
         .Home => select(mut s, .None),
         .Open { index } => select(mut s, .Some(index)),
@@ -536,7 +544,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Password { value } => password_input(mut s, .Text { value: move value }),
         .PasswordFocus { active } => focus_password(mut s, active),
         .PasswordEdit { action, extend } => password_input(mut s, .Edit { action, extend }),
-        .Install => s.installing = true,
+        .Install => s.chooser = .Some(.Iso),
         .Media { path, suggestion } => {
             s.draft.iso = move path
             s.suggestion = suggestion
@@ -787,9 +795,10 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                     state.password_edit = PasswordEditState {}
                 }
                 let draft = state.draft.clone()
+                let destination = state.machine_folder.clone()
                 let result = provide { std.tasks.PoolTasks } {
                     scope {
-                        let job = fork { submit(folder, draft, account) }
+                        let job = fork { submit(destination, draft, account) }
                         while !job.is_finished() {
                             if !next_frame(mut runner, mut state, small) { break }
                         }
@@ -799,15 +808,12 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                 state.busy = false
                 let _ = runner.send(mut state, ui.app.MAIN, move result, on)
             }
-            if state.installing || state.chooser.is_some() {
-                let iso = state.installing
-                let scan = state.chooser ?? false
-                state.installing = false
-                state.chooser = .None
+            if state.chooser.take() is .Some(choice) {
+                let start = if choice == .Location { state.machine_folder.clone() } else { folder.clone() }
                 state.busy = true
                 let result = provide { std.tasks.PoolTasks } {
                     scope {
-                        let job = fork { if iso { pick_iso() } else { choose(scan, folder) } }
+                        let job = fork { choose(choice, start) }
                         while !job.is_finished() {
                             if !next_frame(mut runner, mut state, small) { break }
                             step_machines(mut runner, mut state, mut sessions)

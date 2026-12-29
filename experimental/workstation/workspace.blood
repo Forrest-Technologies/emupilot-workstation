@@ -184,4 +184,8 @@ fn preferences(mut v: ui.View<Msg>, s: State) {
     checkbox(mut v, "Give the guest the keyboard on key press", input.key,
         .CaptureOptions { value: Capture { key: !input.key, ..input } })
     text(mut v, "Press Ctrl+Alt to release input. Press Ctrl+G to capture it.", 15.0, TEXT, ui.FACE_REGULAR)
+    text(mut v, "Locations", 20.0, TEXT, ui.FACE_BOLD)
+    text(mut v, "Default location for new virtual machines   ${s.machine_folder}", 15.0, TEXT, ui.FACE_REGULAR)
+    button(mut v, "Choose machine folder", false, .ChooseMachineFolder)
+    text(mut v, s.qemu, 15.0, TEXT, ui.FACE_REGULAR)
 }

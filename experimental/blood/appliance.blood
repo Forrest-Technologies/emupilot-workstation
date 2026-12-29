@@ -150,7 +150,7 @@ priv fn import_drive(source: str, target: str, packaged: bool) needs { std.sys.F
     let _ = copy_image(folder, file, target, false, packaged)?
 }
 
-priv fn ensure_location(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn ensure_location(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if !folder.starts_with("/") { fail std.Malformed { at: 0 } }
     let path = ""
     for part in folder.split("/") {

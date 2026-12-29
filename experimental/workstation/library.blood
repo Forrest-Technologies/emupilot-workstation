@@ -123,24 +123,38 @@ fn picker(panel: Panel, directory: str) -> Option<str> needs { std.sys.Process }
         if paths.len() != 1 { return .None }
         return .Some(paths[0].clone())
     }
+    let location = if directory.is_empty() { "" } else { " default location startFolder" }
     let script = match panel {
-        .Folder => "POSIX path of (choose folder)",
-        .Machine => "POSIX path of (choose file of type {\"ftvm\"})",
-        .Image => "POSIX path of (choose file)",
-        .Import => "POSIX path of (choose file of type {\"vmx\",\"ovf\",\"ova\",\"vmdk\",\"vhdx\",\"vhd\",\"vdi\",\"qcow2\",\"raw\",\"img\"})",
-        .Iso => "POSIX path of (choose file of type {\"iso\"})",
-        .Screenshot => "POSIX path of (choose file name default name \"screen.png\")",
+        .Folder => "POSIX path of (choose folder$location)",
+        .Machine => "POSIX path of (choose file of type {\"ftvm\"}$location)",
+        .Image => "POSIX path of (choose file$location)",
+        .Import => "POSIX path of (choose file of type {\"vmx\",\"ovf\",\"ova\",\"vmdk\",\"vhdx\",\"vhd\",\"vdi\",\"qcow2\",\"raw\",\"img\"}$location)",
+        .Iso => "POSIX path of (choose file of type {\"iso\"}$location)",
+        .Screenshot => "POSIX path of (choose file name default name \"screen.png\"$location)",
     }
     let cmd = std.sys.command("/usr/bin/osascript")
-    cmd.args = ["-e", "try", "-e", script.clone(), "-e", "on error number -128", "-e", "return \"\"", "-e", "end try"]
+    cmd.args = ["-e", "on run argv", "-e", "if (count of argv) > 0 then", "-e", "try",
+        "-e", "set startFolder to (POSIX file (item 1 of argv)) as alias",
+        "-e", "on error", "-e", "set startFolder to path to home folder", "-e", "end try", "-e", "end if",
+        "-e", "try", "-e", script.clone(), "-e", "on error number -128", "-e", "return \"\"",
+        "-e", "end try", "-e", "end run", "--"]
+    if !directory.is_empty() { cmd.args.push(directory.clone()) }
     let result = std.sys.Process.run(cmd) ?? { return .None }
-    selected_path(result.stdout)
+    let .Some(path) = selected_path(result.stdout) else { return .None }
+    if panel == .Folder && path.len() > 1 && path.ends_with("/") { return .Some(path[0..path.len() - 1].clone()) }
+    .Some(move path)
 }
 
-fn choose(folder: bool, directory: str) -> Msg needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
-    let panel = if folder { Panel.Folder } else { Panel.Machine }
+@derive(Copy, Eq)
+pub enum Chooser { Open, Scan, Iso, Location }
+
+fn choose(choice: Chooser, directory: str) -> Msg needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if choice == .Iso { return pick_iso() }
+    let panel = if choice == .Open { Panel.Machine } else { Panel.Folder }
     let .Some(path) = picker(panel, directory) else { return .PickerFailed }
     if path.is_empty() { return .Dismiss }
+    if choice == .Location { return .MachineFolder { path: move path } }
+    let folder = choice == .Scan
     if folder { return .Chosen { folder, items: load_library(path, true) } }
     let machine = read_machine(path) ?? { return .Chosen { folder, items: [] } }
     .Chosen { folder, items: [move machine] }

@@ -82,7 +82,8 @@ class Checks(unittest.TestCase):
             (root / "Cargo.toml").write_text('[workspace]\n[package]\nname="probe"\nversion="0.1.0"\nedition="2024"')
             (root / "build.rs").write_text('fn main() {println!("cargo::warning=diagnostic probe");}')
             result = subprocess.run(["python3", ".github/check-cargo.py", "build", "--offline",
-                                     "--manifest-path", root / "Cargo.toml"], capture_output=True)
+                                     "--target-dir", root / "target", "--manifest-path", root / "Cargo.toml"],
+                                    capture_output=True)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn(b"diagnostic probe", result.stderr)
             self.assertTrue((root / "target/debug/probe").is_file())

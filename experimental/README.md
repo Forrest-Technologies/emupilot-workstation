@@ -12,7 +12,12 @@ CPU, memory, storage and networking, and optionally attach an installation ISO.
 Type a value beside a slider to set CPU cores, memory in MiB or disk size
 in GiB. Valid values update immediately within the machine limits. Enter,
 Escape and leaving the field display the last valid bounded value.
-Create machine saves a new folder in the Blood workspace and opens the configuration.
+Create machine saves a new folder and opens the configuration. The default
+destination is the Blood workspace. Preferences → Locations → Choose machine
+folder changes the destination for new machines, the installed-image cache
+and the initial destination in import review. The choice persists even when
+tab restoration is off. Existing machines and workspace preferences stay in
+place. Open and Scan still start at the workspace.
 Creation requires qemu-img on PATH. It runs in a worker while the window shows
 Working… and pauses further actions, including closing, as Rust does.
 
@@ -21,7 +26,7 @@ user name and a disposable password. The preview uses curl over HTTPS and
 verifies a new download against the distribution’s SHA-256 or SHA-512 checksum
 before caching it under `.images`. If metadata is unavailable it uses the latest
 cached image for that guest. As in Rust, previously cached images are trusted.
-Keep the workspace private. The cloud-init setup disk in the VM folder contains
+Keep the workspace and machine destination private. The cloud-init setup disk in the VM folder contains
 the guest password in plain text. The masked password field supports typing, cursor
 movement, drag and keyboard selection, deletion and explicit Cmd+V or Ctrl+V
 paste while focused. Copy leaves the clipboard unchanged. Cut removes the

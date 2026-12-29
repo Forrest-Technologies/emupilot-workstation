@@ -165,6 +165,7 @@ pub fn create_machine(root: str, draft: Draft, account: Option<Account>) -> str
     if !problem.is_empty() { return problem }
     if root.is_empty() { return "No machine folder is available." }
     if draft.gib == 0 || draft.gib > 2048 { return "Choose a disk size from 1 to 2048 GiB." }
+    if root.starts_with("/") { ensure_location(root)? }
     let parent = std.sys.Fs.resolve(root)?
     let folder = "$parent/$name"
     if std.sys.Fs.exists(folder)? { return "Choose a new name. That folder already exists." }
