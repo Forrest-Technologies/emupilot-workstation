@@ -43,8 +43,28 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - name: Install QEMU
-        run: choco install qemu --version 2026.12.18 --yes --no-progress
+      - name: Install Windows QEMU from MSYS2
+        id: msys2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-qemu
+            mingw-w64-ucrt-x86_64-qemu-image-util
+      - name: Prepare QEMU for the Windows tests
+        shell: pwsh
+        env:
+          MSYS_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $prefix = Join-Path $env:MSYS_ROOT 'ucrt64'
+          $bin = Join-Path $prefix 'bin'
+          # Windows hosts look for firmware in share next to the executables.
+          New-Item -ItemType Junction -Path "$bin\share" -Target "$prefix\share\qemu" | Out-Null
+          foreach ($tool in 'qemu-img', 'qemu-io', 'qemu-system-x86_64', 'qemu-system-aarch64') {
+            & "$bin\$tool.exe" --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Add-Content $env:GITHUB_PATH $bin
       - run: python .github/check-cargo.py +stable build --locked -p emupilot-workstation
       - name: Work with compressed disks
         run: python .github/check-cargo.py +stable test --locked -p emupilot-core --test compressed -- --test-threads=1
