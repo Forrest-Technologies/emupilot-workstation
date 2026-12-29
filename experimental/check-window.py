@@ -293,8 +293,8 @@ def check_agents(program, source, reference=None):
         for enabled, policy in [(True, "allow"), (True, "ask"), (False, "allow")]:
             rules = {"enabled": enabled, "operate": policy, "machines": {machines[1]["id"]: {"operate": "deny"}}}
             prefs.write_text(json.dumps({"agents": rules}))
-            # Vulkan waits between frames, while Metal drains simulated frames immediately.
-            frames = "120000" if sys.platform == "darwin" else "1200"
+            # Vulkan waits between frames. Metal drains simulated frames immediately.
+            frames = "300000" if sys.platform == "darwin" else "240"
             cmd = [program, "--headless-render", home / "test.png", "--frames", frames]
             with subprocess.Popen(cmd, cwd=home, env=env, stdin=subprocess.DEVNULL) as desktop:
                 try:
@@ -330,6 +330,28 @@ def check_agents(program, source, reference=None):
                                 rejection = json.loads(pending.readline())
                             if "error" not in rejection or "contents" in rejection:
                                 raise ValueError("Canceled request released a summary")
+                        # Leave an earlier prompt outstanding while a second client
+                        # cancels its own read through stdio. Closing the first
+                        # connection must discard its unanswered request.
+                        with socket.socket(socket.AF_UNIX) as first:
+                            first.connect(str(path))
+                            first.sendall((json.dumps(read)+"\n").encode())
+                            with subprocess.Popen([program, "mcp"], cwd=home, env=env, stdin=subprocess.PIPE,
+                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as relay:
+                                try:
+                                    relay.stdin.write(json.dumps(read)+"\n")
+                                    relay.stdin.flush()
+                                    time.sleep(0.18)
+                                    follow = json.dumps(cancel)+"\n"+json.dumps({"id": 5, "method": "ping"})
+                                    data, errors = relay.communicate(follow, timeout=8)
+                                    rejected, pong = [json.loads(line) for line in data.splitlines()]
+                                    if relay.returncode or errors or rejected.get("id") != 4 or "error" not in rejected or "result" in rejected:
+                                        raise ValueError("MCP stdio cancellation failed")
+                                    if pong.get("id") != 5 or "result" not in pong:
+                                        raise ValueError("MCP stdio relay lost the following request")
+                                finally:
+                                    if relay.poll() is None:
+                                        relay.terminate()
                     else:
                         messages.append(read)
                     reply = subprocess.run([program, "mcp"], cwd=home, env=env, check=True, timeout=10,
@@ -347,6 +369,38 @@ def check_agents(program, source, reference=None):
                         items = json.loads(listing["content"][0]["text"])["virtual_machines"]
                         if [item["name"] for item in items] != expected:
                             raise ValueError("MCP exposed a denied machine")
+                    if enabled and policy == "allow":
+                        lines = ["QEMU 雪 "+str(i) for i in range(505)]
+                        (library / "emupilot-workstation.log").write_bytes(b"x"*8388609+b"\n"+("\r\n".join(lines)+"\r\n").encode())
+                        extra = [{"id":6,"method":"resources/templates/list"}]
+                        for i, suffix in enumerate(["log", "screen", "bad"], 7):
+                            extra.append({"id": i, "method": "resources/read", "params": {"uri": read["params"]["uri"]+"/"+suffix}})
+                        # Both fixtures share a log filename. Require a unique owner
+                        # even when the second machine is hidden by its permissions.
+                        other = library / "machine1.ftvm"
+                        blocked = subprocess.check_output([program, "mcp"], cwd=home, env=env, timeout=10,
+                            input=(json.dumps(extra[1])+"\n").encode())
+                        if "error" not in json.loads(blocked):
+                            raise ValueError("MCP exposed a shared machine log")
+                        other.rename(home / "hidden.ftvm")
+                        result = subprocess.run([program, "mcp"], cwd=home, env=env, timeout=10, check=True,
+                            input="".join(json.dumps(m)+"\n" for m in extra), capture_output=True, text=True)
+                        (home / "hidden.ftvm").rename(other)
+                        resources = [json.loads(line) for line in result.stdout.splitlines()]
+                        templates, log, screen, invalid = resources
+                        if result.stderr or len(templates["result"]["resourceTemplates"]) != 3:
+                            raise ValueError("Missing MCP resource templates")
+                        if log["result"]["contents"][0]["text"] != "\n".join(lines[-500:]):
+                            raise ValueError("MCP log tail or line endings differ")
+                        if "error" not in screen or "error" not in invalid:
+                            raise ValueError("MCP returned an unavailable resource")
+                        if reference:
+                            data = subprocess.check_output([reference, "agent-inventory"], cwd=library, timeout=10,
+                                input=json.dumps({"messages": extra, "agents": rules}).encode())
+                            expected_resources = [json.loads(line) for line in data.splitlines()]
+                            for a, b in zip(resources, expected_resources, strict=True):
+                                if a != b:
+                                    raise ValueError(f"MCP resource {a['id']} differs from Rust: {str(a)[:300]} vs {str(b)[:300]}")
                     if reference:
                         queries = messages + [{"id": 3, "method": "resources/list"}]
                         output = subprocess.check_output([reference, "agent-inventory"], cwd=library, timeout=10,
@@ -370,7 +424,7 @@ def check_agents(program, source, reference=None):
                                 content["text"] = json.loads(content["text"])
                         if listing != original[1]:
                             raise ValueError(f"MCP inventory differs from Rust: {listing} vs {original[1]}")
-                    desktop.wait(timeout=90)
+                    desktop.wait(timeout=120)
                     if desktop.returncode or path.exists():
                         raise ValueError("MCP socket was not released")
                 finally:

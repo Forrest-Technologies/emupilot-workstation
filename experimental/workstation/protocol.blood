@@ -105,6 +105,7 @@ fn mcp_dispatch(s: State, mut client: Conversation, line: [u8]) -> str fails { s
         introduce(mut client, mcp_child(meta, "io.modelcontextprotocol/clientInfo"))
     }
     match op {
+        "resources/templates/list" => mcp_complete(id, r#""resourceTemplates":[{"uriTemplate":"vm://{id}","name":"Virtual machine","description":"Its state, addresses and guest.","mimeType":"application/json"},{"uriTemplate":"vm://{id}/screen","name":"Screen","description":"What its screen shows now.","mimeType":"image/png"},{"uriTemplate":"vm://{id}/log","name":"Log","description":"The end of QEMU's log.","mimeType":"text/plain"}],"ttlMs":3600000,"cacheScope":"private""#),
         "resources/read" => {
             let .Ok(uri) = try mcp_child(params, "uri").as_str() else { return mcp_error(id, -32602, "uri is missing") }
             request_read(s, mut client, id, uri)

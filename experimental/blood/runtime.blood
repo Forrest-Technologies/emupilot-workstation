@@ -2,6 +2,7 @@ namespace emupilot
 
 // A single owner keeps the QMP pipe and the machine lock until QEMU exits.
 pub linear struct Vm {
+    log_header: str = "",
     accelerator: str,
     child: std.sys.IoChild,
     servers: Vec<PackedServer>,
@@ -58,11 +59,13 @@ pub fn Vm.close(move vm: Vm) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio,
             std.sys.Stdio.eprintln("QEMU did not exit after accepting quit.")
         }
     }
-    let Vm { child, guard, directory, servers, .. } = move vm
+    let Vm { child, guard, directory, servers, path, log_header, .. } = move vm
     child.abort()
+    let archived = (try finish_log(path, directory, log_header)).is_ok()
+    if !archived { std.sys.Stdio.eprintln("Could not archive the QEMU log. Retained $directory/errors") }
     servers.drain_with { move server => server.close() }
     guard.release()
-    clear_run(directory)
+    if archived { clear_run(directory) }
 }
 
 pub fn parent_dir(path: str) -> str {
@@ -124,8 +127,92 @@ priv fn prepare_vars(folder: str, stem: str, binary: str, arm: bool, qemu: Qemu)
     std.os.link(temp, target)?
 }
 
-priv fn launch_child(move servers: Vec<PackedServer>, move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str, qemu: Qemu) -> Result<Vm, str>
+// Keep the running process's stderr in the private session directory. The
+// desktop writes a header at launch and publishes the final log on shutdown.
+priv fn start_log(path: str, cmd: std.sys.Command, version: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if version.is_empty() { return "" }
+    let folder = parent_dir(path)
+    let current = "$folder/emupilot-workstation.log"
+    let previous = "$folder/emupilot-workstation-previous.log"
+    if (try std.sys.Fs.lstat(current)) is .Ok(meta) {
+        if meta.kind != .File { fail std.sys.IoError { kind: .Exists, path: current.clone() } }
+        std.sys.Fs.rename(current, previous)?
+    }
+    let header = "EmuPilot Workstation $version\n\"${cmd.program}\""
+    for arg in cmd.args {
+        header.push(if arg.contains(" ") { " \"$arg\"" } else { " $arg" })
+    }
+    header.push("\n\n")
+    std.sys.Fs.write_atomic(current, header)?
+    header
+}
+
+priv fn finish_log(path: str, directory: str, header: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if header.is_empty() { return }
+    let file = "${parent_dir(path)}/emupilot-workstation.log"
+    let original = std.sys.Fs.read_regular_bounded_nofollow(file, header.len())?
+    if std.text.from_utf8_lossy(original.view_of()) != header {
+        fail std.sys.IoError { kind: .Invalid, path: file.clone() }
+    }
+    let input = std.sys.Fs.open("$directory/errors", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    let meta = std.sys.Fs.stat_fd(input)?
+    if meta.kind != .File { fail std.sys.IoError { kind: .Invalid, path: directory.clone() } }
+    if meta.len == 0 { return }
+    let temp = "$file.pending"
+    let output = std.sys.Fs.open(temp, .CreateNew)?
+    errdefer { let _ = try std.sys.Fs.remove(temp) }
+    defer std.sys.Fs.close_quiet(move output)
+    std.sys.Fs.write_all(output, header)?
+    let block = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < meta.len {
+        block.clear()
+        let n = std.sys.Fs.read_at(input, at, std.num.min(meta.len - at, 262144), mut block)?
+        if n == 0 { fail std.sys.IoError { kind: .Invalid, path: directory.clone() } }
+        std.sys.Fs.write_all(output, block.view_of())?
+        at += n
+    }
+    std.sys.Fs.sync(output, .Stable)?
+    std.sys.Fs.rename(temp, file)?
+}
+
+test "A failed archive leaves private stderr available for retry" {
+    provide { std.sys.MemFs } {
+        let cmd = std.sys.command("qemu")
+        let header = start_log("one.ftvm", cmd, "dev")?
+        std.sys.Fs.write_atomic("errors", "retry")?
+        std.sys.Fs.write_atomic("emupilot-workstation.log.pending", "occupied")?
+        assert (try finish_log("one.ftvm", ".", header)).is_err()
+        let saved = std.sys.Fs.read_regular_bounded_nofollow("errors", 8)?
+        assert std.text.from_utf8_lossy(saved.view_of()) == "retry"
+    }
+}
+
+test "Desktop launch preserves one previous log and archives stderr after the exact header" {
+    provide { std.sys.MemFs } {
+        let cmd = std.sys.command("/opt/qemu")
+        cmd.args = ["-name", "VM one"]
+        std.sys.Fs.write_atomic("emupilot-workstation.log", "previous")?
+        let header = start_log("one.ftvm", cmd, "dev")?
+        assert header == "EmuPilot Workstation dev\n\"/opt/qemu\" -name \"VM one\"\n\n"
+        std.sys.Fs.write_atomic("errors", "device failed\n")?
+        finish_log("one.ftvm", ".", header)?
+        let current = std.sys.Fs.read_regular_bounded_nofollow("emupilot-workstation.log", 4096)?
+        let prior = std.sys.Fs.read_regular_bounded_nofollow("emupilot-workstation-previous.log", 4096)?
+        assert std.text.from_utf8_lossy(current.view_of()) == "${header}device failed\n"
+        assert std.text.from_utf8_lossy(prior.view_of()) == "previous"
+    }
+}
+
+priv fn launch_child(move servers: Vec<PackedServer>, move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str, qemu: Qemu, version: str) -> Result<Vm, str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    let log_header = start_log(path, cmd, version) ?? {
+        servers.drain_with { move server => server.close() }
+        guard.release()
+        clear_run(directory)
+        return .Err("Could not create the machine log.")
+    }
     let log = "$directory/errors"
     let options = std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .File { path: log.clone() }, own_group: true, reset_sigpipe: true
@@ -139,7 +226,7 @@ priv fn launch_child(move servers: Vec<PackedServer>, move guard: std.sys.Fs.Loc
     let accelerator = for i in 1..cmd.args.len() {
         if cmd.args[i - 1] == "-accel" { break cmd.args[i].split(",")[0].clone() }
     } else { "" }
-    let vm = Vm { servers: move servers, accelerator: move accelerator, qemu: qemu.clone(), path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
+    let vm = Vm { log_header: move log_header, servers: move servers, accelerator: move accelerator, qemu: qemu.clone(), path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
     let greeting: Option<str> = try response(mut vm.child, mut vm.pending, mut vm.ports, 0)
     if greeting.is_some() {
         let caps: Option<str> = try vm.command("qmp_capabilities")
@@ -378,7 +465,7 @@ priv fn prepare(mut bases: Vec<PackedSource>, mut config: str, path: str, expect
     (move command, "")
 }
 
-pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: AudioDrivers, networks: Networks, qemu: Qemu = Qemu {}) -> Result<Vm, str>
+pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: AudioDrivers, networks: Networks, qemu: Qemu = Qemu {}, version: str = "") -> Result<Vm, str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Unix, std.sys.Net } {
     if !qemu.ready() { return .Err("Could not verify qemu-img in the selected folder.") }
     let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
@@ -413,7 +500,7 @@ pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: Audio
         }
         servers.push(move server)
     }
-    launch_child(move servers, move lock, cmd, directory, path, config, qemu)
+    launch_child(move servers, move lock, cmd, directory, path, config, qemu, version)
 }
 
 pub struct Qemu {

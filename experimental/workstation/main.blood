@@ -831,7 +831,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         state.storing = false
                     }
                     step_machines(mut runner, mut state, mut sessions)
-                    if !bridges.is_empty() && bridges[0].step(mut state) { runner.invalidate(MAIN) }
+                    if !bridges.is_empty() && bridges[0].step(mut state, sessions) { runner.invalidate(MAIN) }
                     if state.copy_agent {
                         state.copy_agent = false
                         let _ = runner.with_window(MAIN) { mut window =>

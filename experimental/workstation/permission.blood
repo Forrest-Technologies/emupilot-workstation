@@ -8,6 +8,7 @@ struct AgentRequest {
     name: str,
     path: str,
     uri: str,
+    part: str = "",
     rpc_id: str,
     until: u64,
 }
@@ -15,6 +16,7 @@ struct AgentRequest {
 struct Conversation {
     caller: str = "An agent",
     question: Option<AgentRequest> = .None,
+    approved: Option<AgentRequest> = .None,
     notice: str = "",
 }
 
@@ -46,7 +48,8 @@ fn agent_dialog(mut v: ui.View<Msg>, q: AgentRequest) {
         v.col("permission", ui.Box { w: .Fixed(460.0), gap: 8.0, pad: ui.Insets.all(10.0), style: fill(mut v, PANEL) }) { mut v =>
             text(mut v, "Agent permission", 18.0, TEXT, ui.FACE_BOLD)
             text(mut v, "Requested by ${q.caller}", 15.0, TEXT, ui.FACE_REGULAR)
-            text(mut v, "Read the machine summary for ${q.name}", 15.0, TEXT, ui.FACE_BOLD)
+            let action = match q.part { "log" => "Read the QEMU log for", "screen" => "View the screen of", _ => "Read the machine summary for" }
+            text(mut v, "$action ${q.name}", 15.0, TEXT, ui.FACE_BOLD)
             v.row("response", ui.Box { gap: 8.0 }) { mut v =>
                 button(mut v, "Deny", false, .AnswerAgent { ticket: q.ticket, allow: false })
                 button(mut v, "Allow once", false, .AnswerAgent { ticket: q.ticket, allow: true })
@@ -111,8 +114,12 @@ fn answer_read(s: State, mut client: Conversation, q: AgentRequest, granted: boo
     if granted && q.generation == s.permissions_epoch && s.agents.decide(.Operate, q.machine) != .Deny {
         for m in s.machines {
             if m.id == q.machine && m.path == q.path && m.name == q.name {
-                let payload = std.json.encode(mcp_summary(m, emupilot.catalog()))
                 client.notice = "${q.caller} · ${q.name} · Looking at it"
+                if !q.part.is_empty() {
+                    client.approved = .Some(q.clone())
+                    return ""
+                }
+                let payload = std.json.encode(mcp_summary(m, emupilot.catalog()))
                 return mcp_complete(q.rpc_id, "\"contents\":[{\"uri\":${std.json.encode(q.uri)},\"mimeType\":\"application/json\",\"text\":$payload}],\"ttlMs\":0,\"cacheScope\":\"private\"")
             }
         }
@@ -124,16 +131,20 @@ fn request_read(s: State, mut client: Conversation, id: str, uri: str) -> str {
     if !s.agents.enabled {
         return read_error(id, uri, "The user has turned off the use of virtual machines by agents, in the preferences of EmuPilot Workstation.")
     }
-    if !uri.starts_with("vm://") || uri[5..uri.len()].contains("/") {
+    if !uri.starts_with("vm://") { return read_error(id, uri, "There is nothing at '$uri'.") }
+    let resource = uri[5..uri.len()].clone()
+    let pieces = resource.split("/")
+    let part = if pieces.len() == 2 { pieces[1].clone() } else { "" }
+    if pieces.len() > 2 || (!part.is_empty() && part != "screen" && part != "log") {
         return read_error(id, uri, "There is nothing at '$uri'.")
     }
-    let i = match resolve_agent_vm(s, uri[5..uri.len()]) {
+    let i = match resolve_agent_vm(s, pieces[0]) {
         .Ok(i) => i,
         .Err(reason) => { return read_error(id, uri, reason) },
     }
     let m = s.machines[i]
     let q = AgentRequest { ticket: 0, generation: s.permissions_epoch, caller: client.caller.clone(), machine: m.id.clone(), name: m.name.clone(),
-        path: m.path.clone(), uri: uri.clone(), rpc_id: id.clone(), until: 0 }
+        path: m.path.clone(), part: move part, uri: uri.clone(), rpc_id: id.clone(), until: 0 }
     if s.agents.decide(.Operate, m.id) == .Ask {
         client.question = .Some(move q)
         return ""

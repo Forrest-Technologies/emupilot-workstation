@@ -8,10 +8,18 @@ benchmark tool. Use disposable guest copies for all tests, including the native 
 Keep the Blood workstation open and choose Review permissions to copy its MCP
 configuration. The local relay uses the Blood workspace and a private Unix
 socket. If you set `EMUPILOT_BLOOD_HOME`, pass the same variable to the client.
-The preview currently supports read-only inventory and VM summary resources. As in Rust, machines set
-to Ask appear by name and ID. Reading a summary separately prompts for one-time
-approval. Deny hides the machine. Disable agent access to hide all
-machines. Blood disables access after setting damaged preferences aside.
+The preview supports read-only inventory, machine summaries, QEMU logs and
+screenshots. As in Rust, machines set to Ask appear by name and ID. A resource
+read prompts for one-time approval. Deny hides the machine. Disable agent access
+to hide all machines. Blood disables access after setting damaged preferences
+aside.
+
+Desktop launches rotate the previous QEMU log. During a session the application
+reads the private stderr file and saves it with the command header on shutdown.
+If archiving fails, it retains the private file and reports its path. Blood
+declines offline log requests when the folder contains multiple configurations.
+Live screenshots use the most recent framebuffer. Cursor and frame freshness
+still need a live comparison. Requests are limited to 1 MiB and replies to 8 MiB.
 
 The comparison suite exercises permissions with temporary files and machine
 IDs. Blood refuses resolved paths that cannot be represented as UTF-8.

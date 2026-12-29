@@ -1,0 +1,127 @@
+namespace workstation
+
+// The Rust MCP view limits both the long edge and the number of 28px patches.
+priv fn fits_picture(w: u64, h: u64) -> bool {
+    w <= 1568 && h <= 1568 && ((w + 27) / 28) * ((h + 27) / 28) <= 1568
+}
+
+priv fn scaled_edge(size: u64, edge: u64, longest: u64) -> u64 {
+    std.num.max(1, (size * edge + longest / 2) / longest)
+}
+
+fn picture_size(w: u64, h: u64) -> (u64, u64) {
+    if w == 0 || h == 0 || fits_picture(w, h) { return (w, h) }
+    let longest = std.num.max(w, h)
+    let lo: u64 = 1
+    let hi = longest
+    while hi - lo > 1 {
+        let mid = (hi + lo) / 2
+        if fits_picture(scaled_edge(w, mid, longest), scaled_edge(h, mid, longest)) { lo = mid }
+        else { hi = mid }
+    }
+    (scaled_edge(w, lo, longest), scaled_edge(h, lo, longest))
+}
+
+priv struct Span { offset: u64, weights: Vec<f32> = [] }
+
+priv fn spans(old: u64, count: u64) -> Vec<Span> {
+    let step = old.to_f64() / count.to_f64()
+    let list = Vec.with_capacity<Span>(count)
+    for i in 0..count {
+        let start = i.to_f64() * step
+        let end = (i+1).to_f64() * step
+        let span = Span { offset: start.to_u64() }
+        let last = std.num.min(old, end.ceil().to_u64())
+        for j in span.offset..last {
+            let from = if start > j.to_f64() { start } else { j.to_f64() }
+            let to = if end < (j+1).to_f64() { end } else { (j+1).to_f64() }
+            span.weights.push(((to - from) / step).to_f32())
+        }
+        list.push(move span)
+    }
+    list
+}
+
+priv fn channel(value: f32) -> u8 { std.num.min(255, (value + 0.5).to_u64()).to_u8() }
+
+// QEMU supplies little-endian BGRX. Emit 24-bit RGB with a PNG filter byte per row.
+priv fn scanlines(frame: emupilot.Screen, w: u64, h: u64) -> Vec<u8> {
+    let pixels = Vec.with_capacity<u8>((w * 3 + 1) * h)
+    if frame.width == w && frame.height == h {
+        for y in 0..h {
+            pixels.push(0)
+            for x in 0..w {
+                let at = (y*w+x)*4
+                pixels.push(frame.pixels[at+2])
+                pixels.push(frame.pixels[at+1])
+                pixels.push(frame.pixels[at])
+            }
+        }
+        return pixels
+    }
+    let cols = spans(frame.width, w)
+    let rows = spans(frame.height, h)
+    for row in rows {
+        pixels.push(0)
+        for col in cols {
+            let red: f32 = 0.0
+            let green: f32 = 0.0
+            let blue: f32 = 0.0
+            for dy in 0..row.weights.len() {
+                let base = ((row.offset + dy) * frame.width + col.offset) * 4
+                for dx in 0..col.weights.len() {
+                    let share = row.weights[dy] * col.weights[dx]
+                    let at = base + dx * 4
+                    red += frame.pixels[at+2].to_f32() * share
+                    green += frame.pixels[at+1].to_f32() * share
+                    blue += frame.pixels[at].to_f32() * share
+                }
+            }
+            pixels.push(channel(red))
+            pixels.push(channel(green))
+            pixels.push(channel(blue))
+        }
+    }
+    pixels
+}
+
+priv fn png_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32_from(std.hash.crc32(kind), data))
+}
+
+fn guest_picture(frame: emupilot.Screen) -> Option<std.bytes.Bytes> {
+    if frame.width == 0 || frame.height == 0 || frame.width > 65535 || frame.height > 65535 ||
+        frame.pixels.len() != frame.width * frame.height * 4 { return .None }
+    let (w, h) = picture_size(frame.width, frame.height)
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(w.to_u32())
+    header.push_u32_be(h.to_u32())
+    let rgb: Vec<u8> = [8,2,0,0,0]
+    header.push_bytes(rgb)
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(0x89504e470d0a1a0a)
+    png_chunk(mut out, "IHDR", header.view_of())
+    let compressed = std.compress.deflate.deflate_zlib(scanlines(frame, w, h))
+    png_chunk(mut out, "IDAT", compressed)
+    png_chunk(mut out, "IEND", "")
+    .Some(move out)
+}
+
+test "Guest picture keeps channel order and fractional coverage" {
+    let frame = emupilot.Screen { width: 3, height: 1, pixels: [48,0,255,0,96,0,0,0,144,0,0,0] }
+    let full: Vec<u8> = [0,255,0,48,0,0,96,0,0,144]
+    let small: Vec<u8> = [0,170,0,64,0,0,128]
+    assert scanlines(frame,3,1) == full && scanlines(frame,2,1) == small
+    let .Some(image) = guest_picture(frame) else { assert false; return }
+    let size = std.bytes.load_u32_be(image.view_of(), 33).to_u64()
+    let raw = std.compress.deflate.inflate_zlib(image.view_of()[41..41+size], std.compress.deflate.Options {})?
+    assert raw == full
+    assert guest_picture(emupilot.Screen {}).is_none()
+    assert picture_size(1280,800) == (1280,800)
+    let (w,h) = picture_size(3840,2160)
+    assert fits_picture(w,h) && w*h > 1000000
+    assert picture_size(1080,1920) == (h,w)
+}

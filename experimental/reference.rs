@@ -154,11 +154,13 @@ fn inventory_reference(input: &str) {
         match message["method"].as_str().unwrap_or_default() {
             "resources/read" => {
                 let id = message["params"]["uri"].as_str().unwrap().strip_prefix("vm://").unwrap();
-                assert!(!id.contains('/'));
+                if let Some((_, part)) = id.split_once('/') {
+                    assert!(matches!(part, "log" | "screen" | "bad" | ""));
+                }
             }
             "tools/call" => assert_eq!(message["params"]["name"], "list_vms"),
             "initialize" | "ping" | "notifications/initialized" | "resources/list" | "tools/list"
-            | "server/discover" | "unknown" => {}
+            | "resources/templates/list" | "server/discover" | "unknown" => {}
             _ => panic!("Unsupported inventory fixture"),
         }
         if let Some(reply) = server.answer(&link, message) {

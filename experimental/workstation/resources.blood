@@ -1,0 +1,108 @@
+namespace workstation
+
+priv fn log_tail(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    let end = text.len()
+    if end > 0 && text.byte(end-1) == 10 { end -= 1 }
+    let start = end
+    let count: u64 = 1
+    while start > 0 {
+        if text.byte(start-1) == 10 {
+            if count == 500 { break }
+            count += 1
+        }
+        start -= 1
+    }
+    let result = ""
+    let pos = start
+    for i in start..end {
+        if text.byte(i) == 13 && i+1 < text.len() && text.byte(i+1) == 10 {
+            result.push(text[pos..i])
+            pos = i+1
+        }
+    }
+    result.push(text[pos..end])
+    result
+}
+
+// On desktop the log name is shared by every configuration in a folder.
+// Check the folder again at disclosure, including configurations not in the UI.
+priv fn owns_log(q: AgentRequest) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let folder = emupilot.parent_dir(q.path)
+    let configs = emupilot.configurations(folder, 0)
+    if configs.len() != 1 || std.text.from_utf8_lossy(configs[0]) != q.path { return false }
+    let current = read_machine(q.path) ?? { return false }
+    current.path == q.path && current.name == q.name && current.id == q.machine
+}
+
+// Read the final 500 lines without loading the entire log. One extra
+// newline accounts for a trailing terminator. Cap the reply, not the file.
+priv fn read_tail(path: str, header: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    let meta = std.sys.Fs.stat_fd(file)?
+    if meta.kind != .File { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    let start = meta.len
+    let count: u64 = 0
+    let block = std.bytes.Bytes.new()
+    while start > 0 && count < 501 {
+        let n = std.num.min(65536, start)
+        start -= n
+        block.clear()
+        if std.sys.Fs.read_at(file, start, n, mut block)? != n { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+        for b in block.view_of() { if b == 10 { count += 1 } }
+        if meta.len - start > 8454144 { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    }
+    let bytes = std.bytes.Bytes.new()
+    if start == 0 { bytes.push_bytes(header) }
+    let size = meta.len-start
+    if size > 0 && std.sys.Fs.read_at(file, start, size, mut bytes)? != size {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    log_tail(bytes.view_of())
+}
+
+fn answer_resource(mut client: Conversation, reply: str, sessions: Vec<Live>) -> str needs { std.sys.Fs, std.os.Libc } {
+    let .Some(q) = client.approved.take() else { return reply.clone() }
+    let uri = std.json.encode(q.uri)
+    let fields = ""
+    if q.part == "log" {
+        let path = "${emupilot.parent_dir(q.path)}/emupilot-workstation.log"
+        let header = ""
+        for session in sessions {
+            if session.vm.path == q.path {
+                header = session.vm.log_header.clone()
+                path = "${session.vm.directory}/errors"
+                break
+            }
+        }
+        if header.is_empty() && !owns_log(q) {
+            return read_error(q.rpc_id, q.uri, "Cannot identify a unique machine for this log.")
+        }
+        let contents = match try read_tail(path, header) {
+            .Ok(data) => data,
+            .Err(err) => {
+                if !(err.kind is .NotFound) { return read_error(q.rpc_id, q.uri, "The log is too large or unreadable.") }
+                ""
+            },
+        }
+        fields = "\"mimeType\":\"text/plain\",\"text\":${std.json.encode(contents)}"
+    } else {
+        let encoded = for session in sessions {
+            if session.vm.path != q.path { continue }
+            let .Some(png) = guest_picture(session.screen) else { return read_error(q.rpc_id, q.uri, "The screen is not ready.") }
+            break std.text.from_utf8_slice(emupilot.encode(png.view_of())) ?? { return read_error(q.rpc_id, q.uri, "Could not encode the screen.") }
+        } else { return read_error(q.rpc_id, q.uri, "The virtual machine is not powered on. Start it with set_power.") }
+        fields = "\"mimeType\":\"image/png\",\"blob\":\"$encoded\""
+    }
+    mcp_complete(q.rpc_id, "\"contents\":[{\"uri\":$uri,$fields}],\"ttlMs\":0,\"cacheScope\":\"private\"")
+}
+
+test "Agent log follows Rust line boundaries and retains the final 500 lines" {
+    assert log_tail("a\r\n雪\n\n") == "a\n雪\n"
+    assert log_tail("x\r") == "x\r"
+    let big = "skip\n"
+    for i in 0..500 { big.push("$i\n") }
+    let tail = log_tail(big)
+    assert tail.starts_with("0\n") && tail.ends_with("499")
+}

@@ -41,7 +41,7 @@ elif "preallocation-unsupported" in results["live_qemu"]:
 PYTHON
     if [[ $(uname -s) == Darwin && -z ${CI:-} ]]; then
         if python3 -W error experimental/check-window.py; then
-            echo 'Local MCP inventory and filtering, packed disk server, Home and Create geometry, private pasteboard conversion, library render and restart checks passed.' | tee -a "$report"
+            echo 'Local MCP inventory, filtering, cancellation and resource checks, packed disk server, Home and Create geometry, private pasteboard conversion, library render and restart checks passed.' | tee -a "$report"
         else
             echo 'Home and Create geometry, private pasteboard conversion, library render and restart checks failed.' | tee -a "$report"
             outcome=1
