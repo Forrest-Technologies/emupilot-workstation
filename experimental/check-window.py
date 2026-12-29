@@ -274,6 +274,81 @@ def check_disk_server(program, structured=False):
                     server.kill()
 
 
+def check_agents(program, source, reference=None):
+    import hashlib
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        library = home / "library"
+        library.mkdir()
+        names = ["Alpine Linux ARM64", "Windows 11 x64"]
+        machines = []
+        for name in names:
+            file = name + ".ftvm"
+            config = json.loads((source / file).read_bytes())
+            machines.append(config)
+            (library / f"machine{len(machines)-1}.ftvm").write_text(json.dumps(config))
+        env = {**os.environ, "EMUPILOT_BLOOD_HOME": str(home), "EMUPILOT_BLOOD_LIBRARY": str(library)}
+        path = Path(f"/tmp/ep-blood-{os.geteuid()}") / f"mcp-{hashlib.sha256(os.fsencode(home)).hexdigest()[:32]}.sock"
+        prefs = home / ".blood-preferences.json"
+        for enabled in (True, False):
+            rules = {"enabled": enabled, "machines": {machines[1]["id"]: {"operate": "deny"}}}
+            prefs.write_text(json.dumps({"agents": rules}))
+            cmd = [program, "--headless-render", home / "test.png", "--frames", "120000"]
+            with subprocess.Popen(cmd, cwd=home, env=env, stdin=subprocess.DEVNULL) as desktop:
+                try:
+                    until = time.monotonic() + 15
+                    while not path.exists() and desktop.poll() is None and time.monotonic() < until:
+                        time.sleep(0.005)
+                    if not path.is_socket() or path.stat().st_mode & 0o077:
+                        raise ValueError("Private MCP socket not available")
+                    with socket.socket(socket.AF_UNIX) as link:
+                        link.settimeout(5)
+                        link.connect(str(path))
+                        link.sendall(b'{"id":"split",')
+                        time.sleep(0.02)
+                        link.sendall(b'"method":"ping"}\ninvalid\n{"method":"resources/list","id":2}\n')
+                        with link.makefile("rb") as responses:
+                            a, b, c = [json.loads(responses.readline()) for _ in range(3)]
+                        if a["id"] != "split" or b["error"]["code"] != -32700:
+                            raise ValueError("MCP framing error")
+                        expected = [machines[0]["name"]] if enabled else []
+                        if [item["name"] for item in c["result"]["resources"]] != expected:
+                            raise ValueError("MCP resource permissions differ")
+                    messages = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                                {"method": "notifications/initialized"},
+                                {"id": 2, "method": "tools/call", "params": {"name": "list_vms"}}]
+                    reply = subprocess.run([program, "mcp"], cwd=home, env=env, check=True, timeout=10,
+                                           input="".join(json.dumps(m)+"\n" for m in messages), capture_output=True, text=True)
+                    hello, listing = [json.loads(line)["result"] for line in reply.stdout.splitlines()]
+                    if reply.stderr or hello["protocolVersion"] != "2024-11-05" or listing["isError"] == enabled:
+                        raise ValueError("Bad MCP initialize or list_vms")
+                    if enabled:
+                        items = json.loads(listing["content"][0]["text"])["virtual_machines"]
+                        if [item["name"] for item in items] != expected:
+                            raise ValueError("MCP exposed a denied machine")
+                    if reference:
+                        queries = messages + [{"id": 3, "method": "resources/list"}]
+                        output = subprocess.check_output([reference, "agent-inventory"], cwd=library, timeout=10,
+                            input=json.dumps({"messages": queries, "agents": rules}).encode())
+                        original = [json.loads(line)["result"] for line in output.splitlines()]
+                        if original[0]["protocolVersion"] != hello["protocolVersion"] or original[0]["capabilities"] != hello["capabilities"]:
+                            raise ValueError("MCP handshake differs from Rust")
+                        if original[2]["resources"] != c["result"]["resources"]:
+                            raise ValueError("MCP resource listing differs from Rust")
+                        if enabled:
+                            for result in [listing, original[1]]:
+                                content = result["content"][0]
+                                content["text"] = json.loads(content["text"])
+                        if listing != original[1]:
+                            raise ValueError(f"MCP inventory differs from Rust: {listing} vs {original[1]}")
+                    desktop.wait(timeout=90)
+                    if desktop.returncode or path.exists():
+                        raise ValueError("MCP socket was not released")
+                finally:
+                    if desktop.poll() is None:
+                        desktop.terminate()
+
+
 def check_window():
     check_disk_server(BUILD / "emupilot-blood")
     check_disk_server(BUILD / "emupilot-blood", structured=True)
@@ -285,6 +360,9 @@ def check_window():
         source = root / "profiles"
         source.mkdir()
         subprocess.run([BUILD / "blood-bench", "create"], cwd=source, check=True, timeout=30)
+        reference = BUILD / "rust-bench"
+        check_agents(BUILD / "emupilot-blood", source, reference if reference.is_file() else None)
+        print("Blood agent socket, disabled access, denied machines and local inventory checks passed")
         preview = root / "window.png"
 
         env = os.environ.copy()
@@ -378,6 +456,8 @@ def check_window():
         for index, payload in enumerate([b"{", b'{"open_tabs":42}', b'{"vm_folder":"relative"}', b'{"qemu_dir":"relative"}']):
             prefs.write_bytes(payload)
             render(home=home)
+            if json.loads(prefs.read_text())["agents"]["enabled"]:
+                raise ValueError("Agent access was enabled after damaged preference recovery")
             suffix = f".{index}" if index else ""
             if (home / f"{prefs.name}.damaged{suffix}.json").read_bytes() != payload:
                 raise ValueError("Damaged preferences were lost")

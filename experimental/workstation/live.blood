@@ -208,7 +208,7 @@ priv fn poll_tools(mut live: Live, foreground: bool) -> bool needs { std.sys.Fs,
     if live.vm.ports.tools && live.tools.is_empty() && now >= live.next_probe {
         live.next_probe = now + 2000000000
         let prefix = live.vm.socket()
-        let result = try emupilot.open_tools("$prefix.ftt", "workspace-development")
+        let result = try emupilot.open_tools("$prefix.ftt", workstation_version())
         if move result is .Ok(link) { live.tools.push(move link) }
     }
     if live.tools.is_empty() { return false }
@@ -378,6 +378,7 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
         let generation = sessions[i].generation
         let foreground = runner.window(MAIN) is .Some(info) && accepts_clipboard(state, index, info.focused)
         let enabled = poll_tools(mut sessions[i], foreground)
+        state.machines[sessions[i].index].tools_ready = !sessions[i].tools.is_empty() && sessions[i].tools[0].ready
         update_mirrors(mut runner, mut state, mut sessions[i])
         let lost_tools = generation != sessions[i].generation || sessions[i].tools.is_empty()
         if lost_tools { sessions[i].tools_size = .None }
@@ -727,3 +728,5 @@ test "Storage queues a stopped compressed machine once and ignores running or su
     queue_storage(mut s, 0)
     assert s.pending_storage.len() == 1 && s.pending_storage[0] == ("Test.ftvm", "chosen")
 }
+
+fn workstation_version() -> str { "workspace-development" }

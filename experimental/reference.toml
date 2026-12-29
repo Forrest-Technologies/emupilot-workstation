@@ -11,6 +11,8 @@ name = "rust-bench"
 path = "../../experimental/reference.rs"
 
 [dependencies]
+anyhow = "1"
+emupilot-mcp = { path = "../../crates/mcp" }
 emupilot-tools-proto = { path = "../../crates/tools-proto" }
 serde_json = "1"
 emupilot-core = { path = "../../crates/core" }

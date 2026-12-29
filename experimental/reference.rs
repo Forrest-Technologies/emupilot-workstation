@@ -113,6 +113,52 @@ mod inspector {
     }
 }
 
+#[cfg(unix)]
+fn inventory_reference(input: &str) {
+    use emupilot_core::{agents::Right, host::Host, setup::Software, vm::{Env, Vm}};
+    use emupilot_mcp::{Caller, Link, Server};
+    use std::{path::Path, sync::{Arc, Mutex}};
+
+    struct Inventory(Arc<Env>, Vec<Arc<Vm>>);
+    impl emupilot_mcp::Host for Inventory {
+        fn env(&self) -> Arc<Env> { self.0.clone() }
+        fn vms(&self) -> Vec<Arc<Vm>> { self.1.clone() }
+        fn offers(&self, name: &str) -> bool { name == "list_vms" }
+        fn add(&self, _: &Caller, _: &Path) -> anyhow::Result<Arc<Vm>> { anyhow::bail!("Read-only fixture") }
+        fn delete(&self, _: &Arc<Vm>) -> anyhow::Result<()> { anyhow::bail!("Read-only fixture") }
+        fn software(&self) -> anyhow::Result<Software> { anyhow::bail!("Read-only fixture") }
+        fn region(&self) -> (String, String) { Default::default() }
+        fn allow(&self, _: &Caller, _: &Right) -> anyhow::Result<()> { anyhow::bail!("Read-only fixture") }
+        fn notice(&self, _: &Caller, _: &Arc<Vm>, _: &str, _: bool) -> anyhow::Result<()> { Ok(()) }
+    }
+    let doc: serde_json::Value = serde_json::from_str(input).unwrap();
+    let env = Arc::new(Env {
+        host: Host,
+        run_dir: std::env::current_dir().unwrap().join("run"),
+        prefs: Mutex::new(Default::default()),
+        sink: Box::new(|_| {}),
+    });
+    env.prefs.lock().unwrap().agents = serde_json::from_value(doc["agents"].clone()).unwrap();
+    let machines = (0..2).map(|i| {
+        let file = std::env::current_dir().unwrap().join(format!("machine{i}.ftvm"));
+        Vm::open(env.clone(), &file).unwrap()
+    }).collect();
+    let server = Server::new(Arc::new(Inventory(env, machines)));
+    let link = Link::new(|_| {});
+    for message in doc["messages"].as_array().unwrap() {
+        match message["method"].as_str().unwrap_or_default() {
+            "tools/call" => assert_eq!(message["params"]["name"], "list_vms"),
+            "initialize" | "ping" | "notifications/initialized" | "resources/list" | "tools/list"
+            | "server/discover" | "unknown" => {}
+            _ => panic!("Unsupported inventory fixture"),
+        }
+        if let Some(reply) = server.answer(&link, message) {
+            println!("{reply}");
+        }
+    }
+    server.close(&link);
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     if mode == "--lan-switch" {
@@ -318,6 +364,8 @@ fn main() {
                 }
             }
         }
+        #[cfg(unix)]
+        "agent-inventory" => inventory_reference(text()),
         "agent-policy" => {
             use emupilot_machine::agents::{Agents, Permission, Right, real_path};
             let mut a = Agents::default();

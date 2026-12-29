@@ -60,7 +60,8 @@ priv fn workspace_content(mut v: ui.View<Msg>, s: State) {
         v.spacer("after", .Fill, .Fixed(13.0))
         v.row("agents", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
             symbol(mut v, "circle.fill", 14.0, RED)
-            text(mut v, "Agent access disabled", 15.0, TEXT, ui.FACE_REGULAR)
+            let access = if s.agents.enabled && s.listening { "Agent access enabled" } else { "Agent access disabled" }
+            text(mut v, access, 15.0, TEXT, ui.FACE_REGULAR)
             v.space()
             text(mut v, "Review permissions", 15.0, RED, ui.FACE_REGULAR)
             v.on_click(.Agents)
@@ -157,7 +158,13 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
 
 fn agents_page(mut v: ui.View<Msg>, s: State) {
     text(mut v, "Connect an AI agent", 20.0, TEXT, ui.FACE_BOLD)
-    text(mut v, "MCP is unavailable in this experimental build.", 15.0, DIM, ui.FACE_REGULAR)
+    if s.agent_config.is_empty() {
+        text(mut v, "The local agent connection is unavailable.", 15.0, DIM, ui.FACE_REGULAR)
+    } else {
+        text(mut v, "Keep Workstation open while your client connects. Agents use the machines in this window.", 15.0, TEXT, ui.FACE_REGULAR)
+        for line in s.agent_config.split("\n") { text(mut v, line, 13.0, DIM, ui.FACE_REGULAR) }
+        button(mut v, "Copy configuration", false, .CopyAgent)
+    }
     text(mut v, "Agent permissions", 20.0, TEXT, ui.FACE_BOLD)
     v.toggle_on("agent-enable", "Enable agent access", s.agents.enabled) { value => Msg.AgentEnabled { value } }
     let width = v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 })

@@ -230,8 +230,9 @@ priv fn read_session(path: str) -> Session needs { std.sys.Fs } fails { std.sys.
         index += 1
         damaged = "$path.damaged.$index.json"
     }
+    // Do not expose names when the user's restrictions cannot be recovered.
     std.sys.Fs.rename(path, damaged)?
-    Session {}
+    Session { agents: emupilot.Agents { enabled: false } }
 }
 
 fn discover(folder: str) -> Vec<Machine> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {

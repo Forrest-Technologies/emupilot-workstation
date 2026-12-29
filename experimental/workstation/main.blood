@@ -30,13 +30,16 @@ pub enum Msg {
     ChooseQemu, QemuFolder { path: str, status: str },
     ChooseMachineFolder, MachineFolder { path: str },
     Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
-    AgentEnabled { value: bool }, AgentRule { index: u64, value: emupilot.Permission },
+    CopyAgent, AgentEnabled { value: bool }, AgentRule { index: u64, value: emupilot.Permission },
     Home, Create, Agents, Settings, Open { index: u64 }, Close { index: u64 },
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
 }
 @derive(Copy, Eq) pub enum Page { Networks, MachineSettings, Home, Create, Machine, Snapshots, Inspector, Files, Agents, Settings }
 pub struct State {
+    agent_config: str = "",
+    copy_agent: bool = false,
+    listening: bool = false,
     agents: emupilot.Agents = emupilot.Agents {},
     networks: emupilot.Networks = emupilot.Networks {},
     network_fields: Vec<str> = [],
@@ -585,6 +588,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         },
         .SaveFailed => s.status = "Could not save workspace. Check folder permissions and available space.",
+        .CopyAgent => { s.copy_agent = true },
         .AgentEnabled { value } => { s.agents.enabled = value; s.save_preferences = true },
         .AgentRule { index, value } => {
             match index {
@@ -708,6 +712,7 @@ fn next_frame(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, small: 
         if s.display_pending { shell.every("frame", std.time.millis(1), .Tick) }
         else if s.input_pending { shell.every("keyboard", std.time.millis(10), .Tick) }
         else if running(s) || s.picking || s.busy || s.storing || !s.pending_storage.is_empty() { shell.every("console", std.time.millis(33), .Tick) }
+        else if s.listening { shell.every("agents", std.time.millis(80), .Tick) }
         let minimum = ui.Size { w: 680.0, h: 460.0 }
         let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
         shell.window_with(MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
@@ -739,6 +744,11 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
     }
     let state = State {}
     let folder = session_root()
+    if std.sys.Env.arg(0) is .Some(mode) && mode == "mcp" {
+        if (agent_relay(agent_socket(folder)) ?? false) { return 0u8 }
+        std.sys.Stdio.eprintln("Keep EmuPilot Blood open while your client connects.")
+        return 1u8
+    }
     if (try restore(mut state, folder)) is .Err(_) {
         state.status = "Could not read the Blood workspace. Changes will not be saved."
         folder = ""
@@ -777,6 +787,17 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
     provide { ui.WindowHost } {
         let runner = ui.app.Runner.open<Surface, Msg>()
         defer runner.close()
+        let bridges = Vec.new<Bridge>()
+        defer bridges.drain_with { move bridge => bridge.close() }
+        let socket = agent_socket(folder)
+        let opened = listen_agents(socket) ?? .None
+        if move opened is .Some(bridge) {
+            bridges.push(move bridge)
+            state.listening = true
+            if (try std.sys.Process.self_path()) is .Ok(program) {
+                state.agent_config = agent_configuration(program)
+            }
+        }
         let sessions = Vec.new<Live>()
         defer sessions.drain_with { move session => session.close() }
         let last_check = std.sys.Clock.now()
@@ -797,6 +818,13 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         state.storing = false
                     }
                     step_machines(mut runner, mut state, mut sessions)
+                    if !bridges.is_empty() { bridges[0].step(state) }
+                    if state.copy_agent {
+                        state.copy_agent = false
+                        let _ = runner.with_window(MAIN) { mut window =>
+                            if !window.clipboard_write(state.agent_config) { state.status = "Could not copy the configuration." }
+                        }
+                    }
                     if !state.busy && jobs.is_empty() && (try state.pending_storage.pop()) is .Ok(item) {
                         let (path, expected) = move item
                         stop_storage.store(false, .Release)

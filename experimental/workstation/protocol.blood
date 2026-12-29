@@ -1,0 +1,145 @@
+namespace workstation
+
+priv fn mcp_error(id: str, code: i32, reason: str, extra: str = "") -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(reason)}$extra}}"
+}
+
+priv fn mcp_info() -> str {
+    "{\"name\":\"emupilot-workstation\",\"title\":\"EmuPilot Workstation\",\"version\":${std.json.encode(workstation_version())}}"
+}
+
+priv fn mcp_complete(id: str, fields: str) -> str {
+    let result = if fields.is_empty() { "" } else { "$fields," }
+    result.push(r#""resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":"#)
+    result.push(mcp_info())
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$result}}}"
+}
+
+priv fn mcp_uuid(key: str) -> str {
+    "${key[0..8]}-${key[8..12]}-${key[12..16]}-${key[16..20]}-${key[20..32]}"
+}
+
+priv fn mcp_inventory(s: State, resources: bool) -> str {
+    let entries = Vec.new<str>()
+    let profiles = emupilot.catalog()
+    for m in s.machines {
+        if s.agents.decide(.Operate, m.id) == .Deny { continue }
+        let id = mcp_uuid(emupilot.machine_key(m.id))
+        let name = std.json.encode(m.name)
+        if resources {
+            entries.push("{\"uri\":\"vm://$id\",\"name\":$name,\"mimeType\":\"application/json\"}")
+            if m.power.is_live() {
+                let title = std.json.encode("${m.name}: screen")
+                entries.push("{\"uri\":\"vm://$id/screen\",\"name\":$title,\"mimeType\":\"image/png\"}")
+            }
+        } else {
+            let guest = m.guest.clone()
+            for profile in profiles {
+                let parts = profile.split("|")
+                if parts[0] == m.guest { guest = parts[1].clone(); break }
+            }
+            let commands = if m.tools_ready && m.power == .Running { "ready (EmuPilot Tools)" } else if m.power == .Running { "not ready (starting, or without EmuPilot Tools or agent)" } else { "not ready" }
+            let item = "{\"name\":$name,\"id\":\"$id\",\"guest\":${std.json.encode(guest)},\"power\":${std.json.encode(power_label(m.power))},\"commands\":${std.json.encode(commands)}"
+            if !m.description.is_empty() { item.push(",\"description\":${std.json.encode(m.description)}") }
+            item.push("}")
+            entries.push(move item)
+        }
+    }
+    let content = std.text.join(entries, ",")
+    "[$content]"
+}
+
+fn mcp_child(obj: std.json.Cursor, key: str) -> std.json.Cursor {
+    obj.field(key) ?? std.json.Cursor.new("{}")
+}
+
+priv fn mcp_dispatch(s: State, line: [u8]) -> str fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(line)
+    let check = root
+    check.skip_value()?
+    if !check.at_end() { fail std.Malformed { at: 0 } }
+    let id = "null"
+    if root.raw()?[0] == 123 {
+        if root.get_field("id")? is .Some(value) {
+            let raw = value.raw()?
+            if raw[0] == 34 || raw[0] == 45 || (raw[0] >= 48 && raw[0] <= 57) {
+                id = std.text.from_utf8_slice(raw)?
+            }
+        }
+    }
+    let method = try mcp_child(root, "method").as_str()
+    let .Ok(op) = method else {
+        if root.raw()?[0] == 123 && (root.get_field("result")?.is_some() || root.get_field("error")?.is_some()) { return "" }
+        return mcp_error(id, -32600, "This is not a request. Batches are not supported.")
+    }
+    if id == "null" { return "" }
+    let params = mcp_child(root, "params")
+    let meta = mcp_child(params, "_meta")
+    let earlier: Vec<str> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+    let current = "2026-07-28"
+    let versions = r#"["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"]"#
+    let about = r#""capabilities":{"tools":{},"resources":{}},"instructions":"List available virtual machines with list_vms. This experimental build supports read-only inventory.""#
+    if op == "initialize" {
+        let requested = params.str_or("protocolVersion", "") ?? ""
+        let version = if earlier.contains(requested) { requested.clone() } else { earlier[0].clone() }
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$version\",\"serverInfo\":${mcp_info()},$about}}"
+    }
+    if (meta.get_field("io.modelcontextprotocol/protocolVersion") ?? .None) is .Some(value) {
+        let requested = value.as_str() ?? ""
+        if requested != current && !earlier.contains(requested) {
+            let raw = std.text.from_utf8_slice(value.raw()?)?
+            return mcp_error(id, -32022, "Unsupported protocol version", ",\"data\":{\"supported\":$versions,\"requested\":$raw}")
+        }
+        if requested == current {
+            let key = "io.modelcontextprotocol/clientCapabilities"
+            let caps = meta.get_field(key)?
+            if caps.is_none() || meta.field(key)?.raw()?[0] != 123 { return mcp_error(id, -32602, "_meta needs $key") }
+        }
+    }
+    match op {
+        "ping" => mcp_complete(id, ""),
+        "server/discover" => mcp_complete(id, "\"supportedVersions\":$versions,$about,\"ttlMs\":3600000,\"cacheScope\":\"private\""),
+        "resources/list" => mcp_complete(id, "\"resources\":${mcp_inventory(s, true)},\"ttlMs\":5000,\"cacheScope\":\"private\""),
+        "tools/list" => mcp_complete(id, r#""tools":[{"name":"list_vms","title":"List virtual machines","description":"List the virtual machines and their state.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}],"ttlMs":60000,"cacheScope":"private""#),
+        "tools/call" => {
+            let name = params.str_or("name", "") ?? ""
+            if name != "list_vms" { return mcp_error(id, -32602, "There is no tool '$name'.") }
+            let msg = if s.agents.enabled { "{\"virtual_machines\":${mcp_inventory(s, false)}}" }
+                else { "The user has turned off the use of virtual machines by agents, in the preferences of EmuPilot Workstation." }
+            let error = !s.agents.enabled
+            mcp_complete(id, "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(msg)}}],\"isError\":$error")
+        },
+        _ => mcp_error(id, -32601, "There is no method '$op'."),
+    }
+}
+
+fn answer_agent(s: State, line: [u8]) -> str {
+    mcp_dispatch(s, line) ?? mcp_error("null", -32700, "This is not JSON.")
+}
+
+
+test "MCP notifications, errors, version selection and permission changes" {
+    let s = State {}
+    let id = "00000000000000000000000000000001"
+    s.machines.push(Machine { id: id.clone(), name: "Snow 雪", path: "/unused", status: "", guest: "other" })
+    assert answer_agent(s, r#"{"method":"notifications/initialized"}"#).is_empty()
+    assert answer_agent(s, r#"{"result":{},"id":9}"#).is_empty()
+    assert answer_agent(s, "bad").contains("-32700")
+    assert answer_agent(s, "[]").contains("-32600")
+    let intro = answer_agent(s, r#"{"id":"x","method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#)
+    assert std.json.Cursor.new(intro).field("result")?.field("protocolVersion")?.as_str()? == "2024-11-05"
+    let modern = answer_agent(s, r#"{"id":1,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#)
+    assert modern.contains("-32602")
+    let ping = answer_agent(s, r#"{"method":"ping","id":0}"#)
+    assert std.json.Cursor.new(ping).field("result")?.field("resultType")?.as_str()? == "complete"
+    let call = r#"{"id":1,"method":"tools/call","params":{"name":"list_vms"}}"#
+    let resources = r#"{"id":2,"method":"resources/list"}"#
+    assert answer_agent(s, call).contains("Snow")
+    assert answer_agent(s, resources).contains("Snow")
+    s.agents.remember(.Operate, id, .Deny)
+    assert !answer_agent(s, call).contains("Snow")
+    assert !answer_agent(s, resources).contains("Snow")
+    s.agents.enabled = false
+    let disabled = answer_agent(s, call)
+    assert std.json.Cursor.new(disabled).field("result")?.field("isError")?.as_bool()?
+}

@@ -1,6 +1,7 @@
 namespace workstation
 
 pub struct Machine {
+    tools_ready: bool = false,
     unity: bool = false,
     devices: Vec<emupilot.Device> = [],
     inspection_cpu: str = "0",

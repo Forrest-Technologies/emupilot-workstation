@@ -5,11 +5,15 @@ benchmark tool. Use disposable guest copies for all tests, including the native 
 
 ## Agent permissions
 
-Review permissions saves the four workstation choices in the Blood workspace.
-The settings take effect only when a client connection is available. The preview
-has no MCP listener yet. The comparison suite exercises the policy locally with
-temporary files and machine IDs. On Unix, Blood refuses resolved paths that
-cannot be represented as UTF-8.
+Keep the Blood workstation open and choose Review permissions to copy its MCP
+configuration. The local relay uses the Blood workspace and a private Unix
+socket. If you set `EMUPILOT_BLOOD_HOME`, pass the same variable to the client.
+The preview currently supports read-only inventory. As in Rust, machines set
+to Ask appear by name and ID. Deny hides them. Disable agent access to hide all
+machines. Blood disables access after setting damaged preferences aside.
+
+The comparison suite exercises permissions with temporary files and machine
+IDs. Blood refuses resolved paths that cannot be represented as UTF-8.
 
 ## Run
 

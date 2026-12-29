@@ -1,0 +1,173 @@
+namespace workstation
+
+// This transport currently serves small read-only inventory requests.
+priv const LINE_LIMIT: u64 = 1048576
+
+linear struct AgentClient {
+    fd: std.os.Fd,
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    scanned: u64 = 0,
+}
+
+fn AgentClient.close(move c: AgentClient) needs { std.sys.Net } {
+    let AgentClient { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+linear struct Bridge {
+    path: str,
+    guard: std.sys.Fs.Lock,
+    listener: std.os.Fd,
+    clients: Vec<AgentClient> = [],
+}
+
+fn Bridge.close(move b: Bridge) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let Bridge { path, guard, listener, clients } = move b
+    clients.drain_with { move client => client.close() }
+    std.sys.Net.close_quiet(move listener)
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) && meta.mode & 61440 == 49152 {
+        if (try std.sys.Fs.remove(path)).is_err() { std.sys.Stdio.eprintln("Could not remove the Blood agent socket.") }
+    }
+    guard.release()
+}
+
+fn agent_socket(folder: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    if folder.is_empty() { return "" }
+    let .Ok(root) = try std.sys.Fs.resolve(folder) else { return "" }
+    let .Some(uid) = std.os.current_euid() else { return "" }
+    let dir = "/tmp/ep-blood-$uid"
+    if (try std.sys.Fs.create_dir_mode(dir, 448)) is .Err(err) && !(err.kind is .Exists) { return "" }
+    let stat = std.os.lstat(dir) ?? { return "" }
+    if std.sys.stat_mode(stat) & 61951 != 16832 || std.sys.stat_uid(stat) != uid { return "" }
+    let digest = std.crypto.Sha256.new()
+    digest.update(root)
+    let key = ""
+    for byte in digest.finish() { std.text.push_hex_u64(mut key, byte.to_u64(), 2) }
+    "$dir/mcp-${key[0..32]}.sock"
+}
+
+fn listen_agents(path: str) -> Option<Bridge> needs { std.sys.Fs, std.sys.Net, std.sys.Unix }
+    fails { std.sys.IoError } {
+    if path.is_empty() { return .None }
+    let lock = std.sys.Fs.try_lock_path(path)?
+    let .Some(guard) = move lock else { return .None }
+    errdefer guard.release()
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
+        if meta.mode & 61440 != 49152 { fail std.sys.IoError { kind: .Exists, path: path.clone() } }
+        std.sys.Fs.remove(path)?
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 32, 384)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    .Some(Bridge { path: path.clone(), guard: move guard, listener: move listener })
+}
+
+priv fn service_client(mut c: AgentClient, s: State) -> bool needs { std.sys.Net } {
+    if c.output.len() > 0 {
+        match try std.sys.Net.send_from(c.fd, c.output, 0) {
+            .Err(err) => { return err.kind is .WouldBlock },
+            .Ok(n) => {
+                if n == 0 { return false }
+                c.output.consume(n)
+                if c.output.len() > 0 { return true }
+            },
+        }
+    }
+    if c.scanned == c.input.len() {
+        match try std.sys.Net.recv_upto(c.fd, mut c.input, 16384) {
+            .Err(err) => { return err.kind is .WouldBlock },
+            .Ok(n) => { if n == 0 { return false } },
+        }
+    }
+    let end = c.scanned
+    while end < c.input.len() && c.input.view_of()[end] != 10 { end += 1 }
+    if end >= LINE_LIMIT { return false }
+    if end == c.input.len() { c.scanned = end; return true }
+    let line = c.input.view_of()[0..end]
+    let blank = for i in 0..end {
+        if line[i] != 32 && line[i] != 13 && line[i] != 9 { break false }
+    } else { true }
+    if !blank {
+        let reply = answer_agent(s, line)
+        if reply.len() > 8388608 { return false }
+        if !reply.is_empty() { c.output.push_bytes(reply); c.output.push_bytes("\n") }
+    }
+    c.input.consume(end + 1)
+    c.scanned = 0
+    true
+}
+
+fn Bridge.step(mut b: Bridge, s: State) needs { std.sys.Net, std.sys.Unix } {
+    while b.clients.len() < 16 {
+        let .Ok(fd) = try std.sys.Unix.accept(b.listener) else { break }
+        if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+            std.sys.Net.close_quiet(move fd)
+            break
+        }
+        b.clients.push(AgentClient { fd: move fd })
+    }
+    let i: u64 = 0
+    while i < b.clients.len() {
+        if service_client(mut b.clients[i], s) { i += 1; continue }
+        let .Ok(dead) = try b.clients.swap_remove(i) else { break }
+        dead.close()
+    }
+}
+
+
+priv fn expects_reply(line: [u8]) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let check = root
+    check.skip_value()?
+    if !check.at_end() || root.raw()?[0] != 123 { return true }
+    if (try mcp_child(root, "method").as_str()).is_err() {
+        return root.get_field("error")?.is_none() && root.get_field("result")?.is_none()
+    }
+    let .Some(id) = root.get_field("id")? else { return false }
+    let raw = id.raw()?
+    raw[0] == 34 || raw[0] == 45 || (raw[0] >= 48 && raw[0] <= 57)
+}
+
+fn agent_relay(path: str) -> bool needs { std.sys.Stdio, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    if path.is_empty() { return false }
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    let input = std.bytes.Bytes.new()
+    let reply = std.bytes.Bytes.new()
+    let end: u64 = 0
+    loop {
+        if end == input.len() {
+            if std.sys.Stdio.read_in(mut input)? == 0 {
+                if input.len() == 0 { return true }
+                input.push_bytes("\n")
+            }
+        }
+        while end < input.len() && input.view_of()[end] != 10 { end += 1 }
+        if end >= LINE_LIMIT { return false }
+        if end == input.len() { continue }
+        let line = input.view_of()[0..end]
+        let blank = for i in 0..end {
+            if line[i] != 32 && line[i] != 9 && line[i] != 13 { break false }
+        } else { true }
+        if !blank {
+            let waits = expects_reply(line) ?? true
+            std.sys.Net.send(fd, input.view_of()[0..end+1])?
+            if waits {
+                reply.clear()
+                loop {
+                    if std.sys.Net.recv_upto(fd, mut reply, 65536)? == 0 || reply.len() > 8388609 { return false }
+                    if reply.view_of()[reply.len()-1] == 10 { break }
+                }
+                std.sys.Stdio.write_out_no_sigpipe(reply.view_of())?
+            }
+        }
+        input.consume(end+1)
+        end = 0
+    }
+}
+
+fn agent_configuration(program: str) -> str {
+    let exe = std.json.encode(program)
+    "{\n  \"mcpServers\": {\n    \"emupilot\": {\n      \"command\": $exe,\n      \"args\": [\n        \"mcp\"\n      ]\n    }\n  }\n}"
+}
