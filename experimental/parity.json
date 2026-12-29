@@ -57,7 +57,7 @@
       "rust": "b8ca3326f742ea66a28d95757e01f2e0530aa2d09323d3d3273ce0316f4b9255"
     },
     "crates/machine/src/lan.rs": {
-      "blood": "cb4c22b0634684d8487da515b51228ac2df059747bd3c9bef8bd17c453a933f2",
+      "blood": "56680732b5a3678e2434ec743d09a083559c5b2829a59163e0b41d0718063063",
       "rust": "797b7fa97fd1b14efa3eaf987dd932a26e907c9cf95592875c3de0b377c18794"
     },
     "crates/machine/src/model.rs": {
@@ -73,7 +73,7 @@
       "rust": "e47e9b73b4713341de6275ab2016de91f923d8452a2f5d5d8ce5ef9b0c82e152"
     },
     "crates/machine/src/qmp.rs": {
-      "blood": "3b6bd74287123682e78f8240d2975e4b984a24b891fd9d822a6cb81f650c46be",
+      "blood": "feb644127c4997bf1f28d7e5d0a3b2581e419dae440847c5ca8ae06ee534b209",
       "rust": "c0ee11dcb0bfed045554f9e3fb9ee41126bc44fe3419d0d324d655222c62f7eb"
     },
     "crates/machine/src/settings.rs": {
@@ -81,7 +81,7 @@
       "rust": "ec96ad39eb3acf95d7a37b2a43938047e0085f85dcde51cf5091f4746173ab7b"
     },
     "crates/machine/src/snapshot.rs": {
-      "blood": "83da6a4d2ed24e3aaa0b2840e33cd218f2ac700e9891220fb0cee625ac36aef8",
+      "blood": "e902a0d486a25feb6c8e03650c31fc79fbce91c2300e866c461952f92e8dcade",
       "rust": "e5c4ec80f59b917634b525829e82524d59d32f60d99777c6d14efba358dadd7e"
     },
     "crates/tools-proto/src/lib.rs": {
@@ -98,8 +98,8 @@
     "app": "d36c8dca79b72d1160bd3bbc4c74b7f82ed4059701c618c7222a195606edd468",
     "core": "7d531cc7080786a8d8114b17379274bdc1c94f722d38e269c70a1bc948351bfb",
     "desktop": "5350c6f339630317beac219181001019a69a43cec9a23675d8b93262015b8e8d",
-    "experimental/blood": "d610be9b74d344da361eb7e1fcc2d977c33a0de8d6dc9081a39da20261c6c2a1",
-    "experimental/workstation": "39fad6848baed3974b4ffece6da0d619430e3feade22743c2bb6ef3ef6106686",
+    "experimental/blood": "752afaa5f1139e46a5afd0cbabace634369daad04e165a58ecc426b0471d4fe3",
+    "experimental/workstation": "45cb04c58c947408e24f4200fbc82eae0ca912856a11561e7163986571b78882",
     "machine": "bda6305d99bfb0876e58760fa1115fd75a236b7cb9c2647f348f2249f4acbf30",
     "mcp": "760199a05dfe2d3cb9d4b19baa7636e002d7c9c043ef19b88ae66fcbf396bbbd",
     "space": "f042f73d79b6712dc7f47131d2030b32809f5f8c64ef04f0eb9f5aaf9cd8a627",

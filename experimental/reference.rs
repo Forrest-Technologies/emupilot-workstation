@@ -165,6 +165,26 @@ fn main() {
                 );
             }
         }
+        "offline-devices" => {
+            use emupilot_core::{
+                host::Host,
+                vm::{Env, Vm},
+            };
+            use emupilot_machine::model::Media;
+            let folder = std::env::current_dir().unwrap();
+            let path = folder.join("saved.ftvm");
+            let image = folder.join("café, test.iso");
+            assert!(image.symlink_metadata().unwrap().is_file());
+            let env = Env { host: Host, run_dir: folder, prefs: Default::default(), sink: Box::new(|_| {}) };
+            let vm = Vm::open(env.into(), &path).unwrap();
+            assert_eq!(vm.id.simple().to_string(), text());
+            let file = image.display().to_string();
+            vm.set_media("cd0", Media::Image(file.clone()), true).unwrap();
+            let inserted = vm.status().config.drives.remove(0);
+            assert!(matches!(inserted.media, Media::Image(path) if path == file) && inserted.connect_at_power_on);
+            vm.set_media("cd0", Media::None, false).unwrap();
+            vm.set_nic_connected("net0", true).unwrap();
+        }
         "delete-fixture" => {
             use emupilot_core::{
                 host::Host,

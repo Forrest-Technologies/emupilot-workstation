@@ -1,14 +1,16 @@
 namespace emupilot
 
+@derive(Eq)
 pub struct Device {
     id: str,
+    original: str = "",
     network: str = "",
     image: str = "",
     floppy: bool = false,
     connected: bool = true,
 }
 
-fn device_list(config: str) -> Vec<Device> fails { std.json.Bad } {
+pub fn device_list(config: [u8]) -> Vec<Device> fails { std.json.Bad } {
     let root = std.json.Cursor.new(config)
     let items = Vec.new<Device>()
     if root.get_field("drives")? is .Some(drives) {
@@ -18,7 +20,7 @@ fn device_list(config: str) -> Vec<Device> fails { std.json.Bad } {
             if cd.get_field("media")? is .Some(media) && media.field("kind")?.as_str()? == "image" {
                 image = media.field("path")?.as_str()?
             }
-            items.push(Device { id: cd.field("id")?.as_str()?, image: move image,
+            items.push(Device { original: std.text.from_utf8_slice(cd.raw()?) ?? "", id: cd.field("id")?.as_str()?, image: move image,
                 floppy: cd.str_or("kind", "disc")? == "floppy", connected: cd.bool_or("connect_at_power_on", true)? })
         }
     }
@@ -35,7 +37,7 @@ fn device_list(config: str) -> Vec<Device> fails { std.json.Bad } {
                     "LAN Segment ($name)"
                 },
             }
-            items.push(Device { id: nic.field("id")?.as_str()?, network: move label,
+            items.push(Device { original: std.text.from_utf8_slice(nic.raw()?) ?? "", id: nic.field("id")?.as_str()?, network: move label,
                 connected: nic.bool_or("connect_at_power_on", true)? })
         }
     }
@@ -138,6 +140,30 @@ priv fn Vm.apply_device(mut vm: Vm, item: Device) needs { std.sys.Fs }
     } else { vm.set_link(item.id, item.connected)? }
 }
 
+pub fn update_device(path: str, expected: str, mut previous: Vec<Device>, index: u64, image: str) -> str
+    needs { std.sys.Fs } {
+    let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
+    let .Some(lock) = move guard else { return "The virtual machine is already powered on." }
+    defer lock.release()
+    let config = snap_read(path) ?? { return "Cannot read the machine file." }
+    let issue = check_identity(config, expected)
+    if !issue.is_empty() { return issue }
+    let items = device_list(config) ?? { return "Could not read the machine devices." }
+    if index >= items.len() || index >= previous.len() || items[index] != previous[index] {
+        return "The device changed. Reopen the machine."
+    }
+    let item = items[index].clone()
+    item.image = image.clone()
+    item.connected = if item.network.is_empty() { !item.image.is_empty() } else { !item.connected }
+    let next = edited_devices(config, item) ?? { return "Could not update the machine configuration." }
+    let issues = problems(next) ?? { return "Cannot validate machine settings." }
+    if !issues.is_empty() { return issues }
+    let refreshed = device_list(next) ?? { return "Could not read the machine devices." }
+    let problem = snap_save(path, config, next)
+    if problem.is_empty() { previous = move refreshed }
+    problem
+}
+
 pub fn Vm.change_device(mut vm: Vm, index: u64, image: str) -> str needs { std.sys.Fs } {
     let items = vm.devices() ?? { return "Could not read the machine devices." }
     if index >= items.len() { return "The device no longer exists." }
@@ -145,6 +171,8 @@ pub fn Vm.change_device(mut vm: Vm, index: u64, image: str) -> str needs { std.s
     item.image = image.clone()
     item.connected = if item.network.is_empty() { !image.is_empty() } else { !item.connected }
     let next = edited_devices(vm.config, item) ?? { return "Could not update the machine configuration." }
+    let issues = problems(next) ?? { return "Cannot validate machine settings." }
+    if !issues.is_empty() { return issues }
     let raw = std.sys.Fs.read_regular_bounded_nofollow(vm.path, 16777216) ?? { return "Cannot read the machine file." }
     if (std.text.from_utf8_slice(raw.view_of()) ?? "") != vm.config { return "The machine file changed. Reopen it before editing devices." }
     vm.apply_device(item) ?? { return "QEMU could not change the device." }

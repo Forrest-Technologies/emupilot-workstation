@@ -59,6 +59,7 @@ fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
                 state.status = "QEMU could not start the guest."
                 return
             }
+            state.machines[index].devices = vm.devices() ?? []
             state.machines[index].hardware = emupilot.hardware(vm.config) ?? state.machines[index].hardware
             state.machines[index].options = emupilot.machine_options(vm.config) ?? state.machines[index].options
             sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>(), tools: Vec.new<emupilot.GuestLink>(),
@@ -231,6 +232,14 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
     let requested_device = state.device_action
     state.device_action = .None
+    if requested_device is .Some((index, action)) && index < state.machines.len() &&
+        !state.machines[index].power.is_live() {
+        requested_device = .None
+        if state.viewing == .Some(index) && (state.page == .Machine || state.page == .MachineSettings) {
+            state.status = offline_device(mut state.machines[index], action)
+            runner.invalidate(ui.app.MAIN)
+        }
+    }
     let operation = state.operation
     state.operation = .None
     if operation is .Some((index, .Start)) {
@@ -401,6 +410,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
                 state.status = if enabled { send_image(mut sessions[i].tools[0]) } else { "Requires EmuPilot Tools and clipboard sharing" }
             } else { state.status = device_action(mut sessions[i].vm, mut state.devices, action) }
             if !state.status.is_empty() { state.popup = .None }
+            else if (try sessions[i].vm.devices()) is .Ok(items) { state.machines[index].devices = move items }
             runner.invalidate(ui.app.MAIN)
         }
         let message = poll_agent(mut sessions[i])

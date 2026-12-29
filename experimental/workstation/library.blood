@@ -1,6 +1,7 @@
 namespace workstation
 
 pub struct Machine {
+    devices: Vec<emupilot.Device> = [],
     inspection_cpu: str = "0",
     inspection: str = "",
     disks: Vec<emupilot.DiskChoice> = [],
@@ -32,6 +33,7 @@ priv fn decode_machine(path: str, raw: [u8]) -> Machine fails { std.json.Bad } {
     Machine {
         power: if root.opt_field("saved_state")?.is_some() { .Suspended } else { .Off },
         options: emupilot.machine_options(raw)?,
+        devices: emupilot.device_list(raw)?,
         description: root.str_or("description", "")?,
         id: uuid_key(root.field("id")?.as_str()?),
         name: root.field("name")?.as_str()?,
@@ -95,6 +97,7 @@ fn machine_details(mut v: ui.View<Msg>, s: State, index: u64) {
     if !m.guest.is_empty() {
         text(mut v, m.description, 15.0, TEXT, ui.FACE_REGULAR)
         options_view(mut v, index, m.options)
+        device_rows(mut v, index, m.devices)
         let width = v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 })
         hardware_view(mut v, index, m, width)
         export_view(mut v, m, index, width)

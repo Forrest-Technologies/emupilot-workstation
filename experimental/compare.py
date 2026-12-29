@@ -2652,6 +2652,19 @@ def check_saved():
         saved = folder / "saved.ftvm"
         saved.write_text(json.dumps(config), encoding="utf-8")
         (folder / "café, test.iso").write_bytes(bytes(2048 * 32))
+        original = saved.read_bytes()
+        key = uuid.UUID(config["id"]).hex.encode()
+        reference, _ = run(PROGRAMS[0], "offline-devices", key, folder)
+        expected = json.loads(saved.read_bytes())
+        saved.write_bytes(original)
+        result, _ = run(PROGRAMS[1], "offline-devices", key, folder)
+        edited = json.loads(original)
+        edited["drives"][0]["connect_at_power_on"] = False
+        edited["nics"][0]["connect_at_power_on"] = True
+        if (reference != (b"", b"") or result != reference or json.loads(saved.read_bytes()) != edited
+                or any(expected[k] != edited[k] for k in ("drives", "nics"))):
+            raise ValueError("Offline device edits failed or modified unrelated configuration")
+        saved.write_bytes(original)
         for connected in (True, False):
             png = folder / "screen.png"
             png.unlink(missing_ok=True)
@@ -2663,7 +2676,7 @@ def check_saved():
             if json.loads(saved.read_bytes()) != config:
                 raise ValueError("Unexpected machine file after device edits")
         check_device_rollback(folder, config)
-        return [f"saved-{guest}" for guest in guests] + ["devices", "inspector-monitor", "packed-launch"] + accelerators
+        return [f"saved-{guest}" for guest in guests] + ["devices", "offline-devices", "inspector-monitor", "packed-launch"] + accelerators
 
 
 def check_device_rollback(folder, config):

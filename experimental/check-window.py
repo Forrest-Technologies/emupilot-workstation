@@ -403,6 +403,22 @@ def check_window():
         if active["open_tabs"] != [local] or active["library"] != [str(visible.resolve()), local]:
             raise ValueError("Opening a configuration argument failed to persist its tab")
 
+        # Opening the same VM at the same path isolates the device rows.
+        config = json.loads(profile.read_bytes())
+        config.update(drives=[dict(id="cd0", media=dict(kind="none"), connect_at_power_on=False)],
+                      nics=[dict(id="net0", model="e1000", network=dict(kind="host-only"),
+                                 mac="52:54:00:12:34:56", connect_at_power_on=False, forwards=[])])
+        selected.write_text(json.dumps(config))
+        no_media = render(scan="", args=[selected])
+        config["drives"][0].update(media=dict(kind="image", path="/VMs/café.iso"), connect_at_power_on=True)
+        selected.write_text(json.dumps(config))
+        inserted = render(scan="", args=[selected])
+        config["nics"][0]["connect_at_power_on"] = True
+        selected.write_text(json.dumps(config))
+        connected = render(scan="", args=[selected])
+        if len({no_media, inserted, connected}) != 3 or render(scan="", args=[selected]) != connected:
+            raise ValueError("Machine view failed to distinguish stable media and adapter states")
+
 
 if __name__ == "__main__":
     check_control_fixture()

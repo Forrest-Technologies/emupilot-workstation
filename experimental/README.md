@@ -151,7 +151,10 @@ Shutdown and restart try EmuPilot Tools first, then the QEMU guest agent.
 Shutdown can fall back to the virtual power button. Restart needs guest software.
 Devices can insert or eject an image, toggle saved network adapters,
 send Ctrl+Alt+Del and save a guest PNG. Image and link changes update the
-machine file. Disconnected adapters start with the link down before guest
+machine file. Machine and Settings show the same drive and network controls
+between Options and Hardware as Rust. These edits work while the guest is off
+or suspended. A changed device or a machine locked by another process
+requires reopening the machine before retrying. Disconnected adapters start with the link down before guest
 execution. Send clipboard image to guest becomes available when the guest
 greets the workstation over EmuPilot Tools and sharing is enabled. Only an
 explicit click requests an image from the Mac pasteboard. Files browses guest folders
