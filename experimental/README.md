@@ -178,7 +178,22 @@ toolbar, right Machines pane, bottom tabs, status strip, Home cards and visible 
 Rust desktop measurements. Blood renders at 1180×780 and 680×460. The centered
 600-point cards clip at the minimum width in both builds. Preserve Rust’s
 layout on each platform. Use the crimson palette, pulse drop in the Home
-control, native title and existing status area for experimental branding. Linux archives currently
+control, native title and existing status area for experimental branding.
+
+On Linux with Docker and QEMU, run
+`EMUPILOT_CHECK_LINUX_WINDOW=1 bash experimental/pre-pr.sh origin/develop --require-qemu`.
+Linux CI enables this check on x64 and ARM64. A disposable Debian container
+verifies the Blood compiler identity against the benchmark build and resolves
+the latest wgpu-native release with its SHA-256 digest. It runs the same
+headless geometry, library and restart checks using Vulkan and FreeType.
+The private pasteboard check is macOS only. Interactive desktop behavior
+and hardware acceleration need separate testing.
+
+Linux file dialogs use GTK 3 from the system `/usr/bin/python3` with PyGObject
+(Debian packages `python3-gi` and `gir1.2-gtk-3.0`). They require a desktop
+session. The workstation passes suggested names, starting folders and filters
+as arguments. Canceling returns an empty selection. A missing GTK installation
+or failed dialog reports a chooser error. Linux archives currently
 contain the command-line tools only. Run `./blood-bench` without arguments for
 the build identity. Terminal comparisons respect `NO_COLOR`.
 

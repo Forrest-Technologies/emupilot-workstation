@@ -8,7 +8,7 @@ fn browse(mut m: Machine, path: str) {
     if files_idle(m) { m.files.browse(path) }
 }
 
-priv fn selected_files(raw: [u8]) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+fn selected_files(raw: [u8]) -> Vec<str> fails { std.json.Bad, std.Malformed } {
     let paths = Vec.new<str>()
     let cursor = std.json.Cursor.new(raw)
     while cursor.next_elem()? is .Some(item) {
@@ -22,6 +22,9 @@ priv fn selected_files(raw: [u8]) -> Vec<str> fails { std.json.Bad, std.Malforme
 
 // Keep guest names out of the script and preserve newlines in host paths.
 fn pick_files(name: str) -> Option<Vec<str>> needs { std.sys.Process } {
+    if std.os.linux() {
+        return linux_picker(LinuxPicker { action: if name.is_empty() { "many" } else { "save" }, name: name.clone() })
+    }
     let cmd = std.sys.command("/usr/bin/osascript")
     cmd.args = ["-l", "JavaScript", "-e", "ObjC.import('AppKit')",
         "-e", "function run(argv) {",
@@ -41,7 +44,7 @@ fn finish_picker(mut m: Machine, result: Option<Vec<str>>) {
     let .Some(choice) = m.picker.clone() else { return }
     m.picker = .None
     let .Some(paths) = result else {
-        m.files.problem = "Could not open the macOS file dialog."
+        m.files.problem = "Could not open the file dialog."
         return
     }
     if paths.is_empty() { return }

@@ -84,7 +84,7 @@ priv fn suggestion(path: str, label: str) -> Option<u64> {
 }
 
 fn pick_iso() -> Msg needs { std.sys.Fs, std.sys.Process } {
-    let .Some(path) = picker("POSIX path of (choose file of type {\"iso\"})") else { return .PickerFailed }
+    let .Some(path) = picker(.Iso, "") else { return .PickerFailed }
     if path.is_empty() { return .Dismiss }
     let index = suggestion(path, read_label(path) ?? "")
     .Media { path: move path, suggestion: index }
@@ -171,11 +171,94 @@ fn choices(mut v: ui.View<Msg>, s: State, nic: bool) {
     }
 }
 
+// Keep the Rust control bounds when the host's default font has wider glyphs.
+priv fn form_size(mut v: ui.View<Msg>, title: str, available: f32) -> f32 {
+    let measured = v.measure_text(title, ui.Font.sized(15.0, ui.FACE_REGULAR))
+    if measured > available { return 15.0 * available / measured }
+    15.0
+}
+
+priv fn form_label(mut v: ui.View<Msg>, label: str, width: f32) {
+    let size = form_size(mut v, label, width)
+    let style = v.style(ui.Style { color: .Some(ink(TEXT)), font: ui.Font.sized(size, ui.FACE_REGULAR) })
+    v.text_box(label, label, .Fixed(width), .Hug, style)
+}
+
+// Logical widths from the desktop ComboBox at 15 pt and 1x. Keep the
+// click target and popup anchor independent of the platform font.
+priv fn selector_width(title: str, index: u64) -> f32 {
+    if index == 7 { return 100.0 }
+    if index != 6 && index != 8 { return 0.0 }
+    match title {
+        "Windows 11 ARM64 · ARM64" => 222.5625,
+        "Windows 11 x64 · x64" => 174.5625,
+        "Windows 10 x64 · x64" => 174.5625,
+        "Windows Server 2025 · x64" => 209.5625,
+        "Windows Server 2022 · x64" => 209.5625,
+        "Windows 8.1 x64 · x64" => 178.5625,
+        "Windows 7 x64 · x64" => 165.5625,
+        "Windows 7 32-bit · x64" => 180.5625,
+        "Windows XP · x64" => 145.5625,
+        "Windows 2000 · x64" => 163.5625,
+        "Windows 95, 98 and Me · x64" => 223.5625,
+        "Ubuntu 64-bit ARM · ARM64" => 216.5625,
+        "Debian 64-bit ARM · ARM64" => 213.5625,
+        "Fedora 64-bit ARM · ARM64" => 212.5625,
+        "Red Hat Enterprise Linux 64-bit ARM · ARM64" => 331.5625,
+        "openSUSE 64-bit ARM · ARM64" => 233.5625,
+        "Alpine Linux ARM64 · ARM64" => 223.5625,
+        "Other Linux 64-bit ARM · ARM64" => 246.5625,
+        "Ubuntu 64-bit · x64" => 157.5625,
+        "Debian 64-bit · x64" => 154.5625,
+        "Arch Linux 64-bit · x64" => 178.5625,
+        "openSUSE 64-bit · x64" => 174.5625,
+        "Fedora 64-bit · x64" => 153.5625,
+        "Red Hat Enterprise Linux 64-bit · x64" => 272.5625,
+        "Alpine Linux · x64" => 146.5625,
+        "Other Linux 64-bit · x64" => 187.5625,
+        "FreeBSD 64-bit ARM · ARM64" => 223.5625,
+        "OpenBSD 64-bit ARM · ARM64" => 231.5625,
+        "NetBSD 64-bit ARM · ARM64" => 218.5625,
+        "FreeBSD 64-bit · x64" => 164.5625,
+        "OpenBSD 64-bit · x64" => 172.5625,
+        "NetBSD 64-bit · x64" => 159.5625,
+        "Darwin and PureDarwin 64-bit · x64" => 269.5625,
+        "Solaris and illumos · x64" => 187.5625,
+        "Haiku 64-bit · x64" => 144.5625,
+        "ReactOS · x64" => 119.5625,
+        "TempleOS · x64" => 131.5625,
+        "MS-DOS and FreeDOS · x64" => 210.5625,
+        "Other, on an older PC · x64" => 207.5625,
+        "Other 64-bit ARM · ARM64" => 205.5625,
+        "Other 64-bit · x64" => 146.5625,
+        "VirtIO (fastest, needs driver on Windows)" => 302.6875,
+        "Intel e1000e" => 112.3125,
+        "USB Ethernet" => 116.875,
+        "vmxnet3" => 100.0,
+        "Intel 82576 (igb, as in servers)" => 226.6875,
+        "Intel e1000 (Windows Vista and 7)" => 256.6875,
+        "Intel e1000 82545EM (macOS and Darwin)" => 315.6875,
+        "Intel PRO/100 (i82559)" => 183.6875,
+        "Realtek RTL8139 (Windows 2000 and XP)" => 305.6875,
+        "AMD PCnet (DOS, Windows 98 and TempleOS)" => 340.6875,
+        "DEC 21143 Tulip (systems of the nineties)" => 304.6875,
+        "NE2000 on PCI (small and self-made systems)" => 327.6875,
+        "NE2000 on ISA, port 0x300 and IRQ 10 (DOS)" => 332.6875,
+        _ => 0.0,
+    }
+}
+
+test "Create selectors have desktop measurements for every guest and network adapter" {
+    for profile in emupilot.catalog() { assert selector_width(guest_name(profile), 6) >= 100.0 }
+    for item in options(true, false) { assert selector_width(item.split("|")[1], 8) >= 100.0 }
+}
+
 fn selector(mut v: ui.View<Msg>, title: str, index: u64) {
     let style = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(0x6e2035)), radius: 3.0 })
-    v.row(title, ui.Box { w: if index == 7 { .Fixed(100.0) } else { .Hug }, h: .Fixed(28.0), align: .Center, gap: if index == 8 { 1.0 } else { 2.0 }, style, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-        text(mut v, title, 15.0, TEXT, ui.FACE_REGULAR)
-        if index == 7 { v.space() }
+    let width = selector_width(title, index)
+    v.row(title, ui.Box { w: if width > 0.0 { .Fixed(width) } else { .Hug }, h: .Fixed(28.0), align: .Center, gap: 2.0, style, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        if width > 0.0 { form_label(mut v, title, width - 22.0) }
+        else { text(mut v, title, 15.0, TEXT, ui.FACE_REGULAR) }
         symbol(mut v, "chevron.down", 12.0, TEXT)
     }
     v.on_click(.Menu { index })
@@ -208,7 +291,8 @@ priv fn combo(mut v: ui.View<Msg>, d: emupilot.Draft, arm: bool, nic: bool) {
                 break
             }
         }
-        text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR)
+        let size = if nic && std.os.linux() { 13.0 } else { 15.0 }
+        text(mut v, label, size, TEXT, ui.FACE_REGULAR)
     }
 }
 
@@ -248,19 +332,27 @@ priv fn slider(mut v: ui.View<Msg>, number: Option<NumberEdit>, label: str, cont
 
 priv fn buttons(mut v: ui.View<Msg>, label: str, current: str, control: u64, choices: Vec<str>) {
     v.row(label, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR)
+        form_label(mut v, label, if control == 5 { 59.5 } else { 65.3125 })
         for item in choices {
             let fields = item.split("|")
-            button(mut v, fields[1], current == fields[0], .Change { control, value: fields[0].clone() })
+            let action = Msg.Change { control, value: fields[0].clone() }
+            let selected = current == fields[0]
+            let width: f32 = match fields[0] {
+                "none" => 45.3125, "nat" => 37.3125, "host-only" => 72.1875, "lan-segment" => 98.875,
+                "bios" => 41.84375, "uefi" => 37.75, "uefi-secure" => 90.875, _ => 0.0,
+            }
+            if width > 0.0 { form_button(mut v, fields[1], width, selected, move action) }
+            else { button(mut v, fields[1], selected, move action) }
         }
     }
 }
 
-priv fn form_button(mut v: ui.View<Msg>, title: str, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(ink(PANEL)), color: .Some(ink(TEXT)),
+priv fn form_button(mut v: ui.View<Msg>, title: str, width: f32, selected: bool, move msg: Msg) {
+    let size = form_size(mut v, title, width - 8.0)
+    let style = v.style(ui.Style { bg: .Some(ink(if selected { ACTIVE } else { PANEL })), color: .Some(ink(TEXT)),
         hover_bg: .Some(ink(0x6e2035)), radius: 3.0, pad: ui.Insets.xy(4.0, 1.0),
-        font: ui.Font.sized(14.8, ui.FACE_REGULAR) })
-    v.button_box(title, title, .Hug, .Fixed(28.0), style, move msg)
+        font: ui.Font.sized(size, ui.FACE_REGULAR) })
+    v.button_box(title, title, .Fixed(width), .Fixed(28.0), style, move msg)
 }
 
 fn create_page(mut v: ui.View<Msg>, s: State) {
@@ -274,7 +366,7 @@ fn create_page(mut v: ui.View<Msg>, s: State) {
         text(mut v, "Guest OS", 15.0, TEXT, ui.FACE_REGULAR)
     }
     v.row("name", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
-        text(mut v, "Name", 15.0, TEXT, ui.FACE_REGULAR)
+        form_label(mut v, "Name", 40.3)
         v.field("input", "Name", d.name, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value => Msg.DraftName { value: move value } }
     }
     slider(mut v, s.number, "CPU cores", 0, d.cores, 1, s.cpus)
@@ -305,7 +397,7 @@ fn create_page(mut v: ui.View<Msg>, s: State) {
         }
     }
     if s.ready { account_form(mut v, s) }
-    else { form_button(mut v, "Choose installation ISO", .Install) }
+    else { form_button(mut v, "Choose installation ISO", 164.8, false, .Install) }
     if !s.ready && !d.iso.is_empty() {
         text(mut v, d.iso, 15.0, TEXT, ui.FACE_REGULAR)
         if s.suggestion is .Some(index) {
@@ -316,7 +408,7 @@ fn create_page(mut v: ui.View<Msg>, s: State) {
         } else { text(mut v, "Unknown disc. Choose a guest OS or a generic profile above.", 15.0, TEXT, ui.FACE_REGULAR) }
         button(mut v, "Remove ISO", false, .Media { path: "", suggestion: .None })
     }
-    form_button(mut v, "Create machine", .Submit)
+    form_button(mut v, "Create machine", 114.3, false, .Submit)
 }
 
 test "Guest change keeps custom names and media, resets the machine choices" {

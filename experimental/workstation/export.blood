@@ -38,7 +38,7 @@ fn request_export(mut s: State, index: u64, disk: Option<str>) {
 }
 
 priv fn choose_export(single: bool) -> Option<str> needs { std.sys.Process } {
-    if !single { return picker("POSIX path of (choose folder)") }
+    if !single { return picker(.Folder, "") }
     let .Some(paths) = pick_files("disk.qcow2") else { return .None }
     if paths.is_empty() { return .Some("") }
     .Some(paths[0].clone())

@@ -9,13 +9,13 @@ fn device_action(mut vm: emupilot.Vm, mut items: Vec<emupilot.Device>, action: D
         .Image => return "Requires EmuPilot Tools and clipboard sharing",
         .List => items = vm.devices() ?? { return "Could not read the machine devices." },
         .Insert(i) => {
-            let .Some(path) = picker("POSIX path of (choose file)") else { return "Could not open the image picker." }
+            let .Some(path) = picker(.Image, "") else { return "Could not open the image picker." }
             if !path.is_empty() { return vm.change_device(i, path) }
         },
         .Eject(i) | .Link(i) => return vm.change_device(i, ""),
         .Keys => { vm.ctrl_alt_del() ?? { return "QEMU could not send Ctrl+Alt+Del." } },
         .Capture => {
-            let .Some(path) = picker("POSIX path of (choose file name default name \"screen.png\")") else {
+            let .Some(path) = picker(.Screenshot, "") else {
                 return "Could not open the screenshot dialog."
             }
             if !path.is_empty() { vm.screenshot(path) ?? { return "QEMU could not save the screenshot." } }

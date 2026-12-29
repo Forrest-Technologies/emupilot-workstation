@@ -105,17 +105,41 @@ priv fn selected_path(out: str) -> Option<str> {
     .Some(out[0..out.len() - 1].clone())
 }
 
-fn picker(script: str) -> Option<str> needs { std.sys.Process } {
+@derive(Copy, Eq)
+enum Panel { Folder, Machine, Image, Import, Iso, Screenshot }
+
+fn picker(panel: Panel, directory: str) -> Option<str> needs { std.sys.Process } {
+    if std.os.linux() {
+        let (action, name, types) = match panel {
+            .Folder => ("folder", "", ""),
+            .Machine => ("open", "", "ftvm"),
+            .Image => ("open", "", ""),
+            .Import => ("open", "", "vmx ovf ova vmdk vhdx vhd vdi qcow2 raw img"),
+            .Iso => ("open", "", "iso"),
+            .Screenshot => ("save", "screen.png", ""),
+        }
+        let .Some(paths) = linux_picker(LinuxPicker { action, name, extensions: types, directory: directory.clone() }) else { return .None }
+        if paths.is_empty() { return .Some("") }
+        if paths.len() != 1 { return .None }
+        return .Some(paths[0].clone())
+    }
+    let script = match panel {
+        .Folder => "POSIX path of (choose folder)",
+        .Machine => "POSIX path of (choose file of type {\"ftvm\"})",
+        .Image => "POSIX path of (choose file)",
+        .Import => "POSIX path of (choose file of type {\"vmx\",\"ovf\",\"ova\",\"vmdk\",\"vhdx\",\"vhd\",\"vdi\",\"qcow2\",\"raw\",\"img\"})",
+        .Iso => "POSIX path of (choose file of type {\"iso\"})",
+        .Screenshot => "POSIX path of (choose file name default name \"screen.png\")",
+    }
     let cmd = std.sys.command("/usr/bin/osascript")
     cmd.args = ["-e", "try", "-e", script.clone(), "-e", "on error number -128", "-e", "return \"\"", "-e", "end try"]
     let result = std.sys.Process.run(cmd) ?? { return .None }
     selected_path(result.stdout)
 }
 
-fn choose(folder: bool) -> Msg needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
-    let script = if folder { "POSIX path of (choose folder)" }
-                 else { "POSIX path of (choose file of type {\"ftvm\"})" }
-    let .Some(path) = picker(script) else { return .PickerFailed }
+fn choose(folder: bool, directory: str) -> Msg needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let panel = if folder { Panel.Folder } else { Panel.Machine }
+    let .Some(path) = picker(panel, directory) else { return .PickerFailed }
     if path.is_empty() { return .Dismiss }
     if folder { return .Chosen { folder, items: load_library(path, true) } }
     let machine = read_machine(path) ?? { return .Chosen { folder, items: [] } }

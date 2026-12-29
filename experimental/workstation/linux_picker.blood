@@ -1,0 +1,49 @@
+namespace workstation
+
+struct LinuxPicker {
+    action: str,
+    name: str = "",
+    extensions: str = "",
+    directory: str = "",
+}
+
+// Use separate arguments so guest names and directories stay out of the script.
+// GTK 3 filename patterns support * and ? but not bracket expressions.
+fn linux_picker(request: LinuxPicker) -> Option<Vec<str>> needs { std.sys.Process } {
+    if request.directory.contains(std.text.from_scalar(0)) || request.name.contains("/") || request.name.contains(std.text.from_scalar(0)) { return .None }
+    let script = std.text.join([
+        "import sys, json, gi, itertools",
+        "gi.require_version('Gtk', '3.0')",
+        "from gi.repository import Gtk",
+        "mode, name, extensions, directory = sys.argv[1:]",
+        "actions = Gtk.FileChooserAction",
+        "action = dict(folder=actions.SELECT_FOLDER, save=actions.SAVE, open=actions.OPEN, many=actions.OPEN)[mode]",
+        "panel = Gtk.FileChooserNative.new('EmuPilot Blood · Experimental', None, action, None, None)",
+        "panel.set_local_only(True)",
+        "if directory.startswith('/'): panel.set_current_folder(directory)",
+        "if mode == 'save':",
+        "    panel.set_do_overwrite_confirmation(True)",
+        "    panel.set_current_name(name)",
+        "if mode == 'many': panel.set_select_multiple(True)",
+        "if extensions:",
+        "    filt = Gtk.FileFilter()",
+        "    filt.set_name(', '.join(extensions.split()))",
+        "    for ext in extensions.split():",
+        "        for variant in itertools.product(*(set((c, c.upper())) for c in ext)):",
+        "            filt.add_pattern('*.' + ''.join(variant))",
+        "    panel.add_filter(filt)",
+        "result = panel.run()",
+        "if result == Gtk.ResponseType.ACCEPT:",
+        "    paths = panel.get_filenames()",
+        "    if not paths: sys.exit(1)",
+        "elif result in (Gtk.ResponseType.CANCEL, Gtk.ResponseType.DELETE_EVENT): paths = []",
+        "else: sys.exit(1)",
+        "print(json.dumps(paths))",
+    ], "\n")
+    let cmd = std.sys.command("/usr/bin/python3")
+    cmd.args = ["-I", "-c", move script, request.action.clone(), request.name.clone(),
+        request.extensions.clone(), request.directory.clone()]
+    let result = std.sys.run_bytes(cmd, 1048576) ?? { return .None }
+    if result.status != (.Code { code: 0 }) || result.truncated { return .None }
+    try selected_files(result.stdout)
+}

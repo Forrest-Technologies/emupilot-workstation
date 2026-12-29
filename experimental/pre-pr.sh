@@ -45,8 +45,15 @@ PYTHON
             echo 'Home and Create geometry, private pasteboard conversion, library render and restart checks failed.' | tee -a "$report"
             outcome=1
         fi
+    elif [[ $(uname -s) == Linux && ${EMUPILOT_CHECK_LINUX_WINDOW:-0} == 1 ]]; then
+        if bash experimental/check-linux-window.sh; then
+            echo 'Linux Vulkan Home and Create geometry, library and restart checks passed.' | tee -a "$report"
+        else
+            echo 'Linux Vulkan workstation check failed.' | tee -a "$report"
+            outcome=1
+        fi
     else
-        echo 'Native workspace geometry and Metal render comparisons skipped on this host.' | tee -a "$report"
+        echo 'Native workspace rendering and geometry skipped on this host.' | tee -a "$report"
     fi
 else
     echo 'Build or comparison failed. No passing result for this run.' | tee -a "$report"

@@ -128,7 +128,53 @@ fn button(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg) {
     v.button_box(label, label, .Hug, .Fixed(28.0), style, move msg)
 }
 
+// The Linux symbol font substitutes bullets for several workstation actions.
+// Draw those actions in their existing boxes, without depending on emoji fonts.
+priv fn glyph_path(mut c: ui.canvas.Ctx, stroke: ui.canvas.StrokeStyle, points: Vec<(f32, f32)>) {
+    for i in 1..points.len() {
+        let (x, y) = points[i - 1]
+        let (u, w) = points[i]
+        c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(u, w), stroke)
+    }
+}
+
 fn symbol(mut v: ui.View<Msg>, name: str, size: f32, color: u32) {
+    if std.os.linux() && (name == "person.crop.circle" || name == "sidebar.right" ||
+        name == "rectangle.bottomthird.inset.filled" || name == "magnifyingglass" ||
+        name == "desktopcomputer" || name == "folder.fill" || name == "square.and.arrow.down") {
+        v.canvas_static(name, ui.Size { w: size, h: size }) { mut c =>
+            let pen = ui.canvas.StrokeStyle { width: 1.7, ink: ink(color) }
+            match name {
+                "person.crop.circle" => {
+                    c.arc(ui.canvas.Pt.new(12.0, 12.0), 9.0, 0.0, 6.283185, pen)
+                    c.arc(ui.canvas.Pt.new(12.0, 9.0), 2.8, 0.0, 6.283185, pen)
+                    c.arc(ui.canvas.Pt.new(12.0, 20.0), 5.9, 3.4, 6.02, pen)
+                },
+                "magnifyingglass" => {
+                    c.arc(ui.canvas.Pt.new(7.0, 7.0), 5.0, 0.0, 6.283185, pen)
+                    glyph_path(mut c, pen, [(10.5,10.5), (16.0,16.0)])
+                },
+                "folder.fill" => glyph_path(mut c, pen, [(2.0,5.0), (9.0,5.0), (11.0,7.0), (22.0,7.0),
+                    (22.0,19.0), (2.0,19.0), (2.0,5.0)]),
+                "square.and.arrow.down" => {
+                    glyph_path(mut c, pen, [(3.0,12.0), (3.0,20.0), (21.0,20.0), (21.0,12.0)])
+                    glyph_path(mut c, pen, [(12.0,3.0), (12.0,15.0)])
+                    glyph_path(mut c, pen, [(7.0,10.0), (12.0,15.0), (17.0,10.0)])
+                },
+                "desktopcomputer" => {
+                    glyph_path(mut c, pen, [(2.0,4.0), (22.0,4.0), (22.0,16.0), (2.0,16.0), (2.0,4.0)])
+                    glyph_path(mut c, pen, [(12.0,16.0), (12.0,20.0)])
+                    glyph_path(mut c, pen, [(7.0,20.0), (17.0,20.0)])
+                },
+                _ => {
+                    glyph_path(mut c, pen, [(3.0,5.0), (21.0,5.0), (21.0,19.0), (3.0,19.0), (3.0,5.0)])
+                    if name == "sidebar.right" { glyph_path(mut c, pen, [(15.0,5.0), (15.0,19.0)]) }
+                    else { glyph_path(mut c, pen, [(3.0,14.0), (21.0,14.0)]) }
+                },
+            }
+        }
+        return
+    }
     v.system_symbol(name, name, size, size - 4.0, 1, .Color { color: ink(color) })
 }
 
@@ -464,7 +510,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SaveFailed => s.status = "Could not save workspace. Check folder permissions and available space.",
         .Reopen { value } => { s.reopen = value; s.save_preferences = true },
         .ClosePolicy { choice } => { s.on_close = choice; s.save_preferences = true },
-        .PickerFailed => s.status = "Could not open the macOS selection dialog. Check permissions and try again.",
+        .PickerFailed => s.status = "Could not open the selection dialog. Check permissions and try again.",
         .Choose { folder } => s.chooser = .Some(folder),
         .Chosen { folder, items } => accept(mut s, folder, items),
         .Home => select(mut s, .None),
@@ -752,20 +798,29 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                 state.busy = false
                 let _ = runner.send(mut state, ui.app.MAIN, move result, on)
             }
-            if state.installing {
+            if state.installing || state.chooser.is_some() {
+                let iso = state.installing
+                let scan = state.chooser ?? false
                 state.installing = false
-                let result = pick_iso()
+                state.chooser = .None
+                state.busy = true
+                let result = provide { std.tasks.PoolTasks } {
+                    scope {
+                        let job = fork { if iso { pick_iso() } else { choose(scan, folder) } }
+                        while !job.is_finished() {
+                            if !next_frame(mut runner, mut state, small) { break }
+                            step_machines(mut runner, mut state, mut sessions)
+                        }
+                        job.join_ok()
+                    }
+                }
+                state.busy = false
                 let _ = runner.send(mut state, ui.app.MAIN, move result, on)
             }
             if state.refreshing {
                 state.refreshing = false
                 let items = discover(folder)
                 let _ = runner.send(mut state, ui.app.MAIN, .Refreshed { items: move items }, on)
-            }
-            if state.chooser is .Some(folder) {
-                state.chooser = .None
-                let result = choose(folder)
-                let _ = runner.send(mut state, ui.app.MAIN, move result, on)
             }
         }
         if save(state, folder) { 0u8 } else { 1u8 }

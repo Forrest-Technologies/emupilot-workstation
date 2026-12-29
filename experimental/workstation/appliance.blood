@@ -129,7 +129,7 @@ fn check_destination(mut s: State) -> bool needs { std.sys.Fs } {
 priv fn perform_import(job: ImportJob, review: Option<Review>, root: str, arm: bool) -> (Option<Review>, Option<Machine>, str)
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     if job == .Pick {
-        let .Some(path) = picker("POSIX path of (choose file of type {\"vmx\",\"ovf\",\"ova\",\"vmdk\",\"vhdx\",\"vhd\",\"vdi\",\"qcow2\",\"raw\",\"img\"})")
+        let .Some(path) = picker(.Import, root)
             else { return (.None, .None, "Could not open the file chooser.") }
         if path.is_empty() { return (.None, .None, "") }
         let spec: Option<emupilot.Appliance> = try emupilot.read_appliance(path, arm)
@@ -139,7 +139,7 @@ priv fn perform_import(job: ImportJob, review: Option<Review>, root: str, arm: b
     let .Some(r) = review else { return (.None, .None, "") }
     let next = r.clone()
     if job == .Browse {
-        let .Some(path) = picker("POSIX path of (choose folder)") else { return (.Some(move next), .None, "Could not choose folder.") }
+        let .Some(path) = picker(.Folder, r.folder) else { return (.Some(move next), .None, "Could not choose folder.") }
         if !path.is_empty() { next.folder = path.clone(); next.check_folder = true; next.invalid_folder = false }
         return (.Some(move next), .None, "")
     }

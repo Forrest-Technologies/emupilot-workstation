@@ -1,8 +1,9 @@
-"""Exercise the macOS Metal window using private, disposable library fixtures."""
+"""Exercise the Metal or Linux Vulkan window using private, disposable library fixtures."""
 import json
 import os
 from pathlib import Path
 import struct
+import sys
 import subprocess
 import tempfile
 import zlib
@@ -31,8 +32,13 @@ def check_control_fixture():
 def check_geometry(preview, width, height, create=False):
     """Match desktop workspace_geometry in logical points, ignoring glyph rasterization."""
     bitmap = preview.with_suffix(".bmp")
-    subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", preview, "--out", bitmap],
-                   check=True, timeout=15, stdout=subprocess.DEVNULL)
+    if sys.platform == "linux":
+        from PIL import Image
+        with Image.open(preview) as image:
+            image.convert("RGB").save(bitmap)
+    else:
+        subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", preview, "--out", bitmap],
+                       check=True, timeout=15, stdout=subprocess.DEVNULL)
     data = bitmap.read_bytes()
     offset = struct.unpack_from("<I", data, 10)[0]
     w, h, planes, bits = struct.unpack_from("<iiHH", data, 18)
@@ -179,8 +185,9 @@ def check_window():
         check_geometry(preview, 680, 460)
         empty = render()
         check_geometry(preview, 1180, 780)
-        check_clipboard_conversion(preview)
-        check_guest_clipboard(preview)
+        if sys.platform == "darwin":
+            check_clipboard_conversion(preview)
+            check_guest_clipboard(preview)
         selected = library / "machine.ftvm"
         selected.symlink_to(source / "missing.ftvm")
         broken = render()

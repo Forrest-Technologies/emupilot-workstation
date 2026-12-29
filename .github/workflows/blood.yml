@@ -55,6 +55,7 @@ jobs:
           fi
       - name: Review changed inputs and compare both builds
         env:
+          EMUPILOT_CHECK_LINUX_WINDOW: "1"
           BASE: ${{ github.event.pull_request.base.sha || (github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'develop') && github.event.before) || 'origin/develop' }}
         run: |
           if [[ "$BASE" =~ ^0+$ ]]; then BASE=origin/develop; fi
