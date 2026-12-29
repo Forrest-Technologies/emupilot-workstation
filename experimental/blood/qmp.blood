@@ -46,6 +46,10 @@ priv fn check_inspector(mut vm: Vm, expected: str) fails { std.sys.IoError, std.
             fail std.Malformed { at: 5 }
         }
     }
+    let overview = vm.inspect_hardware(.Overview)
+    if !overview.contains("CPU 0  PC 0x") || !overview.contains("  SP 0x") || !overview.ends_with(" registers") {
+        fail std.Malformed { at: 11 }
+    }
     let objects = vm.inspect_hardware(.Objects)
     if !objects.starts_with("/machine\n") || objects.split("\n").len() > 257 { fail std.Malformed { at: 10 } }
     let map = vm.inspect_hardware(.MemoryMap)

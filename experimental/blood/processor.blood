@@ -1,0 +1,72 @@
+namespace emupilot
+
+priv fn segment_base(report: str, segment: str) -> u64 {
+    for line in report.split("\n") {
+        if !line.starts_with(segment) { continue }
+        let parts = line.split("=")
+        if parts.len() < 2 { return 0 }
+        let words = std.text.split_whitespace(parts[1])
+        if words.len() < 2 { return 0 }
+        return std.num.parse_u64_radix(words[1], 16) ?? 0
+    }
+    0
+}
+
+fn processor_line(cpu: u64, report: str) -> str {
+    let values = std.Map.new<str, u64>()
+    let count: u64 = 0
+    for i in 0..report.len() {
+        if report.byte(i) != 61 { continue }
+        let end = i
+        while end > 0 && report.byte(end - 1) == 32 { end -= 1 }
+        let start = end
+        while start > 0 && (std.text.is_ascii_alnum(report.byte(start - 1)) || report.byte(start - 1) == 95) { start -= 1 }
+        if start == end { continue }
+        let at = i + 1
+        while at < report.len() && report.byte(at) == 32 { at += 1 }
+        let limit = at
+        while limit < report.len() && std.text.is_ascii_hexdigit(report.byte(limit)) { limit += 1 }
+        if limit - at < 8 || limit - at > 16 { continue }
+        let name = std.text.lower(report[start..end])
+        let value = std.num.parse_u64_radix(report[at..limit], 16) ?? { continue }
+        count += 1
+        if (try values.get(name)).is_err() { values.insert(move name, value) }
+    }
+    let pc = values.get("pc") ?? values.get("rip") ??
+        ((segment_base(report, "CS") & 0xffffffff) + ((values.get("eip") ?? 0) & 0xffffffff)) & 0xffffffff
+    let sp = values.get("sp") ?? values.get("rsp") ??
+        ((segment_base(report, "SS") & 0xffffffff) + ((values.get("esp") ?? 0) & 0xffffffff)) & 0xffffffff
+    "CPU $cpu  PC 0x${std.text.fmt_hex_u64(pc, 16)}  SP 0x${std.text.fmt_hex_u64(sp, 16)}  $count registers"
+}
+
+fn processor_overview(mut vm: Vm) -> str {
+    let h = hardware(vm.config) ?? { return "Could not read processor configuration." }
+    let cpus = h.cores * h.sockets
+    let arch = if h.arm { "ARM64" } else { "x64" }
+    let engine = match vm.accelerator {
+        "tcg" => "Software emulation",
+        "hvf" => "Hardware virtualization (Hypervisor.framework)",
+        "kvm" => "Hardware virtualization (KVM)",
+        "whpx" => "Hardware virtualization (Windows Hypervisor Platform)",
+        _ => "Unavailable",
+    }
+    let lines: Vec<str> = ["$cpus processors · $arch · $engine"]
+    if vm.accelerator == "tcg" {
+        lines.push("Instruction stepping and register editing are unavailable in Blood.")
+    } else {
+        lines.push("The active accelerator provides read-only processor state.")
+    }
+    for cpu in 0..cpus {
+        let report = vm.inspect_hardware(.CpuRegisters(cpu))
+        if report == "Hardware inspection failed." { return move report }
+        lines.push(processor_line(cpu, report))
+    }
+    std.text.join(lines, "\n")
+}
+
+test "Processor overview handles segmented registers, wide values and repeated names" {
+    assert processor_line(2, "CS =0008 fffffff0 ffffffff\nSS =0010 00002000 ffffffff\nEIP=00000020 ESP=00000100") ==
+        "CPU 2  PC 0x0000000000000010  SP 0x0000000000002100  2 registers"
+    assert processor_line(0, "PC=fffffffffffffff0 SP = 0000000012345678 PC=abcdef01 BAD=12345678912345678") ==
+        "CPU 0  PC 0xfffffffffffffff0  SP 0x0000000012345678  3 registers"
+}

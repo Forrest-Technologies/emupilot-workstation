@@ -77,7 +77,9 @@ power states. Enter a zero-based CPU number to read its registers. PCI
 devices lists controllers and their assigned address ranges, including
 devices behind bridges. The detailed Memory map filters the address space
 and sorts regions. Hardware objects follows the Rust limits of three levels
-below /machine and 256 entries. Other advanced controls remain open.
+below /machine and 256 entries. Processor overview shows the active
+accelerator and each CPU's program counter, stack pointer and register
+count. Blood cannot yet step instructions or edit registers.
 
 While powered off, Machine Settings can adjust cores per socket, memory,
 sound, acceleration, graphics adapter, firmware and the x86 board. An IDE

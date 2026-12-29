@@ -2107,6 +2107,7 @@ def compare_live_reports(binary, machine, cwd):
     commands = [
         {"execute": "qmp_capabilities"},
         {"execute": "query-pci"},
+        {"execute": "human-monitor-command", "arguments": {"command-line": "info registers", "cpu-index": 0}},
         {"execute": "human-monitor-command", "arguments": {"command-line": "info mtree -f"}},
         {"execute": "quit"},
     ]
@@ -2116,14 +2117,19 @@ def compare_live_reports(binary, machine, cwd):
         input="".join(json.dumps(command) + "\n" for command in commands).encode(),
         cwd=cwd, capture_output=True, check=True, timeout=30)
     replies = [obj["return"] for obj in map(json.loads, proc.stdout.splitlines()) if "return" in obj]
-    if proc.stderr or len(replies) != len(commands) or not replies[1] or "FlatView #" not in replies[2]:
+    if proc.stderr or len(replies) != len(commands) or not replies[1] or not replies[2] or "FlatView #" not in replies[3]:
         raise ValueError(f"Unexpected inspector replies or diagnostics from {binary}: {proc.stderr[:180]!r}")
     compare("inspect-pci", json.dumps(replies[1]).encode(), cwd=cwd)
-    compare("inspect-map", replies[2].encode(), cwd=cwd)
+    compare("inspect-processor", replies[2].encode(), cwd=cwd)
+    compare("inspect-map", replies[3].encode(), cwd=cwd)
 
 
 def compare_inspector():
     """Apply both inspectors to the same transport replies."""
+    for dump in [b"", b"CS =0008 fffffff0 ffffffff\nSS =0010 00002000 ffffffff\nEIP=00000020 ESP=00000100",
+                 b"PC=fffffffffffffff0 SP = 0000000012345678 PC=abcdef01 BAD=12345678912345678",
+                 b"RIP=0123456789abcdef rsp=abcdef01"]:
+        compare("inspect-processor", dump)
     compare("inspect-pci", b"[]")
     devices = [
         dict(bus=1, slot=i, function=2, class_info={"class": code}, qdev_id="",

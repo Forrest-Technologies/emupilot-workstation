@@ -76,12 +76,24 @@ fn snapshot(input: &str) -> Result<(), String> {
 }
 
 mod inspector {
-    use emupilot_core::hardware::{Kind, Property, Region};
+    use emupilot_core::hardware::{Kind, Property, Region, Registers};
     use serde_json::Value;
 
     include!(concat!(env!("OUT_DIR"), "/inspector.rs"));
 
     pub fn report(mode: &str, input: &str) -> String {
+        if mode == "inspect-processor" {
+            let registers = Registers {
+                text: input.to_owned(),
+                values: parse_registers(input),
+            };
+            return format!(
+                "CPU 0  PC {:#018x}  SP {:#018x}  {} registers",
+                registers.position(),
+                registers.stack(),
+                registers.values.len()
+            );
+        }
         if mode == "inspect-map" {
             return memory_map(&parse_map(input, false));
         }
@@ -129,7 +141,7 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
-        "inspect-pci" | "inspect-map" | "inspect-property" => print!("{}", inspector::report(&mode, text())),
+        "inspect-processor" | "inspect-pci" | "inspect-map" | "inspect-property" => print!("{}", inspector::report(&mode, text())),
         "import-review" | "import-machine" => {
             let spec = emupilot_core::ovf::Import::read(std::path::Path::new(text())).unwrap();
             if mode == "import-machine" {

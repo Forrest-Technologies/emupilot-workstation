@@ -2,6 +2,7 @@ namespace emupilot
 
 // A single owner keeps the QMP pipe and the machine lock until QEMU exits.
 pub linear struct Vm {
+    accelerator: str,
     child: std.sys.IoChild,
     qemu: Qemu,
     guard: std.sys.Fs.Lock,
@@ -132,7 +133,10 @@ priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, director
         clear_run(directory)
         return .Err("Could not start QEMU.")
     }
-    let vm = Vm { qemu: qemu.clone(), path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
+    let accelerator = for i in 1..cmd.args.len() {
+        if cmd.args[i - 1] == "-accel" { break cmd.args[i].split(",")[0].clone() }
+    } else { "" }
+    let vm = Vm { accelerator: move accelerator, qemu: qemu.clone(), path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
     let greeting: Option<str> = try response(mut vm.child, mut vm.pending, mut vm.ports, 0)
     if greeting.is_some() {
         let caps: Option<str> = try vm.command("qmp_capabilities")
@@ -443,10 +447,11 @@ fn Qemu.require_image_tool(qemu: Qemu) needs { std.sys.Process }
 }
 
 @derive(Copy, Eq)
-pub enum Inspection { Objects, MemoryMap, PciDevices, CpuRegisters(u64), Registers, Processors, Devices, Pci, Memory, Disks, Network }
+pub enum Inspection { Overview, Objects, MemoryMap, PciDevices, CpuRegisters(u64), Registers, Processors, Devices, Pci, Memory, Disks, Network }
 
 pub fn Vm.inspect_hardware(mut vm: Vm, view: Inspection) -> str {
     let command = match view {
+        .Overview => { return processor_overview(mut vm) },
         .Objects => { return hardware_objects(mut vm) ?? "Hardware inspection failed." },
         .MemoryMap => "info mtree -f",
         .PciDevices => {

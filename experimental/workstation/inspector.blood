@@ -15,8 +15,33 @@ fn inspector_view(mut v: ui.View<Msg>, s: State, index: u64) {
         return
     }
     let items: Vec<(str, emupilot.Inspection)> = [("Registers", .Registers), ("Processors", .Processors),
-        ("Devices", .Devices), ("PCI", .Pci), ("Memory map", .Memory), ("Disks", .Disks), ("Network", .Network)]
+        ("Devices", .Devices), ("PCI", .Pci), ("Memory tree", .Memory), ("Disks", .Disks), ("Network", .Network)]
     let width = v.width() - 16.0 - (if s.sidebar { s.panel } else { 0.0 })
+    inspection_buttons(mut v, index, "monitor", items, width)
+    v.rect("inspector-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
+    v.row("inspection-cpu", ui.Box { gap: 8.0, align: .Center, h: .Fixed(28.0) }) { mut v =>
+        text(mut v, "CPU", 15.0, TEXT, ui.FACE_REGULAR)
+        v.field("cpu$index", "0", m.inspection_cpu, ui.FieldSpec { w: .Fixed(54.0), h: .Fixed(21.0) }) { move value =>
+            Msg.InspectorCpu { index, value: move value }
+        }
+        button(mut v, "Read registers", false, .ReadCpu { index })
+    }
+    let reports: Vec<(str, emupilot.Inspection)> = [("Processor overview", .Overview), ("Memory map", .MemoryMap),
+        ("PCI devices", .PciDevices), ("Hardware objects", .Objects)]
+    inspection_buttons(mut v, index, "overview", reports, width)
+    let cell = v.measure_text("M", ui.Font.sized(14.0, ui.FACE_MONO))
+    let columns: u64 = 1
+    if cell > 0.0 {
+        while columns < 4096 && (columns + 1).to_f32() * cell <= width - 12.0 { columns += 1 }
+    }
+    v.col("monitor-output", ui.Box { gap: 0.0 }) { mut v =>
+        for line in inspection_lines(m.inspection, columns) {
+            text(mut v, if line.is_empty() { " " } else { line }, 14.0, TEXT, ui.FACE_MONO)
+        }
+    }
+}
+
+priv fn inspection_buttons(mut v: ui.View<Msg>, index: u64, group: str, items: Vec<(str, emupilot.Inspection)>, width: f32) {
     let start: u64 = 0
     while start < items.len() {
         let end = start
@@ -28,40 +53,13 @@ fn inspector_view(mut v: ui.View<Msg>, s: State, index: u64) {
             used += item + 8.0
             end += 1
         }
-        v.row("inspect$start", ui.Box { gap: 8.0, w: .Hug, h: .Fixed(28.0) }) { mut v =>
+        v.row("$group$start", ui.Box { gap: 8.0, w: .Hug, h: .Fixed(28.0) }) { mut v =>
             for i in start..end {
                 let (label, view) = items[i]
                 button(mut v, label, false, .Inspect { index, view })
             }
         }
         start = end
-    }
-    v.rect("inspector-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
-    v.row("inspection-cpu", ui.Box { gap: 8.0, align: .Center, h: .Fixed(28.0) }) { mut v =>
-        text(mut v, "CPU", 15.0, TEXT, ui.FACE_REGULAR)
-        v.field("cpu$index", "0", m.inspection_cpu, ui.FieldSpec { w: .Fixed(54.0), h: .Fixed(21.0) }) { move value =>
-            Msg.InspectorCpu { index, value: move value }
-        }
-        button(mut v, "Read registers", false, .ReadCpu { index })
-    }
-    let wrap = width < v.measure_text("Memory map", ui.Font.sized(15.0, ui.FACE_REGULAR)) +
-        v.measure_text("PCI devices", ui.Font.sized(15.0, ui.FACE_REGULAR)) +
-        v.measure_text("Hardware objects", ui.Font.sized(15.0, ui.FACE_REGULAR)) + 46.0
-    v.row("inspection-overview", ui.Box { gap: 8.0, h: .Fixed(28.0) }) { mut v =>
-        button(mut v, "Memory map", false, .Inspect { index, view: .MemoryMap })
-        button(mut v, "PCI devices", false, .Inspect { index, view: .PciDevices })
-        if !wrap { button(mut v, "Hardware objects", false, .Inspect { index, view: .Objects }) }
-    }
-    if wrap { button(mut v, "Hardware objects", false, .Inspect { index, view: .Objects }) }
-    let cell = v.measure_text("M", ui.Font.sized(14.0, ui.FACE_MONO))
-    let columns: u64 = 1
-    if cell > 0.0 {
-        while columns < 4096 && (columns + 1).to_f32() * cell <= width - 12.0 { columns += 1 }
-    }
-    v.col("monitor-output", ui.Box { gap: 0.0 }) { mut v =>
-        for line in inspection_lines(m.inspection, columns) {
-            text(mut v, if line.is_empty() { " " } else { line }, 14.0, TEXT, ui.FACE_MONO)
-        }
     }
 }
 
