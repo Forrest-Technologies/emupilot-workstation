@@ -1,6 +1,7 @@
 namespace workstation
 
 struct Session {
+    configured_qemu: str = "",
     machine_folder: str = "",
     stretch: Stretch = .KeepAspect,
     capture: Capture = Capture {},
@@ -54,11 +55,16 @@ priv fn decode_session(raw: [u8]) -> Session fails { std.json.Bad, std.Malformed
     let cursor = root
     cursor.skip_value()?
     if !cursor.at_end() { fail std.Malformed { at: 0 } }
+    let qemu = root.str_or("qemu_dir", "")?
+    if qemu.contains(std.text.from_scalar(0)) || (!qemu.is_empty() && !qemu.starts_with("/")) {
+        fail std.Malformed { at: 0 }
+    }
     let location = root.str_or("vm_folder", "")?
     if location.contains(std.text.from_scalar(0)) || (!location.is_empty() && !location.starts_with("/")) {
         fail std.Malformed { at: 0 }
     }
     Session {
+        configured_qemu: move qemu,
         machine_folder: move location,
         stretch: match root.str_or("stretch", "keep-aspect")? {
             "none" => .None, "keep-aspect" => .KeepAspect, "free" => .Free,
@@ -94,6 +100,7 @@ fn encode_session(s: State) -> str {
     let paths = std.json.encode(library)
     let open = std.json.encode(tabs)
     let doc = "{\"library\":$paths,\"open_tabs\":$open,"
+    if !s.configured_qemu.is_empty() { doc.push("\"qemu_dir\":${std.json.encode(s.configured_qemu)},") }
     if !s.machine_folder.is_empty() { doc.push("\"vm_folder\":${std.json.encode(s.machine_folder)},") }
     let stretch = match s.stretch { .None => "none", .KeepAspect => "keep-aspect", .Free => "free" }
     doc.push("\"stretch\":\"$stretch\",")
@@ -105,6 +112,7 @@ fn encode_session(s: State) -> str {
 }
 
 priv fn restore_tabs(mut s: State, prefs: Session) {
+    s.configured_qemu = prefs.configured_qemu.clone()
     if !prefs.machine_folder.is_empty() { s.machine_folder = prefs.machine_folder.clone() }
     s.stretch = prefs.stretch
     s.capture = prefs.capture
@@ -243,4 +251,23 @@ test "Machine location changes independently from workspace, scan and open dialo
     let legacy = State { machine_folder: "/workspace" }
     restore_tabs(mut legacy, decode_session("{}")?)
     assert legacy.machine_folder == "/workspace"
+}
+
+test "QEMU selection persists only a confirmed choice and is independent of VM storage" {
+    let s = State { page: .Settings, machine_folder: "/Machines", qemu_dir: "/auto", reopen: false }
+    let cmds = ui.Cmds.new<Msg>()
+    assert decode_session(encode_session(s))?.configured_qemu.is_empty()
+    on(mut s, .ChooseQemu, mut cmds)
+    assert s.chooser.take() == .Some(.Qemu)
+    on(mut s, .Dismiss, mut cmds)
+    assert !s.save_preferences && s.qemu_dir == "/auto"
+    on(mut s, .Failed { reason: "invalid" }, mut cmds)
+    assert !s.save_preferences && s.qemu_dir == "/auto"
+    on(mut s, .QemuFolder { path: "/QEMU \"雪\"", status: "QEMU 11.0.0 is installed." }, mut cmds)
+    assert s.save_preferences && s.qemu_dir == "/QEMU \"雪\"" && s.machine_folder == "/Machines"
+    let restored = State {}
+    restore_tabs(mut restored, decode_session(encode_session(s))?)
+    assert restored.configured_qemu == s.qemu_dir && !restored.reopen
+    let bad: Option<Session> = try decode_session(r#"{"qemu_dir":"relative"}"#)
+    assert bad.is_none()
 }

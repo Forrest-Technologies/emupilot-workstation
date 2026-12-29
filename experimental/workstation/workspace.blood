@@ -188,4 +188,5 @@ fn preferences(mut v: ui.View<Msg>, s: State) {
     text(mut v, "Default location for new virtual machines   ${s.machine_folder}", 15.0, TEXT, ui.FACE_REGULAR)
     button(mut v, "Choose machine folder", false, .ChooseMachineFolder)
     text(mut v, s.qemu, 15.0, TEXT, ui.FACE_REGULAR)
+    button(mut v, "Choose QEMU folder", false, .ChooseQemu)
 }

@@ -63,8 +63,9 @@ fn run_export(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut
     if destination.is_empty() || state.closing { return }
     state.status = if single { "Copying the disk…" } else { "Exporting…" }
     runner.invalidate(ui.app.MAIN)
+    let qemu_dir = state.qemu_dir.clone()
     let result = scope {
-        let job = fork { emupilot.export_machine(request.path, request.expected, request.disk, destination) }
+        let job = fork { emupilot.export_machine(request.path, request.expected, request.disk, destination, emupilot.Qemu { directory: qemu_dir.clone() }) }
         while !job.is_finished() {
             if !next_frame(mut runner, mut state, small) { break }
             step_machines(mut runner, mut state, mut sessions)

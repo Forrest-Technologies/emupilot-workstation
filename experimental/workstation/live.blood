@@ -42,7 +42,7 @@ fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
     if state.machines[index].power.is_live() { return }
     let path = state.machines[index].path
     let id = state.machines[index].id
-    let result = emupilot.start_vm(path, id, .Native, mut state.audio, state.networks)
+    let result = emupilot.start_vm(path, id, .Native, mut state.audio, state.networks, emupilot.Qemu { directory: state.qemu_dir.clone() })
     match move result {
         .Err(reason) => state.status = move reason,
         .Ok(vm) => {

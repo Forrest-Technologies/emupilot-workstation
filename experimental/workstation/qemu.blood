@@ -1,0 +1,42 @@
+namespace workstation
+
+// Commands may run inside a VM folder. Anchor relative search paths at startup.
+fn qemu_directory(directory: str) -> str needs { std.sys.Fs } {
+    if directory.starts_with("/") { return directory.clone() }
+    let cwd = std.sys.Fs.resolve(".") ?? { return "" }
+    if directory.is_empty() || directory == "." { return move cwd }
+    "$cwd/$directory"
+}
+
+fn find_qemu() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let candidates = Vec.new<str>()
+    if (try std.sys.Process.self_path()) is .Ok(path) { candidates.push("${emupilot.parent_dir(path)}/qemu") }
+    if !std.os.linux() {
+        candidates.push("/opt/homebrew/bin")
+        candidates.push("/usr/local/bin")
+    }
+    if std.sys.Env.var("PATH") is .Some(paths) {
+        for directory in paths.split(":") {
+            let path = qemu_directory(directory)
+            if !path.is_empty() { candidates.push(move path) }
+        }
+    }
+    for directory in candidates {
+        let path = "$directory/qemu-img"
+        if emupilot.regular_file(path) { return directory.clone() }
+    }
+    ""
+}
+
+fn qemu_status(directory: str, arm: bool, host: emupilot.HostAccel) -> str needs { std.sys.Process } {
+    if directory.is_empty() { return "" }
+    let number = emupilot.qemu_version(emupilot.probe_output("$directory/qemu-img", ["--version"]))
+    if number.is_empty() { return "" }
+    let binary = if arm { "$directory/qemu-system-aarch64" } else { "$directory/qemu-system-x86_64" }
+    let status = "QEMU $number is installed."
+    if emupilot.advertised_accelerator(binary, host) != .Software {
+        let label = if arm { "ARM64" } else { "x64" }
+        status.push("\n$label acceleration available")
+    }
+    move status
+}

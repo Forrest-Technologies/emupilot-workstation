@@ -96,9 +96,9 @@ priv fn overlay_name(folder: str, file: str, reserved: Vec<str>) -> str needs { 
     fail std.Malformed { at: 0 }
 }
 
-priv fn snap_image(folder: str, args: Vec<str>) -> str needs { std.sys.Process }
+priv fn snap_image(folder: str, args: Vec<str>, qemu: Qemu) -> str needs { std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero } {
-    let cmd = std.sys.command("qemu-img")
+    let cmd = std.sys.command(qemu.program("qemu-img"))
     cmd.args = args.clone()
     cmd.cwd = folder.clone()
     std.sys.Process.run(cmd)?.stdout
@@ -108,7 +108,7 @@ priv fn snap_local(file: str) -> bool {
     own_file(file, false) && !file.starts_with("-") && !file.contains(":") && !file.contains("\x00")
 }
 
-priv fn snap_info(folder: str, file: str) -> (str, u64, str)
+priv fn snap_info(folder: str, file: str, qemu: Qemu) -> (str, u64, str)
     needs { std.sys.Process, std.sys.Fs }
     fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     if !snap_local(file) || std.sys.Fs.lstat("$folder/$file")?.kind != .File { fail std.Malformed { at: 0 } }
@@ -116,7 +116,7 @@ priv fn snap_info(folder: str, file: str) -> (str, u64, str)
     let args: Vec<str> = ["info", "-U", "--output=json"]
     if lower.ends_with(".img") || lower.ends_with(".raw") { args.push("-f"); args.push("raw") }
     args.push(file.clone())
-    let info = snap_image(folder, args)?
+    let info = snap_image(folder, args, qemu)?
     let root = std.json.Cursor.new(info)
     (root.field("format")?.as_str()?, root.field("virtual-size")?.as_u64()?, root.opt_str("backing-filename")? ?? "")
 }
@@ -278,16 +278,16 @@ priv fn snap_save(path: str, previous: str, next: str) -> str needs { std.sys.Fs
     ""
 }
 
-priv fn SnapPlan.create_layers(plan: SnapPlan, folder: str, mut created: Vec<str>)
+priv fn SnapPlan.create_layers(plan: SnapPlan, folder: str, mut created: Vec<str>, qemu: Qemu)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     for i in 0..plan.overlays.len() {
         let file = plan.overlays[i]
         let base = plan.bases[i]
-        let (format, size, _) = snap_info(folder, base)?
+        let (format, size, _) = snap_info(folder, base, qemu)?
         let handle = std.sys.Fs.open("$folder/$file", .CreateNew)?
         std.sys.Fs.close_quiet(move handle)
         created.push(file.clone())
-        let _ = snap_image(folder, ["create", "-q", "-u", "-f", "qcow2", "-b", base.clone(), "-F", format.clone(), file.clone(), "$size"])?
+        let _ = snap_image(folder, ["create", "-q", "-u", "-f", "qcow2", "-b", base.clone(), "-F", format.clone(), file.clone(), "$size"], qemu)?
     }
 }
 
@@ -322,7 +322,7 @@ priv struct MergeStep {
     done: bool = false,
 }
 
-priv fn snap_release(mut step: MergeStep, folder: str, mut disks: Vec<str>, mut items: Vec<str>, index: u64, key: str, frozen: str)
+priv fn snap_release(mut step: MergeStep, folder: str, mut disks: Vec<str>, mut items: Vec<str>, index: u64, key: str, frozen: str, qemu: Qemu)
     needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     let files = Vec.new<str>()
@@ -348,12 +348,12 @@ priv fn snap_release(mut step: MergeStep, folder: str, mut disks: Vec<str>, mut 
     let children = Vec.new<str>()
     let parents = Vec.new<str>()
     for file in files {
-        let (_, _, parent) = snap_info(folder, file)?
+        let (_, _, parent) = snap_info(folder, file, qemu)?
         if parent == frozen { children.push(file.clone()) }
         else if !parent.is_empty() && !snap_local(parent) { fail std.Malformed { at: 0 } }
         parents.push(parent.clone())
     }
-    let (format, _, below) = snap_info(folder, frozen)?
+    let (format, _, below) = snap_info(folder, frozen, qemu)?
     if children.len() == 1 && format == "qcow2" && !linked.contains(children[0]) {
         // Keep the top until every dependent has been repointed and the journal is durable.
         let child = children[0]
@@ -387,7 +387,7 @@ priv fn snap_release(mut step: MergeStep, folder: str, mut disks: Vec<str>, mut 
     step.discard.push(frozen.clone())
 }
 
-priv fn deletion_step(mut step: MergeStep, path: str, config: str, id: str) -> str
+priv fn deletion_step(mut step: MergeStep, path: str, config: str, id: str, qemu: Qemu) -> str
     needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     let tree = snap_field(config, "snapshots", "{}")?
@@ -420,7 +420,7 @@ priv fn deletion_step(mut step: MergeStep, path: str, config: str, id: str) -> s
     if !keys.is_empty() {
         let key = keys[0]
         step.device = key.clone()
-        snap_release(mut step, folder, mut disks, mut items, index, key, snap_text(frozen, key)?)?
+        snap_release(mut step, folder, mut disks, mut items, index, key, snap_text(frozen, key)?, qemu)?
         let rest = "{}"
         for j in 1..keys.len() {
             let more = snap_set(rest, keys[j], snap_field(frozen, keys[j], "null")?)?
@@ -452,27 +452,27 @@ priv fn deletion_step(mut step: MergeStep, path: str, config: str, id: str) -> s
     ""
 }
 
-priv fn MergeStep.lift(step: MergeStep, folder: str, child: str)
+priv fn MergeStep.lift(step: MergeStep, folder: str, child: str, qemu: Qemu)
     needs { std.sys.Process, std.sys.Fs }
     fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     if step.base.is_empty() {
-        let _ = snap_image(folder, ["rebase", "-b", "", child.clone()])?
+        let _ = snap_image(folder, ["rebase", "-b", "", child.clone()], qemu)?
     } else {
-        let (kind, _, _) = snap_info(folder, step.base)?
-        let _ = snap_image(folder, ["rebase", "-b", step.base.clone(), "-F", kind.clone(), child.clone()])?
+        let (kind, _, _) = snap_info(folder, step.base, qemu)?
+        let _ = snap_image(folder, ["rebase", "-b", step.base.clone(), "-F", kind.clone(), child.clone()], qemu)?
     }
 }
 
-priv fn MergeStep.finish(step: MergeStep, path: str, previous: str) -> str
+priv fn MergeStep.finish(step: MergeStep, path: str, previous: str, qemu: Qemu) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     let folder = parent_dir(path)
     for file in step.repoint {
         // QEMU repoints its own grandchild. Disconnected branches still need the new parent.
-        let (_, _, parent) = snap_info(folder, file)?
+        let (_, _, parent) = snap_info(folder, file, qemu)?
         if parent == step.base { continue }
         if parent != step.commit { return "The disk chain changed during the merge." }
-        let _ = snap_image(folder, ["rebase", "-u", "-b", step.base.clone(), "-F", "qcow2", file.clone()])?
+        let _ = snap_image(folder, ["rebase", "-u", "-b", step.base.clone(), "-F", "qcow2", file.clone()], qemu)?
     }
     let issue = snap_save(path, previous, step.next)
     if !issue.is_empty() { return issue }
@@ -480,20 +480,20 @@ priv fn MergeStep.finish(step: MergeStep, path: str, previous: str) -> str
     ""
 }
 
-priv fn delete_snapshot(path: str, config: str, id: str) -> str
+priv fn delete_snapshot(path: str, config: str, id: str, qemu: Qemu) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
     let folder = parent_dir(path)
     let journal = config.clone()
     loop {
         let step = MergeStep {}
-        let problem = deletion_step(mut step, path, journal, id)?
+        let problem = deletion_step(mut step, path, journal, id, qemu)?
         if !problem.is_empty() { return problem }
         if !step.commit.is_empty() {
-            let _ = snap_image(folder, ["commit", "-q", "-d", step.commit.clone()])?
+            let _ = snap_image(folder, ["commit", "-q", "-d", step.commit.clone()], qemu)?
         }
-        for file in step.streams { step.lift(folder, file)? }
-        let issue = step.finish(path, journal)?
+        for file in step.streams { step.lift(folder, file, qemu)? }
+        let issue = step.finish(path, journal, qemu)?
         if !issue.is_empty() || step.done { return issue }
         journal = move step.next
     }
@@ -518,10 +518,10 @@ priv fn snapshot_firmware(path: str, file: str, take: bool, mut backup: std.byte
     }
 }
 
-priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: str) -> str
+priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: str, qemu: Qemu) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     if action == .Delete {
-        return delete_snapshot(path, config, id) ?? "The snapshot could not be merged. Check the disks and retry deletion."
+        return delete_snapshot(path, config, id, qemu) ?? "The snapshot could not be merged. Check the disks and retry deletion."
     }
     let plan = SnapPlan {}
     let issue = plan.prepare_edit(path, config, action, id, name, "") ?? "Could not read the snapshot configuration."
@@ -534,7 +534,7 @@ priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: 
             for file in created.clone() { cleanup("$folder/$file") }
         }
     }
-    plan.create_layers(folder, mut created) ?? { return "Could not create the snapshot disk overlays." }
+    plan.create_layers(folder, mut created, qemu) ?? { return "Could not create the snapshot disk overlays." }
     let backup = std.bytes.Bytes.new()
     let existed = false
     if !plan.nvram.is_empty() {
@@ -556,15 +556,16 @@ priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: 
     ""
 }
 
-pub fn snapshot_edit(path: str, expected: str, action: SnapAction, id: str, name: str) -> str
+pub fn snapshot_edit(path: str, expected: str, action: SnapAction, id: str, name: str, qemu: Qemu = Qemu {}) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if !qemu.ready() { return "Could not verify qemu-img in the selected folder." }
     let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
     let .Some(lock) = move guard else { return "The virtual machine is already powered on." }
     defer lock.release()
     let config = snap_read(path) ?? { return "Cannot read the machine file." }
     let problem = check_identity(config, expected)
     if !problem.is_empty() { return problem }
-    offline_edit(path, config, action, id, name)
+    offline_edit(path, config, action, id, name, qemu)
 }
 
 fn check_identity(config: str, expected: str) -> str {
@@ -648,7 +649,7 @@ priv fn Vm.freeze(mut vm: Vm, name: str) -> str
             if copied { cleanup("$folder/${plan.nvram}") }
         }
     }
-    plan.create_layers(folder, mut created) ?? { return "Could not create the snapshot disk overlays." }
+    plan.create_layers(folder, mut created, vm.qemu) ?? { return "Could not create the snapshot disk overlays." }
     if !plan.nvram.is_empty() {
         let backup = std.bytes.Bytes.new()
         let existed = false
@@ -776,7 +777,7 @@ priv fn Vm.merge_step(mut vm: Vm, mut run: MergeRun, step: MergeStep) -> str
         let top = merge_node(nodes, folder, step.commit)?
         let base = merge_node(nodes, folder, step.base)?
         if top.is_empty() && base.is_empty() && !step.active {
-            let _ = snap_image(folder, ["commit", "-q", "-d", step.commit.clone()])?
+            let _ = snap_image(folder, ["commit", "-q", "-d", step.commit.clone()], vm.qemu)?
         } else {
             if top.is_empty() || base.is_empty() { return "The disk chain changed before the merge." }
             let args = "{\"device\":${std.json.encode(step.device)},\"base-node\":${std.json.encode(base)},\"job-id\":\"merge\",\"auto-dismiss\":false}"
@@ -792,7 +793,7 @@ priv fn Vm.merge_step(mut vm: Vm, mut run: MergeRun, step: MergeStep) -> str
         let nodes = vm.request("query-named-block-nodes", flat, true)?
         let top = merge_node(nodes, folder, child)?
         if top.is_empty() {
-            step.lift(folder, child)?
+            step.lift(folder, child, vm.qemu)?
             continue
         }
         let args = "{\"device\":${std.json.encode(top)},\"job-id\":\"merge\",\"auto-dismiss\":false}"
@@ -806,7 +807,7 @@ priv fn Vm.merge_step(mut vm: Vm, mut run: MergeRun, step: MergeStep) -> str
         if !issue.is_empty() { return issue }
         run.uncertain = false
     }
-    let issue = step.finish(vm.path, vm.config)?
+    let issue = step.finish(vm.path, vm.config, vm.qemu)?
     if issue.is_empty() {
         vm.config = step.next.clone()
         run.uncertain = false
@@ -818,7 +819,7 @@ priv fn Vm.delete_live(mut vm: Vm, id: str) -> str
     needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     loop {
         let step = MergeStep {}
-        let issue = deletion_step(mut step, vm.path, vm.config, id) ?? "Could not read the snapshot disk chain."
+        let issue = deletion_step(mut step, vm.path, vm.config, id, vm.qemu) ?? "Could not read the snapshot disk chain."
         if !issue.is_empty() { return issue }
         let run = MergeRun {}
         let problem = vm.merge_step(mut run, step) ?? "The snapshot could not be merged. Check the disks and retry deletion."

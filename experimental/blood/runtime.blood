@@ -3,6 +3,7 @@ namespace emupilot
 // A single owner keeps the QMP pipe and the machine lock until QEMU exits.
 pub linear struct Vm {
     child: std.sys.IoChild,
+    qemu: Qemu,
     guard: std.sys.Fs.Lock,
     directory: str,
     pending: std.bytes.Bytes,
@@ -61,25 +62,35 @@ pub fn Vm.close(move vm: Vm) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio,
     clear_run(directory)
 }
 
-fn parent_dir(path: str) -> str {
+pub fn parent_dir(path: str) -> str {
     let pos = std.text.rfind(path, "/") ?? { return "." }
     if pos == 0 { return "/" }
     path[0..pos].clone()
 }
 
-priv fn code_file(binary: str, arch: str, firmware: str) -> str needs { std.sys.Fs } {
-    if firmware == "bios" { return "" }
-    let base = parent_dir(parent_dir(binary))
-    let suffix = if firmware == "uefi-secure" { "-secure" } else { "" }
-    let file = "edk2-$arch$suffix-code.fd"
-    for root in ["$base/share/qemu", "$base/share", "/opt/homebrew/share/qemu", "/usr/local/share/qemu", "/usr/share/qemu"] {
-        let path = "$root/$file"
-        if std.sys.Fs.exists(path) ?? false { return move path }
-    }
+pub fn regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) ?? { return false }
+    let info = std.sys.Fs.lstat(resolved) ?? { return false }
+    info.kind == .File
+}
+
+// Rust resolves each firmware file separately, including the variables template.
+priv fn share_file(binary: str, file: str) -> str needs { std.sys.Fs } {
+    let bin = parent_dir(binary)
+    let adjacent = "$bin/share/$file"
+    if regular_file(adjacent) { return move adjacent }
+    let installed = "$bin/../share/qemu/$file"
+    if regular_file(installed) { return move installed }
     ""
 }
 
-priv fn prepare_vars(folder: str, stem: str, share: str, arm: bool)
+priv fn code_file(binary: str, arch: str, firmware: str) -> str needs { std.sys.Fs } {
+    if firmware == "bios" { return "" }
+    let suffix = if firmware == "uefi-secure" { "-secure" } else { "" }
+    share_file(binary, "edk2-$arch$suffix-code.fd")
+}
+
+priv fn prepare_vars(folder: str, stem: str, binary: str, arm: bool, qemu: Qemu)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed } {
     let target = "$folder/$stem.nvram"
@@ -98,19 +109,19 @@ priv fn prepare_vars(folder: str, stem: str, share: str, arm: bool)
     let temp = "$folder/.$id.nvram"
     let blank_file = "$temp.blank"
     defer { cleanup(temp); cleanup(blank_file) }
-    let source = "$share/edk2-i386-vars.fd"
-    if arm {
-        source = "$share/edk2-arm-vars.fd"
-        if !std.sys.Fs.exists(source)? { source = "$share/edk2-aarch64-vars.fd" }
-    } else if !std.sys.Fs.exists(source)? {
+    let source = share_file(binary, if arm { "edk2-arm-vars.fd" } else { "edk2-i386-vars.fd" })
+    if source.is_empty() && arm {
+        source = share_file(binary, "edk2-aarch64-vars.fd")
+        if source.is_empty() { fail std.Malformed { at: 0 } }
+    } else if source.is_empty() {
         std.sys.Fs.write_atomic(blank_file, blank())?
         source = blank_file.clone()
     }
-    let _ = image_command(["convert", "-f", "raw", "-O", "qcow2", source.clone(), temp.clone()])?
+    let _ = image_command(["convert", "-f", "raw", "-O", "qcow2", source.clone(), temp.clone()], qemu)?
     std.os.link(temp, target)?
 }
 
-priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str) -> Result<Vm, str>
+priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str, qemu: Qemu) -> Result<Vm, str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
     let log = "$directory/errors"
     let options = std.sys.SpawnOptions {
@@ -121,7 +132,7 @@ priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, director
         clear_run(directory)
         return .Err("Could not start QEMU.")
     }
-    let vm = Vm { path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
+    let vm = Vm { qemu: qemu.clone(), path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
     let greeting: Option<str> = try response(mut vm.child, mut vm.pending, mut vm.ports, 0)
     if greeting.is_some() {
         let caps: Option<str> = try vm.command("qmp_capabilities")
@@ -233,19 +244,26 @@ pub fn probe_output(binary: str, args: Vec<str>) -> str needs { std.sys.Process 
 
 // The home status is informational. Recheck the resolved executable and host at every hardware launch.
 pub fn available_accelerator(binary: str) -> HostAccel needs { std.sys.Process, std.os.Libc, std.sys.Env } {
+    advertised_accelerator(binary, host_accelerator())
+}
+
+pub fn host_accelerator() -> HostAccel needs { std.sys.Process, std.os.Libc, std.sys.Env } {
     let .Some(arch) = std.os.uname_arch() else { return .Software }
     let arm = std.os.machine_arch("aarch64") == .Some(arch)
-    let linux = std.os.linux()
-    let wanted = if linux { "kvm" } else { "hvf" }
+    if std.os.linux() && kvm_accessible() {
+        if arm { return .ArmKvm }
+        if std.os.machine_arch("x86_64") == .Some(arch) { return .X64Kvm }
+    } else if std.os.macos() && arm && probe_output("/usr/sbin/sysctl", ["-n", "kern.hv_support"]) == "1" {
+        return .ArmHvf
+    }
+    .Software
+}
+
+pub fn advertised_accelerator(binary: str, host: HostAccel) -> HostAccel needs { std.sys.Process } {
+    if host == .Software { return .Software }
+    let wanted = if host == .ArmHvf { "hvf" } else { "kvm" }
     for line in probe_output(binary, ["-accel", "help"]).split("\n") {
-        if line.trim() != wanted { continue }
-        if linux && kvm_accessible() {
-            if arm { return .ArmKvm }
-            if std.os.machine_arch("x86_64") == .Some(arch) { return .X64Kvm }
-        } else if std.os.macos() && arm && probe_output("/usr/sbin/sysctl", ["-n", "kern.hv_support"]) == "1" {
-            return .ArmHvf
-        }
-        break
+        if line.trim() == wanted { return host }
     }
     .Software
 }
@@ -277,7 +295,7 @@ test "Unix automatic preserves TCG and hardware needs the matching host" {
     assert HostAccel.X64Kvm.resolve("hardware", true).is_none()
 }
 
-priv fn prepare(mut config: str, path: str, expected: str, policy: LaunchPolicy, mut audio: AudioDrivers, socket: str, networks: Networks) -> (std.sys.Command, str)
+priv fn prepare(mut config: str, path: str, expected: str, policy: LaunchPolicy, mut audio: AudioDrivers, socket: str, networks: Networks, qemu: Qemu) -> (std.sys.Command, str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.json.Bad, std.Malformed, std.sys.Nonzero, std.os.Errno } {
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
@@ -299,7 +317,10 @@ priv fn prepare(mut config: str, path: str, expected: str, policy: LaunchPolicy,
     let firmware = root.field("firmware")?.as_str()?
     let arm = arch == "aarch64"
     let choice = root.opt_str("accel")? ?? "auto"
-    let .Some(binary) = std.sys.which("qemu-system-$arch", .BinaryOnly) else {
+    let binary = qemu.program("qemu-system-$arch")
+    if qemu.directory.is_empty() {
+        binary = std.sys.which(binary, .BinaryOnly) ?? { return (std.sys.command(""), "QEMU for $arch is missing.") }
+    } else if !std.sys.Fs.exists(binary)? {
         return (std.sys.command(""), "QEMU for $arch is missing.")
     }
     let host: HostAccel = if choice == "hardware" && policy == .Native { available_accelerator(binary) } else { .Software }
@@ -334,22 +355,23 @@ priv fn prepare(mut config: str, path: str, expected: str, policy: LaunchPolicy,
         }
         if seconds { args[i] = args[i].replace(",reconnect-ms=1000,", ",reconnect=1,") }
     }
-    if !code.is_empty() { prepare_vars(folder, stem, parent_dir(code), arm)? }
+    if !code.is_empty() { prepare_vars(folder, stem, binary, arm, qemu)? }
     let command = std.sys.command(binary)
     command.args = move args
     command.cwd = move folder
     (move command, "")
 }
 
-pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: AudioDrivers, networks: Networks) -> Result<Vm, str>
+pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: AudioDrivers, networks: Networks, qemu: Qemu = Qemu {}) -> Result<Vm, str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    if !qemu.ready() { return .Err("Could not verify qemu-img in the selected folder.") }
     let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
     let .Some(lock) = move guard else { return .Err("The virtual machine is already powered on.") }
     let id = new_uuid() ?? { lock.release(); return .Err("Cannot allocate a session identifier.") }
     let directory = "/tmp/ep-$id"
     let socket = "$directory/display"
     let config = ""
-    let (cmd, error) = prepare(mut config, path, expected, policy, mut audio, socket, networks) ?? {
+    let (cmd, error) = prepare(mut config, path, expected, policy, mut audio, socket, networks, qemu) ?? {
         lock.release()
         return .Err("Could not prepare this configuration and its firmware. Check the files and QEMU installation.")
     }
@@ -362,5 +384,60 @@ pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: Audio
         lock.release()
         return .Err("Could not create a private QEMU session directory.")
     }
-    launch_child(move lock, cmd, directory, path, config)
+    launch_child(move lock, cmd, directory, path, config, qemu)
+}
+
+pub struct Qemu {
+    directory: str = "",
+}
+
+fn Qemu.program(qemu: Qemu, program: str) -> str {
+    let directory = qemu.directory
+    if directory.is_empty() { return program.clone() }
+    "$directory/$program"
+}
+
+pub fn qemu_version(text: str) -> str {
+    let fields = text.split("version ")
+    if fields.len() < 2 { return "" }
+    let value = fields[1]
+    let numbers = Vec.new<u64>()
+    let pos: u64 = 0
+    while numbers.len() < 3 {
+        let start = pos
+        while pos < value.len() && value.byte(pos) >= 48 && value.byte(pos) <= 57 { pos += 1 }
+        let number = std.text.parse_u64(value[start..pos]) ?? 4294967296
+        if start == pos || number > 4294967295 {
+            if numbers.len() < 2 { return "" }
+            numbers.push(0)
+        } else { numbers.push(number) }
+        if pos < value.len() { pos += 1 }
+    }
+    "${numbers[0]}.${numbers[1]}.${numbers[2]}"
+}
+
+test "QEMU version parsing follows qemu-img and accepts missing patch" {
+    assert qemu_version("qemu-img version 11.1.2 (package)") == "11.1.2"
+    assert qemu_version("qemu-img version 9.2") == "9.2.0"
+    assert qemu_version("qemu-img version 10.x.0").is_empty()
+    assert qemu_version("version 4294967296.0.0").is_empty()
+    assert qemu_version("unexpected 8.0.0").is_empty()
+    let tools = Qemu { directory: "/my QEMU" }
+    assert tools.program("qemu-img") == "/my QEMU/qemu-img"
+}
+
+// Recheck the selected installation before new work. A running machine
+// retains its original directory for operations on its active disk chain.
+fn Qemu.ready(qemu: Qemu) -> bool needs { std.sys.Process } {
+    qemu.require_image_tool() ?? { return false }
+    true
+}
+
+fn Qemu.require_image_tool(qemu: Qemu) needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let cmd = std.sys.command(qemu.program("qemu-img"))
+    cmd.args = ["--version"]
+    cmd.timeout_ns = 3000000000
+    let result = std.sys.Process.run(cmd)?
+    if qemu_version(result.stdout).is_empty() { fail std.Malformed { at: 0 } }
 }

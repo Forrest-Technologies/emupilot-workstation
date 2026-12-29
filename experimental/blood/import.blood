@@ -1,7 +1,7 @@
 namespace emupilot
 
-fn image_command(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let cmd = std.sys.command("qemu-img")
+fn image_command(args: Vec<str>, qemu: Qemu = Qemu {}) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(qemu.program("qemu-img"))
     cmd.args = args.clone()
     if args[0] != "convert" { cmd.timeout_ns = 20000000000 }
     let result = std.sys.Process.run(cmd)?
@@ -30,18 +30,18 @@ priv fn source_format(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoE
     fail std.Malformed { at: 0 }
 }
 
-fn import_image(source: str, destination: str, min_gib: u64) -> bool needs { std.sys.Fs, std.sys.Process }
+fn import_image(source: str, destination: str, min_gib: u64, qemu: Qemu = Qemu {}) -> bool needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
     let format = source_format(source)?
     if format == "dependent" { return false }
-    let info = image_command(["info", "-U", "--output=json", "-f", format.clone(), source.clone()])?
+    let info = image_command(["info", "-U", "--output=json", "-f", format.clone(), source.clone()], qemu)?
     let root = std.json.Cursor.new(info)
     if root.get_field("backing-filename")?.is_some() { return false }
     let original = root.field("virtual-size")?.as_u64()?
     let size = min_gib << 30
-    let _ = image_command(["convert", "-p", "-O", "qcow2", "-f", format.clone(), source.clone(), destination.clone()])?
+    let _ = image_command(["convert", "-p", "-O", "qcow2", "-f", format.clone(), source.clone(), destination.clone()], qemu)?
     if original < size {
-        let _ = image_command(["resize", "-q", "-f", "qcow2", destination.clone(), "$size"])?
+        let _ = image_command(["resize", "-q", "-f", "qcow2", destination.clone(), "$size"], qemu)?
     }
     true
 }

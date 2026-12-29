@@ -18,7 +18,12 @@ folder changes the destination for new machines, the installed-image cache
 and the initial destination in import review. The choice persists even when
 tab restoration is off. Existing machines and workspace preferences stay in
 place. Open and Scan still start at the workspace.
-Creation requires qemu-img on PATH. It runs in a worker while the window shows
+Choose QEMU folder in the same section selects a trusted installation
+containing qemu-img. The path in `EMUPILOT_QEMU_BIN` overrides the
+saved choice at startup. Without a choice the workstation checks the qemu
+directory beside the executable, standard macOS locations and PATH entries. Relative paths use the
+startup directory. A running VM retains its original QEMU folder for live disk operations.
+Creation runs in a worker while the window shows
 Working… and pauses further actions, including closing, as Rust does.
 
 For a supported Linux guest, select Download installed, then enter the guest
@@ -48,7 +53,7 @@ This scans six levels deep on startup and opens regular configuration files up
 to 16 MiB. Only open trusted folders. Validation is partial and file links can
 point outside the folder. Opening a configuration leaves it powered off.
 
-Power on (Ctrl+B) runs the selected VM with QEMU from PATH. Running a VM
+Power on (Ctrl+B) runs the selected VM with the selected QEMU installation. Running a VM
 can change its disks and create UEFI variables. The macOS preview supports
 TCG and ARM64 HVF, a local RFB display, keyboard and pointer input, pause
 and resume (Ctrl+Shift+P), guest shutdown, restart and confirmed forced power off.

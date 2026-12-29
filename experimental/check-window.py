@@ -168,10 +168,13 @@ def check_window():
         subprocess.run([BUILD / "blood-bench", "create"], cwd=source, check=True, timeout=30)
         preview = root / "window.png"
 
+        env = os.environ.copy()
+        env.pop("EMUPILOT_QEMU_BIN", None)
+
         def render(minimum=False, home="", scan=library, args=(), create=False):
             preview.unlink(missing_ok=True)
             subprocess.run([BUILD / "emupilot-blood", *args, "--headless-render", preview, "--frames", "3"],
-                           cwd=root, env={**os.environ, "EMUPILOT_BLOOD_LIBRARY": str(scan),
+                           cwd=root, env={**env, "EMUPILOT_BLOOD_LIBRARY": str(scan),
                                           "EMUPILOT_BLOOD_HOME": str(home),
                                           "EMUPILOT_BLOOD_CREATE": "1" if create else "0",
                                           "EMUPILOT_BLOOD_MINIMUM": "1" if minimum else "0"},
@@ -238,7 +241,20 @@ def check_window():
             raise ValueError("Disabling tab restoration did not take effect")
         if set(destination.iterdir()) != {untouched} or untouched.read_bytes() != original:
             raise ValueError("Changing the machine folder moved existing files or preferences")
-        for index, payload in enumerate([b"{", b'{"open_tabs":42}', b'{"vm_folder":"relative"}']):
+        tools = root / 'QEMU "雪"'
+        tools.mkdir()
+        probe = tools / "qemu-img"
+        probe.write_text('#!/bin/sh\n[ "$1" = "--version" ] || exit 1\necho "qemu-img version 9.2"\necho ok >> "$0.calls"\n')
+        probe.chmod(0o700)
+        env["EMUPILOT_QEMU_BIN"] = tools.name
+        render(home=home)
+        del env["EMUPILOT_QEMU_BIN"]
+        render(home=home)
+        if json.loads(prefs.read_text()).get("qemu_dir") != str(tools.resolve()):
+            raise ValueError("QEMU folder was not restored")
+        if (tools / "qemu-img.calls").read_text().splitlines() != ["ok", "ok"]:
+            raise ValueError("QEMU discovery ignored the selected installation")
+        for index, payload in enumerate([b"{", b'{"open_tabs":42}', b'{"vm_folder":"relative"}', b'{"qemu_dir":"relative"}']):
             prefs.write_bytes(payload)
             render(home=home)
             suffix = f".{index}" if index else ""

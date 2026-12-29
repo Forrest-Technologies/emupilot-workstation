@@ -128,8 +128,9 @@ fn step_snapshots(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut
         if !s.machines[index].power.is_live() {
             let path = s.machines[index].path.clone()
             let expected = s.machines[index].id.clone()
+            let qemu_dir = s.qemu_dir.clone()
             s.status = scope {
-                let job = fork { emupilot.snapshot_edit(path, expected, action, id, name) }
+                let job = fork { emupilot.snapshot_edit(path, expected, action, id, name, emupilot.Qemu { directory: qemu_dir.clone() }) }
                 while !job.is_finished() {
                     if !next_frame(mut runner, mut s, small) { break }
                     step_machines(mut runner, mut s, mut sessions)

@@ -146,10 +146,17 @@ fn picker(panel: Panel, directory: str) -> Option<str> needs { std.sys.Process }
 }
 
 @derive(Copy, Eq)
-pub enum Chooser { Open, Scan, Iso, Location }
+pub enum Chooser { Open, Scan, Iso, Location, Qemu }
 
-fn choose(choice: Chooser, directory: str) -> Msg needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+fn choose(choice: Chooser, directory: str, arm: bool, host: emupilot.HostAccel) -> Msg needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     if choice == .Iso { return pick_iso() }
+    if choice == .Qemu {
+        let .Some(path) = picker(.Folder, "") else { return .PickerFailed }
+        if path.is_empty() { return .Dismiss }
+        let status = qemu_status(path, arm, host)
+        if status.is_empty() { return .Failed { reason: "Could not verify qemu-img in the selected folder." } }
+        return .QemuFolder { path: move path, status: move status }
+    }
     let panel = if choice == .Open { Panel.Machine } else { Panel.Folder }
     let .Some(path) = picker(panel, directory) else { return .PickerFailed }
     if path.is_empty() { return .Dismiss }

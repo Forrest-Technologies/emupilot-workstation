@@ -150,7 +150,7 @@ def compare_drafts():
                 folder = Path(tmp) / "machines"
                 folder.mkdir()
                 tool = Path(tmp) / "qemu-img"
-                tool.write_text('#!/bin/sh\nset -eu\nfor arg do case "$arg" in *.qcow2) printf partial > "$arg" && printf attempted > ../attempted;; esac; done\nexit 1\n')
+                tool.write_text('#!/bin/sh\nset -eu\nif [ "$1" = "--version" ]; then echo "qemu-img version 9.2"; exit 0; fi\nfor arg do case "$arg" in *.qcow2) printf partial > "$arg" && printf attempted > ../attempted;; esac; done\nexit 1\n')
                 tool.chmod(0o700)
                 failed = subprocess.run([PROGRAMS[1], mode], cwd=folder, env={**os.environ, "PATH": tmp},
                                         capture_output=True, timeout=30)
@@ -973,7 +973,7 @@ def check_creation_failure():
         folder = Path(tmp) / "vm"
         folder.mkdir()
         tool = Path(tmp) / "qemu-img"
-        tool.write_text('#!/bin/sh\nset -eu\nprintf partial > "$7"\ntouch ../attempted\nexit 1\n')
+        tool.write_text('#!/bin/sh\nset -eu\nif [ "$1" = "--version" ]; then echo "qemu-img version 9.2"; exit 0; fi\nprintf partial > "$7"\ntouch ../attempted\nexit 1\n')
         tool.chmod(0o700)
         result = subprocess.run([PROGRAMS[1], "create-disks"], cwd=folder, capture_output=True,
                                 env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"]}, timeout=30)
@@ -1810,6 +1810,13 @@ def check_acceleration(folder, config, key):
         if support.stdout.strip() == b"1" and b"hvf" in listed:
             modes["hardware"] = "hvf"
     saved = folder / "saved.ftvm"
+    # A traced executable is a separate installation. Verify that it cannot
+    # silently borrow firmware from a different installation on PATH.
+    refused = subprocess.run([PROGRAMS[1], "saved"], input=key, cwd=folder, env=env,
+                             timeout=60, capture_output=True, check=True)
+    if refused.stdout != b"refused" or refused.stderr or (folder / "calls").exists():
+        raise ValueError("ARM64 launch did not stop at missing installation firmware")
+    (folder / "share").symlink_to(Path(binary).parent.parent / "share/qemu", target_is_directory=True)
     for choice, accelerator in modes.items():
         (folder / "calls").unlink(missing_ok=True)
         saved.write_text(json.dumps(dict(config, accel=choice)))

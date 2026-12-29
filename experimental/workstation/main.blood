@@ -21,6 +21,7 @@ pub enum Msg {
     StepNumber { control: u64, up: bool }, Number { control: u64, value: str }, EndNumber { control: u64, clear: bool },
     DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
     Install, Media { path: str, suggestion: Option<u64> }, Submit, Failed { reason: str },
+    ChooseQemu, QemuFolder { path: str, status: str },
     ChooseMachineFolder, MachineFolder { path: str },
     Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
     Home, Create, Agents, Settings, Open { index: u64 }, Close { index: u64 },
@@ -93,6 +94,8 @@ pub struct State {
     status: str = "",
     host: str = "",
     qemu: str = "",
+    qemu_dir: str = "",
+    configured_qemu: str = "",
 }
 
 const PANEL: u32 = 0x32151f
@@ -513,6 +516,15 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ClosePolicy { choice } => { s.on_close = choice; s.save_preferences = true },
         .PickerFailed => s.status = "Could not open the selection dialog. Check permissions and try again.",
         .Choose { folder } => s.chooser = .Some(if folder { Chooser.Scan } else { Chooser.Open }),
+        .ChooseQemu => { if s.page == .Settings { s.chooser = .Some(.Qemu) } },
+        .QemuFolder { path, status } => {
+            if s.page == .Settings && !status.is_empty() {
+                s.configured_qemu = path.clone()
+                s.qemu_dir = move path
+                s.qemu = move status
+                s.save_preferences = true
+            }
+        },
         .ChooseMachineFolder => { if s.page == .Settings { s.chooser = .Some(.Location) } },
         .MachineFolder { path } => {
             if s.page == .Settings && path.starts_with("/") && !path.contains(std.text.from_scalar(0)) {
@@ -656,16 +668,14 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
     state.host_arm = machine == "arm64" || machine == "aarch64"
     let linux = std.os.linux()
     state.audio.host = if linux { .Linux } else { .Mac }
-    let binary = if state.host_arm { "qemu-system-aarch64" } else { "qemu-system-x86_64" }
-    let version = emupilot.probe_output(binary, ["--version"]).split("\n")[0].split(" ")
-    state.qemu = "QEMU not found."
-    if version.len() >= 4 {
-        let number = version[3].clone()
-        state.qemu = "QEMU $number is installed."
-        if emupilot.available_accelerator(binary) != .Software {
-            let label = if state.host_arm { "ARM64" } else { "x64" }
-            state.qemu.push("\n$label acceleration available")
-        }
+    if std.sys.Env.var("EMUPILOT_QEMU_BIN") is .Some(bin) {
+        state.configured_qemu = qemu_directory(bin)
+    }
+    state.qemu_dir = if state.configured_qemu.is_empty() { find_qemu() } else { state.configured_qemu.clone() }
+    let host = emupilot.host_accelerator()
+    state.qemu = qemu_status(state.qemu_dir, state.host_arm, host)
+    if state.qemu.is_empty() {
+        state.qemu = "QEMU was not found. Install the matching host build from qemu.org, or choose its folder in Edit > Preferences."
     }
     let small = std.sys.Env.var("EMUPILOT_BLOOD_MINIMUM") == .Some("1")
     provide { ui.WindowHost } {
@@ -796,9 +806,10 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                 }
                 let draft = state.draft.clone()
                 let destination = state.machine_folder.clone()
+                let qemu_dir = state.qemu_dir.clone()
                 let result = provide { std.tasks.PoolTasks } {
                     scope {
-                        let job = fork { submit(destination, draft, account) }
+                        let job = fork { submit(destination, draft, account, qemu_dir) }
                         while !job.is_finished() {
                             if !next_frame(mut runner, mut state, small) { break }
                         }
@@ -809,11 +820,12 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                 let _ = runner.send(mut state, ui.app.MAIN, move result, on)
             }
             if state.chooser.take() is .Some(choice) {
+                let arm = state.host_arm
                 let start = if choice == .Location { state.machine_folder.clone() } else { folder.clone() }
                 state.busy = true
                 let result = provide { std.tasks.PoolTasks } {
                     scope {
-                        let job = fork { choose(choice, start) }
+                        let job = fork { choose(choice, start, arm, host) }
                         while !job.is_finished() {
                             if !next_frame(mut runner, mut state, small) { break }
                             step_machines(mut runner, mut state, mut sessions)

@@ -115,11 +115,11 @@ pub fn machine_config(draft: Draft, disk: str, setup: bool) -> str
     doc
 }
 
-pub fn create_image(path: str, gib: u64, preallocate: bool) -> bool needs { std.sys.Process }
+pub fn create_image(path: str, gib: u64, preallocate: bool, qemu: Qemu = Qemu {}) -> bool needs { std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero } {
     let bytes = gib << 30
     let option = if preallocate { "preallocation=falloc" } else { "preallocation=off" }
-    let cmd = std.sys.command("qemu-img")
+    let cmd = std.sys.command(qemu.program("qemu-img"))
     cmd.args = ["create", "-q", "-f", "qcow2", "-o", option, path.clone(), "$bytes"]
     let output = std.sys.Process.run_status(cmd)?
     if output.status == (.Code { code: 0 }) { return true }
@@ -157,7 +157,7 @@ fn cleanup(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-pub fn create_machine(root: str, draft: Draft, account: Option<Account>) -> str
+pub fn create_machine(root: str, draft: Draft, account: Option<Account>, qemu: Qemu = Qemu {}) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.json.Bad } {
     let name = draft.name
@@ -165,6 +165,7 @@ pub fn create_machine(root: str, draft: Draft, account: Option<Account>) -> str
     if !problem.is_empty() { return problem }
     if root.is_empty() { return "No machine folder is available." }
     if draft.gib == 0 || draft.gib > 2048 { return "Choose a disk size from 1 to 2048 GiB." }
+    qemu.require_image_tool()?
     if root.starts_with("/") { ensure_location(root)? }
     let parent = std.sys.Fs.resolve(root)?
     let folder = "$parent/$name"
@@ -198,17 +199,17 @@ pub fn create_machine(root: str, draft: Draft, account: Option<Account>) -> str
     if draft.compressed {
         let size = draft.gib << 30
         let backing = blank_base(packed, size)?
-        let cmd = std.sys.command("qemu-img")
+        let cmd = std.sys.command(qemu.program("qemu-img"))
         cmd.args = ["create", "-q", "-u", "-f", "qcow2", "-b", backing.clone(), "-F", "raw", disk.clone(), "$size"]
         let _ = std.sys.Process.run(cmd)?
     } else if account is .Some(credentials) {
-        if !import_image(source, disk, draft.gib)? { fail std.Malformed { at: 0 } }
+        if !import_image(source, disk, draft.gib, qemu)? { fail std.Malformed { at: 0 } }
         let instructions = cloud_instructions(name, draft.profile.split("|")[0], credentials)
         let data = seed_volume(instructions, new_uuid()?)
         if data.is_empty() { fail std.Malformed { at: 0 } }
         std.sys.Fs.write_atomic(volume, data)?
     } else {
-        let _ = create_image(disk, draft.gib, false)?
+        let _ = create_image(disk, draft.gib, false, qemu)?
     }
     std.sys.Fs.write_atomic(path, config)?
     ""
