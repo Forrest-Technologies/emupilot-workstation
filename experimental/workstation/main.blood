@@ -797,6 +797,10 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
         state.qemu = "QEMU was not found. Install the matching host build from qemu.org, or choose its folder in Edit > Preferences."
     }
     let small = std.sys.Env.var("EMUPILOT_BLOOD_MINIMUM") == .Some("1")
+    // A headless client can signal normal shutdown after completing its requests.
+    let stop_file: Option<str> = if std.sys.Env.arg(0) == .Some("--headless-render") {
+        std.sys.Env.var("EMUPILOT_BLOOD_STOP_FILE")
+    } else { .None }
     provide { ui.WindowHost } {
         let runner = ui.app.Runner.open<Surface, Msg>()
         defer runner.close()
@@ -1008,6 +1012,9 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         if result.is_none() { state.status = state.machines[index].files.problem.clone() }
                         runner.invalidate(MAIN)
                         break
+                    }
+                    if stop_file is .Some(path) && (std.sys.Fs.exists(path) ?? false) {
+                        let _ = runner.send(mut state, MAIN, .Quit, on)
                     }
                     if state.closing {
                         state.closing = false

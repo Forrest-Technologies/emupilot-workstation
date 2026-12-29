@@ -66,6 +66,95 @@ fn mcp_child(obj: std.json.Cursor, key: str) -> std.json.Cursor {
     obj.field(key) ?? std.json.Cursor.new("{}")
 }
 
+// Format invalid values as compact JSON before applying Rust's scalar
+// limit. Stop walking once even four-byte characters fill the preview.
+priv fn preview_input(value: std.json.Cursor, mut text: str) fails { std.json.Bad, std.Malformed } {
+    if text.len() > 240 { return }
+    let iter = value
+    match value.kind()? {
+        .Array => {
+            text.push("[")
+            let first = true
+            while iter.next_elem()? is .Some(child) {
+                if !first { text.push(",") }
+                preview_input(child, mut text)?
+                if text.len() > 240 { return }
+                first = false
+            }
+            text.push("]")
+        },
+        .Object => {
+            text.push("{")
+            // Each entry uses at least five scalars including its separator.
+            // Later duplicate keys replace their value in its original slot.
+            let keys = Vec.new<str>()
+            let values = Vec.new<std.json.Cursor>()
+            while iter.next_field()? is .Some(field) {
+                let key = field.key_str()?
+                let index = for i in 0..keys.len() {
+                    if keys[i] == key { break i }
+                } else { keys.len() }
+                if index < keys.len() { values[index] = field.value }
+                else if keys.len() < 13 {
+                    keys.push(move key)
+                    values.push(field.value)
+                }
+            }
+            for i in 0..keys.len() {
+                if i > 0 { text.push(",") }
+                text.push(std.json.encode(keys[i]))
+                text.push(":")
+                preview_input(values[i], mut text)?
+                if text.len() > 240 { return }
+            }
+            text.push("}")
+        },
+        .Str => text.push(std.json.encode(value.as_str()?)),
+        .Number => {
+            let raw = std.text.from_utf8_slice(value.raw()?)?
+            if raw != "-0" && ((try value.as_u64()).is_ok() || (try value.as_i64()).is_ok()) {
+                text.push(raw)
+            } else {
+                text.push(std.json.encode(value.as_f64()?))
+            }
+        },
+        _ => text.push(std.text.from_utf8_slice(value.raw()?)?),
+    }
+}
+
+test "Inventory input errors use compact JSON for floating point and nested values" {
+    let text = ""
+    preview_input(std.json.Cursor.new(r#"[1e0, -0, 2, { "z": 1, "a": [false, null], "z" : "two words" }]"#), mut text)?
+    assert text == r#"[1.0,-0.0,2,{"z":"two words","a":[false,null]}]"#
+}
+
+// Rust accepts an empty sequence as well as an empty object for the
+// no-argument tool. Report input errors as tool replies, not RPC failures.
+priv fn inventory_error(params: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    let .Some(args) = params.opt_field("arguments")? else { return "" }
+    let raw = args.raw()?
+    let prefix = "The input of list_vms is not right: "
+    if raw[0] == 123 {
+        let fields = args
+        let .Some(first) = fields.next_field()? else { return "" }
+        let key = first.key_str()?
+        return "${prefix}unknown field `$key`, there are no fields."
+    }
+    if raw[0] == 91 {
+        let array = args
+        if array.next_elem()?.is_none() { return "" }
+    }
+    let text = ""
+    preview_input(args, mut text)?
+    let at: u64 = 0
+    for _ in 0..60 {
+        if at == text.len() { break }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    if at < text.len() { text = "${text[0..at]}..." }
+    "${prefix}it has to be object, not $text."
+}
+
 fn mcp_dispatch(s: State, mut client: Conversation, line: [u8]) -> str fails { std.json.Bad, std.Malformed } {
     let root = std.json.Cursor.new(line)
     let check = root
@@ -120,13 +209,14 @@ fn mcp_dispatch(s: State, mut client: Conversation, line: [u8]) -> str fails { s
         "ping" => mcp_complete(id, ""),
         "server/discover" => mcp_complete(id, "\"supportedVersions\":$versions,$about,\"ttlMs\":3600000,\"cacheScope\":\"private\""),
         "resources/list" => mcp_complete(id, "\"resources\":${mcp_inventory(s, true)},\"ttlMs\":5000,\"cacheScope\":\"private\""),
-        "tools/list" => mcp_complete(id, r#""tools":[{"name":"list_vms","title":"List virtual machines","description":"List the virtual machines and their state.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}],"ttlMs":60000,"cacheScope":"private""#),
+        "tools/list" => mcp_complete(id, r#""tools":[{"name":"list_vms","title":"List virtual machines","description":"Lists the virtual machines with their state, their addresses, and whether commands can be run inside them (`commands`). Also describes this computer, where new ones can be made.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}],"ttlMs":60000,"cacheScope":"private""#),
         "tools/call" => {
             let name = params.str_or("name", "") ?? ""
             if name != "list_vms" { return mcp_error(id, -32602, "There is no tool '$name'.") }
-            let msg = if s.agents.enabled { "{\"virtual_machines\":${mcp_inventory(s, false)}}" }
+            let invalid = if s.agents.enabled { inventory_error(params)? } else { "" }
+            let msg = if !invalid.is_empty() { invalid.clone() } else if s.agents.enabled { "{\"virtual_machines\":${mcp_inventory(s, false)}}" }
                 else { "The user has turned off the use of virtual machines by agents, in the preferences of EmuPilot Workstation." }
-            let error = !s.agents.enabled
+            let error = !s.agents.enabled || !invalid.is_empty()
             mcp_complete(id, "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(msg)}}],\"isError\":$error")
         },
         _ => mcp_error(id, -32601, "There is no method '$op'."),

@@ -2941,9 +2941,10 @@ def check_acceleration(folder, config, key):
         (folder / "calls").unlink(missing_ok=True)
         saved.write_text(json.dumps(dict(config, accel=choice)))
         result = subprocess.run([PROGRAMS[1], "saved"], input=key, cwd=folder, env=env,
-                                timeout=60, capture_output=True, check=True)
-        if result.stderr or result.stdout != b"prelaunch\nrunning\npaused\nrunning\n":
-            raise ValueError(f"Failed ARM64 guest lifecycle for {choice}: {result.stdout!r}")
+                                timeout=60, capture_output=True, check=False)
+        if result.returncode or result.stderr or result.stdout != b"prelaunch\nrunning\npaused\nrunning\n":
+            raise ValueError(f"Failed ARM64 guest lifecycle for {choice} ({accelerator}), exit {result.returncode}, "
+                             f"stdout={result.stdout[:500]!r}, stderr={result.stderr[:500]!r}")
         lines = (folder / "calls").read_text().splitlines()
         args = lines[lines.index("-nodefaults"):]
         expected_cpu = "host" if accelerator == "hvf" else "max,pauth-impdef=on"

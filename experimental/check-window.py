@@ -293,9 +293,11 @@ def check_agents(program, source, reference=None):
         for enabled, policy in [(True, "allow"), (True, "ask"), (False, "allow")]:
             rules = {"enabled": enabled, "operate": policy, "machines": {machines[1]["id"]: {"operate": "deny"}}}
             prefs.write_text(json.dumps({"agents": rules}))
-            # Vulkan waits between frames. Metal drains simulated frames immediately.
-            frames = "300000" if sys.platform == "darwin" else "720"
-            cmd = [program, "--headless-render", home / "test.png", "--frames", frames]
+            # Simulated frame rates differ across Metal and Vulkan. End the run
+            # after the final reply instead of racing a platform-specific frame count.
+            stop = home / f"stop-{enabled}-{policy}"
+            env["EMUPILOT_BLOOD_STOP_FILE"] = str(stop)
+            cmd = [program, "--headless-render", home / "test.png", "--frames", "3000000"]
             with subprocess.Popen(cmd, cwd=home, env=env, stdin=subprocess.DEVNULL) as desktop:
                 try:
                     until = time.monotonic() + 15
@@ -354,13 +356,34 @@ def check_agents(program, source, reference=None):
                                         relay.terminate()
                     else:
                         messages.append(read)
+                    first_extra = sum("id" in message for message in messages)
+                    messages.append({"id": 20, "method": "tools/list"})
+                    samples = [{}, None, [], {"extra": 1}, 1, ["a"], True, "雪"*70,
+                               [1e-7, {"z": "two words", "a": [None, False]}], 1e20]
+                    for idx, sample in enumerate(samples, 21):
+                        messages.append({"id": idx, "method": "tools/call",
+                                         "params": {"name": "list_vms", "arguments": sample}})
+                    # Feed the literal duplicate to Blood. The reference harness
+                    # takes a JSON object, so give it the parsed equivalent.
+                    duplicate = '{"id":31,"method":"tools/call","params":{"name":"list_vms","arguments":[{"a":1,"a":2}]}}'
+                    wire = "".join(json.dumps(m)+"\n" for m in messages) + duplicate + "\n"
+                    messages.append(json.loads(duplicate))
                     reply = subprocess.run([program, "mcp"], cwd=home, env=env, check=False, timeout=10,
-                                           input="".join(json.dumps(m)+"\n" for m in messages), capture_output=True, text=True)
+                                           input=wire, capture_output=True, text=True)
                     if reply.returncode:
                         raise ValueError(f"MCP relay failed for {enabled=} {policy=}, desktop exit={desktop.poll()}, "
                                          f"socket={path.is_socket()}, replies={len(reply.stdout.splitlines())}, "
                                          f"stderr={reply.stderr.strip()}")
                     answers = [json.loads(line) for line in reply.stdout.splitlines()]
+                    extra_answers = answers[first_extra:]
+                    if len(extra_answers) != 2 + len(samples):
+                        raise ValueError("Missing MCP tool descriptions or argument checks")
+                    if [item["name"] for item in extra_answers[0]["result"]["tools"]] != ["list_vms"]:
+                        raise ValueError("Unexpected Blood tool list")
+                    for idx, entry in enumerate(extra_answers[1:]):
+                        if entry["result"]["isError"] != (not enabled or idx >= 3):
+                            raise ValueError("Incorrect inventory argument validation")
+                    answers = answers[:first_extra]
                     hello, listing = [row["result"] for row in answers[:2]]
                     if enabled and policy == "allow":
                         if json.loads(answers[2]["result"]["contents"][0]["text"])["id"] != machines[0]["id"]:
@@ -410,6 +433,13 @@ def check_agents(program, source, reference=None):
                         output = subprocess.check_output([reference, "agent-inventory"], cwd=library, timeout=10,
                             input=json.dumps({"messages": queries, "agents": rules}).encode())
                         originals = [json.loads(line) for line in output.splitlines()]
+                        for actual, expected in zip(extra_answers, originals[first_extra:-1], strict=True):
+                            if not actual["result"].get("isError", True):
+                                for value in (actual, expected):
+                                    item = value["result"]["content"][0]
+                                    item["text"] = json.loads(item["text"])
+                            if actual != expected:
+                                raise ValueError(f"MCP tool response differs from Rust for request {actual['id']}")
                         if len(answers) == 3:
                             if enabled:
                                 for entry in [answers[2], originals[2]]:
@@ -428,7 +458,8 @@ def check_agents(program, source, reference=None):
                                 content["text"] = json.loads(content["text"])
                         if listing != original[1]:
                             raise ValueError(f"MCP inventory differs from Rust: {listing} vs {original[1]}")
-                    desktop.wait(timeout=180)
+                    stop.touch()
+                    desktop.wait(timeout=30)
                     if desktop.returncode or path.exists():
                         raise ValueError("MCP socket was not released")
                 finally:
