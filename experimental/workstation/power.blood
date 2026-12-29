@@ -41,6 +41,7 @@ priv fn action_message(title: str, index: u64) -> Msg {
         "Resume" => .Power { index, op: .Resume },
         "Shut down" => .Power { index, op: .Shutdown },
         "Power off" => .Ask { decision: .Force(index) },
+        "Files" => .Files { index },
         "Machine" => .Open { index },
         "Restart" => .Power { index, op: .Restart },
         _ => .Pending { name: title.clone() },
@@ -69,7 +70,7 @@ fn controls(mut v: ui.View<Msg>, s: State, index: u64, menu: bool) -> f32 {
             for i in start..end {
                 let label = labels[i]
                 if label == "Devices" { button(mut v, label, false, .Devices { index, x, y }) }
-                else { button(mut v, label, label == "Machine" && s.page == .Machine, action_message(label, index)) }
+                else { button(mut v, label, (label == "Machine" && s.page == .Machine) || (label == "Files" && s.page == .Files), action_message(label, index)) }
             }
         }
         rows += 1

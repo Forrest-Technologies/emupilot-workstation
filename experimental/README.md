@@ -49,8 +49,12 @@ send Ctrl+Alt+Del and save a guest PNG. Image and link changes update the
 machine file. Disconnected adapters start with the link down before guest
 execution. Send clipboard image to guest becomes available when the guest
 greets the workstation over EmuPilot Tools and sharing is enabled. Only an
-explicit click requests an image from the Mac pasteboard. File transfer and
-automatic clipboard synchronization are pending.
+explicit click requests an image from the Mac pasteboard. Files browses guest folders
+through EmuPilot Tools. Sending from Devices chooses available names on the
+guest Desktop. Sending from Files can overwrite files in the selected guest
+folder. Save as requires a new host filename. The preview transfers regular
+files only. Recursive folders, QEMU guest-agent file access and automatic
+clipboard synchronization are pending.
 Release captured input with Ctrl+Alt. Run in Background keeps the workstation
 process responsible for QEMU. There is no recovery after losing that process.
 Do not run the same VM simultaneously in Rust and Blood. Serial ports,
@@ -186,6 +190,17 @@ Each CI host publishes its own gap analysis in the job summary.
   Tools port, exchanged greetings, verified the SHA-256 digest of the PNG
   from a private pasteboard and powered off. The Windows EmuPilot Tools
   service remains unverified.
+- The file tests compare path joining, filename validation and collision
+  handling against Rust. Nine simulated Tools sessions check legacy Desktop
+  lookup, binary transfers, empty files, timestamp handling, stale answers,
+  partial writes, creation conflicts and refusal to replace a host file.
+  Rust deserializes and reserializes the message transcripts. This checks
+  protocol compatibility. The Rust transfer engine does not run those sessions.
+  In a separate run the instrumented macOS workstation opened Files on an
+  isolated Alpine ARM64 VM. A Python fixture on its virtio Tools port listed
+  the guest Desktop, checked the uploaded 524,544-byte file by SHA-256 and
+  returned it. The saved file matched byte for byte. This fixture exercised
+  the guest channel independently of the Windows service.
 - An instrumented macOS Metal run booted an isolated Alpine ARM64 guest to
   its login prompt. Its cloud-init seed passed the bundled schema. With no
   network, package installation failed and guest tools were unavailable.

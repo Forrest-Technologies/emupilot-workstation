@@ -1,6 +1,8 @@
 namespace workstation
 
 pub struct Machine {
+    files: emupilot.Files = emupilot.Files {},
+    picker: Option<FileChoice> = .None,
     send_image: bool = false,
     power: Power = .Off,
     close_on_stop: bool = false,

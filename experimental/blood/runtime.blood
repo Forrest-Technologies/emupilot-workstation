@@ -53,7 +53,7 @@ pub fn Vm.close(move vm: Vm) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio,
     clear_run(directory)
 }
 
-priv fn parent_dir(path: str) -> str {
+fn parent_dir(path: str) -> str {
     let pos = std.text.rfind(path, "/") ?? { return "." }
     if pos == 0 { return "/" }
     path[0..pos].clone()

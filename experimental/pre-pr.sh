@@ -25,6 +25,7 @@ for case in ["vm-arm64", "vm-x64", "saved-windows-xp", "saved-alpine-x64", "save
     status = "passed" if case in results["live_qemu"] else "skipped, required tools, firmware or platform unavailable"
     print(f"- {case} {status}")
 print("Tools power frames and guest-agent requests matched Rust. Rejection, malformed reply and timeout cases passed.")
+print("File names and paths matched Rust. Nine simulated Tools sessions passed and Rust accepted the message transcripts.")
 print("Tools greeting, clipboard payload and restart matched Rust. Clock sync, fragmented frames and simultaneous transfers passed.")
 print("Ordered TCG plans matched for diskless profiles. Monitor transports and initial pause were checked separately.")
 if "create-disks" in results["live_qemu"]:

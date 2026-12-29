@@ -49,6 +49,39 @@ pub fn main() needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, s
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "file-names" {
+        let fields = input.to_str()?.split("\x00")
+        let name = fields[1]
+        let taken = Vec.new<str>()
+        for i in 2..fields.len() { taken.push(std.text.lower(fields[i])) }
+        let valid = plain_name(name)
+        let path = guest_path(fields[0], name)
+        let free = available_name(name, taken)
+        std.sys.Stdio.write_out("$valid|$path|$free")?
+        return
+    }
+    if mode == "tools-files" {
+        let link = open_tools("guest.sock", "test")?
+        defer link.close()
+        let files = Files {}
+        let action = input.to_str()?
+        if action == "download" { files.folder = "/data"; files.save("source", "saved") }
+        else if action == "folder" { files.folder = "/data"; files.send(["source.bin", "empty"], false) }
+        else if action == "send" { files.send(["source.bin"], true) }
+        else { files.browse("") }
+        let started = std.sys.Clock.now()
+        while std.sys.Clock.now() - started < 10000000000 {
+            link.poll()?
+            if link.ready { files.advance(mut link) }
+            if files.step == .Idle {
+                if !files.problem.is_empty() { std.sys.Stdio.write_out(files.problem)?; return }
+                for item in files.entries { std.sys.Stdio.write_out(item.name)? }
+                return
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        fail std.Malformed { at: 0 }
+    }
     if mode == "tools-session" {
         let link = open_tools("guest.sock", "test")?
         defer link.close()

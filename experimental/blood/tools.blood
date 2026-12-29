@@ -25,7 +25,7 @@ priv fn greeting(header: [u8]) -> bool fails { std.json.Bad } {
     true
 }
 
-fn take_greeting(mut rx: std.bytes.Bytes) -> bool {
+fn receive_frames(mut rx: std.bytes.Bytes, mut call: GuestCall) -> bool {
     let found = false
     let at: u64 = 0
     while at < rx.len() {
@@ -38,7 +38,11 @@ fn take_greeting(mut rx: std.bytes.Bytes) -> bool {
         if header > 1048576 || payload > 67108864 { at += 12; continue }
         let end = at + 12 + header
         if end + payload > data.len() { break }
-        if greeting(data[at + 12..end]) ?? false { found = true }
+        let json = data[at + 12..end]
+        if greeting(json) ?? false { found = true }
+        else if call.waiting && !call.received {
+            call.accept(json, data[end..end + payload]) ?? { at = end + payload; continue }
+        }
         at = end + payload
     }
     if at > 0 { rx.consume(at) }
@@ -47,14 +51,19 @@ fn take_greeting(mut rx: std.bytes.Bytes) -> bool {
 
 pub linear struct Tools {
     fd: std.os.Fd,
+    files: Vec<std.os.Fd>,
+    temporary: str = "",
     ready: bool = false,
+    call: GuestCall = GuestCall {},
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     tx: std.bytes.Bytes = std.bytes.Bytes.new(),
     sent: u64 = 0,
 }
 
-pub fn Tools.close(move link: Tools) needs { std.sys.Net } {
-    let Tools { fd, .. } = move link
+pub fn Tools.close(move link: Tools) needs { std.sys.Net, std.sys.Fs } {
+    link.close_file()
+    let Tools { fd, files, .. } = move link
+    files.drain_with { move file => std.sys.Fs.close_quiet(move file) }
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -73,7 +82,7 @@ pub fn open_tools(path: str, version: str) -> Tools needs { std.sys.Unix, std.sy
     let fd = std.sys.Unix.connect(path)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
-    let link = Tools { fd: move fd }
+    let link = Tools { fd: move fd, files: Vec.new<std.os.Fd>() }
     let name = std.json.encode(version)
     append_frame(mut link.tx, "{\"type\":\"hello\",\"protocol\":1,\"version\":$name}", "")
     link.sync_time()
@@ -111,7 +120,8 @@ pub fn Tools.poll(mut link: Tools) needs { std.sys.Net } fails { std.sys.IoError
             err => { if err.kind is .WouldBlock { return }; fail err },
         }
         if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Tools" } }
-        if take_greeting(mut link.rx) { link.ready = true }
+        if receive_frames(mut link.rx, mut link.call) { link.ready = true }
+        if link.call.received { return }
     }
 }
 
@@ -123,6 +133,7 @@ pub fn Vm.clipboard_allowed(vm: Vm) -> bool fails { std.json.Bad } {
 
 test "Tools skips corrupt frames and preserves partial payloads" {
     let rx = std.bytes.Bytes.new()
+    let call = GuestCall {}
     rx.push_str("discard")
     rx.push_byte(241)
     rx.push_str("FTV")
@@ -134,7 +145,7 @@ test "Tools skips corrupt frames and preserves partial payloads" {
     append_frame(mut message, "{\"type\":\"hello\",\"protocol\":1,\"version\":\"v\",\"os\":\"Linux\",\"hostname\":\"guest\",\"unity\":false}", "test")
     for i in 0..message.len() {
         rx.push_byte(message.view_of()[i])
-        assert take_greeting(mut rx) == (i + 1 == message.len())
+        assert receive_frames(mut rx, mut call) == (i + 1 == message.len())
     }
     assert rx.is_empty()
 }

@@ -286,7 +286,163 @@ def compare_tools_session():
         raise ValueError("Different Tools greeting, clipboard or restart frames")
 
 
+def file_session(program, scenario):
+    data = bytes(range(256)) * 2049
+    desktop = r"C:\Users\Tester\Desktop"
+    remote = desktop + r"\source (2).bin"
+    action = {"create-error": "send", "conflict": "send", "full": "send", "short": "download", "exists": "download"}.get(scenario, scenario)
+    transcript = []
+    seen = set()
+
+    def entry(name, folder=False):
+        return dict(name=name, folder=folder, size=len(data), modified=1700000000,
+                    created=0, read_only=False, hidden=False)
+
+    def send(header, body=b""):
+        transcript.append(("<", header))
+        raw = json.dumps(header).encode()
+        conn.sendall(b"\xf1FTV" + len(raw).to_bytes(4, "little") + len(body).to_bytes(4, "little") + raw + body)
+
+    def receive():
+        prefix = stream.read(12)
+        if prefix[:4] != b"\xf1FTV" or len(prefix) != 12:
+            raise ValueError(f"Missing Tools frame during {scenario} after {transcript[-1:]}")
+        header = json.loads(stream.read(int.from_bytes(prefix[4:8], "little")))
+        transcript.append((">", header))
+        return header, stream.read(int.from_bytes(prefix[8:], "little"))
+
+    def ask(what, answer, body=b"", payload=b""):
+        header, binary = receive()
+        request = header["request"]
+        if request in seen or binary != body or header != dict(type="ask", request=request, system=False, what=what):
+            raise ValueError(f"Unexpected file request {header}, expected {what}")
+        seen.add(request)
+        send(dict(type="answer", request=request ^ 1, result={"Err": "stale"}))
+        send(dict(type="answer", request=request, result=answer), payload)
+
+    def file(op, path, reply="done", error=None, body=b"", payload=b"", item=None, **fields):
+        result = {"Err": error} if error else {"Ok": dict(reply=reply)}
+        if item:
+            result["Ok"]["entry"] = item
+        ask(dict(ask="file", call=dict(op=op, path=path, **fields)),
+            {"Ok": dict(answer="file", result=result)}, body, payload)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
+        root = Path(tmp)
+        target = root / "saved"
+        source = root / "source.bin"
+        source.write_bytes(data)
+        (root / "empty").touch()
+        os.utime(root / "empty", (1700000000, 1700000000))
+        os.utime(source, (1700000000, 1700000000))
+        if scenario == "exists":
+            target.write_bytes(b"keep")
+        server.bind(str(root / "guest.sock"))
+        server.listen(1)
+        server.settimeout(10)
+        with subprocess.Popen([program, "tools-files"], cwd=tmp, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                proc.stdin.write(action.encode())
+                proc.stdin.close()
+                proc.stdin = None
+                conn, _ = server.accept()
+                with conn, conn.makefile("rb") as stream:
+                    conn.settimeout(10)
+                    receive()
+                    receive()
+                    send(dict(type="hello", protocol=1, version="guest", os="Linux", hostname="test", unity=False, gpu_driver=False))
+                    expected = b""
+                    if action == "folder":
+                        # Explicit folders use the requested names and refresh the view.
+                        file("look", "/data/source.bin", "entry", item=entry("source.bin"))
+                        file("create", "/data/source.bin")
+                        for offset in range(0, len(data), 262144):
+                            file("write", "/data/source.bin", offset=offset, body=data[offset:offset + 262144])
+                        file("set_times", "/data/source.bin", created=None, modified=1700000000, error="denied")
+                        file("look", "/data/empty", error="not_found")
+                        file("create", "/data/empty", error="not_found")
+                        file("make_folder", "/data")
+                        file("create", "/data/empty")
+                        file("set_times", "/data/empty", created=None, modified=1700000000)
+                        file("list", "/data", "entries", payload=json.dumps([entry("empty")]).encode())
+                        expected = b"empty"
+                    elif action == "download":
+                        file("look", "/data/source", "entry", item=entry("source"))
+                        if scenario == "exists":
+                            expected = b"Choose a new local file."
+                        else:
+                            content = data if scenario == "download" else data[:-1]
+                            for offset in range(0, len(content), 262144):
+                                file("read", "/data/source", "data", offset=offset, length=262144,
+                                     payload=content[offset:offset + 262144])
+                            file("read", "/data/source", "data", offset=len(content), length=262144)
+                            if scenario == "short":
+                                expected = b"The guest file changed during transfer."
+                    else:
+                        if scenario == "legacy":
+                            ask({"ask": "desktop"}, {"Err": "unsupported"})
+                            file("look", "~/Desktop", "entry", item=entry(desktop, True))
+                        else:
+                            ask({"ask": "desktop"}, {"Ok": dict(answer="folder", path=desktop)})
+                        listing = [entry("SOURCE.bin"), entry("../escape"), entry("NUL.txt"), entry("Work", True)]
+                        file("list", desktop, "entries", payload=json.dumps(listing).encode())
+                        expected = b"SOURCE.binWork"
+                        if action == "send":
+                            file("look", remote, error="not_found")
+                            if scenario == "conflict":
+                                file("create", remote, error="exists")
+                                expected = f"'{remote}' already exists in the guest.".encode()
+                            elif scenario == "create-error":
+                                file("create", remote, error="full")
+                                file("remove", remote)
+                                expected = b"There is not enough space in the guest."
+                            elif scenario == "full":
+                                file("create", remote)
+                                file("write", remote, offset=0, body=data[:262144], error="full")
+                                file("remove", remote)
+                                expected = b"There is not enough space in the guest."
+                            else:
+                                file("create", remote)
+                                for offset in range(0, len(data), 262144):
+                                    file("write", remote, offset=offset, body=data[offset:offset + 262144])
+                                file("set_times", remote, created=None, modified=1700000000)
+                    out, err = proc.communicate(timeout=10)
+                    if out != expected or err or proc.returncode or stream.read(1):
+                        raise ValueError(f"Unexpected {scenario} result {out!r} {err!r}")
+                if scenario == "download":
+                    if target.read_bytes() != data or int(target.stat().st_mtime) != 1700000000:
+                        raise ValueError("Downloaded file contents or timestamp differ")
+                elif scenario == "exists":
+                    if target.read_bytes() != b"keep":
+                        raise ValueError("Replaced existing host file")
+                elif target.exists():
+                    raise ValueError("Unexpected host file")
+                if list(root.glob("*.part")):
+                    raise ValueError("Leaked a temporary file")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    return transcript
+
+
+def compare_files():
+    for name in ["", ".", "a.", ".hidden", "a b", "a ", "../test", "NUL.txt", "com¹.log", "CONOUT$",
+                 "lpt0", "com10", "PRN .txt", "a\x7f", "ü.bin", "😀" * 127 + "x", "😀" * 128]:
+        for parent in ["/", "C:\\data", "mixed\\/dir", "end\\"]:
+            compare("file-names", "\0".join([parent, name, name.upper(), name, "a (2) b"]).encode())
+    frames = []
+    for scenario in ["legacy", "send", "folder", "full", "create-error", "conflict", "download", "exists", "short"]:
+        frames.extend(file_session(PROGRAMS[1], scenario))
+    wire = "".join(direction + json.dumps(header) + "\n" for direction, header in frames)
+    (out, err), _ = run(PROGRAMS[0], "file-wire", wire.encode(), None)
+    if err or list(map(json.loads, out.splitlines())) != [header for _, header in frames]:
+        raise ValueError("File messages did not round trip through Rust Tools")
+
+
 def compare_guest_power():
+    compare_files()
     compare_tools_session()
     for channel in ["agent", "tools"]:
         for mode in ["reboot", "powerdown"]:

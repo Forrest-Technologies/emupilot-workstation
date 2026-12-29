@@ -1,6 +1,8 @@
 namespace workstation
 
 pub enum Msg {
+    Files { index: u64 }, Folder { index: u64, path: str }, Browse { index: u64, path: str },
+    PickFiles { index: u64, choice: FileChoice },
     Console { event: ConsoleEvent }, Tick, Ask { decision: Decision }, Confirm, Background,
     Devices { index: u64, x: f32, y: f32 }, DeviceAction { index: u64, action: DeviceAction },
     Power { index: u64, op: Operation },
@@ -12,7 +14,7 @@ pub enum Msg {
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
 }
-@derive(Copy, Eq) pub enum Page { Home, Create, Machine, Agents, Settings }
+@derive(Copy, Eq) pub enum Page { Home, Create, Machine, Files, Agents, Settings }
 pub struct State {
     devices: Vec<emupilot.Device> = [],
     popup: Option<(u64, f32, f32)> = .None,
@@ -31,6 +33,7 @@ pub struct State {
     account: emupilot.Account = emupilot.Account {},
     password_focus: bool = false,
     busy: bool = false,
+    picking: bool = false,
     submitting: bool = false,
     installing: bool = false,
     suggestion: Option<u64> = .None,
@@ -209,6 +212,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                         v.scroll("surface", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
                             match s.page {
                                 .Home => workspace(mut v, s),
+                                .Files => { if s.viewing is .Some(i) { files_view(mut v, s, i) } },
                                 .Machine => { if s.viewing is .Some(i) { machine_details(mut v, s, i) } },
                                 .Create => create_page(mut v, s),
                                 .Agents => agents_page(mut v),
@@ -273,6 +277,30 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Tick | .Confirm | .Background => {},
         .Console { event } => console_event(mut s.console, move event),
+        .Files { index } => {
+            if index < s.machines.len() && s.machines[index].power != .Off {
+                select(mut s, .Some(index))
+                s.page = .Files
+                let folder = s.machines[index].files.folder.clone()
+                browse(mut s.machines[index], folder)
+            }
+        },
+        .Folder { index, path } => {
+            if s.viewing == .Some(index) && s.page == .Files && files_idle(s.machines[index]) {
+                s.machines[index].files.folder = move path
+                s.machines[index].files.entries.clear()
+                s.machines[index].files.problem = ""
+            }
+        },
+        .Browse { index, path } => {
+            if s.viewing == .Some(index) && s.page == .Files { browse(mut s.machines[index], path) }
+        },
+        .PickFiles { index, choice } => {
+            if !s.picking && index < s.machines.len() && s.machines[index].power != .Off && files_idle(s.machines[index]) {
+                ungrab(mut s.console)
+                s.machines[index].picker = .Some(move choice)
+            }
+        },
         .Devices { index, x, y } => {
             ungrab(mut s.console)
             s.popup = .Some((index, x, y))
@@ -369,7 +397,7 @@ priv fn probe(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
 priv fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, small: bool) -> bool
     needs { ui.WindowHost } {
     runner.next(mut state, { s, mut shell =>
-        if running(s) { shell.every("console", std.time.millis(33), .Tick) }
+        if running(s) || s.picking { shell.every("console", std.time.millis(33), .Tick) }
         let minimum = ui.Size { w: 680.0, h: 460.0 }
         let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
         shell.window_with(ui.app.MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
@@ -422,6 +450,26 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Ra
         defer sessions.drain_with { move session => session.close() }
         while next_frame(mut runner, mut state, small) {
             step_machines(mut runner, mut state, mut sessions)
+            for index in 0..state.machines.len() {
+                let .Some(choice) = state.machines[index].picker.clone() else { continue }
+                let name = if choice is .Save(value) { value.clone() } else { "" }
+                state.picking = true
+                let result = provide { std.tasks.PoolTasks } {
+                    scope {
+                        let job = fork { pick_files(name) }
+                        while !job.is_finished() {
+                            if !next_frame(mut runner, mut state, small) { break }
+                            step_machines(mut runner, mut state, mut sessions)
+                        }
+                        job.join_ok()
+                    }
+                }
+                state.picking = false
+                finish_picker(mut state.machines[index], result)
+                if result.is_none() { state.status = state.machines[index].files.problem.clone() }
+                runner.invalidate(ui.app.MAIN)
+                break
+            }
             if state.closing {
                 state.closing = false
                 if save(state, folder) { return 0u8 }

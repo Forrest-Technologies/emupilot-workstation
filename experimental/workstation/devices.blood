@@ -55,7 +55,7 @@ fn device_popup(mut v: ui.View<Msg>, s: State, index: u64, x: f32, y: f32) {
                 button(mut v, "Send clipboard image to guest", false, .DeviceAction { index, action: .Image })
             } else { text(mut v, "Send clipboard image to guest", 15.0, DIM, ui.FACE_REGULAR) }
             button(mut v, "Save screenshot", false, .DeviceAction { index, action: .Capture })
-            button(mut v, "Send files to guest", false, .Pending { name: "Guest file transfer" })
+            button(mut v, "Send files to guest", false, .PickFiles { index, choice: .Desktop })
         }
     }
 }

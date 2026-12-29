@@ -113,7 +113,7 @@ priv fn poll_agent(mut live: Live) -> str needs { std.sys.Net, std.sys.Clock } {
     fallback(mut live, reboot)
 }
 
-priv fn poll_tools(mut live: Live) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn poll_tools(mut live: Live) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if live.vm.ports.generation != live.generation {
         if (try live.tools.pop()) is .Ok(link) { link.close() }
@@ -202,6 +202,9 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             session.close()
             if requested && state.machines[index].close_on_stop { close_tab(mut state, index) }
             if state.popup is .Some((owner, _, _)) && owner == index { state.popup = .None }
+            state.machines[index].files = emupilot.Files {}
+            state.machines[index].picker = .None
+            if state.page == .Files && state.viewing == .Some(index) { state.page = .Machine }
             state.machines[index].send_image = false
             state.machines[index].power = .Off
             if visible == .Some(index) {
@@ -215,7 +218,17 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
         if operation == .Some((index, .Resume)) && !sessions[i].tools.is_empty() {
             sessions[i].tools[0].sync_time()
         }
+        let generation = sessions[i].generation
         let enabled = poll_tools(mut sessions[i])
+        if !files_idle(state.machines[index]) || !state.machines[index].files.folder.is_empty() &&
+            (generation != sessions[i].generation || sessions[i].tools.is_empty()) {
+            poll_files(mut sessions[i], mut state.machines[index], generation)
+            if files_idle(state.machines[index]) {
+                let problem = state.machines[index].files.problem
+                if !problem.is_empty() { state.status = "${state.machines[index].name}: $problem" }
+                runner.invalidate(ui.app.MAIN)
+            }
+        }
         if enabled != state.machines[index].send_image {
             state.machines[index].send_image = enabled
             runner.invalidate(ui.app.MAIN)

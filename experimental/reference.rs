@@ -30,6 +30,31 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "file-names" => {
+            use emupilot_core::{remote::join_guest, transfer::free_name};
+            let mut fields = text().split('\0');
+            let folder = fields.next().unwrap();
+            let name = fields.next().unwrap();
+            let taken: Vec<_> = fields.map(str::to_owned).collect();
+            print!(
+                "{}|{}|{}",
+                emupilot_tools_proto::is_plain_name(name),
+                join_guest(folder, name),
+                free_name(name, &taken)
+            );
+        }
+        "file-wire" => {
+            use emupilot_tools_proto::{GuestMessage, HostMessage};
+            for line in text().lines() {
+                if let Some(header) = line.strip_prefix('>') {
+                    let msg: HostMessage = serde_json::from_str(header).unwrap();
+                    println!("{}", serde_json::to_string(&msg).unwrap());
+                } else {
+                    let msg: GuestMessage = serde_json::from_str(&line[1..]).unwrap();
+                    println!("{}", serde_json::to_string(&msg).unwrap());
+                }
+            }
+        }
         "tools-session" => {
             use emupilot_tools_proto::{ClipboardKind, GuestMessage, HostMessage, PROTOCOL, read_frame, write_frame};
             let mut wire = std::os::unix::net::UnixStream::connect("guest.sock").unwrap();
