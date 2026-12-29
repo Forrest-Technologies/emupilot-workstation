@@ -79,7 +79,7 @@ priv fn read_snapshots(path: str) -> Vec<emupilot.SnapInfo> needs { std.sys.Fs }
     emupilot.snapshot_list(std.text.from_utf8_slice(raw.view_of())?)?
 }
 
-pub enum LiveWork { Inspect(emupilot.Inspection), Suspend, Snapshot(emupilot.SnapAction, str, str) }
+pub enum LiveWork { AutoProtect, Inspect(emupilot.Inspection), Suspend, Snapshot(emupilot.SnapAction, str, str) }
 
 fn live_job(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool,
             index: u64, work: LiveWork)
@@ -97,6 +97,7 @@ fn live_job(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessi
                             .Snapshot(action, id, name) => owned.vm.snapshot(action, id, name),
                             .Inspect(view) => owned.vm.inspect_hardware(view),
                             .Suspend => owned.vm.suspend(),
+                            .AutoProtect => owned.vm.auto_protect(),
                         }
                     }
                 }
@@ -200,4 +201,26 @@ test "Only confirmed restore powers off the selected guest" {
     on(mut s, .Snapshot { index: 0, action: .Restore, id: "a" }, mut cmds)
     on(mut s, .Confirm, mut cmds)
     assert s.operation == .Some((0, .Off)) && s.snapshots.pending == .Some((0, .Restore, "a"))
+}
+
+fn scheduled_captures(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool)
+    needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    // live_job temporarily removes its session and continues polling the others.
+    let due = Vec.new<u64>()
+    for i in 0..sessions.len() {
+        let index = sessions[i].index
+        if s.machines[index].power == .Running && sessions[i].vm.protection_due() { due.push(index) }
+    }
+    for index in due {
+        if s.machines[index].power != .Running { continue }
+        let previous = s.status.clone()
+        s.busy = true
+        live_job(mut runner, mut s, mut sessions, small, index, .AutoProtect)
+        s.busy = false
+        if s.status.is_empty() { s.status = move previous }
+        else { s.status = "Scheduled snapshot failed. ${s.status}" }
+        if s.page == .Snapshots && s.viewing == .Some(index) { s.snapshots.reload = true }
+        runner.invalidate(ui.app.MAIN)
+    }
 }

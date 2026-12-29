@@ -100,8 +100,8 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         std.sys.Stdio.write_out(options_cycle(input.to_str()?)?)?
         return
     }
-    if mode == "live-clone" || mode == "live-delete" {
-        provide { Encoder, Decoder } { std.sys.Stdio.write_out(live_snapshot_cycle(input.to_str()?.split("\x00"), mode == "live-clone")?)? }
+    if mode == "live-clone" || mode == "live-delete" || mode == "auto-protect" {
+        provide { Encoder, Decoder } { std.sys.Stdio.write_out(live_snapshot_cycle(input.to_str()?.split("\x00"), mode)?)? }
         return
     }
     if mode == "ovf" {

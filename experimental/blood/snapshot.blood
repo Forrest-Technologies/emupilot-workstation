@@ -184,7 +184,7 @@ priv fn snapshot_files(config: str, items: Vec<str>) -> Vec<str> fails { std.jso
     result
 }
 
-priv fn SnapPlan.prepare_edit(mut plan: SnapPlan, path: str, config: str, action: SnapAction, id: str, name: str, memory: str) -> str
+priv fn SnapPlan.prepare_edit(mut plan: SnapPlan, path: str, config: str, action: SnapAction, id: str, name: str, memory: str, automatic: bool = false) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.json.Bad, std.Malformed, std.sys.IoError, std.os.Errno } {
     let tree = snap_field(config, "snapshots", "{}")?
@@ -213,7 +213,7 @@ priv fn SnapPlan.prepare_edit(mut plan: SnapPlan, path: str, config: str, action
         }
         plan.memory = memory.clone()
         let state = if memory.is_empty() { "null" } else { std.json.encode(memory) }
-        items.push("{\"id\":\"$uid\",\"name\":$label,\"description\":\"\",\"created\":\"$created\",\"parent\":$parent,\"auto\":false,\"disks\":$frozen,\"nvram\":$nvram,\"memory\":$state,\"clones\":[],\"deleting\":false,\"config\":$saved}")
+        items.push("{\"id\":\"$uid\",\"name\":$label,\"description\":\"\",\"created\":\"$created\",\"parent\":$parent,\"auto\":$automatic,\"disks\":$frozen,\"nvram\":$nvram,\"memory\":$state,\"clones\":[],\"deleting\":false,\"config\":$saved}")
         plan.next = snapshot_tree(next, items, uid)?
         return ""
     }
@@ -661,7 +661,7 @@ priv fn Vm.transfer_memory(mut vm: Vm, file: str) -> bool needs { std.sys.Clock 
     vm.wait_memory()?
 }
 
-priv fn Vm.freeze(mut vm: Vm, name: str) -> str
+priv fn Vm.freeze(mut vm: Vm, name: str, automatic: bool) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     let status = vm.request("query-migrate", "{}", true)?
@@ -671,7 +671,7 @@ priv fn Vm.freeze(mut vm: Vm, name: str) -> str
         memory = "${snap_stem(vm.path)}-${uid[0..8]}.vmsn"
     }
     let plan = SnapPlan {}
-    let problem = plan.prepare_edit(vm.path, vm.config, .Take, "", name, memory)?
+    let problem = plan.prepare_edit(vm.path, vm.config, .Take, "", name, memory, automatic)?
     if !problem.is_empty() { return problem }
     if plan.next.len() > 16777216 { return "The machine configuration is too large." }
     let folder = parent_dir(vm.path)
@@ -713,6 +713,11 @@ priv fn Vm.freeze(mut vm: Vm, name: str) -> str
 
 pub fn Vm.snapshot(mut vm: Vm, action: SnapAction, id: str, name: str) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    vm.edit_snapshot(action, id, name, 0)
+}
+
+priv fn Vm.edit_snapshot(mut vm: Vm, action: SnapAction, id: str, name: str, keep: u64) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     if (snap_read(vm.path) ?? "") != vm.config { return "The machine file changed. Reopen it before editing snapshots." }
     if action == .Rename {
         let plan = SnapPlan {}
@@ -725,8 +730,9 @@ pub fn Vm.snapshot(mut vm: Vm, action: SnapAction, id: str, name: str) -> str
     if action == .Delete { return vm.delete_live(id) }
     if action != .Take { return "Power off the virtual machine before restoring a snapshot." }
     let state = vm.command("query-status") ?? { return "Could not check machine power." }
+    if keep > 0 && state != "running" { return "" }
     let _ = vm.command("stop") ?? { return "Could not pause the virtual machine." }
-    let result = vm.freeze(name) ?? "The snapshot could not be taken."
+    let result = vm.freeze(name, keep > 0) ?? "The snapshot could not be taken."
     if vm.switch_pending {
         let _ = vm.command("quit") ?? { return "Disk switch unconfirmed. Close the paused machine and reopen the saved snapshot." }
         return "Disk switch unconfirmed. The guest stopped with its snapshot saved."
@@ -734,6 +740,7 @@ pub fn Vm.snapshot(mut vm: Vm, action: SnapAction, id: str, name: str) -> str
     if state == "running" {
         let _ = vm.command("cont") ?? { return "QEMU could not resume the virtual machine." }
     }
+    if keep > 0 && result.is_empty() { return vm.prune_automatic(keep) }
     result
 }
 
@@ -744,6 +751,15 @@ priv fn merge_node(nodes: str, folder: str, file: str) -> str fails { std.json.B
         let driver = node.field("drv")?.as_str()?
         if driver == "file" || driver == "nbd" { continue }
         let path = node.opt_str("file")? ?? ""
+        // QEMU serializes overlays with explicit backing nodes as JSON.
+        // Only the outer file identifies this node, never a nested backing file.
+        if driver == "qcow2" && path.starts_with("json:") {
+            let description = std.json.Cursor.new(path[5..])
+            let outer = description.field("file")?
+            if outer.field("driver")?.as_str()? != "file" { fail std.Malformed { at: 0 } }
+            let filename = outer.field("filename")?.as_str()?
+            path = filename.clone()
+        }
         if path != file && path != "./$file" && path != "$folder/$file" { continue }
         if !found.is_empty() { fail std.Malformed { at: 0 } }
         found = node.field("node-name")?.as_str()?
@@ -802,6 +818,28 @@ priv fn Vm.run_merge(mut vm: Vm, mut run: MergeRun, command: str, args: str, act
     }
 }
 
+priv fn Vm.stream_base(vm: Vm, step: MergeStep, nodes: str, folder: str, child: str) -> str
+    needs { std.sys.Fs } fails { std.json.Bad, std.Malformed, std.sys.IoError } {
+    if step.packed.is_empty() || snap_local(step.base) { return merge_node(nodes, folder, step.base)? }
+    let index: u64 = 0
+    for disk in export_choices(vm.config)? {
+        if !disk.packed { continue }
+        if disk.id == step.device && disk.base == step.packed && index < vm.servers.len() {
+            let source = packed_source(folder, DiskChoice { file: child.clone(), id: disk.id.clone(), base: disk.base.clone(), packed: true }, vm.servers[index].dir)?
+            if step.base != "nbd+unix:///${source.key}?socket=emupilot.sock" { fail std.Malformed { at: 0 } }
+            let address = "nbd+unix:///${source.key}?socket=${source.directory}/emupilot.sock"
+            let list = std.json.Cursor.new(nodes)
+            while list.next_elem()? is .Some(node) {
+                if node.field("drv")?.as_str()? == "nbd" && node.field("node-name")?.as_str()? == "epbase$index"
+                    && node.field("file")?.as_str()? == address { return "epbase$index" }
+            }
+            return ""
+        }
+        index += 1
+    }
+    ""
+}
+
 priv fn Vm.merge_step(mut vm: Vm, mut run: MergeRun, step: MergeStep) -> str
     needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc }
     fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
@@ -833,7 +871,7 @@ priv fn Vm.merge_step(mut vm: Vm, mut run: MergeRun, step: MergeStep) -> str
         }
         let args = "{\"device\":${std.json.encode(top)},\"job-id\":\"merge\",\"auto-dismiss\":false}"
         if !step.base.is_empty() {
-            let base = merge_node(nodes, folder, step.base)?
+            let base = vm.stream_base(step, nodes, folder, child)?
             if base.is_empty() { return "The disk chain changed before the merge." }
             let updated = snap_set(args, "base-node", std.json.encode(base))?
             args = snap_set(updated, "backing-file", std.json.encode(step.base))?
@@ -911,4 +949,83 @@ pub fn Vm.suspend(mut vm: Vm) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.
     vm.config = move next
     vm.switch_pending = true
     ""
+}
+
+struct ScheduledSnapshot {
+    id: str,
+    timestamp: i64,
+}
+
+priv fn scheduled(config: str) -> Vec<ScheduledSnapshot> fails { std.json.Bad, std.Malformed } {
+    let autos = Vec.new<ScheduledSnapshot>()
+    for item in snap_items(snap_field(config, "snapshots", "{}")?, "items")? {
+        if snap_field(item, "auto", "false")? != "true" { continue }
+        let timestamp = std.time.parse_rfc3339(snap_text(item, "created")?)?.ns
+        autos.push(ScheduledSnapshot { id: snap_id(item)?, timestamp })
+    }
+    autos.sort_by_key { item => item.timestamp }
+    autos
+}
+
+// Return the retention count only when the next automatic capture is due.
+priv fn due_count(config: str, now: i64) -> u64 fails { std.json.Bad, std.Malformed } {
+    let policy = snap_field(snap_field(config, "options", "{}")?, "auto_protect", "{}")?
+    if snap_field(policy, "enabled", "false")? != "true" { return 0 }
+    let minutes = std.json.Cursor.new(snap_field(policy, "interval_minutes", "1440")?).as_u64()?
+    let keep = std.json.Cursor.new(snap_field(policy, "keep", "3")?).as_u64()?
+    if minutes > 4294967295 || keep > 4294967295 { fail std.Malformed { at: 0 } }
+    let autos = scheduled(config)?
+    if !autos.is_empty() {
+        let latest = autos[autos.len() - 1].timestamp
+        // Compare in seconds so even the maximum u32 minute interval fits.
+        let deadline = latest / 1000000000 + minutes.to_i64() * 60
+        let fraction = latest % 1000000000
+        if fraction < 0 { deadline -= 1; fraction += 1000000000 }
+        let seconds = now / 1000000000
+        let nanos = now % 1000000000
+        if nanos < 0 { seconds -= 1; nanos += 1000000000 }
+        if seconds < deadline || (seconds == deadline && nanos < fraction) { return 0 }
+    }
+    if keep == 0 { 1 } else { keep }
+}
+
+pub fn Vm.protection_due(vm: Vm) -> bool needs { std.sys.Clock } {
+    (due_count(vm.config, std.sys.Clock.wall().ns) ?? 0) > 0
+}
+
+pub fn Vm.auto_protect(mut vm: Vm) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let now = std.sys.Clock.wall()
+    let keep = due_count(vm.config, now.ns) ?? { return "Cannot read the automatic snapshot policy." }
+    if keep == 0 { return "" }
+    let local = probe_output("/bin/date", ["+%Y-%m-%d %H:%M"])
+    if local.is_empty() {
+        let utc = std.time.format_rfc3339(now)
+        local = "${utc[0..10]} ${utc[11..16]}"
+    }
+    vm.edit_snapshot(.Take, "", "Scheduled $local", keep)
+}
+
+priv fn Vm.prune_automatic(mut vm: Vm, keep: u64) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let autos = scheduled(vm.config) ?? { return "Cannot read scheduled snapshots." }
+    if autos.len() > keep {
+        for i in 0..(autos.len() - keep) {
+            if (snap_read(vm.path) ?? "") != vm.config { return "The machine file changed. Reopen it before editing snapshots." }
+            let problem = vm.delete_live(autos[i].id)
+            if !problem.is_empty() { return problem }
+        }
+    }
+    ""
+}
+
+test "Automatic snapshots respect the latest scheduled timestamp and keep at least one" {
+    let items = r#"[{"id":"later","created":"2026-01-02T03:04:05.001Z","auto":true},{"id":"manual","created":"2026-03-02T03:04:05Z","auto":false},{"id":"earlier","created":"2026-01-01T03:04:05Z","auto":true}]"#
+    let config = "{\"options\":{\"auto_protect\":{\"enabled\":true,\"interval_minutes\":1,\"keep\":0}},\"snapshots\":{\"items\":$items}}"
+    let now = std.time.parse_rfc3339("2026-01-02T03:05:05.001Z")?.ns
+    assert due_count("{}", now)? == 0
+    assert due_count(config, now - 1)? == 0
+    assert due_count(config, now)? == 1
+    let list = scheduled(config)?
+    assert list.len() == 2 && list[0].id == "earlier" && list[1].id == "later"
 }

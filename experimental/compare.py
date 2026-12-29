@@ -1846,6 +1846,30 @@ os.execv(real, [real, *sys.argv[1:]])
             verify_layer(55)
             edit("restore", leaf)
             verify_layer(66)
+            if program == PROGRAMS[1] and os.name == "posix" and shutil.which("qemu-system-x86_64"):
+                # Start a fresh packed tree with QEMU's explicit NBD backing node.
+                (vm / disk["file"]).write_bytes(overlay)
+                saved.write_text(json.dumps(dict(config, drives=[], nics=[], memory_mib=256,
+                                                  sound=False, firmware="bios")))
+
+                def live_delete(ident, power):
+                    request = "\0".join([key, ident, power]).encode()
+                    result, _ = run(program, "live-delete", request, vm)
+                    if result != (f"{power}|{power}".encode(), b""):
+                        raise ValueError(f"Packed live merge changed guest power or failed {result}")
+
+                first = edit("take", name="Running")
+                write_layer(77)
+                live_delete(first, "running")
+                verify_layer(77)
+                fork = edit("take", name="Paused")
+                write_layer(88)
+                child = edit("take", name="Leaf")
+                edit("restore", fork)
+                live_delete(fork, "paused")
+                verify_layer(77)
+                edit("restore", child)
+                verify_layer(88)
             if program == PROGRAMS[1]:
                 if (vm / "emupilot.sock").read_bytes() != b"keep":
                     raise ValueError("Packed export touched a pre-existing socket path")
@@ -1960,6 +1984,69 @@ def compare_snapshots():
             fields = sorted(k for k in rust[1].keys() | blood[1].keys() if rust[1].get(k) != blood[1].get(k))
             raise ValueError(f"Snapshot mismatch at step {index} ({rust[0]}), differing fields {fields}, "
                              f"files {rust[2:]} vs {blood[2:]}")
+
+
+def check_auto_protect():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        run(PROGRAMS[0], "create", b"", root)
+        config = next(c for c in (json.loads(p.read_bytes()) for p in root.glob("*.ftvm")) if c["guest"] == "windows-xp")
+        folder = root / "scheduled"
+        folder.mkdir()
+        saved = folder / "saved.ftvm"
+        key = uuid.UUID(config["id"]).hex
+        config.update(nics=[], drives=[], memory_mib=128, sound=False,
+                      disks=[dict(id="disk0", file="Boot.qcow2", bus="ide")])
+        config.setdefault("options", {})["auto_protect"] = dict(enabled=True, interval_minutes=30, keep=1)
+        saved.write_text(json.dumps(config))
+        raw = folder / "boot.raw"
+        raw.write_bytes(b"\xfa\xf4\xeb\xfd".ljust(510, b"\0") + b"\x55\xaa")
+        with raw.open("ab") as stream:
+            stream.truncate(16 << 20)
+        subprocess.run(["qemu-img", "convert", "-O", "qcow2", "boot.raw", "Boot.qcow2"],
+                       cwd=folder, check=True, timeout=30, capture_output=True)
+        manual, _ = run(PROGRAMS[1], "snapshot", "\0".join([key, "take", "", "Manual"]).encode(), folder)
+        if manual != (b"", b""):
+            raise ValueError(f"Manual snapshot setup failed {manual}")
+
+        def tick(state):
+            result, _ = run(PROGRAMS[1], "auto-protect", "\0".join([key, "", state]).encode(), folder)
+            if result != (f"{state}|{state}".encode(), b""):
+                raise ValueError(f"Scheduled snapshot changed power or failed {result}")
+            return json.loads(saved.read_bytes())["snapshots"]["items"]
+
+        if len(tick("paused")) != 1:
+            raise ValueError("Scheduled snapshot taken while paused")
+        items = tick("running")
+        if len(items) != 2 or not items[-1]["auto"] or not items[-1]["name"].startswith("Scheduled "):
+            raise ValueError("Missing automatic capture")
+        if tick("running") != items:
+            raise ValueError("Ignored automatic snapshot interval")
+        config = json.loads(saved.read_bytes())
+        config["snapshots"]["items"][-1]["created"] = "2020-01-01T00:00:00Z"
+        saved.write_text(json.dumps(config))
+        # Fail the automatic overlay creation before the disk switch.
+        shim = folder / "qemu-img"
+        shim.write_text(f"""#!{sys.executable}
+import os, sys
+if sys.argv[1] == "create":
+    sys.exit(1)
+real = {shutil.which("qemu-img")!r}
+os.execv(real, [real, *sys.argv[1:]])
+""")
+        shim.chmod(0o700)
+        original = saved.read_bytes()
+        failed = subprocess.run([PROGRAMS[1], "auto-protect"], cwd=folder, capture_output=True, check=True,
+                                input="\0".join([key, "", "running"]).encode(), timeout=60,
+                                env=dict(os.environ, PATH=str(folder) + os.pathsep + os.environ["PATH"]))
+        shim.unlink()
+        if (failed.stderr or failed.stdout != b"Could not create the snapshot disk overlays."
+                or saved.read_bytes() != original):
+            raise ValueError(f"Failed automatic capture modified the snapshot tree or power state {failed}")
+        latest = tick("running")
+        if (len(latest) != 2 or latest[0]["id"] != items[0]["id"] or not latest[1]["auto"]
+                or latest[1]["id"] == items[1]["id"]):
+            raise ValueError("Scheduled snapshot retention did not preserve the manual snapshot")
 
 
 def check_live_delete():
@@ -2764,6 +2851,8 @@ def main():
             live.extend(check_saved())
             check_memory()
             live.extend(["snapshot-memory", "suspend-resume"])
+            check_auto_protect()
+            live.append("auto-protect")
             check_live_delete()
             live.extend(["snapshot-live-delete", "snapshot-live-clone"])
         compare_creation(ids, {row.split("|")[0]: int(row.split("|")[6]) << 30 for row in rows})
@@ -2776,6 +2865,8 @@ def main():
         live.extend(["import", "import-packed"])
         compare_exports()
         live.append("export")
+        if os.name == "posix" and shutil.which("qemu-system-x86_64"):
+            live.append("packed-live-merge")
         compare_clones()
         live.append("clone")
         compare_deletions()

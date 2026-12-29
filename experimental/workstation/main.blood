@@ -740,8 +740,16 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
         defer runner.close()
         let sessions = Vec.new<Live>()
         defer sessions.drain_with { move session => session.close() }
+        let last_check = std.sys.Clock.now()
         while next_frame(mut runner, mut state, small) {
             step_machines(mut runner, mut state, mut sessions)
+            let now = std.sys.Clock.now()
+            if !state.busy && state.operation.is_none() && now - last_check >= 60000000000 {
+                last_check = now
+                provide { std.tasks.PoolTasks } {
+                    scheduled_captures(mut runner, mut state, mut sessions, small)
+                }
+            }
             if !state.password_pending.is_empty() {
                 if password_active(state) && runner.window(ui.app.MAIN) is .Some(info) && info.focused {
                     let clipboard: Option<str> = .None

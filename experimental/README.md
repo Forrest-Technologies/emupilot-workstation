@@ -70,6 +70,13 @@ Restoring a snapshot that includes memory can restart the guest. Suspension
 and unexpected exits skip these actions. A changed machine file cancels
 a queued snapshot action.
 
+Blood reads the machine’s existing AutoProtect settings. Once a minute the
+workstation checks running guests for a scheduled snapshot. A successful
+capture removes excess automatic snapshots in order of age. Manual snapshots
+stay in the tree. The Schedule settings page is still missing. The QEMU test
+invokes the scheduler directly and checks pause, interval, failed capture,
+power state and retention.
+
 Hardware Inspector shows QEMU registers, processors, devices, PCI, memory
 map, disks and network while running or paused. Reports stay with their
 machine and clear on stop. The comparison suite queries every view in both
@@ -248,7 +255,10 @@ the build identity. Terminal comparisons respect `NO_COLOR`.
 From a checkout with stable Rust, curl and Python 3.12 or newer, run
 `bash experimental/build.sh` from the repository root. Every build resolves the
 latest published [Blood](https://blood-lang.org/) release and verifies the host
-archive against GitHub's SHA-256 digest. There is no older compiler fallback.
+archive against GitHub's SHA-256 digest. Each build checks the latest release
+before consulting `target/blood-archives`. It verifies the exact copy it will
+extract and downloads a fresh archive if the cached bytes differ. An unavailable
+release lookup fails the build. There is no older compiler fallback.
 The version and digest in `toolchains.txt` identify the run. Daily CI checks
 catch upstream changes between PRs. Advice, warnings, errors, unexpected output
 and unrecognized diagnostic formats fail the Blood checks. On macOS with SDK 27.2,
@@ -304,7 +314,9 @@ snapshots, startup failures and a damaged base. The helper negotiates simple and
 extents and first-extent queries. Offline snapshot deletion gives QEMU a private helper for up to two
 simultaneous reads of the compressed base while it merges QCOW2 layers.
 The comparison checks guest bytes after commit, branching, restore and
-retry after an interrupted merge. General multi-client serving and folding
+retry after an interrupted merge. For running or paused guests, Blood
+identifies QEMU’s outer QCOW2 layer and checks the private NBD node before
+streaming onto a compressed base. Tests verify power state and restored data. General multi-client serving and folding
 writes into the compressed base remain open.
 
 A full clone converts the source to a temporary sparse raw file in the new
