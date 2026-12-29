@@ -12,6 +12,7 @@ pub enum Msg {
     Hardware { index: u64, edit: emupilot.HardwareEdit },
     Fullscreen, StretchGuest { mode: Stretch }, FitGuest, FitWindow,
     MachineSettings { index: u64 }, Options { index: u64, value: emupilot.MachineOptions },
+    Inspector { index: u64 }, Inspect { index: u64, view: emupilot.Inspection },
     Snapshots { index: u64 }, SnapshotName { value: str },
     Snapshot { index: u64, action: emupilot.SnapAction, id: str },
     Files { index: u64 }, Folder { index: u64, path: str }, Browse { index: u64, path: str },
@@ -30,7 +31,7 @@ pub enum Msg {
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
 }
-@derive(Copy, Eq) pub enum Page { Networks, MachineSettings, Home, Create, Machine, Snapshots, Files, Agents, Settings }
+@derive(Copy, Eq) pub enum Page { Networks, MachineSettings, Home, Create, Machine, Snapshots, Inspector, Files, Agents, Settings }
 pub struct State {
     networks: emupilot.Networks = emupilot.Networks {},
     network_fields: Vec<str> = [],
@@ -50,6 +51,7 @@ pub struct State {
     hardware_edit: Option<(u64, emupilot.HardwareEdit)> = .None,
     option_edit: Option<(u64, emupilot.MachineOptions)> = .None,
     suspending: Option<u64> = .None,
+    inspecting: Option<(u64, emupilot.Inspection)> = .None,
     snapshots: Snapshots = Snapshots {},
     devices: Vec<emupilot.Device> = [],
     popup: Option<(u64, f32, f32)> = .None,
@@ -324,6 +326,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                         v.scroll("surface", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
                             match s.page {
                                 .Home => workspace(mut v, s),
+                                .Inspector => { if s.viewing is .Some(i) { inspector_view(mut v, s, i) } },
                                 .Snapshots => { if s.viewing is .Some(i) { snapshots_view(mut v, s, i) } },
                                 .Files => { if s.viewing is .Some(i) { files_view(mut v, s, i) } },
                                 .Machine | .MachineSettings => { if s.viewing is .Some(i) { machine_details(mut v, s, i) } },
@@ -425,6 +428,18 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     s.menu = .None
     s.status = ""
     match move msg {
+        .Inspector { index } => {
+            if index < s.machines.len() {
+                select(mut s, .Some(index))
+                s.page = .Inspector
+            }
+        },
+        .Inspect { index, view } => {
+            if s.page == .Inspector && s.viewing == .Some(index) && index < s.machines.len() && s.machines[index].power.is_live() {
+                s.inspecting = .Some((index, view))
+                s.busy = true
+            }
+        },
         .Snapshots { index } => {
             if index < s.machines.len() {
                 select(mut s, .Some(index))
@@ -767,9 +782,17 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                 state.status = apply_options(mut state.machines[index], index, value, mut sessions)
                 runner.invalidate(ui.app.MAIN)
             }
+            if state.inspecting is .Some((index, view)) {
+                state.inspecting = .None
+                provide { std.tasks.PoolTasks } {
+                    live_job(mut runner, mut state, mut sessions, small, index, .Inspect(view))
+                }
+                state.busy = false
+                runner.invalidate(ui.app.MAIN)
+            }
             if state.suspending is .Some(index) {
                 provide { std.tasks.PoolTasks } {
-                    live_job(mut runner, mut state, mut sessions, small, index, .None)
+                    live_job(mut runner, mut state, mut sessions, small, index, .Suspend)
                 }
                 if state.status.is_empty() {
                     state.operation = .Some((index, .Suspend))
@@ -1077,4 +1100,23 @@ test "Guest View menu selects fit and saves stretch separately from Autofit" {
     scene.input_with(mut s, .Down { x: 158.0, y: 266.0 }, draw, dispatch)
     scene.input_with(mut s, .Up { x: 158.0, y: 266.0 }, draw, dispatch)
     assert s.menu == .Some(14)
+}
+
+test "Inspector fits the minimum workstation and routes its first monitor button" {
+    let scene = ui.Scene.open<Msg>(4096, 680.0, 460.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", guest: "alpine-arm64", status: "" }] }
+    s.machines[0].power = .Paused
+    select(mut s, .Some(0))
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 105.0, y: 90.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 105.0, y: 90.0 }, draw, dispatch)
+    assert s.page == .Inspector
+    s.machines[0].inspection = "0000000000000000-ffffffffffffffff (prio 0, i/o): system memory and device regions"
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 40.0, y: 185.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: 185.0 }, draw, dispatch)
+    assert s.inspecting == .Some((0, .Registers))
 }

@@ -1,0 +1,83 @@
+namespace workstation
+
+fn inspector_view(mut v: ui.View<Msg>, s: State, index: u64) {
+    let m = s.machines[index]
+    text(mut v, m.name, 18.0, TEXT, ui.FACE_BOLD)
+    let _ = controls(mut v, s, index, false)
+    v.rect("machine-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
+    text(mut v, "Hardware Inspector", 18.0, TEXT, ui.FACE_BOLD)
+    if !m.power.is_live() {
+        text(mut v, "Power on the machine to inspect its hardware.", 15.0, TEXT, ui.FACE_REGULAR)
+        return
+    }
+    let items: Vec<(str, emupilot.Inspection)> = [("Registers", .Registers), ("Processors", .Processors),
+        ("Devices", .Devices), ("PCI", .Pci), ("Memory map", .Memory), ("Disks", .Disks), ("Network", .Network)]
+    let width = v.width() - 16.0 - (if s.sidebar { s.panel } else { 0.0 })
+    let start: u64 = 0
+    while start < items.len() {
+        let end = start
+        let used: f32 = 0.0
+        while end < items.len() {
+            let (label, _) = items[end]
+            let item = v.measure_text(label, ui.Font.sized(15.0, ui.FACE_REGULAR)) + 10.0
+            if end > start && used + item > width { break }
+            used += item + 8.0
+            end += 1
+        }
+        v.row("inspect$start", ui.Box { gap: 8.0, w: .Hug, h: .Fixed(28.0) }) { mut v =>
+            for i in start..end {
+                let (label, view) = items[i]
+                button(mut v, label, false, .Inspect { index, view })
+            }
+        }
+        start = end
+    }
+    let cell = v.measure_text("M", ui.Font.sized(14.0, ui.FACE_MONO))
+    let columns: u64 = 1
+    if cell > 0.0 {
+        while columns < 4096 && (columns + 1).to_f32() * cell <= width - 12.0 { columns += 1 }
+    }
+    v.col("monitor-output", ui.Box { gap: 0.0 }) { mut v =>
+        for line in inspection_lines(m.inspection, columns) {
+            text(mut v, if line.is_empty() { " " } else { line }, 14.0, TEXT, ui.FACE_MONO)
+        }
+    }
+}
+
+test "Hardware Inspector accepts only the visible running or paused machine" {
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", guest: "alpine-arm64", status: "" }] }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Inspector { index: 0 }, mut cmds)
+    assert s.page == .Inspector && s.viewing == .Some(0)
+    on(mut s, .Inspect { index: 0, view: .Registers }, mut cmds)
+    assert !s.busy
+    s.machines[0].power = .Paused
+    on(mut s, .Inspect { index: 1, view: .Memory }, mut cmds)
+    assert !s.busy
+    on(mut s, .Inspect { index: 0, view: .Processors }, mut cmds)
+    assert s.busy && s.inspecting == .Some((0, .Processors))
+}
+
+priv fn inspection_lines(value: str, columns: u64) -> Vec<str> {
+    let output = Vec.new<str>()
+    let line = ""
+    let used: u64 = 0
+    for ch in value.chars() {
+        if ch == 10 || used == columns {
+            output.push(move line)
+            line = ""
+            used = 0
+            if ch == 10 { continue }
+        }
+        std.text.push_scalar(mut line, ch)
+        used += 1
+    }
+    output.push(move line)
+    output
+}
+
+test "Inspector wraps long rows without dropping indentation or splitting UTF-8" {
+    let rows = inspection_lines("one\n\n  CPU: αβγ", 3)
+    assert rows.len() == 6 && rows[0] == "one" && rows[1] == "" && rows[2] == "  C"
+    assert rows[3] == "PU:" && rows[4] == " αβ" && rows[5] == "γ"
+}

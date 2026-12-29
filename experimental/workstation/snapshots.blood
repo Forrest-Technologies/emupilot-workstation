@@ -79,8 +79,10 @@ priv fn read_snapshots(path: str) -> Vec<emupilot.SnapInfo> needs { std.sys.Fs }
     emupilot.snapshot_list(std.text.from_utf8_slice(raw.view_of())?)?
 }
 
+pub enum LiveWork { Inspect(emupilot.Inspection), Suspend, Snapshot(emupilot.SnapAction, str, str) }
+
 fn live_job(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool,
-            index: u64, work: Option<(emupilot.SnapAction, str, str)>)
+            index: u64, work: LiveWork)
     needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
     s.status = "Could not find the running machine."
@@ -91,8 +93,11 @@ fn live_job(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessi
             let result = scope {
                 let job = fork {
                     owner.with { mut owned =>
-                        if work is .Some((action, id, name)) { owned.vm.snapshot(action, id, name) }
-                        else { owned.vm.suspend() }
+                        match work {
+                            .Snapshot(action, id, name) => owned.vm.snapshot(action, id, name),
+                            .Inspect(view) => owned.vm.inspect_hardware(view),
+                            .Suspend => owned.vm.suspend(),
+                        }
                     }
                 }
                 while !job.is_finished() {
@@ -102,8 +107,11 @@ fn live_job(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessi
                 job.join_ok()
             }
             let session = owner.into_inner()
-            s.status = move result
-            if work.is_none() && !s.status.is_empty() {
+            if work is .Inspect(_) {
+                s.machines[index].inspection = move result
+                s.status = ""
+            } else { s.status = move result }
+            if work is .Suspend && !s.status.is_empty() {
                 let actual: Option<str> = try session.vm.command("query-status")
                 if actual is .Some(value) {
                     s.machines[index].power = if value == "running" { .Running } else { .Paused }
@@ -138,7 +146,7 @@ fn step_snapshots(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut
                 job.join_ok()
             }
         } else {
-            live_job(mut runner, mut s, mut sessions, small, index, .Some((action, id.clone(), name.clone())))
+            live_job(mut runner, mut s, mut sessions, small, index, .Snapshot(action, id.clone(), name.clone()))
         }
         if action == .Restore && s.status.is_empty() {
             reload_machine(mut s, mut sessions, index)

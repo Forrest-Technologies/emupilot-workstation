@@ -332,6 +332,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             if requested && options.close_tab && state.close_after_stop != .Some(.Tab(index)) &&
                 (state.close_after_stop != .Some(.Exit) || options.after == .Nothing) { close_tab(mut state, index) }
             if state.popup is .Some((owner, _, _)) && owner == index { state.popup = .None }
+            state.machines[index].inspection = ""
             state.machines[index].files = emupilot.Files {}
             state.machines[index].picker = .None
             if state.page == .Files && state.viewing == .Some(index) { state.page = .Machine }

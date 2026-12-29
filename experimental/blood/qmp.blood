@@ -35,6 +35,20 @@ pub fn lifecycle(arm: bool) -> str needs { std.sys.Process }
     states
 }
 
+// The saved-machine fixtures have a disk, no NIC and a PCI bus. An empty
+// network report is valid. All seven queries must leave power unchanged.
+priv fn check_inspector(mut vm: Vm, expected: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let views: Vec<Inspection> = [.Registers, .Processors, .Devices, .Pci, .Memory, .Disks, .Network]
+    for view in views {
+        let report = vm.inspect_hardware(view)
+        if (report.is_empty() && view != .Network) || report == "Hardware inspection failed." ||
+            report.contains("unknown command") || report.contains("\r") {
+            fail std.Malformed { at: 5 }
+        }
+    }
+    if vm.command("query-status")? != expected { fail std.Malformed { at: 6 } }
+}
+
 // The comparison runner supplies a private machine folder and its expected UUID.
 fn saved_cycle(expected: str) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio,
@@ -67,12 +81,14 @@ fn saved_cycle(expected: str) -> str
         if !display.request_size(1280, 720) { fail std.Malformed { at: 4 } }
         let _ = display.refresh(mut screen)?
     }
+    check_inspector(mut vm, "running")?
     display.nudge()?
     display.pointer(0, 0, 0)?
     display.key(0xffe1, true)?
     std.sys.Clock.sleep(std.time.millis(10))
     display.key(0xffe1, false)?
     let _ = vm.command("stop")?
+    check_inspector(mut vm, "paused")?
     states.push("\n${vm.command("query-status")?}")
     let _ = vm.command("system_reset")?
     let _ = vm.begin_execution()?

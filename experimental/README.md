@@ -70,6 +70,11 @@ Restoring a snapshot that includes memory can restart the guest. Suspension
 and unexpected exits skip these actions. A changed machine file cancels
 a queued snapshot action.
 
+Hardware Inspector shows QEMU registers, processors, devices, PCI, memory
+map, disks and network while running or paused. Reports stay with their
+machine and clear on stop. The comparison suite queries every view in both
+power states. The extended Rust inspection controls remain open.
+
 While powered off, Machine Settings can adjust cores per socket, memory,
 sound, acceleration, graphics adapter, firmware and the x86 board. An IDE
 disk requires the older board. Suspended guests must resume and shut down

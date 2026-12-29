@@ -1,6 +1,7 @@
 namespace workstation
 
 pub struct Machine {
+    inspection: str = "",
     disks: Vec<emupilot.DiskChoice> = [],
     files: emupilot.Files = emupilot.Files {},
     picker: Option<FileChoice> = .None,

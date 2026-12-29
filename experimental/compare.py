@@ -2170,7 +2170,7 @@ def check_saved():
             if json.loads(saved.read_bytes()) != config:
                 raise ValueError("Unexpected machine file after device edits")
         check_device_rollback(folder, config)
-        return [f"saved-{guest}" for guest in guests] + ["devices"] + accelerators
+        return [f"saved-{guest}" for guest in guests] + ["devices", "inspector-monitor"] + accelerators
 
 
 def check_device_rollback(folder, config):

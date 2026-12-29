@@ -441,3 +441,16 @@ fn Qemu.require_image_tool(qemu: Qemu) needs { std.sys.Process }
     let result = std.sys.Process.run(cmd)?
     if qemu_version(result.stdout).is_empty() { fail std.Malformed { at: 0 } }
 }
+
+@derive(Copy, Eq)
+pub enum Inspection { Registers, Processors, Devices, Pci, Memory, Disks, Network }
+
+pub fn Vm.inspect_hardware(mut vm: Vm, view: Inspection) -> str {
+    let command = match view {
+        .Registers => "info registers", .Processors => "info cpus", .Devices => "info qtree",
+        .Pci => "info pci", .Memory => "info mtree", .Disks => "info block", .Network => "info network",
+    }
+    let result = vm.execute("human-monitor-command", "{\"command-line\":\"$command\"}") ?? { return "Hardware inspection failed." }
+    if vm.ports.rejected { return "Hardware inspection failed." }
+    std.text.trim_end(result.replace("\r", ""))
+}
