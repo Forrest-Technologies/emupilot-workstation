@@ -126,7 +126,10 @@ powered-off or suspended machine. It removes the configuration first, then
 local disks, snapshots, setup and board files, firmware state, logs and the
 captures directory. External disks and unrelated files stay in place. An
 existing linked clone blocks deletion. If cleanup fails after configuration
-removal, the message lists the remaining files. Compressed disks are unsupported.
+removal, the message lists the remaining files. Blood checks named local
+compressed bases after removing the overlays. It retains a base when another
+overlay still uses it or when a link, unreadable file or invalid configuration
+prevents a reliable ownership check.
 
 Full screen (Ctrl+Alt+Enter) keeps the console controls visible. Under View,
 Stretch Guest keeps the aspect ratio by default. Fill window stretches both
@@ -222,6 +225,8 @@ Rust desktop measurements. Blood renders at 1180×780 and 680×460. The centered
 600-point cards clip at the minimum width in both builds. Preserve Rust’s
 layout on each platform. Use the crimson palette, pulse drop in the Home
 control, native title and existing status area for experimental branding.
+The geometry checks also sample the toolbar, drop, pulse and status label at
+both workstation sizes.
 
 On Linux with Docker and QEMU, run
 `EMUPILOT_CHECK_LINUX_WINDOW=1 bash experimental/pre-pr.sh origin/develop --require-qemu`.

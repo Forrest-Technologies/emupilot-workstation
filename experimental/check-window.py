@@ -60,6 +60,24 @@ def check_geometry(preview, width, height, create=False):
     bar = sample(width - 10, 10)
     strip = sample(100, tabs + 8)
     library = sample(width - 10, 150)
+    # The Blood identity must remain visible inside the existing Rust chrome.
+    # Allow renderer-specific antialiasing and colour conversion at glyph edges.
+    def crimson(x, y):
+        blue, green, red = sample(x, y)
+        return red > 175 and red - green > 55 and blue > green
+
+    blue, green, red = bar
+    if not red > blue > green or red - green < 15:
+        raise ValueError("Blood toolbar lost its burgundy background")
+    drop = sum(crimson(x, y) for x in range(3, 31) for y in range(3, 31))
+    pulse = sum(min(sample(x, y)) > 210 for x in range(10, 24) for y in range(13, 24))
+    if not 135 <= drop <= 320 or pulse < 7:
+        raise ValueError(f"Missing Blood drop or pulse at {width}x{height}")
+    label = sum(crimson(x, y) for x in range(width - 210, width - 4)
+                for y in range(status + 3, height - 3))
+    if label < 100:
+        raise ValueError(f"Missing experimental status label at {width}x{height}")
+
     if len({background, bar, strip, library}) != 4:
         raise ValueError("Workstation panes are indistinguishable")
     for x, y, expected in [(width - 10, 33, bar), (width - 10, 34, background),

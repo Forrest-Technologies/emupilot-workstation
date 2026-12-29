@@ -1396,8 +1396,79 @@ ethernet1.connectionType = "bridged"
                     raise ValueError(f"{mode} did not reject and clean up {name}")
 
 
+def check_packed_delete(program):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for shared in (False, True):
+            if run(PROGRAMS[1], "packed", b"", root)[0] != (b"", b""):
+                raise ValueError("Could not create compressed deletion fixture")
+            folder = root / "disposable"
+            (root / "Custom VM").rename(folder)
+            saved = folder / "saved.ftvm"
+            (folder / "Custom VM.ftvm").rename(saved)
+            config = json.loads(saved.read_bytes())
+            key = uuid.UUID(config["id"]).hex
+            (root / ".deletion-fixture").write_text(key)
+            disk = config["disks"][0]
+            base = folder / disk["compressed"]
+            extra = folder / "other.qcow2"
+            if shared:
+                shutil.copyfile(folder / disk["file"], extra)
+            before = base.read_bytes()
+            result, _ = run(program, "delete-fixture", key.encode(), root)
+            if result != (b"", b"") or saved.exists() or (folder / disk["file"]).exists():
+                raise ValueError(f"{program.name} failed packed delete {result!r}")
+            if shared:
+                if base.read_bytes() != before or not extra.exists():
+                    raise ValueError("Removed a shared compressed base")
+            elif folder.exists():
+                raise ValueError(f"Packed delete left {[p.name for p in folder.iterdir()]}")
+
+    if program != PROGRAMS[1]:
+        return
+    for case in ("unrelated", "symlink", "formatted", "truncated", "linked-config"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run(program, "packed", b"", root)
+            folder = root / "disposable"
+            (root / "Custom VM").rename(folder)
+            saved = folder / "saved.ftvm"
+            (folder / "Custom VM.ftvm").rename(saved)
+            config = json.loads(saved.read_bytes())
+            key = uuid.UUID(config["id"]).hex
+            (root / ".deletion-fixture").write_text(key)
+            disk = config["disks"][0]
+            base = folder / disk["compressed"]
+            extra = folder / "other.qcow2"
+            before = base.read_bytes()
+            if case == "symlink":
+                other = root / "outside.qcow2"
+                shutil.copyfile(folder / disk["file"], other)
+                extra.symlink_to(other)
+            elif case == "formatted":
+                ident = str(uuid.UUID(bytes=before[16:32])).upper()
+                address = f"nbd+unix:///{ident}?socket=emupilot.sock"
+                subprocess.run(["qemu-img", "create", "-q", "-u", "-f", "qcow2", "-b", address,
+                                "-F", "raw", extra, "2G"], check=True, timeout=30)
+            elif case == "truncated":
+                extra.write_bytes(b"QFI\xfb")
+            else:
+                config["id"] = str(uuid.uuid4())
+                config["name"] = "Other"
+                config["disks"][0]["file"] = extra.name
+                if case == "unrelated":
+                    del config["disks"][0]["compressed"]
+                (folder / "Other.ftvm").write_text(json.dumps(config))
+            result, _ = run(program, "delete-fixture", key.encode(), root)
+            if result != (b"", b"") or saved.exists() or base.exists() != (case != "unrelated"):
+                raise ValueError(f"Unexpected compressed deletion in {case}: {result}")
+            if base.exists() and base.read_bytes() != before:
+                raise ValueError(f"Changed shared base in {case}")
+
+
 def compare_deletions():
     for program in PROGRAMS:
+        check_packed_delete(program)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             run(PROGRAMS[0], "create", b"", root)
