@@ -23,7 +23,13 @@ pub linear struct Display {
     resized: bool = false,
     resizable: bool = false,
     absolute: bool = true,
+    extended_keys: bool = false,
+    legacy_keys: Vec<u32> = [],
     previous: Option<(u64, u64)> = .None,
+}
+
+pub fn Display.from_socket(move fd: std.os.Fd) -> Display {
+    Display { fd: move fd }
 }
 
 pub fn Display.close(move d: Display) needs { std.sys.Net } {
@@ -63,6 +69,12 @@ fn Display.flush(mut d: Display) needs { std.sys.Net } fails { std.sys.IoError }
     d.tx.consume(n)
 }
 
+// Leave room for the largest input message before advancing a queued event.
+pub fn Display.input_ready(mut d: Display) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    d.flush()?
+    d.tx.len() <= 65524
+}
+
 fn Display.exchange(mut d: Display, count: u64, start: u64)
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     d.rx.clear()
@@ -99,7 +111,7 @@ fn Display.request(mut d: Display) {
 
 pub fn connect_display(path: str) -> Display needs { std.sys.Unix, std.sys.Net, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed } {
-    let d = Display { fd: std.sys.Unix.connect(path)? }
+    let d = Display.from_socket(std.sys.Unix.connect(path)?)
     errdefer d.close()
     std.sys.Net.set_nonblocking(d.fd, true)?
     let start = std.sys.Clock.now()
@@ -121,9 +133,9 @@ pub fn connect_display(path: str) -> Display needs { std.sys.Unix, std.sys.Net, 
     let name = std.bytes.load_u32_be(d.rx.view_of(), 20).to_u64()
     if name > 1048576 { fail std.Malformed { at: 20 } }
     d.exchange(name, start)?
-    // Little-endian BGRX, then Raw, CopyRect, ExtendedDesktopSize (-308), DesktopSize (-223) and QEMU pointer mode (-257).
+    // Little-endian BGRX, then Raw, CopyRect, ExtendedDesktopSize (-308), DesktopSize (-223) and QEMU pointer mode (-257) and extended keys (-258).
     let setup: Vec<u8> = [0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
-                          2, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 254, 204, 255, 255, 255, 33, 255, 255, 254, 255]
+                          2, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 254, 204, 255, 255, 255, 33, 255, 255, 254, 255, 255, 255, 254, 254]
     d.tx.push_bytes(setup)
     d.request()
     d.exchange(0, start)?
@@ -168,6 +180,39 @@ pub fn Display.pointer(mut d: Display, x: u64, y: u64, buttons: u8)
 }
 
 pub fn Display.key(mut d: Display, symbol: u32, down: bool)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    // A key pressed during negotiation must use the same format for its release.
+    if !d.extended_keys || d.legacy_keys.contains(symbol) {
+        d.symbol(symbol, down)?
+        if down {
+            if !d.legacy_keys.contains(symbol) { d.legacy_keys.push(symbol) }
+        } else {
+            for i in 0..d.legacy_keys.len() {
+                if d.legacy_keys[i] == symbol {
+                    let last = d.legacy_keys.len() - 1
+                    d.legacy_keys[i] = d.legacy_keys[last]
+                    d.legacy_keys.truncate(last)
+                    break
+                }
+            }
+        }
+        return
+    }
+    let code = scan_position(symbol)
+    if code != 0 {
+        if !d.input_ready()? { fail std.sys.IoError { kind: .WouldBlock, path: "RFB" } }
+        d.tx.push_u16_be(0xff00)
+        d.tx.push_u16_be(if down { 1 } else { 0 })
+        d.tx.push_u32_be(0)
+        let extended = if code >= 256 { 128u64 } else { 0u64 }
+        d.tx.push_u32_be(((code & 255) | extended).to_u32())
+        d.flush()?
+        return
+    }
+    d.symbol(symbol, down)?
+}
+
+pub fn Display.symbol(mut d: Display, symbol: u32, down: bool)
     needs { std.sys.Net } fails { std.sys.IoError } {
     if d.tx.len() > 65528 { fail std.sys.IoError { kind: .WouldBlock, path: "RFB" } }
     d.tx.push_byte(4)
@@ -247,6 +292,8 @@ fn Display.decode(mut d: Display, mut screen: Screen) -> bool fails { std.Malfor
                     changed = true
                 }
                 at += 4
+            } else if encoding == 0xfffffefe {
+                d.extended_keys = true
             } else if encoding == 0xfffffeff {
                 d.absolute = x != 0
                 d.previous = .None
@@ -421,5 +468,33 @@ test "RFB CopyRect overlaps rows and columns, waits for complete sources and rej
         copy[17] = 2
         d.rx.push_bytes(copy)
         assert (try d.decode(mut screen)).is_err()
+    }
+}
+
+test "Guest extended key support is negotiated before sending QEMU scan codes" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let d = Display { fd, width: 640, height: 480 }
+        defer d.close()
+        let screen = Screen {}
+        d.key(0xff51, true)?
+        d.rx.push_bytes([0u8,0,0,1, 0,0,0,0,0,0,0,0,255,255,254])
+        assert !d.refresh(mut screen)? && !d.extended_keys
+        d.rx.push_byte(254)
+        assert !d.refresh(mut screen)? && d.extended_keys
+        d.key(0xff51, false)?
+        assert d.legacy_keys.is_empty()
+        d.key(0xff51, true)?
+        d.key(0xff51, false)?
+        d.key('A', true)?
+        d.symbol('A', false)?
+        let sent = std.bytes.Bytes.new()
+        while sent.len() < 70 { assert std.sys.Net.recv_upto(peer, mut sent, 70 - sent.len())? > 0 }
+        let expected: Vec<u8> = [
+            4,1,0,0,0,0,255,81, 3,0,0,0,0,0,2,128,1,224,
+            4,0,0,0,0,0,255,81, 255,0,0,1,0,0,0,0,0,0,0,203, 255,0,0,0,0,0,0,0,0,0,0,203,
+            255,0,0,1,0,0,0,0,0,0,0,30, 4,0,0,0,0,0,0,65]
+        assert sent.into_vec() == expected
     }
 }

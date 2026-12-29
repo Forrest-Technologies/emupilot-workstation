@@ -286,3 +286,26 @@ test "key names, chords and shifted text" {
     assert us_layout("aB \"\r\n") == .Some([30, 304, 57, 296, 28])
     assert us_layout("ß").is_none()
 }
+
+// Translate a host key position to the set-1 code used by QEMU's extended
+// key event. The high bit of a text position is Shift, not an E0 prefix.
+pub fn scan_position(symbol: u32) -> u64 {
+    if symbol < 128 { return position(symbol.to_u8()) & 255 }
+    if symbol >= 0xffbe && symbol <= 0xffd5 { return find("f${symbol - 0xffbd}") }
+    match symbol {
+        0xff08 => named("backspace"), 0xff09 => named("tab"), 0xff0d => named("enter"),
+        0xff1b => named("escape"), 0xff50 => named("home"), 0xff51 => named("left"),
+        0xff52 => named("up"), 0xff53 => named("right"), 0xff54 => named("down"),
+        0xff55 => named("pageup"), 0xff56 => named("pagedown"), 0xff57 => named("end"),
+        0xff63 => named("insert"), 0xffff => named("delete"), 0xffe1 => named("shift"),
+        0xffe3 => named("ctrl"), 0xffe9 => named("alt"), 0xffeb => named("win"),
+        _ => 0,
+    }
+}
+
+test "Guest key positions distinguish shifted text from extended scan codes" {
+    assert scan_position('!') == scan_position('1') && scan_position('A') == 30
+    assert scan_position(0xff51) == 331 && scan_position(0xffeb) == 347
+    assert scan_position(0xffbe) == 59 && scan_position(0xffd5) == 118
+    assert scan_position(0x01001234) == 0
+}

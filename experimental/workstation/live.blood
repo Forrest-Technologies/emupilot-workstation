@@ -4,6 +4,7 @@ linear struct Live {
     index: u64,
     vm: emupilot.Vm,
     display: emupilot.Display,
+    keyboard: InputQueue = InputQueue {},
     screen: emupilot.Screen = emupilot.Screen {},
     fit_width: f32 = 0.0,
     fit_power: Power = .Off,
@@ -63,14 +64,58 @@ fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
     }
 }
 
-priv fn send_input(mut live: Live, inputs: Vec<GuestInput>) needs { std.sys.Net } fails { std.sys.IoError } {
-    for input in inputs {
+struct InputQueue {
+    pending: Vec<GuestInput> = [],
+    head: u64 = 0,
+    next_key: u64 = 0,
+}
+
+fn InputQueue.enqueue(mut q: InputQueue, events: Vec<GuestInput>) {
+    for event in events {
+        let n = q.pending.len()
+        if n > q.head && event is .Pointer { buttons, .. } &&
+            q.pending[n - 1] is .Pointer { buttons: old, .. } && buttons == old {
+            q.pending[n - 1] = event
+        } else { q.pending.push(event) }
+    }
+}
+
+// Preserve input order and the Rust keyboard's ten millisecond spacing
+// without sleeping the workstation or holding up other machines.
+fn InputQueue.ready(mut q: InputQueue, now: u64) -> Option<GuestInput> {
+    if q.head == q.pending.len() { return .None }
+    let event = q.pending[q.head]
+    if event is .Key { .. } || event is .Symbol { .. } {
+        if now < q.next_key { return .None }
+        q.next_key = now + 10000000
+    }
+    q.head += 1
+    if q.head == q.pending.len() {
+        q.pending.clear()
+        q.head = 0
+    } else if q.head >= 256 && q.head * 2 >= q.pending.len() {
+        let left = q.pending.len() - q.head
+        q.pending.copy_within(0, q.head, left)
+        q.pending.truncate(left)
+        q.head = 0
+    }
+    .Some(event)
+}
+
+priv fn send_input(mut display: emupilot.Display, mut keyboard: InputQueue, now: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while display.input_ready()? {
+        let .Some(input) = keyboard.ready(now) else { return }
         match input {
-            .ResetMotion => live.display.previous = .None,
-            .Key { symbol, down } => live.display.key(symbol, down)?,
-            .Pointer { x, y, buttons } => live.display.pointer(x, y, buttons)?,
+            .ResetMotion => display.previous = .None,
+            .Key { symbol, down } => display.key(symbol, down)?,
+            .Symbol { symbol, down } => display.symbol(symbol, down)?,
+            .Pointer { x, y, buttons } => display.pointer(x, y, buttons)?,
         }
     }
+}
+
+priv fn Live.drain_input(mut live: Live) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    send_input(mut live.display, mut live.keyboard, std.sys.Clock.now())?
 }
 
 priv fn operate(mut live: Live, op: Operation) -> Power fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -164,13 +209,18 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
     if state.displayed is .Some(index) && !state.console.inputs.is_empty() {
         for i in 0..sessions.len() {
             if sessions[i].index == index {
-                if (try send_input(mut sessions[i], state.console.inputs)).is_err() {
-                    state.status = "Guest input disconnected."
-                }
+                sessions[i].keyboard.enqueue(state.console.inputs)
                 break
             }
         }
         state.console.inputs.clear()
+    }
+    state.input_pending = false
+    for j in 0..sessions.len() {
+        if !sessions[j].keyboard.pending.is_empty() || !sessions[j].display.tx.is_empty() {
+            if (try sessions[j].drain_input()).is_err() { state.status = "Guest input disconnected." }
+            if !sessions[j].keyboard.pending.is_empty() { state.input_pending = true }
+        }
     }
     let changed = visible != state.displayed
     if changed {
@@ -317,4 +367,55 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
 
 priv fn poll_screen(mut live: Live) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
     live.display.refresh(mut live.screen)?
+}
+
+test "Guest delivery spaces key events and preserves pointer button transitions" {
+    let q = InputQueue {}
+    q.enqueue([GuestInput.Key { symbol: 97, down: true }, .Key { symbol: 97, down: false },
+        .Pointer { x: 1, y: 2, buttons: 0 }, .Pointer { x: 2, y: 3, buttons: 0 },
+        .Pointer { x: 2, y: 3, buttons: 1 }, .Pointer { x: 2, y: 3, buttons: 0 }, .ResetMotion])
+    assert q.ready(1) == .Some(GuestInput.Key { symbol: 97, down: true })
+    assert q.ready(10000000).is_none()
+    assert q.ready(10000001) == .Some(GuestInput.Key { symbol: 97, down: false })
+    for b in [0u8,1,0] { assert q.ready(10000001) == .Some(GuestInput.Pointer { x: 2, y: 3, buttons: b }) }
+    assert q.ready(10000001) == .Some(.ResetMotion) && q.pending.is_empty()
+    for i in 0..600 { q.enqueue([GuestInput.Key { symbol: i.to_u32(), down: false }]) }
+    for i in 0..600 {
+        assert q.ready(20000001 + i * 10000000) == .Some(GuestInput.Key { symbol: i.to_u32(), down: false })
+    }
+    assert q.pending.is_empty() && q.head == 0
+}
+
+test "Guest keyboard retains a release when the RFB socket and transmit buffer are full" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let display = emupilot.Display.from_socket(move fd)
+        display.extended_keys = true
+        defer display.close()
+        let q = InputQueue {}
+        q.enqueue([GuestInput.Key { symbol: 97, down: false }])
+        let payload = std.Vec.zeroed_u8(65536)
+        let total: u64 = 0
+        for _ in 0..1024 {
+            if display.tx.is_empty() { display.tx.push_bytes(payload); total += payload.len() }
+            if !display.input_ready()? { break }
+            if !display.tx.is_empty() {
+                let n = 65536 - display.tx.len()
+                for _ in 0..n { display.tx.push_byte(0) }
+                total += n
+            }
+        }
+        assert display.tx.len() > 65524
+        send_input(mut display, mut q, 0)?
+        assert q.pending.len() == 1 && q.next_key == 0
+        let sent = std.bytes.Bytes.new()
+        for _ in 0..1024 {
+            if (try std.sys.Net.recv_upto(peer, mut sent, 65536)) is .Err(e) { assert e.kind is .WouldBlock }
+            send_input(mut display, mut q, 1)?
+            if sent.len() == total + 12 { break }
+        }
+        assert q.pending.is_empty() && sent.len() == total + 12
+        assert sent.byte(total) == 255 && sent.byte(total + 3) == 0 && sent.byte(total + 11) == 30
+    }
 }

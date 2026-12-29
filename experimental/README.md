@@ -130,7 +130,9 @@ retry as `reconnect-ms=1000` in the Rust plan.
 Use Ctrl+G to capture input and Ctrl+Alt to release it. Preferences → Input
 controls automatic capture on click, key press and hover. Hover capture
 requires an absolute pointer and ends when the pointer leaves the image
-with no buttons down. Ctrl+Alt+Insert sends Ctrl+Alt+Delete to the guest.
+with no buttons down. The workstation uses scan codes for supported keys
+after QEMU advertises extended key events. Committed text uses RFB symbols.
+The keyboard queue spaces key events by at least 10 ms. Ctrl+Alt+Insert sends Ctrl+Alt+Delete to the guest.
 Ctrl+Alt+Left and Ctrl+Alt+Right switch tabs. Ctrl+M opens snapshots when
 the host has keyboard control.
 

@@ -4,6 +4,7 @@ namespace workstation
 pub enum GuestInput {
     ResetMotion,
     Key { symbol: u32, down: bool },
+    Symbol { symbol: u32, down: bool },
     Pointer { x: u64, y: u64, buttons: u8 },
 }
 
@@ -163,18 +164,27 @@ fn console_view(mut v: ui.View<Msg>, s: State, controls_height: f32) {
 }
 
 priv fn guest_key(mut c: Console, symbol: u32, down: bool) {
-    if symbol == 0 || c.held.contains(symbol) == down { return }
+    if symbol == 0 { return }
+    // A shifted key can arrive as a different character on release.
+    let code = emupilot.scan_position(symbol)
+    let original = symbol
+    if code != 0 {
+        for held in c.held {
+            if emupilot.scan_position(held) == code { original = held; break }
+        }
+    }
+    if c.held.contains(original) == down { return }
     if down { c.held.push(symbol) }
     else {
         for i in 0..c.held.len() {
-            if c.held[i] == symbol {
+            if c.held[i] == original {
                 let .Ok(last) = try c.held.pop() else { return }
                 if i < c.held.len() { c.held[i] = last }
                 break
             }
         }
     }
-    c.inputs.push(.Key { symbol, down })
+    c.inputs.push(.Key { symbol: original, down })
 }
 
 priv fn pointer(mut c: Console, buttons: u8) {
@@ -232,16 +242,18 @@ fn console_event(mut c: Console, move event: ConsoleEvent) {
     guest_key(mut c, 0xffe9, e.mods.opt)
     guest_key(mut c, 0xffeb, e.mods.cmd)
     match e.kind {
-        .Key { key, repeat } => {
-            let sym = named_key(key)
-            if repeat { guest_key(mut c, sym, false) }
-            guest_key(mut c, sym, true)
-        },
+        .Key { key, .. } => guest_key(mut c, named_key(key), true),
         .KeyUp { key } => guest_key(mut c, named_key(key), false),
         .Text { text } => {
             for ch in text.chars() {
-                guest_key(mut c, keysym(ch), true)
-                guest_key(mut c, keysym(ch), false)
+                let symbol = keysym(ch)
+                let code = emupilot.scan_position(symbol)
+                for key in c.held {
+                    if key == symbol || (code != 0 && emupilot.scan_position(key) == code) { break }
+                } else {
+                    c.inputs.push(.Symbol { symbol, down: true })
+                    c.inputs.push(.Symbol { symbol, down: false })
+                }
             }
         },
         .Down { button, .. } => c.buttons = c.buttons | button_mask(button),
@@ -290,8 +302,8 @@ test "Guest captures pointer, forwards text and releases held inputs on Ctrl Alt
     console_event(mut c, sample_input(.Down { button: .Right, clicks: 1 }, plain))
     assert c.grab && c.inputs[0] == GuestInput.Pointer { x: 160, y: 120, buttons: 4 }
     console_event(mut c, sample_input(.Text { text: "a" }, plain))
-    assert c.inputs[1] == GuestInput.Key { symbol: 97, down: true }
-    assert c.inputs[2] == GuestInput.Key { symbol: 97, down: false }
+    assert c.inputs[1] == GuestInput.Symbol { symbol: 97, down: true }
+    assert c.inputs[2] == GuestInput.Symbol { symbol: 97, down: false }
     console_event(mut c, sample_input(.Key { key: .Left, repeat: false }, plain))
     console_event(mut c, sample_input(.Mods, ui.Mods { ctrl: true }))
     console_event(mut c, sample_input(.Mods, ui.Mods { ctrl: true, opt: true }))
@@ -443,4 +455,18 @@ test "Guest backing size falls back to the display when a viewport resize is in 
     let info = ui.WindowInfo { w: 886.0, h: 664.0, scale: 1.0, focused: true }
     assert backing_scale(info, ui.PixelSize { w: 1772, h: 1328 }) == 2.0
     assert backing_scale(info, ui.PixelSize { w: 2360, h: 1560 }) == 1.0
+}
+
+test "Guest key repeats and text echoes do not duplicate a physical key" {
+    let c = Console { width: 640, height: 480, grab: true }
+    let shifted = ui.Mods { shift: true }
+    console_event(mut c, sample_input(.Key { key: .Char { ch: 'A' }, repeat: false }, shifted))
+    console_event(mut c, sample_input(.Key { key: .Char { ch: 'A' }, repeat: true }, shifted))
+    console_event(mut c, sample_input(.Text { text: "A" }, shifted))
+    assert c.inputs.len() == 2 && c.held.len() == 2
+    console_event(mut c, sample_input(.KeyUp { key: .Char { ch: 'a' } }, ui.Mods {}))
+    assert c.held.is_empty() && c.inputs.len() == 4
+    assert c.inputs[3] == GuestInput.Key { symbol: 65, down: false }
+    console_event(mut c, sample_input(.Text { text: "é" }, ui.Mods {}))
+    assert c.inputs[4] == GuestInput.Symbol { symbol: 233, down: true }
 }
