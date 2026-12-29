@@ -128,8 +128,18 @@ priv fn options(nic: bool, arm: bool) -> Vec<str> {
     list
 }
 
+fn choice_height(index: u64) -> f32 {
+    match index { 6 => 320.0, 7 => 168.0, _ => 216.0 }
+}
+
 fn menu_top(index: u64, height: f32, s: State) -> f32 {
     if index < 6 { return 32.0 }
+    if index >= 6 && index <= 8 && s.menu_anchor is .Some(anchor) {
+        let size = choice_height(index) + 12.0
+        if anchor.y + anchor.h + size <= height { return anchor.y + anchor.h }
+        if anchor.y >= size { return anchor.y - size }
+        return std.num.max(0.0, height - size)
+    }
     if index == 6 { return 97.0 }
     if index >= 9 {
         let size: f32 = if index == 11 || index == 13 { 164.0 } else { 102.0 }
@@ -153,7 +163,7 @@ fn choices(mut v: ui.View<Msg>, s: State, nic: bool) {
     let arm = s.draft.profile.split("|")[3] == "Aarch64"
     let current = if nic { s.draft.nic } else { s.draft.bus }
     let items = options(nic, arm)
-    v.scroll("choices", ui.Box { w: .Fixed(if nic { 376.0 } else { 140.0 }), h: .Fixed(if nic { 216.0 } else { 168.0 }) }) { mut v =>
+    v.scroll("choices", ui.Box { w: .Fixed(if nic { 376.0 } else { 140.0 }), h: .Fixed(choice_height(if nic { 8 } else { 7 })) }) { mut v =>
         for item in items {
             let fields = item.split("|")
             button(mut v, fields[1], current == fields[0], .Change { control: if nic { 6 } else { 4 }, value: fields[0].clone() })
@@ -169,12 +179,12 @@ fn selector(mut v: ui.View<Msg>, title: str, index: u64) {
         symbol(mut v, "chevron.down", 12.0, TEXT)
     }
     v.on_click(.Menu { index })
-    if index >= 9 {
-        v.on_input({ move ev =>
-            if ev.kind is .Down { button: .Left, .. } { .Send(Msg.Dropdown { index, rect: ev.rect }) }
-            else { .Pass }
-        })
-    }
+    v.on_input({ move ev =>
+        if ev.kind is .Down { button: .Left, .. } ||
+            ev.kind is .Key { key: .Enter, repeat: false } || ev.kind is .Key { key: .Space, repeat: false } {
+            .Send(Msg.Dropdown { index, rect: ev.rect })
+        } else { .Pass }
+    })
 }
 
 fn checkbox(mut v: ui.View<Msg>, title: str, checked: bool, move action: Msg) {
@@ -403,4 +413,76 @@ test "Create controls normalize typed sizes and keep invalid entry out of the ma
     assert state.draft.gib == 1
     type_number(mut state, 0, "10")
     assert state.draft.cores == 8
+}
+
+test "Create menu anchors use the presented control after scrolling" {
+    let scene = ui.Scene.open<Msg>(512, 680.0, 460.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let s = State { page: .Create, cpus: 8, max_memory: 8192 }
+    let profiles = emupilot.catalog()
+    for i in 0..profiles.len() {
+        if profiles[i].starts_with("alpine-arm64|") { change_guest(mut s, i); break }
+    }
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 30.0, y: 82.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 30.0, y: 82.0 }, draw, dispatch)
+    assert s.menu == .Some(6) && s.menu_anchor.is_some()
+    assert menu_top(6, 460.0, s) == 97.0
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 490.0, y: 150.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 490.0, y: 150.0 }, draw, dispatch)
+    assert s.menu.is_none()
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Wheel { x: 60.0, y: 210.0, dy: 60.0 }, draw, dispatch)
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 40.0, y: 192.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: 192.0 }, draw, dispatch)
+    assert s.menu == .Some(7)
+    let .Some(rect) = s.menu_anchor else { assert false; return }
+    assert rect.y <= 192.0 && rect.y + rect.h >= 192.0
+    let top = menu_top(7, 460.0, s)
+    assert top == rect.y + rect.h
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 40.0, y: top + 16.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: top + 16.0 }, draw, dispatch)
+    assert s.menu.is_none() && s.draft.bus == "nvme"
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 40.0, y: 314.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: 314.0 }, draw, dispatch)
+    assert s.menu == .Some(8)
+    let .Some(nic) = s.menu_anchor else { assert false; return }
+    let above = menu_top(8, 460.0, s)
+    assert above + 228.0 == nic.y
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 40.0, y: above + 46.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: above + 46.0 }, draw, dispatch)
+    assert s.menu.is_none() && s.draft.nic == "e1000e"
+}
+
+priv fn selector_fixture(s: State, mut v: ui.View<Msg>) {
+    v.col("fixture", ui.Box { pad: ui.Insets.all(18.0) }) { mut v =>
+        selector(mut v, "Choice", s.selected)
+    }
+}
+
+test "Create menu keyboard activation keeps the control bounds across selector types" {
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    for index in 6u64..15u64 {
+        let scene = ui.Scene.open<Msg>(64, 680.0, 460.0)
+        scene.prefer(.Instant)
+        let state = State { page: .Create, selected: index }
+        let _ = scene.step_with(state, mut window, font, selector_fixture)
+        scene.input_with(mut state, .Key { key: .Tab }, selector_fixture, dispatch)
+        let _ = scene.step_with(state, mut window, font, selector_fixture)
+        scene.input_with(mut state, .Key { key: if index % 2 == 0 { .Enter } else { .Space } }, selector_fixture, dispatch)
+        assert state.menu == .Some(index)
+        let .Some(anchor) = state.menu_anchor else { assert false; return }
+        assert anchor.x == 18.0 && anchor.y == 18.0 && anchor.h == 28.0
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut state, .EndNumber { control: 1, clear: false }, mut cmds)
+        assert state.menu == .Some(index) && state.menu_anchor.is_some()
+    }
 }

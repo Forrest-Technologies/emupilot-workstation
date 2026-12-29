@@ -127,7 +127,7 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                 },
                 6 => {
                     let profiles = emupilot.catalog()
-                    v.scroll("guests", ui.Box { w: .Fixed(290.0), h: .Fixed(320.0) }) { mut v =>
+                    v.scroll("guests", ui.Box { w: .Fixed(290.0), h: .Fixed(choice_height(6)) }) { mut v =>
                         for i in 0..profiles.len() {
                             button(mut v, guest_name(profiles[i]), i == s.selected, .Select { index: i })
                         }

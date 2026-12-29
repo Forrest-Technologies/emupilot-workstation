@@ -306,6 +306,11 @@ fn select(mut s: State, next: Option<u64>) {
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .EndNumber { control, clear } {
+        if s.number is .Some(n) && n.control == control { s.number = .None }
+        if clear { cmds.focus(ui.Id.none()) }
+        return
+    }
     if msg is .SearchFocus { focused } {
         s.search_focused = focused
         if focused { ungrab(mut s.console) } else { s.console.arm_key = true }
@@ -470,12 +475,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .DraftName { value } => s.draft.name = move value,
         .Number { control, value } => type_number(mut s, control, move value),
-        .EndNumber { control, clear } => {
-            if s.number is .Some(n) && n.control == control {
-                s.number = .None
-            }
-            if clear { cmds.focus(ui.Id.none()) }
-        },
+        .EndNumber { .. } => {},
         .Change { control, value } => {
             if control <= 2 { s.number = .None }
             edit(mut s, control, value)
