@@ -153,10 +153,11 @@ fn memory_cycle(expected: str, mode: str) -> str
     "$state|$after"
 }
 
-fn live_delete_cycle(fields: Vec<str>) -> str
+fn live_snapshot_cycle(fields: Vec<str>, copying: bool) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if fields.len() != 3 || (fields[2] != "paused" && fields[2] != "running") { fail std.Malformed { at: 0 } }
+    let count: u64 = if copying { 5 } else { 3 }
+    if fields.len() != count || (fields[2] != "paused" && fields[2] != "running") { fail std.Malformed { at: 0 } }
     let path = std.sys.Fs.resolve("saved.ftvm")?
     let drivers = AudioDrivers {}
     let result = start_vm(path, fields[0], .SoftwareOnly, mut drivers, Networks {})
@@ -168,7 +169,12 @@ fn live_delete_cycle(fields: Vec<str>) -> str
     let _ = vm.begin_execution()?
     if fields[2] == "paused" { let _ = vm.command("stop")? }
     let before = vm.command("query-status")?
-    let issue = vm.snapshot(.Delete, fields[1], "")
+    let issue = if copying {
+        let result = vm.clone_snapshot(fields[1], std.sys.Fs.resolve(".")?, fields[3], fields[4] == "linked")
+        if move result is .Err(reason) { return reason }
+        // A second edit must retain the registration held in the running session.
+        vm.snapshot(.Rename, fields[1], "Renamed")
+    } else { vm.snapshot(.Delete, fields[1], "") }
     if !issue.is_empty() { return issue }
     let after = vm.command("query-status")?
     "$before|$after"

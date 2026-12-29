@@ -102,8 +102,9 @@ addresses. Disk layers are flattened. Firmware settings and local board files
 are copied. Snapshots, saved memory and the setup disk stay with the original.
 Linked copies require a snapshot. The comparison suite exercises full and
 linked copies from snapshots through the Blood engine. The desktop Clone row
-uses the current machine, as in Rust. The separate snapshot selection dialog
-and cloning snapshots of running machines or compressed disks remain open.
+uses the current machine, as in Rust. Engine checks also copy frozen disks
+while the source is paused or running. The separate snapshot selection
+dialog, live independent disks and compressed clones remain open.
 Blood rolls back if a board file would overwrite a cloned disk. Use a
 destination that supports hard links.
 

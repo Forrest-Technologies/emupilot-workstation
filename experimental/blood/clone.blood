@@ -167,6 +167,11 @@ pub fn clone_machine(request: CloneRequest) -> Result<str, str>
     let .Some(lock) = move guard else { return .Err("Choose a snapshot to clone, or power off the virtual machine first.") }
     defer lock.release()
     let config = snap_read(request.path) ?? { return .Err("Could not read the machine.") }
+    clone_locked(request, mut config)
+}
+
+priv fn clone_locked(request: CloneRequest, mut config: str) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let issue = check_identity(config, request.expected)
     if !issue.is_empty() { return .Err(move issue) }
     if request.snapshot.is_empty() {
@@ -188,5 +193,6 @@ pub fn clone_machine(request: CloneRequest) -> Result<str, str>
         if disk.packed { return .Err("Cloning compressed disks is unavailable.") }
     }
     let path = clone_files(request, config, selected, target) ?? { return .Err("Cloning failed. Check the source files, disk space and permissions.") }
+    if !selected.update.is_empty() { config = move selected.update }
     .Ok(move path)
 }

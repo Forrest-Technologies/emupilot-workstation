@@ -1667,6 +1667,50 @@ def check_live_delete():
         write(1)
         base = offline("take", "base")
         write(2)
+        # Force a late failure after both overlays exist, before registration.
+        original = saved.read_bytes()
+        broken = json.loads(original)
+        broken["snapshots"]["items"][0]["config"]["options"]["board"]["acpi_tables"] = ["Broken.qcow2"]
+        (folder / "Broken.qcow2").write_bytes(b"board file")
+        saved.write_text(json.dumps(broken))
+        prior = saved.read_bytes()
+        request = "\0".join([key, ids["base"], "running", "Broken", "linked"]).encode()
+        result, _ = run(PROGRAMS[1], "live-clone", request, folder)
+        if (result != (b"Cloning failed. Check the source files, disk space and permissions.", b"")
+                or saved.read_bytes() != prior or (folder / "Broken").exists()):
+            raise ValueError("Failed live clone leaked a registration or partial output")
+        (folder / "Broken.qcow2").unlink()
+        saved.write_bytes(original)
+        for status, kind in [("paused", "full"), ("running", "linked")]:
+            label = "Copy-" + status
+            request = "\0".join([key, ids["base"], status, label, kind]).encode()
+            result, _ = run(PROGRAMS[1], "live-clone", request, folder)
+            if result != (f"{status}|{status}".encode(), b""):
+                raise ValueError(f"Snapshot clone changed power or failed in {status} {result}")
+            entry = json.loads(saved.read_bytes())["snapshots"]["items"][0]
+            target = folder / label
+            path = target / f"{label}.ftvm"
+            registered = [str(path.resolve())] if kind == "linked" else []
+            if entry["name"] != "Renamed" or entry.get("clones", []) != registered:
+                raise ValueError("A subsequent snapshot edit lost the clone registration")
+            copy = json.loads(path.read_bytes())
+            if {d["id"] for d in copy["disks"]} != set(base):
+                raise ValueError("Missing cloned disk")
+            for disk in copy["disks"]:
+                new = target / disk["file"]
+                original = folder / base[disk["id"]]
+                qemu("qemu-img", "compare", "-q", original, new)
+                info = json.loads(qemu("qemu-img", "info", "--output=json", new))
+                if info.get("backing-filename") != (str(original.resolve()) if kind == "linked" else None):
+                    raise ValueError("Live clone backing file differs")
+            if kind == "linked":
+                before = saved.read_bytes()
+                request = "\0".join([key, "delete", ids["base"], ""]).encode()
+                result, _ = run(PROGRAMS[1], "snapshot", request, folder)
+                expected = f"'Renamed' cannot be deleted because the linked clone '{label}' depends on it."
+                if result != (expected.encode(), b"") or saved.read_bytes() != before:
+                    raise ValueError("Linked clone did not protect its snapshot")
+            shutil.rmtree(target)
         middle = offline("take", "middle")
         write(3)
         offline("take", "fork")
@@ -2228,7 +2272,7 @@ def main():
             check_memory()
             live.extend(["snapshot-memory", "suspend-resume"])
             check_live_delete()
-            live.append("snapshot-live-delete")
+            live.extend(["snapshot-live-delete", "snapshot-live-clone"])
         compare_creation(ids, {row.split("|")[0]: int(row.split("|")[6]) << 30 for row in rows})
         live.append("create-disks")
         compare_drafts()
