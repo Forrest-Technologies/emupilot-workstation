@@ -73,7 +73,9 @@ a queued snapshot action.
 Hardware Inspector shows QEMU registers, processors, devices, PCI, memory
 map, disks and network while running or paused. Reports stay with their
 machine and clear on stop. The comparison suite queries every view in both
-power states. The extended Rust inspection controls remain open.
+power states. Enter a zero-based CPU number to read its registers. PCI
+devices lists controllers and their assigned address ranges, including
+devices behind bridges. The extended Rust inspection controls remain open.
 
 While powered off, Machine Settings can adjust cores per socket, memory,
 sound, acceleration, graphics adapter, firmware and the x86 board. An IDE

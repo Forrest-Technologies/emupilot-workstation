@@ -1,5 +1,9 @@
 namespace workstation
 
+fn can_inspect(s: State, index: u64) -> bool {
+    s.page == .Inspector && s.viewing == .Some(index) && index < s.machines.len() && s.machines[index].power.is_live()
+}
+
 fn inspector_view(mut v: ui.View<Msg>, s: State, index: u64) {
     let m = s.machines[index]
     text(mut v, m.name, 18.0, TEXT, ui.FACE_BOLD)
@@ -31,6 +35,17 @@ fn inspector_view(mut v: ui.View<Msg>, s: State, index: u64) {
             }
         }
         start = end
+    }
+    v.rect("inspector-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
+    v.row("inspection-cpu", ui.Box { gap: 8.0, align: .Center, h: .Fixed(28.0) }) { mut v =>
+        text(mut v, "CPU", 15.0, TEXT, ui.FACE_REGULAR)
+        v.field("cpu$index", "0", m.inspection_cpu, ui.FieldSpec { w: .Fixed(54.0), h: .Fixed(21.0) }) { move value =>
+            Msg.InspectorCpu { index, value: move value }
+        }
+        button(mut v, "Read registers", false, .ReadCpu { index })
+    }
+    v.row("inspection-overview", ui.Box { gap: 8.0, h: .Fixed(28.0) }) { mut v =>
+        button(mut v, "PCI devices", false, .Inspect { index, view: .PciDevices })
     }
     let cell = v.measure_text("M", ui.Font.sized(14.0, ui.FACE_MONO))
     let columns: u64 = 1
@@ -80,4 +95,21 @@ test "Inspector wraps long rows without dropping indentation or splitting UTF-8"
     let rows = inspection_lines("one\n\n  CPU: αβγ", 3)
     assert rows.len() == 6 && rows[0] == "one" && rows[1] == "" && rows[2] == "  C"
     assert rows[3] == "PU:" && rows[4] == " αβ" && rows[5] == "γ"
+}
+
+test "Read registers checks CPU topology and machine selection before queueing" {
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", status: "", power: .Running,
+        hardware: emupilot.MachineHardware { cores: 2, sockets: 2 } }] }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Inspector { index: 0 }, mut cmds)
+    for value in ["", "four", "-1", "4", "18446744073709551616"] {
+        on(mut s, .InspectorCpu { index: 0, value: value.clone() }, mut cmds)
+        on(mut s, .ReadCpu { index: 0 }, mut cmds)
+        assert !s.busy && s.inspecting.is_none()
+    }
+    on(mut s, .InspectorCpu { index: 0, value: "3" }, mut cmds)
+    on(mut s, .ReadCpu { index: 1 }, mut cmds)
+    assert !s.busy
+    on(mut s, .ReadCpu { index: 0 }, mut cmds)
+    assert s.busy && s.inspecting == .Some((0, .CpuRegisters(3)))
 }

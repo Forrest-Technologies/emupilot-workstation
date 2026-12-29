@@ -46,6 +46,15 @@ priv fn check_inspector(mut vm: Vm, expected: str) fails { std.sys.IoError, std.
             fail std.Malformed { at: 5 }
         }
     }
+    let devices = vm.inspect_hardware(.PciDevices)
+    if !devices.contains("00:") { fail std.Malformed { at: 8 } }
+    let h = hardware(vm.config)?
+    let count = h.cores * h.sockets
+    let last = count - 1
+    let registers = vm.inspect_hardware(.CpuRegisters(last))
+    if !registers.starts_with("CPU#$last\n") || vm.inspect_hardware(.CpuRegisters(count)) != "Processor index out of range." {
+        fail std.Malformed { at: 7 }
+    }
     if vm.command("query-status")? != expected { fail std.Malformed { at: 6 } }
 }
 

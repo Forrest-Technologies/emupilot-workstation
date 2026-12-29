@@ -1,6 +1,7 @@
 namespace workstation
 
 pub struct Machine {
+    inspection_cpu: str = "0",
     inspection: str = "",
     disks: Vec<emupilot.DiskChoice> = [],
     files: emupilot.Files = emupilot.Files {},

@@ -1,0 +1,71 @@
+namespace emupilot
+
+priv fn pci_class(code: u64) -> str {
+    match code >> 8 {
+        0 => "Unclassified device", 1 => "Storage controller", 2 => "Network controller",
+        3 => "Display controller", 4 => "Multimedia device", 6 => "Bridge",
+        7 => "Communication controller", 9 => "Input device", 12 => "Serial bus controller",
+        _ => "Device of class ${std.text.fmt_hex_u64(code, 4)}",
+    }
+}
+
+priv fn pci_number(item: std.json.Cursor, key: str, field: str) -> u64 fails { std.json.Bad } {
+    item.field(key)?.field(field)?.as_u64()?
+}
+
+priv fn pci_name(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    item.field("class_info")?.field("desc")?.as_str()?
+}
+
+priv fn pci_devices(mut list: std.json.Cursor, mut out: str, depth: u64) fails { std.json.Bad, std.Malformed } {
+    if depth > 256 { fail std.Malformed { at: 0 } }
+    while list.next_elem()? is .Some(device) {
+        if !out.is_empty() { out.push("\n") }
+        let bus = std.text.fmt_hex_u64(device.u64_or("bus", 0)?, 2)
+        let slot = std.text.fmt_hex_u64(device.u64_or("slot", 0)?, 2)
+        let function = device.u64_or("function", 0)?
+        let vendor = std.text.fmt_hex_u64(pci_number(device, "id", "vendor") ?? 0, 4)
+        let product = std.text.fmt_hex_u64(pci_number(device, "id", "device") ?? 0, 4)
+        let code = pci_number(device, "class_info", "class") ?? 0
+        let label = pci_name(device) ?? pci_class(code)
+        let name = device.str_or("qdev_id", "")?
+        if name.is_empty() { name = "unnamed" }
+        out.push("$bus:$slot.$function  $vendor:$product  $label  $name")
+        if device.get_field("regions")? is .Some(regions) {
+            let cursor = regions
+            let sep = "  "
+            while cursor.next_elem()? is .Some(entry) {
+                let address = entry.u64_or("address", 0) ?? 0
+                if address == 0 || address == 18446744073709551615u64 { continue }
+                let bar = entry.u64_or("bar", 0)?
+                let base = std.text.fmt_hex_u64(address, 0)
+                let size = std.text.fmt_hex_u64(entry.u64_or("size", 0)?, 0)
+                out.push("${sep}BAR $bar 0x$base+0x$size")
+                sep = ", "
+            }
+        }
+        if device.get_field("pci_bridge")? is .Some(bridge) && bridge.get_field("devices")? is .Some(children) {
+            let nested = children
+            pci_devices(mut nested, mut out, depth + 1)?
+        }
+    }
+}
+
+fn pci_report(raw: str) -> str fails { std.json.Bad, std.Malformed } {
+    let buses = std.json.Cursor.new(raw)
+    let result = ""
+    while buses.next_elem()? is .Some(bus) {
+        if bus.get_field("devices")? is .Some(devices) {
+            let list = devices
+            pci_devices(mut list, mut result, 0)?
+        }
+    }
+    if result.is_empty() { return "No PCI devices were reported. Devices may instead appear in the memory map." }
+    result
+}
+
+test "PCI device reports descend through bridges and skip unassigned regions" {
+    let input = "[{\"devices\":[{\"class_info\":{\"class\":1536},\"pci_bridge\":{\"devices\":[{\"slot\":2,\"class_info\":{\"desc\":\"VGA compatible controller\"},\"id\":{\"vendor\":4660,\"device\":4369},\"qdev_id\":\"video0\",\"regions\":[{\"address\":4244635648,\"size\":16777216},{\"address\":0},{\"address\":-1},{\"address\":18446744073709551615}]}]}}]}]"
+    assert pci_report(input)? == "00:00.0  0000:0000  Bridge  unnamed\n00:02.0  1234:1111  VGA compatible controller  video0  BAR 0 0xfd000000+0x1000000"
+    assert pci_report("[]")?.contains("memory map")
+}

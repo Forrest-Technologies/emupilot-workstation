@@ -12,6 +12,7 @@ pub enum Msg {
     Hardware { index: u64, edit: emupilot.HardwareEdit },
     Fullscreen, StretchGuest { mode: Stretch }, FitGuest, FitWindow,
     MachineSettings { index: u64 }, Options { index: u64, value: emupilot.MachineOptions },
+    InspectorCpu { index: u64, value: str }, ReadCpu { index: u64 },
     Inspector { index: u64 }, Inspect { index: u64, view: emupilot.Inspection },
     Snapshots { index: u64 }, SnapshotName { value: str },
     Snapshot { index: u64, action: emupilot.SnapAction, id: str },
@@ -434,8 +435,23 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.page = .Inspector
             }
         },
+        .InspectorCpu { index, value } => {
+            if can_inspect(s, index) { s.machines[index].inspection_cpu = move value }
+        },
+        .ReadCpu { index } => {
+            if can_inspect(s, index) {
+                let m = s.machines[index]
+                let cpu = std.text.parse_u64(std.text.trim(m.inspection_cpu)) ?? 18446744073709551615u64
+                if cpu >= m.hardware.cores * m.hardware.sockets {
+                    s.status = "Processor index out of range."
+                } else {
+                    s.inspecting = .Some((index, .CpuRegisters(cpu)))
+                    s.busy = true
+                }
+            }
+        },
         .Inspect { index, view } => {
-            if s.page == .Inspector && s.viewing == .Some(index) && index < s.machines.len() && s.machines[index].power.is_live() {
+            if can_inspect(s, index) {
                 s.inspecting = .Some((index, view))
                 s.busy = true
             }

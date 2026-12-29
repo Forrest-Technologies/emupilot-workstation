@@ -443,10 +443,23 @@ fn Qemu.require_image_tool(qemu: Qemu) needs { std.sys.Process }
 }
 
 @derive(Copy, Eq)
-pub enum Inspection { Registers, Processors, Devices, Pci, Memory, Disks, Network }
+pub enum Inspection { PciDevices, CpuRegisters(u64), Registers, Processors, Devices, Pci, Memory, Disks, Network }
 
 pub fn Vm.inspect_hardware(mut vm: Vm, view: Inspection) -> str {
     let command = match view {
+        .PciDevices => {
+            let reply = vm.request("query-pci", "{}", true) ?? { return "Hardware inspection failed." }
+            if vm.ports.rejected { return "Hardware inspection failed." }
+            return pci_report(reply) ?? "Hardware inspection failed."
+        },
+        .CpuRegisters(cpu) => {
+            let h = hardware(vm.config) ?? { return "Could not read processor configuration." }
+            if cpu >= h.cores * h.sockets { return "Processor index out of range." }
+            let result = vm.execute("human-monitor-command", "{\"command-line\":\"info registers\",\"cpu-index\":$cpu}") ??
+                { return "Hardware inspection failed." }
+            if vm.ports.rejected { return "Hardware inspection failed." }
+            return std.text.trim(result.replace("\r", ""))
+        },
         .Registers => "info registers", .Processors => "info cpus", .Devices => "info qtree",
         .Pci => "info pci", .Memory => "info mtree", .Disks => "info block", .Network => "info network",
     }
