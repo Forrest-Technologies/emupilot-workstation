@@ -36,6 +36,23 @@ class Checks(unittest.TestCase):
         with patch.object(Path, "is_file", return_value=False):
             self.assertNotIn("Recheck", gaps.unmapped("crates/desktop/src/tests.rs"))
 
+    def test_gap_inventory_distinguishes_missing_partial_and_mapped(self):
+        mapped = {"crates/machine/src/guest.rs"}
+        partial = "crates/mcp/src/tools/machines.rs"
+        missing = "crates/mcp/src/new.rs"
+        paths = mapped | {partial, missing}
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            gaps.gap_inventory(paths, mapped)
+        text = report.getvalue()
+        self.assertIn("| `mcp` | 0 | 1 | 1 | 2 |", text)
+        self.assertIn("| `machine` | 1 | 0 | 0 | 0 |", text)
+        self.assertIn("experimental/check-window.py", text)
+        self.assertEqual(text.count(missing), 1)
+        self.assertEqual(text.count(partial), 1)
+        with patch.object(Path, "is_file", return_value=False), contextlib.redirect_stdout(io.StringIO()) as report:
+            gaps.gap_inventory(paths, mapped)
+        self.assertIn("| `mcp` | 0 | 0 | 2 | 2 |", report.getvalue())
+
     def test_target_already_included(self):
         with patch("gaps.paths") as diff, contextlib.redirect_stdout(io.StringIO()) as output:
             gaps.target_changes("tip", "tip", set())

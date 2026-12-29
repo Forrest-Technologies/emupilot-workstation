@@ -1,6 +1,7 @@
 """Summarize the branch delta and the remaining port before opening a PR."""
 import argparse
 import collections
+import html
 import platform
 import subprocess
 import sys
@@ -82,6 +83,35 @@ def target_changes(start, tip, delta):
     print()
 
 
+def gap_inventory(rust, mapped):
+    remaining = rust - mapped
+    partial = {path for path in remaining if path in PARTIAL_CHECKS
+               and (ROOT / PARTIAL_CHECKS[path][1]).is_file()}
+    missing = remaining - partial
+    print(f"Of the {len(remaining)} unmapped files, {len(partial)} have a documented partial check "
+          f"and {len(missing)} have no recorded comparison. A partial check never increases the mapped count.\n")
+    print("| Crate | Mapped | Partial only | No recorded comparison | Total unmapped |")
+    print("|---|---:|---:|---:|---:|")
+    groups = collections.defaultdict(set)
+    for path in rust:
+        groups[path.split("/")[1]].add(path)
+    for crate, files in sorted(groups.items()):
+        print(f"| {code(crate)} | {len(files & mapped)} | {len(files & partial)} | "
+              f"{len(files & missing)} | {len(files - mapped)} |")
+    for crate, files in sorted(groups.items()):
+        if not files - mapped:
+            continue
+        print(f"\n<details><summary>{html.escape(crate)} — {len(files - mapped)} unmapped</summary>\n")
+        for path in sorted(files & partial):
+            behavior, check = PARTIAL_CHECKS[path]
+            print(f"- {code(path)} — only {behavior}. Recheck {code(check)}.")
+        if files & missing:
+            print("\nNo recorded comparison for these files\n")
+            for path in sorted(files & missing):
+                print(f"- {code(path)}")
+        print("\n</details>")
+
+
 def report(base):
     tip = git("rev-parse", "--verify", base + "^{commit}")
     start = git("merge-base", tip, "HEAD")
@@ -89,7 +119,6 @@ def report(base):
     delta.update(paths("ls-files", "-z", "--others", "--exclude-standard"))
     files = paths("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates")
     rust = {p for p in files if p.endswith(".rs") and (ROOT / p).is_file()}
-    counts = collections.Counter(p.split("/")[1] for p in rust)
     mapped = {p for p in rust.intersection(PORTS) if all(
         (ROOT / "experimental/blood" / unit).is_file() for unit in port_units(PORTS[p])
     )}
@@ -129,10 +158,7 @@ def report(base):
         changed_port = " (Blood changed)" if any("experimental/blood/" + unit in delta for unit in units) else ""
         print(f"- {code(path)} — {', '.join(map(code, units))}{changed_port}")
     print("\n### Remaining gaps\n")
-    print("| Crate | Mapped files | Unmapped files |\n|---|---:|---:|")
-    for crate, count in sorted(counts.items()):
-        paired = sum(p.split("/")[1] == crate for p in mapped)
-        print(f"| {code(crate)} | {paired} | {count - paired} |")
+    gap_inventory(rust, mapped)
     print("""
 ### What the comparisons establish
 

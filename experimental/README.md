@@ -416,6 +416,8 @@ Fetch the target branch, then run `bash experimental/pre-pr.sh origin/develop`
 (substitute the actual target). Read `target/experimental/GAPS.md` before
 opening the PR. Report affected behavior, unmapped files, comparison results
 and platform limitations to Steven first. Include the findings in the PR.
+Expand each crate in the report to see which unmapped files have a partial
+check, what the check covers, and which files have no recorded comparison.
 The report identifies the target tip and merge base separately. When the
 target has moved ahead, review the listed upstream changes and rerun the
 comparisons after integrating them. Results apply to the tested working tree.
