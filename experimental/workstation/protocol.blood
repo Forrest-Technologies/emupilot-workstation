@@ -144,6 +144,10 @@ priv fn inventory_error(params: std.json.Cursor) -> str fails { std.json.Bad, st
         let array = args
         if array.next_elem()?.is_none() { return "" }
     }
+    "${prefix}it has to be object, not ${input_brief(args)?}."
+}
+
+fn input_brief(args: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
     let text = ""
     preview_input(args, mut text)?
     let at: u64 = 0
@@ -152,7 +156,7 @@ priv fn inventory_error(params: std.json.Cursor) -> str fails { std.json.Bad, st
         at += std.text.scalar_len(text.byte(at))
     }
     if at < text.len() { text = "${text[0..at]}..." }
-    "${prefix}it has to be object, not $text."
+    text
 }
 
 fn mcp_dispatch(s: State, mut client: Conversation, line: [u8]) -> str fails { std.json.Bad, std.Malformed } {
@@ -209,9 +213,10 @@ fn mcp_dispatch(s: State, mut client: Conversation, line: [u8]) -> str fails { s
         "ping" => mcp_complete(id, ""),
         "server/discover" => mcp_complete(id, "\"supportedVersions\":$versions,$about,\"ttlMs\":3600000,\"cacheScope\":\"private\""),
         "resources/list" => mcp_complete(id, "\"resources\":${mcp_inventory(s, true)},\"ttlMs\":5000,\"cacheScope\":\"private\""),
-        "tools/list" => mcp_complete(id, r#""tools":[{"name":"list_vms","title":"List virtual machines","description":"Lists the virtual machines with their state, their addresses, and whether commands can be run inside them (`commands`). Also describes this computer, where new ones can be made.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}],"ttlMs":60000,"cacheScope":"private""#),
+        "tools/list" => mcp_complete(id, r#""tools":[{"name":"list_vms","title":"List virtual machines","description":"Lists the virtual machines with their state, their addresses, and whether commands can be run inside them (`commands`). Also describes this computer, where new ones can be made.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},{"name":"get_vm","title":"Describe a virtual machine","description":"Shows the hardware, disks, network, forwarded ports, snapshots and shared folders of a virtual machine, and with `log_lines` the end of QEMU's log, which helps when it does not start.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"vm":{"type":"string","description":"Name or id of the virtual machine. Not needed while only one is running."},"log_lines":{"type":"integer","default":0,"minimum":0,"description":"How many lines from the end of the log to include."}}},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}],"ttlMs":60000,"cacheScope":"private""#),
         "tools/call" => {
             let name = params.str_or("name", "") ?? ""
+            if name == "get_vm" { return get_settings(s, mut client, id, params)? }
             if name != "list_vms" { return mcp_error(id, -32602, "There is no tool '$name'.") }
             let invalid = if s.agents.enabled { inventory_error(params)? } else { "" }
             let msg = if !invalid.is_empty() { invalid.clone() } else if s.agents.enabled { "{\"virtual_machines\":${mcp_inventory(s, false)}}" }

@@ -123,7 +123,7 @@ fn inventory_reference(input: &str) {
     impl emupilot_mcp::Host for Inventory {
         fn env(&self) -> Arc<Env> { self.0.clone() }
         fn vms(&self) -> Vec<Arc<Vm>> { self.1.clone() }
-        fn offers(&self, name: &str) -> bool { name == "list_vms" }
+        fn offers(&self, name: &str) -> bool { matches!(name, "list_vms" | "get_vm") }
         fn add(&self, _: &Caller, _: &Path) -> anyhow::Result<Arc<Vm>> { anyhow::bail!("Read-only fixture") }
         fn delete(&self, _: &Arc<Vm>) -> anyhow::Result<()> { anyhow::bail!("Read-only fixture") }
         fn software(&self) -> anyhow::Result<Software> { anyhow::bail!("Read-only fixture") }
@@ -158,7 +158,7 @@ fn inventory_reference(input: &str) {
                     assert!(matches!(part, "log" | "screen" | "bad" | ""));
                 }
             }
-            "tools/call" => assert_eq!(message["params"]["name"], "list_vms"),
+            "tools/call" => assert!(matches!(message["params"]["name"].as_str(), Some("list_vms" | "get_vm"))),
             "initialize" | "ping" | "notifications/initialized" | "resources/list" | "tools/list"
             | "resources/templates/list" | "server/discover" | "unknown" => {}
             _ => panic!("Unsupported inventory fixture"),

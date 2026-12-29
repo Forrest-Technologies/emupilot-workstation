@@ -1,6 +1,7 @@
 namespace workstation
 
 pub struct Machine {
+    settings: StoredSettings = StoredSettings {},
     tools_ready: bool = false,
     agent_ready: bool = false,
     emulated: bool = false,
@@ -38,6 +39,7 @@ priv fn decode_machine(path: str, raw: [u8]) -> Machine fails { std.json.Bad } {
     Machine {
         power: if root.opt_field("saved_state")?.is_some() { .Suspended } else { .Off },
         options: emupilot.machine_options(raw)?,
+        settings: stored_settings(root) ?? StoredSettings {},
         devices: emupilot.device_list(raw)?,
         description: root.str_or("description", "")?,
         id: uuid_key(root.field("id")?.as_str()?),

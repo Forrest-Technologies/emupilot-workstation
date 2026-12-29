@@ -8,9 +8,13 @@ benchmark tool. Use disposable guest copies for all tests, including the native 
 Keep the Blood workstation open and choose Review permissions to copy its MCP
 configuration. The local relay uses the Blood workspace and a private Unix
 socket. If you set `EMUPILOT_BLOOD_HOME`, pass the same variable to the client.
-The preview supports read-only inventory, machine summaries, QEMU logs and
-screenshots. As in Rust, machines set to Ask appear by name and ID. A resource
-read prompts for one-time approval. Deny hides the machine. Disable agent access
+The preview supports read-only inventory (`list_vms`), machine settings
+(`get_vm`), machine summaries, QEMU logs and screenshots. Use `log_lines`
+with `get_vm` to include the end of the log. Blood refuses offline log
+requests if multiple machine files share the directory. Disk usage, suspension
+blockers and older files that depend on Rust adding devices remain gaps.
+As in Rust, machines set to Ask appear by name and ID. A settings or
+resource read prompts for one-time approval. Deny hides the machine. Disable agent access
 to hide all machines. Blood disables access after setting damaged preferences
 aside.
 

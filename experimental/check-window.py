@@ -285,6 +285,14 @@ def check_agents(program, source, reference=None):
         for name in names:
             file = name + ".ftvm"
             config = json.loads((source / file).read_bytes())
+            if not machines:
+                config["nics"] = [{"id": "net0", "model": "virtio", "mac": "52:54:00:01:02:03",
+                                   "network": {"kind": "nat"}, "connect_at_power_on": False,
+                                   "forwards": [{"host_port": 8200, "guest_port": 80, "udp": True}]}]
+                config["drives"] = [{"id": "cd0", "media": {"kind": "image", "path": "test.iso"}}]
+                config["options"]["shared_folders"] = {"enabled": True, "folders": [
+                    {"name": "Visible", "path": str(home), "read_only": True},
+                    {"name": "Hidden", "path": str(home / "hidden"), "enabled": False}]}
             machines.append(config)
             (library / f"machine{len(machines)-1}.ftvm").write_text(json.dumps(config))
         env = {**os.environ, "EMUPILOT_BLOOD_HOME": str(home), "EMUPILOT_BLOOD_LIBRARY": str(library)}
@@ -366,8 +374,15 @@ def check_agents(program, source, reference=None):
                     # Feed the literal duplicate to Blood. The reference harness
                     # takes a JSON object, so give it the parsed equivalent.
                     duplicate = '{"id":31,"method":"tools/call","params":{"name":"list_vms","arguments":[{"a":1,"a":2}]}}'
-                    wire = "".join(json.dumps(m)+"\n" for m in messages) + duplicate + "\n"
                     messages.append(json.loads(duplicate))
+                    detail_args = [{"vm": names[1]}, {"vm": False}, {"unknown": 1}, {"log_lines": -1},
+                                   {"log_lines": None}, {"log_lines": "3"}, 7, ["missing", 4]]
+                    if policy == "allow":
+                        detail_args.extend([{}, {"vm": names[0].upper()}, {"vm": machines[0]["id"]}])
+                    for idx, args in enumerate(detail_args, 32):
+                        messages.append({"id": idx, "method": "tools/call",
+                                         "params": {"name": "get_vm", "arguments": args}})
+                    wire = "".join((duplicate if m.get("id") == 31 else json.dumps(m))+"\n" for m in messages)
                     reply = subprocess.run([program, "mcp"], cwd=home, env=env, check=False, timeout=10,
                                            input=wire, capture_output=True, text=True)
                     if reply.returncode:
@@ -376,13 +391,17 @@ def check_agents(program, source, reference=None):
                                          f"stderr={reply.stderr.strip()}")
                     answers = [json.loads(line) for line in reply.stdout.splitlines()]
                     extra_answers = answers[first_extra:]
-                    if len(extra_answers) != 2 + len(samples):
+                    inventory_count = 2 + len(samples)
+                    if len(extra_answers) != inventory_count + len(detail_args):
                         raise ValueError("Missing MCP tool descriptions or argument checks")
-                    if [item["name"] for item in extra_answers[0]["result"]["tools"]] != ["list_vms"]:
+                    if [item["name"] for item in extra_answers[0]["result"]["tools"]] != ["list_vms", "get_vm"]:
                         raise ValueError("Unexpected Blood tool list")
-                    for idx, entry in enumerate(extra_answers[1:]):
+                    for idx, entry in enumerate(extra_answers[1:inventory_count]):
                         if entry["result"]["isError"] != (not enabled or idx >= 3):
                             raise ValueError("Incorrect inventory argument validation")
+                    for idx, row in enumerate(extra_answers[inventory_count:]):
+                        if row["result"]["isError"] != (not enabled or idx < 8):
+                            raise ValueError(f"Incorrect settings result for {detail_args[idx]}")
                     answers = answers[:first_extra]
                     hello, listing = [row["result"] for row in answers[:2]]
                     if enabled and policy == "allow":
@@ -409,9 +428,28 @@ def check_agents(program, source, reference=None):
                             input=(json.dumps(extra[1])+"\n").encode())
                         if "error" not in json.loads(blocked):
                             raise ValueError("MCP exposed a shared machine log")
+                        settings = {"id": 45, "method": "tools/call", "params": {"name": "get_vm",
+                                    "arguments": {"vm": names[0], "log_lines": 2}}}
+                        def request_settings():
+                            response = subprocess.run([program, "mcp"], cwd=home, env=env, timeout=10,
+                                input=json.dumps(settings)+"\n", check=True, capture_output=True, text=True)
+                            if response.stderr:
+                                raise ValueError("Unexpected settings diagnostics")
+                            return json.loads(response.stdout)["result"]
+                        if not request_settings()["isError"]:
+                            raise ValueError("Settings exposed a shared machine log")
                         other.rename(home / "hidden.ftvm")
+                        details = request_settings()
+                        if details["isError"] or details["content"][1]["text"] != "\n".join(lines[-2:]):
+                            raise ValueError("Incorrect settings log length")
                         result = subprocess.run([program, "mcp"], cwd=home, env=env, timeout=10, check=True,
                             input="".join(json.dumps(m)+"\n" for m in extra), capture_output=True, text=True)
+                        log_path = library / "emupilot-workstation.log"
+                        log_path.write_bytes(b"x"*9000000+b"\nshort\nlast")
+                        tail = request_settings()
+                        if tail["isError"] or tail["content"][1]["text"] != "short\nlast":
+                            raise ValueError("Settings overread an unterminated log tail")
+                        log_path.write_bytes(b"x"*8388609+b"\n"+("\r\n".join(lines)+"\r\n").encode())
                         (home / "hidden.ftvm").rename(other)
                         resources = [json.loads(line) for line in result.stdout.splitlines()]
                         templates, log, screen, invalid = resources

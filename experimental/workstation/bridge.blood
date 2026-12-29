@@ -102,7 +102,7 @@ priv fn cancelled_read(mut c: AgentClient, rpc_id: str) -> Option<bool> needs { 
     .Some(cancelled)
 }
 
-priv fn service_client(mut c: AgentClient, s: State, now: u64, mut sessions: Vec<Live>, mut screen: ScreenJob) -> bool needs { std.sys.Net, std.sys.Fs, std.os.Libc } {
+priv fn service_client(mut c: AgentClient, s: State, now: u64, mut sessions: Vec<Live>, mut screen: ScreenJob) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Fs, std.os.Libc } {
     if c.output.len() > 0 && c.generation != s.permissions_epoch { return false }
     if c.conversation.screen is .Some(req) {
         let .Some(cancelled) = cancelled_read(mut c, req.rpc_id) else { return false }
@@ -131,7 +131,7 @@ priv fn service_client(mut c: AgentClient, s: State, now: u64, mut sessions: Vec
         c.start = 0
         c.checked = 0
         let response = answer_read(s, mut c.conversation, q, yes)
-        let result = answer_resource(mut c.conversation, response, mut sessions, mut screen, now)
+        let result = answer_resource(s, mut c.conversation, response, mut sessions, mut screen, now)
         if c.conversation.screen.is_some() { return true }
         if result.len() > 8388608 { return false }
         c.output.push_bytes(result)
@@ -165,7 +165,7 @@ priv fn service_client(mut c: AgentClient, s: State, now: u64, mut sessions: Vec
     if !blank {
         let response = mcp_dispatch(s, mut c.conversation, line) ?? mcp_error("null", -32700, "This is not JSON.")
         c.generation = s.permissions_epoch
-        let reply = answer_resource(mut c.conversation, response, mut sessions, mut screen, now)
+        let reply = answer_resource(s, mut c.conversation, response, mut sessions, mut screen, now)
         if reply.len() > 8388608 { return false }
         if !reply.is_empty() { c.output.push_bytes(reply); c.output.push_bytes("\n") }
     }
