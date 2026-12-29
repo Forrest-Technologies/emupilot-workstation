@@ -12,12 +12,14 @@ import select
 import shutil
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import uuid
+import zlib
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -107,6 +109,52 @@ def compare_discs():
             compare("iso", b"drivers", cwd=tmp)
 
 
+def compare_packed_index():
+    """Exercise both generations and sparse index reconstruction without a running server."""
+    with tempfile.TemporaryDirectory() as path:
+        root = Path(path)
+        base = root / "Custom VM.brimg"
+        identity = bytes(range(16))
+        block = 131072
+
+        def slot(generation, index=b"", size=2 << 30, version=1, offset=8200):
+            header = struct.pack("<8sII16sQQQQI8x", b"EPBRDISK", version, block, identity,
+                                 generation, size, offset, len(index), zlib.crc32(index))
+            return header + struct.pack("<I", zlib.crc32(header)) + bytes(4096 - 80)
+
+        def check(first, second, index=b"", live=None, size=2 << 30):
+            base.write_bytes(first + second + b"contents" + index)
+            compare("packed-info", b"", cwd=root)
+            expected = b"invalid" if live is None else f"{identity.hex()} {size} {live}".encode()
+            if run(PROGRAMS[1], "packed-info", b"", root)[0] != (expected, b""):
+                raise ValueError("Unexpected compressed disk metadata")
+
+        def record(number, offset=8192, length=4):
+            return struct.pack("<QQII", number, offset, length, 0)
+
+        empty = bytes(4096)
+        one = slot(1)
+        index = record(0) + record(16383) + record(0, 8193, 3)
+        two = slot(2, index)
+        check(one, empty, live=8192)
+        check(empty, two, index, 8192 + len(index) + 7)
+        check(one, two, index, 8192 + len(index) + 7)
+        check(two, one, index, 8192 + len(index) + 7)
+        check(one, two[:75] + bytes(4021), live=8192)
+        check(one, slot(1, index), index, 8192)
+        check(one, slot(0, version=2))
+        check(empty, empty)
+        check(one, two, bytes(len(index)))
+        check(one, two, index[:-1])
+        check(one, slot(2, offset=2**64 - 1))
+        check(one, slot(2, size=(32 << 40) + 1))
+        for broken in [b"x", record(16384), record(0, 8191), record(0, 8192, 0),
+                       record(0, 8192, block + 1), record(0, 2**64 - 1)]:
+            check(one, slot(2, broken), broken)
+        large = b"".join(record(i) for i in range(4096)) + record(0, 8193, 3)
+        check(one, slot(2, large), large, 8192 + len(large) + 4095 * 4 + 3)
+
+
 def compare_drafts():
     for mode in ("draft", "packed"):
         configs = []
@@ -126,6 +174,7 @@ def compare_drafts():
                         raise ValueError("Invalid draft MAC")
                 configs.append(config)
                 if mode == "packed":
+                    compare("packed-info", b"", cwd=vm)
                     if run(PROGRAMS[0], "read-packed", b"", vm)[0] != (b"", b""):
                         raise ValueError("Packed disk failed the Rust server and QEMU read check")
                 else:
@@ -2356,6 +2405,7 @@ def main():
     compare_discs()
     compare("workspace", b"")
     compare_inspector()
+    compare_packed_index()
     compare("catalog", b"")
     compare("cloud", b"")
     check_cloud(PROGRAMS)

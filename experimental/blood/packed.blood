@@ -1,0 +1,80 @@
+namespace emupilot
+
+@derive(Copy)
+struct PackedBlock {
+    offset: u64,
+    length: u64,
+    checksum: u32,
+}
+
+struct PackedImage {
+    key: str,
+    size: u64,
+    generation: u64,
+    offset: u64,
+    length: u64,
+    checksum: u32,
+    blocks: Map<u64, PackedBlock>,
+    live: u64,
+}
+
+// A torn write leaves the other slot valid. An intact but unknown format
+// must stop the reader even when the other slot is still readable.
+priv fn packed_header(data: [u8]) -> PackedImage fails { std.Malformed } {
+    let selected: Option<u64> = .None
+    for at in [0u64, 4096u64] {
+        if std.bytes.load_u64_le(data, at) != 0x4b53494452425045 ||
+            std.hash.crc32(data[at..at + 76]) != std.bytes.load_u32_le(data, at + 76) { continue }
+        if le32(data, at + 8) != 1 || le32(data, at + 12) != 131072 { fail std.Malformed { at } }
+        if selected is .Some(old) && std.bytes.load_u64_le(data, old + 32) >= std.bytes.load_u64_le(data, at + 32) { continue }
+        selected = .Some(at)
+    }
+    let at = selected ?? { fail std.Malformed { at: 0 } }
+    let length = std.bytes.load_u64_le(data, at + 56)
+    let size = std.bytes.load_u64_le(data, at + 40)
+    if size > 35184372088832 || length % 24 != 0 || length / 24 > (size + 131071) / 131072 {
+        fail std.Malformed { at }
+    }
+    let id = Vec.new<u8>()
+    for i in 16..32 { id.push(data[at + i]) }
+    PackedImage { key: std.text.to_hex(id), size, generation: std.bytes.load_u64_le(data, at + 32),
+        offset: std.bytes.load_u64_le(data, at + 48), length, checksum: std.bytes.load_u32_le(data, at + 64),
+        blocks: Map.new<u64, PackedBlock>(), live: 8192 + length }
+}
+
+priv fn packed_records(mut image: PackedImage, data: [u8], size: u64) fails { std.Malformed } {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let block = std.bytes.load_u64_le(data, pos)
+        let offset = std.bytes.load_u64_le(data, pos + 8)
+        let length = le32(data, pos + 16)
+        if block >= (image.size + 131071) / 131072 || length == 0 || length > 131072 ||
+            offset < 8192 || offset > size || length > size - offset { fail std.Malformed { at: pos } }
+        if (try image.blocks.get(block)) is .Ok(previous) { image.live -= previous.length }
+        image.live += length
+        image.blocks.insert(block, PackedBlock { offset, length, checksum: std.bytes.load_u32_le(data, pos + 20) })
+        pos += 24
+    }
+}
+
+fn packed_image(path: str) -> PackedImage needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    let bytes = std.bytes.Bytes.new()
+    if info.kind != .File || std.sys.Fs.read_at(fd, 0, 8192, mut bytes)? != 8192 { fail std.Malformed { at: 0 } }
+    let image = packed_header(bytes.view_of())?
+    if image.offset > info.len || image.length > info.len - image.offset { fail std.Malformed { at: 48 } }
+    let sum = 0u32
+    let pos: u64 = 0
+    while pos < image.length {
+        let count = if image.length - pos > 98304 { 98304 } else { image.length - pos }
+        bytes.clear()
+        if std.sys.Fs.read_at(fd, image.offset + pos, count, mut bytes)? != count { fail std.Malformed { at: pos } }
+        sum = std.hash.crc32_from(sum, bytes.view_of())
+        packed_records(mut image, bytes.view_of(), info.len)?
+        pos += count
+    }
+    if sum != image.checksum { fail std.Malformed { at: 64 } }
+    move image
+}

@@ -48,7 +48,7 @@ def port_units(port):
         "iso.blood": ["volume.blood"],
         "library.blood": ["discovery.blood", "configuration.blood", "clone.blood", "live_clone.blood", "delete.blood", "export.blood", "ovf.blood"],
         "ovf.blood": ["appliance.blood", "descriptor.blood", "ova.blood", "vmx.blood", "configuration.blood", "model.blood", "snapshot.blood", "export.blood", "hardware.blood", "catalog.blood", "launch.blood", "volume.blood"],
-        "image.blood": ["configuration.blood", "import.blood"],
+        "image.blood": ["packed.blood", "configuration.blood", "import.blood"],
         "settings.blood": ["binary.blood"],
         "cloud.blood": ["distribution.blood", "cache.blood"],
         "setup.blood": ["seed.blood", "binary.blood", "configuration.blood"],

@@ -366,6 +366,13 @@ fn main() {
             spec.media = Media::Image("/Volumes/Guest 雪.iso".into());
             spec.create(&Qemu::locate(None).unwrap()).unwrap();
         }
+        "packed-info" => {
+            use emupilot_machine::packed::Image;
+            match Image::open(std::path::Path::new("Custom VM.brimg")) {
+                Ok(image) => print!("{} {} {}", image.id().simple(), image.size(), image.live_bytes()),
+                Err(_) => print!("invalid"),
+            }
+        }
         "read-packed" => {
             use emupilot_machine::packed::{Image, server};
             let folder = std::env::current_dir().unwrap();

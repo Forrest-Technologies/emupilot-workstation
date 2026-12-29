@@ -199,6 +199,9 @@ pub fn create_machine(root: str, draft: Draft, account: Option<Account>, qemu: Q
     if draft.compressed {
         let size = draft.gib << 30
         let backing = blank_base(packed, size)?
+        let base = packed_image(packed)?
+        if base.size != size || base.generation != 1 || base.live != 8192 ||
+            backing != "nbd+unix:///${base.key}?socket=emupilot.sock" { fail std.Malformed { at: 0 } }
         let cmd = std.sys.command(qemu.program("qemu-img"))
         cmd.args = ["create", "-q", "-u", "-f", "qcow2", "-b", backing.clone(), "-F", "raw", disk.clone(), "$size"]
         let _ = std.sys.Process.run(cmd)?

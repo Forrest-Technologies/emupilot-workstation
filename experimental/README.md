@@ -283,7 +283,9 @@ sparse QCOW2 disk, verifies its format, integrity and virtual size, and checks
 the setup image bytes. The draft and packed cases compare customized settings
 and check occupied folders and partial disk cleanup. Rust opens the Blood
 packed base and serves it to QEMU for zero reads at both ends of the overlay.
-Blood still needs its own packed disk server. Run
+Blood checks the base before writing its overlay. The comparison suite
+checks both header generations, interrupted writes, sparse indexes and
+duplicate records against Rust. Blood still needs its own packed disk server. Run
 creation modes only in private, empty temporary folders.
 
 The storage comparison exercises existing files inside and outside the VM
