@@ -608,6 +608,11 @@ priv fn Vm.write_memory(mut vm: Vm, file: str) -> bool needs { std.sys.Clock, st
     let target = "${parent_dir(vm.path)}/$file"
     let fd = std.sys.Fs.open(target, .CreateNew)?
     std.sys.Fs.close_quiet(move fd)
+    vm.transfer_memory(file)?
+}
+
+priv fn Vm.transfer_memory(mut vm: Vm, file: str) -> bool needs { std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let _ = vm.execute("migrate-set-parameters", "{\"max-bandwidth\":0}")?
     let uri = std.json.encode("file:$file")
     let _ = vm.execute("migrate", "{\"uri\":$uri}")?
@@ -829,4 +834,39 @@ test "Merge nodes distinguish the format node from its file and other disks" {
     assert merge_node(nodes, "/tmp/VM", "other.qcow2")? == ""
     let (stage, error) = merge_job("[{\"id\":\"other\"},{\"id\":\"merge\",\"status\":\"concluded\",\"error\":\"full\"}]")?
     assert stage == "concluded" && error == "full"
+}
+
+// The caller owns the stopped VM until close. Once RAM is published, no
+// command may resume this process and invalidate the saved disk state.
+pub fn Vm.suspend(mut vm: Vm) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if (snap_read(vm.path) ?? "") != vm.config { return "The machine file changed. Reopen it before suspending." }
+    let status = vm.request("query-migrate", "{}", true) ?? { return "Could not check suspend support." }
+    let blockers = snap_items(status, "blocked-reasons") ?? { return "Could not read suspend blockers." }
+    if !blockers.is_empty() { return "Cannot suspend this machine. ${blockers[0]}" }
+    let state = vm.command("query-status") ?? { return "Could not check machine power." }
+    let file = "${snap_stem(vm.path)}.vmss"
+    let target = "${parent_dir(vm.path)}/$file"
+    let saved = "{\"file\":${std.json.encode(file)},\"shared\":false}"
+    let next = snap_set(vm.config, "saved_state", saved) ?? { return "Could not prepare the saved state." }
+    let fd = std.sys.Fs.open(target, .CreateNew) ?? { return "Could not create $file. Check for an existing file or folder permissions." }
+    std.sys.Fs.close_quiet(move fd)
+    let published = false
+    defer { if !published { cleanup(target) } }
+    let _ = vm.command("stop") ?? { return "Could not pause the virtual machine." }
+    let issue = if vm.transfer_memory(file) ?? false {
+        snap_save(vm.path, vm.config, next)
+    } else {
+        let _ = vm.command("migrate_cancel") ?? { return "Could not cancel the memory transfer." }
+        "Could not save the virtual machine's memory."
+    }
+    if !issue.is_empty() {
+        if state == "running" {
+            let _ = vm.command("cont") ?? { return "Suspend failed and QEMU could not resume the virtual machine." }
+        }
+        return issue
+    }
+    published = true
+    vm.config = move next
+    vm.switch_pending = true
+    ""
 }

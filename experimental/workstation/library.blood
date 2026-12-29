@@ -29,6 +29,7 @@ priv fn decode_machine(path: str, raw: [u8]) -> Machine fails { std.json.Bad } {
     let issues = emupilot.problems(raw)?
     if issues == "invalid" { return Machine { path: path.clone(), name: path.clone(), status: "Cannot read configuration" } }
     Machine {
+        power: if root.opt_field("saved_state")?.is_some() { .Suspended } else { .Off },
         close_on_stop: if root.opt_field("options")? is .Some(opts) {
             opts.bool_or("close_tab_on_power_off", false)?
         } else { false },

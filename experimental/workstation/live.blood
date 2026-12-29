@@ -31,7 +31,7 @@ fn Live.close(move live: Live) needs { std.sys.Net, std.sys.Fs, std.sys.Process,
 fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
-    if state.machines[index].power != .Off { return }
+    if state.machines[index].power.is_live() { return }
     let path = state.machines[index].path
     let id = state.machines[index].id
     let result = emupilot.start_vm(path, id, state.hvf, "coreaudio")
@@ -176,7 +176,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
         let index = sessions[i].index
         let stop = state.stop_all
         if operation is .Some((target, op)) && target == index {
-            if op == .Off { stop = true }
+            if op == .Off || op == .Suspend { stop = true }
             else if op == .Shutdown || op == .Restart {
                 if state.machines[index].power == .Paused {
                     let resumed: Option<Power> = try operate(mut sessions[i], .Resume)
@@ -208,13 +208,14 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             }
             let requested = stop || session.asked || session.vm.ports.guest_shutdown
             session.close()
-            if requested && state.machines[index].close_on_stop { close_tab(mut state, index) }
+            let suspended = operation == .Some((index, .Suspend))
+            if requested && !suspended && state.machines[index].close_on_stop { close_tab(mut state, index) }
             if state.popup is .Some((owner, _, _)) && owner == index { state.popup = .None }
             state.machines[index].files = emupilot.Files {}
             state.machines[index].picker = .None
             if state.page == .Files && state.viewing == .Some(index) { state.page = .Machine }
             state.machines[index].send_image = false
-            state.machines[index].power = .Off
+            state.machines[index].power = if suspended { .Suspended } else { .Off }
             if visible == .Some(index) {
                 clear_frame(mut runner, mut state.console)
                 state.displayed = .None

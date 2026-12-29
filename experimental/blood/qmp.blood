@@ -103,7 +103,7 @@ fn device_cycle(expected: str) -> str
 }
 
 // Dump a known page from the disposable guest while stopped on both sides of migration.
-fn memory_cycle(expected: str, take: bool) -> str
+fn memory_cycle(expected: str, mode: str) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.sys.Fs.resolve("saved.ftvm")?
@@ -113,6 +113,7 @@ fn memory_cycle(expected: str, take: bool) -> str
         .Ok(session) => move session,
     }
     defer vm.close()
+    let take = mode != "resume-memory"
     if take {
         let _ = vm.begin_execution()?
         for _ in 0..100 {
@@ -121,6 +122,14 @@ fn memory_cycle(expected: str, take: bool) -> str
             if std.sys.Fs.read_regular_bounded_nofollow("marker.bin", 2)?.to_str()? == "BL" { break }
         }
         let _ = vm.command("stop")?
+        if mode == "suspend" || mode == "suspend-paused" {
+            let _ = vm.execute("pmemsave", "{\"val\":20480,\"size\":4096,\"filename\":\"page.bin\"}")?
+            if mode == "suspend" { let _ = vm.command("cont")? }
+            let problem = vm.suspend()
+            if problem.is_empty() { return "suspended" }
+            let status = vm.command("query-status")?
+            return "$status|$problem"
+        }
         let issue = vm.snapshot(.Take, "", "Paused")
         if !issue.is_empty() { return issue }
     }

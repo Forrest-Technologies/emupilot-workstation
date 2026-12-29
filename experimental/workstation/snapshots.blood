@@ -68,7 +68,7 @@ fn request_snapshot(mut s: State, index: u64, action: emupilot.SnapAction, id: s
 }
 
 fn queue_snapshot(mut s: State, index: u64, action: emupilot.SnapAction, id: str) {
-    if action == .Restore && s.machines[index].power != .Off { s.operation = .Some((index, .Off)) }
+    if action == .Restore && s.machines[index].power.is_live() { s.operation = .Some((index, .Off)) }
     s.snapshots.pending = .Some((index, action, id.clone()))
     s.busy = true
     s.status = "Working…"
@@ -84,6 +84,44 @@ priv fn has_saved_state(path: str) -> bool needs { std.sys.Fs } fails { std.sys.
     std.json.Cursor.new(raw.view_of()).opt_field("saved_state")?.is_some()
 }
 
+fn live_job(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool,
+            index: u64, work: Option<(emupilot.SnapAction, str, str)>)
+    needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    s.status = "Could not find the running machine."
+    for i in 0..sessions.len() {
+        if sessions[i].index == index {
+            let .Ok(live) = try sessions.swap_remove(i) else { break }
+            let owner = std.sync.Mutex.new(move live)
+            let result = scope {
+                let job = fork {
+                    owner.with { mut owned =>
+                        if work is .Some((action, id, name)) { owned.vm.snapshot(action, id, name) }
+                        else { owned.vm.suspend() }
+                    }
+                }
+                while !job.is_finished() {
+                    if !next_frame(mut runner, mut s, small) { break }
+                    step_machines(mut runner, mut s, mut sessions)
+                }
+                job.join_ok()
+            }
+            let session = owner.into_inner()
+            s.status = move result
+            if work.is_none() && !s.status.is_empty() {
+                let actual: Option<str> = try session.vm.command("query-status")
+                if actual is .Some(value) {
+                    s.machines[index].power = if value == "running" { .Running } else { .Paused }
+                } else {
+                    s.status = "Suspend failed. QEMU could not confirm the current power state."
+                }
+            }
+            sessions.push(move session)
+            break
+        }
+    }
+}
+
 fn step_snapshots(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool)
     needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
@@ -92,7 +130,7 @@ fn step_snapshots(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut
         let id = target.clone()
         let name = s.snapshots.name.clone()
         s.snapshots.pending = .None
-        if s.machines[index].power == .Off {
+        if !s.machines[index].power.is_live() {
             let path = s.machines[index].path.clone()
             let expected = s.machines[index].id.clone()
             s.status = scope {
@@ -104,32 +142,14 @@ fn step_snapshots(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut
                 job.join_ok()
             }
         } else {
-            s.status = "Could not find the running machine."
-            for i in 0..sessions.len() {
-                if sessions[i].index == index {
-                    let .Ok(live) = try sessions.swap_remove(i) else { break }
-                    let owner = std.sync.Mutex.new(move live)
-                    let result = scope {
-                        let job = fork {
-                            owner.with { mut owned => owned.vm.snapshot(action, id, name) }
-                        }
-                        while !job.is_finished() {
-                            if !next_frame(mut runner, mut s, small) { break }
-                            step_machines(mut runner, mut s, mut sessions)
-                        }
-                        job.join_ok()
-                    }
-                    sessions.push(owner.into_inner())
-                    s.status = move result
-                    break
-                }
-            }
+            live_job(mut runner, mut s, mut sessions, small, index, .Some((action, id.clone(), name.clone())))
         }
         if action == .Restore && s.status.is_empty() {
             let saved = has_saved_state(s.machines[index].path) ?? {
                 s.status = "Snapshot restored, but the saved state could not be checked."
                 false
             }
+            s.machines[index].power = if saved { .Suspended } else { .Off }
             if saved { start(mut sessions, mut s, index) }
         }
         s.busy = false

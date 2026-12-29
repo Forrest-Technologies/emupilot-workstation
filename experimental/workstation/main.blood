@@ -18,6 +18,7 @@ pub enum Msg {
 }
 @derive(Copy, Eq) pub enum Page { Home, Create, Machine, Snapshots, Files, Agents, Settings }
 pub struct State {
+    suspending: Option<u64> = .None,
     snapshots: Snapshots = Snapshots {},
     devices: Vec<emupilot.Device> = [],
     popup: Option<(u64, f32, f32)> = .None,
@@ -194,7 +195,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         if s.viewing is .Some(i) { v.key(.Char { ch: 119 }, ui.Mods { ctrl: true }, .Close { index: i }) }
         if s.viewing is .Some(index) {
             let power = s.machines[index].power
-            if power == .Off { v.key(.Char { ch: 98 }, ui.Mods { ctrl: true }, .Power { index, op: .Start }) }
+            if !power.is_live() { v.key(.Char { ch: 98 }, ui.Mods { ctrl: true }, .Power { index, op: .Start }) }
             else {
                 v.key(.Char { ch: 112 }, ui.Mods { ctrl: true, shift: true },
                       .Power { index, op: if power == .Paused { .Resume } else { .Pause } })
@@ -291,7 +292,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Tick | .Confirm | .Background => {},
         .Console { event } => console_event(mut s.console, move event),
         .Files { index } => {
-            if index < s.machines.len() && s.machines[index].power != .Off {
+            if index < s.machines.len() && s.machines[index].power.is_live() {
                 select(mut s, .Some(index))
                 s.page = .Files
                 let folder = s.machines[index].files.folder.clone()
@@ -309,7 +310,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.viewing == .Some(index) && s.page == .Files { browse(mut s.machines[index], path) }
         },
         .PickFiles { index, choice } => {
-            if !s.picking && index < s.machines.len() && s.machines[index].power != .Off && files_idle(s.machines[index]) {
+            if !s.picking && index < s.machines.len() && s.machines[index].power.is_live() && files_idle(s.machines[index]) {
                 ungrab(mut s.console)
                 s.machines[index].picker = .Some(move choice)
             }
@@ -323,8 +324,15 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Ask { decision } => s.decision = .Some(decision),
         .Power { index, op } => {
             if index < s.machines.len() {
-                s.operation = .Some((index, op))
-                if op == .Start { select(mut s, .Some(index)) }
+                let power = s.machines[index].power
+                if op == .Suspend && power.is_live() {
+                    s.suspending = .Some(index)
+                    s.busy = true
+                    s.status = "Suspending…"
+                } else if op == .Start || (op == .Resume && power == .Suspended) {
+                    s.operation = .Some((index, .Start))
+                    select(mut s, .Some(index))
+                } else if power.is_live() { s.operation = .Some((index, op)) }
             }
         },
         .SaveFailed => s.status = "Could not save workspace. Check folder permissions and available space.",
@@ -385,7 +393,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Menu { index } => { if old != .Some(index) { s.menu = .Some(index) } },
         .Pending { name } => s.status = "$name is unavailable in this experimental build.",
         .Close { index } => {
-            if index < s.machines.len() && s.machines[index].power != .Off { s.decision = .Some(.Tab(index)) }
+            if index < s.machines.len() && s.machines[index].power.is_live() { s.decision = .Some(.Tab(index)) }
             else { close_tab(mut s, index) }
         },
         .Cycle { reverse } => {
@@ -463,6 +471,18 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Ra
         defer sessions.drain_with { move session => session.close() }
         while next_frame(mut runner, mut state, small) {
             step_machines(mut runner, mut state, mut sessions)
+            if state.suspending is .Some(index) {
+                provide { std.tasks.PoolTasks } {
+                    live_job(mut runner, mut state, mut sessions, small, index, .None)
+                }
+                if state.status.is_empty() {
+                    state.operation = .Some((index, .Suspend))
+                    step_machines(mut runner, mut state, mut sessions)
+                }
+                state.suspending = .None
+                state.busy = false
+                runner.invalidate(ui.app.MAIN)
+            }
             if state.snapshots.reload || state.snapshots.pending.is_some() {
                 provide { std.tasks.PoolTasks } {
                     step_snapshots(mut runner, mut state, mut sessions, small)

@@ -66,7 +66,11 @@ If a merge stops partway through, retry Delete to finish it. If QEMU
 cannot confirm a disk switch, the workstation requests a guest stop to
 keep writes off the uncertain chain. Reopen the machine and verify the
 selected point before continuing.
-Use the same QEMU build and accelerator when resuming memory.
+Suspend saves a running or paused guest to a private `.vmss` file and
+closes QEMU. Resume starts a new process and removes the private file
+after the guest starts. Shared snapshot memory stays available. Suspend
+refuses to overwrite an existing file. Keep the machine and its disks
+together and use the same QEMU build and accelerator when resuming memory.
 
 Release captured input with Ctrl+Alt. Run in Background keeps the workstation
 process responsible for QEMU. There is no recovery after losing that process.

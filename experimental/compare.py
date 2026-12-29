@@ -1219,6 +1219,28 @@ def check_memory():
             if result != (expected, b""):
                 raise ValueError(f"{mode} unexpected QEMU state: {result}")
             return (folder / "page.bin").read_bytes()
+        private = folder / "saved.vmss"
+        for mode in ("suspend", "suspend-paused"):
+            result, _ = run(PROGRAMS[1], mode, key, folder)
+            suspended = json.loads(saved.read_bytes())
+            if PROGRAMS[0] != PROGRAMS[1]:
+                (loaded, errors), _ = run(PROGRAMS[0], "snapshot-config", b"", folder)
+                if errors or json.loads(loaded).get("saved_state", {}).get("file") != private.name:
+                    raise ValueError("Rust could not load the suspended machine")
+            if result != (b"suspended", b"") or suspended.pop("saved_state", None) != dict(file=private.name, shared=False):
+                raise ValueError(f"Unexpected {mode} result {result}")
+            page = (folder / "page.bin").read_bytes()
+            (folder / "page.bin").unlink()
+            if not private.is_file() or page[:2] != b"BL" or cycle("resume-memory") != page:
+                raise ValueError(f"Guest RAM changed across {mode}")
+            resumed = json.loads(saved.read_bytes())
+            if private.exists() or resumed.pop("saved_state", None) or suspended != resumed:
+                raise ValueError(f"Unexpected changes after {mode}")
+        private.write_bytes(b"existing")
+        result, _ = run(PROGRAMS[1], "suspend", key, folder)
+        if not result[0].startswith(b"running|Could not create") or result[1] or private.read_bytes() != b"existing":
+            raise ValueError(f"Suspend collision mishandled {result}")
+        private.unlink()
         page = cycle("capture-memory")
         if len(page) != 4096 or page[:2] != b"BL":
             raise ValueError(f"Boot memory marker missing: {page[:10]!r}")
@@ -1280,7 +1302,7 @@ for line in sys.stdin.buffer:
     op = request["execute"]
     if (fault == "resume-save" or Path("triggered").exists()) and op == "cont":
         Path("resumed").touch()
-    if fault == "startup" and op == "cont":
+    if op == "cont" and (fault == "startup" or (fault == "rollback" and Path("triggered").exists())):
         send(json.dumps(dict(id=request["id"], error=dict(desc="injected"))).encode() + b"\\n")
         Path("triggered").touch()
         continue
@@ -1298,7 +1320,7 @@ for line in sys.stdin.buffer:
         if op == "cont":
             write_mark(3)
             device = None
-    if (fault, op) in [("save", "migrate"), ("resume-save", "pmemsave")]:
+    if (fault, op) in [("save", "migrate"), ("rollback", "migrate"), ("resume-save", "pmemsave")]:
         with open("saved.ftvm", "ab") as f:
             f.write(b" ")
         Path("triggered").touch()
@@ -1356,6 +1378,26 @@ def check_snapshot_faults(folder, key, config, snapshot):
     config["saved_state"] = None
     saved.write_text(json.dumps(config), encoding="utf-8")
     before = saved.read_bytes()
+    for mode, status in (("suspend", b"running"), ("suspend-paused", b"postmigrate")):
+        result = subprocess.run([PROGRAMS[1], mode], input=key, capture_output=True, cwd=folder,
+                                env=dict(os.environ, PATH=str(shim_dir) + os.pathsep + os.environ["PATH"],
+                                         SNAP_FAULT="save"), timeout=45)
+        if (result.returncode or result.stderr or not result.stdout.startswith(status + b"|The machine file changed.")
+                or private.exists() or saved.read_bytes() != before + b" "
+                or (folder / "resumed").exists() != (mode == "suspend")):
+            raise ValueError(f"Failed {mode} did not preserve power and configuration {result}")
+        (folder / "triggered").unlink()
+        (folder / "resumed").unlink(missing_ok=True)
+        saved.write_bytes(before)
+    result = subprocess.run([PROGRAMS[1], "suspend"], input=key, capture_output=True, cwd=folder,
+                            env=dict(os.environ, PATH=str(shim_dir) + os.pathsep + os.environ["PATH"],
+                                     SNAP_FAULT="rollback"), timeout=45)
+    if (result.returncode or result.stderr or private.exists() or saved.read_bytes() != before + b" "
+            or result.stdout != b"postmigrate|Suspend failed and QEMU could not resume the virtual machine."):
+        raise ValueError(f"Rejected suspend rollback lost guest state {result}")
+    (folder / "triggered").unlink()
+    (folder / "resumed").unlink()
+    saved.write_bytes(before)
     files = set(folder.iterdir())
     inject("save")
     if saved.read_bytes() != before + b" " or set(folder.iterdir()) != files:
@@ -1594,7 +1636,7 @@ def main():
         if os.name == "posix" and shutil.which("qemu-system-x86_64"):
             live.extend(check_saved())
             check_memory()
-            live.append("snapshot-memory")
+            live.extend(["snapshot-memory", "suspend-resume"])
             check_live_delete()
             live.append("snapshot-live-delete")
         compare_creation(ids, {row.split("|")[0]: int(row.split("|")[6]) << 30 for row in rows})

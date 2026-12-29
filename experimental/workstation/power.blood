@@ -1,42 +1,46 @@
 namespace workstation
 
 @derive(Copy, Eq)
-pub enum Power { Off, Running, Paused }
+pub enum Power { Off, Running, Paused, Suspended }
+
+fn Power.is_live(power: Power) -> bool { power == .Running || power == .Paused }
 
 @derive(Copy, Eq)
-pub enum Operation { Start, Pause, Resume, Shutdown, Restart, Off }
+pub enum Operation { Suspend, Start, Pause, Resume, Shutdown, Restart, Off }
 
 @derive(Copy, Eq)
 pub enum Decision { Snapshot(u64, u64, emupilot.SnapAction), Force(u64), Tab(u64), Exit }
 
 fn power_label(power: Power) -> str {
-    match power { .Off => "Powered off", .Running => "Powered on", .Paused => "Paused" }
+    match power { .Suspended => "Suspended", .Off => "Powered off", .Running => "Powered on", .Paused => "Paused" }
 }
 
 fn active(s: State) -> Option<u64> {
-    if s.page == .Machine && s.viewing is .Some(i) && s.machines[i].power != .Off { return .Some(i) }
+    if s.page == .Machine && s.viewing is .Some(i) && s.machines[i].power.is_live() { return .Some(i) }
     .None
 }
 
 fn running(s: State) -> bool {
-    for machine in s.machines { if machine.power != .Off { return true } }
+    for machine in s.machines { if machine.power.is_live() { return true } }
     false
 }
 
 priv fn actions(power: Power) -> Vec<str> {
     let titles: Vec<str> = match power {
         .Off => ["Power on"],
+        .Suspended => ["Resume"],
         .Running => ["Pause", "Shut down", "Restart", "Suspend", "Power off"],
         .Paused => ["Resume", "Suspend", "Power off"],
     }
     for name in ["Machine", "Snapshots", "Hardware Inspector", "Settings"] { titles.push(name.clone()) }
-    if power != .Off { titles.push("Files"); titles.push("Devices") }
+    if power.is_live() { titles.push("Files"); titles.push("Devices") }
     titles
 }
 
 priv fn action_message(title: str, index: u64) -> Msg {
     match title {
         "Power on" => .Power { index, op: .Start },
+        "Suspend" => .Power { index, op: .Suspend },
         "Pause" => .Power { index, op: .Pause },
         "Resume" => .Power { index, op: .Resume },
         "Shut down" => .Power { index, op: .Shutdown },
@@ -89,7 +93,7 @@ fn confirmation(mut v: ui.View<Msg>, s: State, decision: Decision) {
                 text(mut v, "Confirm", 18.0, TEXT, ui.FACE_BOLD)
                 let name = s.snapshots.items[row].name
                 if action == .Restore {
-                    if s.machines[index].power != .Off {
+                    if s.machines[index].power.is_live() {
                         text(mut v, "Power off ${s.machines[index].name}? Unsaved work will be lost.", 15.0, TEXT, ui.FACE_REGULAR)
                     }
                     text(mut v, "Return to $name and discard later changes?", 15.0, TEXT, ui.FACE_REGULAR)
@@ -103,7 +107,7 @@ fn confirmation(mut v: ui.View<Msg>, s: State, decision: Decision) {
             } else {
                 text(mut v, "Virtual machines are still running", 18.0, TEXT, ui.FACE_BOLD)
                 for i in 0..s.machines.len() {
-                    if s.machines[i].power != .Off && (decision == .Exit || decision == .Tab(i)) {
+                    if s.machines[i].power.is_live() && (decision == .Exit || decision == .Tab(i)) {
                         text(mut v, s.machines[i].name, 15.0, TEXT, ui.FACE_REGULAR)
                     }
                 }
@@ -173,4 +177,16 @@ test "Live machine controls defer force and close until confirmation" {
     assert s.decision == .Some(.Exit) && !s.closing
     on(mut s, .Confirm, mut cmds)
     assert s.stop_all
+}
+
+test "Suspended machines resume from disk without keeping the workstation alive" {
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", status: "", power: .Suspended }] }
+    let cmds = ui.Cmds.new<Msg>()
+    assert !running(s) && actions(.Suspended)[0] == "Resume" && !actions(.Suspended).contains("Devices")
+    on(mut s, action_message("Resume", 0), mut cmds)
+    assert s.operation == .Some((0, .Start))
+    s.operation = .None
+    s.machines[0].power = .Paused
+    on(mut s, action_message("Suspend", 0), mut cmds)
+    assert s.suspending == .Some(0) && s.busy && s.operation.is_none()
 }

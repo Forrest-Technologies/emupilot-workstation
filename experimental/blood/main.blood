@@ -175,8 +175,8 @@ pub fn main() needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, s
         std.sys.Stdio.write_out(device_cycle(input.to_str()?)?)?
         return
     }
-    if mode == "capture-memory" || mode == "resume-memory" {
-        std.sys.Stdio.write_out(memory_cycle(input.to_str()?, mode == "capture-memory")?)?
+    if mode == "capture-memory" || mode == "resume-memory" || mode == "suspend" || mode == "suspend-paused" {
+        std.sys.Stdio.write_out(memory_cycle(input.to_str()?, mode)?)?
         return
     }
     if mode == "saved" {
