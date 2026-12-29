@@ -126,11 +126,29 @@ pub struct Console {
     resting: Cell<bool>,
     cursor: Cell<HCURSOR>,
     has_shape: Cell<bool>,
-    scroll: Cell<(f32, f32)>,
     bar: Bar,
     note: Note,
     #[cfg(test)]
     pub paints: Cell<u32>,
+}
+
+fn guest_view(cw: f32, ch: f32, guest: (usize, usize), stretch: Stretch) -> Rect {
+    let (gw, gh) = (guest.0.max(1) as f32, guest.1.max(1) as f32);
+    let fit = (cw / gw).min(ch / gh);
+    let scale = match stretch {
+        Stretch::Free => return Rect::new(0.0, 0.0, cw, ch),
+        // Keep the bottom row visible even when the guest cannot follow a window resize.
+        Stretch::None => fit.min(1.0),
+        // Magnifying a guest just a few pixels smaller than the window only blurs it.
+        Stretch::KeepAspect if (1.0..1.04).contains(&fit) => 1.0,
+        Stretch::KeepAspect => fit,
+    };
+    let (w, h) = ((gw * scale).round(), (gh * scale).round());
+    Rect::new(((cw - w) / 2.0).floor(), ((ch - h) / 2.0).floor(), w, h)
+}
+
+fn cursor_position(view: Rect, guest: (usize, usize), point: (i32, i32)) -> (f32, f32) {
+    (view.x + point.0 as f32 * view.w / guest.0 as f32, view.y + point.1 as f32 * view.h / guest.1 as f32)
 }
 
 impl Console {
@@ -215,7 +233,6 @@ impl Console {
             if let Some(session) = &session {
                 session.display.set_visible(true);
             }
-            self.scroll.set((0.0, 0.0));
             self.picture.borrow_mut().forget();
             self.capture_pointer(false);
             *self.vm.borrow_mut() = vm;
@@ -346,24 +363,8 @@ impl Console {
     /// Where the guest screen is drawn.
     pub fn view(&self, guest: (usize, usize)) -> Rect {
         let area = client_rect(self.hwnd.get());
-        let (cw, ch) = (area.right as f32, area.bottom as f32);
-        let (gw, gh) = (guest.0.max(1) as f32, guest.1.max(1) as f32);
         let stretch = try_app().map_or(Stretch::KeepAspect, |a| a.prefs(|p| p.stretch));
-        let scale = match stretch {
-            Stretch::Free => return Rect::new(0.0, 0.0, cw, ch),
-            Stretch::None => 1.0,
-            Stretch::KeepAspect => {
-                let fit = (cw / gw).min(ch / gh);
-                // A guest that follows the window can be a few pixels smaller; magnifying that only blurs.
-                if (1.0..1.04).contains(&fit) { 1.0 } else { fit }
-            }
-        };
-        let (w, h) = ((gw * scale).round(), (gh * scale).round());
-        let (sx, sy) = self.scroll.get();
-        let place = |space: f32, size: f32, scroll: f32| {
-            if size <= space { ((space - size) / 2.0).floor() } else { -scroll.clamp(0.0, size - space) }
-        };
-        Rect::new(place(cw, w, sx), place(ch, h, sy), w, h)
+        guest_view(area.right as f32, area.bottom as f32, guest, stretch)
     }
 
     fn paint(&self) {
@@ -385,8 +386,8 @@ impl Console {
                 if !session.display.is_absolute()
                     && let (Some(Some((x, y))), Some(shape)) = (session.display.cursor_spot(), session.display.cursor())
                 {
-                    let scale = to.w / w as f32;
-                    c.clip(to, || c.pointer(&shape, to.x + x as f32 * scale, to.y + y as f32 * scale, scale));
+                    let (px, py) = cursor_position(to, (w, h), (x, y));
+                    c.clip(to, || c.pointer(&shape, px, py, to.w / w as f32));
                 }
             }
         });
@@ -598,7 +599,6 @@ impl Console {
                 self.focus();
             }
         }
-        self.pan(at);
         // An agent at work is not disturbed by a pointer that passes by. A click still gets through.
         let elsewhere = self.buttons.get() == 0 && self.vm().is_some_and(|vm| app.agents.is_acting(vm.id));
         if self.has_input() && !elsewhere {
@@ -618,21 +618,6 @@ impl Console {
             self.focus_main();
         }
         shell::status_changed();
-    }
-
-    /// A guest larger than the window moves under the pointer, so every part of it can be reached.
-    fn pan(&self, at: POINT) {
-        let Some(session) = self.session() else { return };
-        let (area, view) = (client_rect(self.hwnd.get()), self.view(session.display.size()));
-        let share = |at: i32, space: i32, size: f32| {
-            // The outer tenth counts as the edge.
-            let position = (at as f32 / space.max(1) as f32 * 1.25 - 0.125).clamp(0.0, 1.0);
-            position * (size - space as f32).max(0.0)
-        };
-        let scroll = (share(at.x, area.right, view.w), share(at.y, area.bottom, view.h));
-        if scroll != self.scroll.replace(scroll) {
-            invalidate(self.hwnd.get());
-        }
     }
 
     pub fn announce_full_screen(&self) {
@@ -836,6 +821,26 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_bottom_stays_visible_when_the_console_shrinks() {
+        let guest = (1024, 768);
+        for stretch in [Stretch::None, Stretch::KeepAspect, Stretch::Free] {
+            for (cw, ch) in [(1024.0, 744.0), (791.0, 713.0), (1920.0, 651.0)] {
+                let view = guest_view(cw, ch, guest, stretch);
+                assert!(view.x >= 0.0 && view.y >= 0.0 && view.right() <= cw && view.bottom() <= ch);
+                let (_, y) = cursor_position(view, guest, (0, 767));
+                assert!(y >= view.bottom() - 1.0 && y < ch);
+            }
+        }
+    }
+
+    #[test]
+    fn actual_size_only_scales_down() {
+        let guest = (1024, 768);
+        assert_eq!(guest_view(1024.0, 744.0, guest, Stretch::None), Rect::new(16.0, 0.0, 992.0, 744.0));
+        assert_eq!(guest_view(1280.0, 900.0, guest, Stretch::None), Rect::new(128.0, 66.0, 1024.0, 768.0));
+    }
 
     #[test]
     fn small_steps_of_a_touch_pad_add_up() {
