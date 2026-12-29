@@ -112,6 +112,9 @@ pub fn agent_path(path: str) -> Option<str> needs { std.sys.Fs, HostPaths } {
     if prefix.is_empty() { return .Some(if tail.is_empty() { "/" } else { move tail }) }
     let input = Vec.new<u8>()
     for i in 0..prefix.len() { input.push(prefix.byte(i)) }
+    if tail.is_empty() && path.len() > 1 && (path.ends_with("/") || path.ends_with("/.")) {
+        input.push(47)
+    }
     input.push(0)
     let buf = std.bytes.Bytes.new()
     buf.resize(4096, 0)
