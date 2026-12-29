@@ -285,7 +285,10 @@ and check occupied folders and partial disk cleanup. Rust opens the Blood
 packed base and serves it to QEMU for zero reads at both ends of the overlay.
 Blood checks the base before writing its overlay. The comparison suite
 checks both header generations, interrupted writes, sparse indexes and
-duplicate records against Rust. Blood still needs its own packed disk server. Run
+duplicate records against Rust. Blood verifies block checksums and the Brotli
+window before decoding with macOS Compression or Linux libbrotlidec
+(install libbrotli-dev on Debian or Ubuntu). Block tests compare exact bytes
+and invalid streams. Blood still needs its own packed disk server. Run
 creation modes only in private, empty temporary folders.
 
 The storage comparison exercises existing files inside and outside the VM

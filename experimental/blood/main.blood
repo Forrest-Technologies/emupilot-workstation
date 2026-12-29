@@ -23,6 +23,11 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         return
     }
     if mode == "create" || mode == "create-disks" { create_profiles(mode == "create-disks")?; return }
+    if mode == "packed-block" {
+        let data = provide { Decoder } { packed_sample("Custom VM.brimg") ?? "invalid" }
+        std.sys.Stdio.write_out(data)?
+        return
+    }
     if mode == "packed-info" {
         let disk = packed_image("Custom VM.brimg") ?? { std.sys.Stdio.write_out("invalid")?; return }
         std.sys.Stdio.write_out("${disk.key} ${disk.size} ${disk.live}")?
@@ -413,4 +418,11 @@ priv fn synchronized_files(move client: Agent) -> GuestLink needs { std.sys.Cloc
     errdefer client.close()
     while !client.ready()? { std.sys.Clock.sleep(std.time.millis(1)) }
     client.file_link()
+}
+
+fn packed_sample(path: str) -> str needs { std.sys.Fs, Decoder } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let image = read_packed_image(fd)?
+    std.text.to_hex(packed_block(fd, image, 0)?)
 }

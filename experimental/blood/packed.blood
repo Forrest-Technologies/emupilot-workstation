@@ -60,6 +60,10 @@ priv fn packed_records(mut image: PackedImage, data: [u8], size: u64) fails { st
 fn packed_image(path: str) -> PackedImage needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let fd = std.sys.Fs.open(path, .ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move fd)
+    read_packed_image(fd)?
+}
+
+fn read_packed_image(fd: std.os.Fd) -> PackedImage needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let info = std.sys.Fs.stat_fd(fd)?
     let bytes = std.bytes.Bytes.new()
     if info.kind != .File || std.sys.Fs.read_at(fd, 0, 8192, mut bytes)? != 8192 { fail std.Malformed { at: 0 } }
@@ -77,4 +81,66 @@ fn packed_image(path: str) -> PackedImage needs { std.sys.Fs } fails { std.sys.I
     }
     if sum != image.checksum { fail std.Malformed { at: 64 } }
     move image
+}
+
+extern service Decoder {
+    @target(os: "macos")
+    fn apple(mut output: [u8], input: [u8], @ptr scratch: Option<[u8]>, algorithm: u32) -> u64 = "compression_decode_buffer"
+    @target(os: "linux")
+    fn linux(size: u64, @ptr input: [u8], mut count: u64, @ptr mut output: [u8]) -> i32 = "BrotliDecoderDecompress"
+}
+
+priv fn decode_packed(input: [u8], mut output: [u8]) -> bool needs { Decoder } {
+    if std.os.linux() {
+        let count = output.len()
+        return Decoder.linux(input.len(), input, mut count, mut output) == 1 && count == 131072
+    }
+    Decoder.apple(mut output, input, .None, 0xb02) == 131072
+}
+
+// Match the writer's maximum Brotli window of 18 bits. The extended
+// window encoding is not part of the disk format.
+priv fn packed_window(first: u8) -> bool {
+    if first & 1 == 0 { return true }
+    let n = (first >> 1) & 7
+    n == 1 || (n == 0 && ((first >> 4) & 7) != 1)
+}
+
+fn packed_block(fd: std.os.Fd, image: PackedImage, block: u64) -> Vec<u8>
+    needs { std.sys.Fs, Decoder } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    let stored = image.blocks.get(block) ?? { bytes.resize(131072, 0); return bytes.into_vec() }
+    if std.sys.Fs.read_at(fd, stored.offset, stored.length, mut bytes)? != stored.length ||
+        std.hash.crc32(bytes.view_of()) != stored.checksum { fail std.Malformed { at: stored.offset } }
+    if stored.length == 131072 { return bytes.into_vec() }
+    if !packed_window(bytes.view_of()[0]) { fail std.Malformed { at: stored.offset } }
+    // Apple's decoder can report the buffer capacity when truncating output.
+    // Leave one extra byte to distinguish an oversized stream.
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(131073, 0)
+    let output = buffer.into_vec()
+    if !decode_packed(bytes.view_of(), mut output) { fail std.Malformed { at: stored.offset } }
+    let _ = output.pop() ?? { fail std.Malformed { at: stored.offset } }
+    move output
+}
+
+test "Packed blocks allow only Brotli windows up to 18 bits" {
+    assert packed_window(0) && packed_window(1) && packed_window(83) && packed_window(33)
+    assert !packed_window(17) && !packed_window(5) && !packed_window(15)
+}
+
+test "Decode exactly one Brotli block with a repeating byte pattern" {
+    let stream: Vec<u8> = [83, 255, 255, 1, 0, 62, 128, 211, 196, 131, 49, 168, 122, 31, 0, 72, 44, 106, 30, 89, 61, 123, 15]
+    provide { std.sys.MemFs, Decoder } {
+        std.sys.Fs.write("disk", stream)?
+        let fd = std.sys.Fs.open("disk", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let image = PackedImage { key: "test", size: 262144, generation: 1, offset: 0, length: 24,
+            checksum: 0, blocks: Map.new<u64, PackedBlock>(), live: 0 }
+        image.blocks.insert(1, PackedBlock { offset: 0, length: stream.len(), checksum: std.hash.crc32(stream) })
+        let hole = packed_block(fd, image, 0)?
+        let data = packed_block(fd, image, 1)?
+        assert hole.len() == 131072 && data.len() == 131072
+        for i in 0..131072 { assert hole[i] == 0 && data[i].to_u64() == i % 16 }
+    }
 }

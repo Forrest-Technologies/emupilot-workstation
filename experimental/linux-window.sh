@@ -5,7 +5,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive PYTHONWARNINGS=error
 apt-get update -qq
 apt-get install --no-install-recommends -y git lld clang python3 curl ca-certificates libc6-dev \
-    libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxcb1-dev \
+    libbrotli-dev libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxcb1-dev \
     libxcb-randr0-dev libvulkan1 mesa-vulkan-drivers fonts-dejavu-core python3-pil >/tmp/packages.log
 tool=$(mktemp -d)
 python3 experimental/toolchain.py "$tool" | tee "$tool/identity"

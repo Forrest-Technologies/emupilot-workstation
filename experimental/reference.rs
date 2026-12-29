@@ -373,6 +373,18 @@ fn main() {
                 Err(_) => print!("invalid"),
             }
         }
+        "packed-block" => {
+            use emupilot_machine::packed::{BLOCK, Image};
+            let mut data = vec![0; BLOCK];
+            let disk = Image::open(std::path::Path::new("Custom VM.brimg"));
+            if disk.is_ok_and(|image| image.read_block(0, &mut data).is_ok()) {
+                for byte in data {
+                    print!("{byte:02x}");
+                }
+            } else {
+                print!("invalid");
+            }
+        }
         "read-packed" => {
             use emupilot_machine::packed::{Image, server};
             let folder = std::env::current_dir().unwrap();

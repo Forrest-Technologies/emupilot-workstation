@@ -51,7 +51,7 @@ jobs:
             brew install qemu
           else
             sudo apt-get update -qq
-            sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-utils
+            sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-utils libbrotli-dev
           fi
       - name: Review changed inputs and compare both builds
         env:

@@ -154,6 +154,28 @@ def compare_packed_index():
         large = b"".join(record(i) for i in range(4096)) + record(0, 8193, 3)
         check(one, slot(2, large), large, 8192 + len(large) + 4095 * 4 + 3)
 
+        def check_block(payload, expected=None, corrupt=False):
+            index = struct.pack("<QQII", 0, 8192, len(payload), zlib.crc32(payload) ^ corrupt) if payload else b""
+            base.write_bytes(empty + slot(2, index, offset=8192 + len(payload)) + payload + index)
+            compare("packed-block", b"", cwd=root)
+            output = b"invalid" if expected is None else expected.hex().encode()
+            if run(PROGRAMS[1], "packed-block", b"", root)[0] != (output, b""):
+                raise ValueError("Unexpected packed block contents")
+
+        # Independent Brotli streams generated with a window of 18 bits.
+        pattern = bytes(range(16)) * 8192
+        stream = bytes.fromhex("53ffff01003e80d3c48331a87a1f00482c6a1e593d7b0f")
+        check_block(b"", bytes(block))
+        check_block(pattern, pattern)
+        check_block(stream, pattern)
+        check_block(stream, corrupt=True)
+        check_block(pattern, corrupt=True)
+        check_block(stream[:8])
+        check_block(bytes.fromhex("53feff010002201e0b04f73e00"))  # 131071 bytes
+        check_block(bytes.fromhex("530000020002201e0b44f73e00"))  # 131073 bytes
+        check_block(bytes([17]) + stream)
+        check_block(bytes([7]) + stream)
+
 
 def compare_drafts():
     for mode in ("draft", "packed"):
