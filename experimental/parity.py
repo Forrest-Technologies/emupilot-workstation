@@ -24,6 +24,14 @@ PORTS = {
     "crates/machine/src/iso.rs": "iso.blood",
     "crates/machine/src/guest.rs": "guest.blood",
     "crates/tools-proto/src/lib.rs": "guest.blood",
+    "crates/tools-proto/src/copied.rs": "copied.blood",
+    "crates/tools-proto/src/disk.rs": "disk_proto.blood",
+    "crates/machine/src/display/clipboard.rs": "clipboard_proto.blood",
+    "crates/machine/src/net.rs": "net_host.blood",
+    "crates/core/src/forward.rs": "forward.blood",
+    "crates/core/src/host.rs": "host_env.blood",
+    "crates/core/src/hardware/gdb.rs": "hw_gdb.blood",
+    "crates/core/src/hardware/packets.rs": "hw_gdb.blood",
     "crates/machine/src/snapshot.rs": "snapshot.blood",
     "crates/machine/src/display/rfb.rs": "rfb.blood",
     "crates/machine/src/qmp.rs": "qmp.blood",
@@ -60,7 +68,7 @@ def port_units(port):
 
 def inventory():
     paths = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates", "experimental/blood", "experimental/workstation", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.ps1"],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates", "experimental/blood", "experimental/workstation", "experimental/space", "experimental/tools", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.ps1"],
         cwd=ROOT,
     ).decode().split("\0")
     groups = {}

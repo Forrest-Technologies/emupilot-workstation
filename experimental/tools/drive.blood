@@ -1,0 +1,21 @@
+namespace tools
+
+// Portable mirror of crates/tools/src/drive.rs. Windows WNet integration is stubbed; only
+// the address recognition helper is portable.
+
+fn is_ours(address: str) -> bool {
+    let prefix = "\\\\localhost@"
+    let suffix = "\\Shared Folders"
+    if !address.starts_with(prefix) || !address.ends_with(suffix) { return false }
+    let total = address.len()
+    let mid = address[prefix.len()..total - suffix.len()]
+    let parsed = try { std.num.parse_u64(mid)? } catch { std.Malformed { .. } => { return false }, std.Overflow { .. } => { return false } }
+    parsed <= 65535
+}
+
+test "knows its own drives" {
+    assert is_ours("\\\\localhost@9843\\Shared Folders")
+    assert !is_ours("\\\\localhost@80\\Else")
+    assert !is_ours("\\\\server\\Shared Folders")
+    assert !is_ours("\\\\localhost@x\\Shared Folders")
+}

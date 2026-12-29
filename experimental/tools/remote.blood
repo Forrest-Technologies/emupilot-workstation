@@ -1,0 +1,26 @@
+namespace tools
+
+// Portable mirror of crates/tools/src/remote.rs: command-line splitting. The rest
+// (processes, typing, registry, COM) is Windows-only and stubbed.
+
+fn split(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.starts_with("\"") {
+        let rest = trimmed[1..]
+        let close = try { rest.find("\"")? } catch { std.NotFound { .. } => { return .None } }
+        let program = rest[0..close].clone()
+        let after = rest[close + 1..].trim().clone()
+        return .Some((program, after))
+    }
+    let space = try { trimmed.find(" ")? } catch { std.NotFound { .. } => { trimmed.len() } }
+    if space == trimmed.len() { return .Some((trimmed, "")) }
+    .Some((trimmed[0..space].clone(), trimmed[space..].trim().clone()))
+}
+
+test "splits command lines" {
+    assert split("\"C:\\Program Files\\a.exe\" -x \"y z\"") == .Some(("C:\\Program Files\\a.exe", "-x \"y z\""))
+    assert split("  cmd /c dir") == .Some(("cmd", "/c dir"))
+    assert split("notepad") == .Some(("notepad", ""))
+    assert split("  ") == .None
+}

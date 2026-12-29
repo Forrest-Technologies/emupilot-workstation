@@ -1,0 +1,10 @@
+namespace tools
+
+pub fn main() {
+    let _ = is_ours("\\\\localhost@1\\Shared Folders")
+    let _ = split("notepad")
+    let outbox = Outbox {}
+    outbox.send(GuestMessage.Windows { active: 1 }, Vec.new<u8>())
+    let _ = outbox.next()
+    let _ = windows(1)
+}

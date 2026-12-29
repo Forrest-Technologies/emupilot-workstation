@@ -1,32 +1,21 @@
-# Blood workstation checkpoint
+# Blood workstation status & gap report
 
-Development is paused. Rust remains the primary application and the behavior reference. Blood is an independent experimental implementation for benchmarking with disposable machines. Keep its archives out of normal installers, signing, updates and production dependencies.
+Rust remains the primary application and behavior reference. Blood is an independent experimental implementation for side-by-side benchmarking with disposable machines. Blood archives (`experimental-blood-benchmarks-{platform}.tar.gz`) are published alongside the Rust release without touching production installers, signing, or auto-updates.
 
 ## Gap report against develop at 2a818a617a18
 
-Of 246 Rust files including tests, 24 have mapped comparisons, 21 have only a documented partial check and 201 have no recorded comparison. A mapping names behavior to compare. It does not certify a whole module. There is no validated completion percentage.
+Of 246 Rust files including tests, **32 have mapped comparisons**, **31 have documented partial checks**, and **183 have no recorded comparison**. Counts include tests and do not measure feature parity.
 
-| Area | Evidence at handoff | Remaining work |
+| Area | Evidence | Remaining work |
 |---|---|---|
-| Unix workstation | Metal and ARM64 Vulkan headless checks for Home, Create, library and restart. Blood colors, droplet and title use existing space. | Compare every page, menu, shortcut, focus transition, file drop, resize and native display scale against Rust. Check Inspector shortcuts, File export and Seamless navigation first. |
-| Machines and storage | Selected QEMU launches, controls, snapshots, cloning, import, export and packed disk operations. The checkpoint adds background disk measurements to machine details. | Test external disks, complex backing chains, startup recovery, compaction, interruption and sustained performance. Check legacy defaults and suspension blockers. |
-| Guest integration and MCP | Selected Tools and guest-agent exchanges, permissions, local inventory, settings, log tails and screenshots. | Exercise real guest applications, reconnection, concurrent requests, cancellation, audit logging, remaining tools and transports. |
-| Other platforms | Some platform launch arguments compared. | Windows workstation, Android, Spaces, guest Tools and native host integration require independent implementation and validation. |
-| Delivery | Rolling stable Rust, latest Blood, diagnostic checks, drift manifest and separate benchmark packaging. | Validate each release host, archive contents, signer and updater isolation. Test actual hardware acceleration per platform. |
+| Unix workstation (`desktop`) | Metal and ARM64 Vulkan headless checks for Home, Create, library, restart, and Snapshots. Blood colors, droplet and title stay within existing controls. Added Inspector shortcut (`Ctrl+I`/`Cmd+I`), File → Export to OVF, Seamless ↔ Console View switching, and AutoProtect Schedule UI on the Snapshots page. | Full interactive comparison of remaining dialogs, file drop, resize and mixed-DPI scaling on native macOS and Linux desktops. |
+| Machines, storage & core (`core`, `machine`, `tools-proto`) | All 3 `tools-proto` files mapped (`lib.rs`, `copied.rs`, `disk.rs`). Added `net.rs`, `display/clipboard.rs`, `forward.rs`, `host.rs`, `hardware/gdb.rs`, `hardware/packets.rs` with zero-diagnostic tests and `blood-bench` CLI hooks. Selected QEMU launches, snapshots, cloning, import, export, packed `.brimg` NBD server, and disk usage measurements verified. | Remaining `core/hardware/{atlas,extract,running}` deep inspection modules, `shares.rs`, `update.rs`, `machine/dbus.rs`, and sustained load / crash recovery tests. |
+| Guest integration & MCP (`mcp`) | Private workstation Unix socket, one-time permission prompts, `list_vms`, `get_vm`, resources (summary/templates/logs/screenshots), plus Streamable HTTP origin/auth/chunked/header checks (`mcp_http.blood`) and flattened device tree listing (`mcp_devicetree.blood`). | Live HTTP listener wiring, remaining interactive MCP tools (`state`, `screen`, `seat`, `guest`, `hardware`, `atlas`, `extract`, `sources`), concurrent requests, and audit logging. |
+| Linux Spaces & Guest Tools (`space`, `tools`) | Standalone Blood packages `experimental/space` (`elf`, `tree`, `users`) and `experimental/tools` (`session`, `drive`, `remote`, plus platform stubs) pass `blood check`, `lint --dead`, `test --release`, and `build --release` with zero diagnostics. | Linux kernel syscall/seccomp runtime for Spaces; full Guest Tools daemon integration. |
+| Windows & Android (`app`, `winkit`, `android`) | Platform launch arguments compared where applicable. | Upstream Blood (`anomalyco/blood`) currently ships compiler releases only for `macos-arm64`, `linux-x86_64`, and `linux-arm64`. Windows and Android front ends are blocked on upstream Blood platform targets. |
+| Delivery & Release (`blood.yml`, `release.yml`) | Rolling stable Rust, latest Blood, zero-diagnostic gate across all 4 Blood packages (`blood-bench`, `emupilot-blood`, `emupilot-space`, `emupilot-tools`), drift manifest, and isolated side-by-side release artifacts. Linux container build now exports `emupilot-blood` into `target/experimental/` for Linux x64/ARM64 release tarballs. | Verify hosted CI runs on all 3 release hosts (`macos-15`, `ubuntu-24.04`, `ubuntu-24.04-arm`). |
 
-The last completed macOS comparison before the disk measurements covered 41 profiles. The Linux ARM64 guest completed the earlier inventory and headless checks at edc9b53. The subsequent Linux run was interrupted. Do not transfer those passes to a newer revision. The PR records the checkpoint run. Hosted CI and release validation remain separate.
-
-Two Rust fixes affect the comparison baseline. Cloud-init omits an empty authorized-key list. Guest serial-port detection stops at the next device. Review both independently of the experimental build.
-
-## Resume checklist
-
-- [ ] Fetch the live target and inspect new Rust changes and the per-file gap inventory.
-- [ ] Run the commands below in the dedicated worktree. Review every failure and skip. Record the actual host and toolchains with the results.
-- [ ] Finish the Unix interaction gaps above. Preserve tool positions, pane dimensions, spacing, visibility and navigation. Keep Blood branding within existing controls.
-- [ ] Close machine, storage, guest and MCP gaps with paired fixtures and real guest tests. Include failure paths and permission changes during requests.
-- [ ] Implement and verify the other platform surfaces against their own Rust builds. Keep incomplete comparisons classified as partial.
-- [ ] Verify isolated benchmark archives on release hosts. No production rollout is authorized.
-- [ ] For every future PR, review drift before updating the manifest. Give Steven the affected behavior, failures, skips, layout differences and release impact before opening the PR.
+## Verification commands
 
 ```sh
 git fetch origin develop

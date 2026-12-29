@@ -1,0 +1,91 @@
+namespace emupilot
+
+// What this machine and its QEMU installation can do. The desktop host leaves
+// room for the operating system itself and never silently downgrades a
+// hardware request.
+
+@derive(Copy, Eq)
+pub enum AccelChoice { Auto, Hardware, Emulated }
+
+@derive(Copy, Eq)
+pub enum Accel { Tcg, Kvm, Hvf }
+
+// Logical processors of this computer, at least one.
+pub fn host_cpus() -> u64 needs { std.os.Libc } {
+    std.num.max(std.os.cpu_count(), 1)
+}
+
+// Total physical memory in MiB, or 0 when the system does not say.
+pub fn host_memory_mib() -> u64 needs { std.sys.Process, std.sys.Fs } {
+    if std.os.macos() {
+        let cmd = std.sys.command("/usr/sbin/sysctl")
+        cmd.args = ["-n", "hw.memsize"]
+        cmd.timeout_ns = 3000000000
+        let output = std.sys.Process.run(cmd) ?? { return 0 }
+        (std.text.parse_u64(output.stdout.trim()) ?? 0) >> 20
+    } else if std.os.linux() {
+        let info = std.sys.Fs.read_text("/proc/meminfo") ?? { return 0 }
+        for line in info.split("\n") {
+            if !line.starts_with("MemTotal:") { continue }
+            let words = line.trim().split(" ")
+            let kb = std.text.parse_u64(words[words.len() - 2]) ?? 0
+            return kb >> 10
+        }
+        0
+    } else {
+        0
+    }
+}
+
+// Largest guest that still leaves the system room to work. Android ends whoever
+// takes too much; the desktop keeps 4 GiB back.
+pub fn max_guest_memory_mib(memory_mib: u64) -> u64 {
+    let rest = memory_mib.saturating_sub(4096)
+    std.num.max(rest, memory_mib / 2)
+}
+
+// Memory for a new machine with this guest, in MiB. A phone leaves room for the
+// other apps that want to stay as well.
+pub fn suits(guest_memory_mib: u64, min_memory_mib: u64, max_guest: u64, phone: bool) -> u64 {
+    let usual = if phone { max_guest / 2 } else { max_guest }
+    std.num.min(guest_memory_mib, std.num.min(std.num.max(usual, min_memory_mib), max_guest))
+}
+
+// Faithful to resolve_accel on Unix: anything but an explicit hardware request
+// keeps the saved TCG state, and hardware needs the matching guest and host.
+pub fn resolve_accel(choice: AccelChoice, guest_arm: bool, host: HostAccel) -> Result<Accel, str> {
+    if choice != .Hardware { return .Ok(Accel.Tcg) }
+    if guest_arm && (host == .ArmHvf || host == .ArmKvm) {
+        return .Ok(if host == .ArmHvf { Accel.Hvf } else { Accel.Kvm })
+    }
+    if !guest_arm && host == .X64Kvm { return .Ok(Accel.Kvm) }
+    .Err("Hardware virtualization requires a matching guest architecture.")
+}
+
+test "a desktop keeps memory back for itself" {
+    assert max_guest_memory_mib(49152) == 45056
+    assert max_guest_memory_mib(4096) == 2048
+    assert max_guest_memory_mib(8192) == 4096
+}
+
+test "a guest never gets more than the host can spare" {
+    // A modest guest that fits, and one that would not.
+    assert suits(2048, 512, 45056, false) == 2048
+    assert suits(65536, 512, 45056, false) == 45056
+    // A phone leaves half of what remains for its other apps, but a guest's own
+    // minimum still raises a small allowance.
+    assert suits(65536, 512, 45056, true) == 22528
+    assert suits(65536, 30000, 45056, true) == 30000
+}
+
+test "saved machines keep their CPU and foreign guests require emulation" {
+    for host in [HostAccel.Software, HostAccel.ArmHvf, HostAccel.ArmKvm, HostAccel.X64Kvm] {
+        assert resolve_accel(.Auto, true, host) == .Ok(Accel.Tcg)
+        assert resolve_accel(.Emulated, false, host) == .Ok(Accel.Tcg)
+    }
+    assert resolve_accel(.Hardware, true, HostAccel.X64Kvm).is_err()
+    assert resolve_accel(.Hardware, false, HostAccel.ArmHvf).is_err()
+    assert resolve_accel(.Hardware, true, HostAccel.ArmHvf) == .Ok(Accel.Hvf)
+    assert resolve_accel(.Hardware, true, HostAccel.ArmKvm) == .Ok(Accel.Kvm)
+    assert resolve_accel(.Hardware, false, HostAccel.X64Kvm) == .Ok(Accel.Kvm)
+}

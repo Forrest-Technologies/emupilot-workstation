@@ -1,0 +1,77 @@
+namespace space
+
+// Pure path containment and mount mapping for a Linux space.
+// Mirrors crates/space/src/tree.rs path normalization and mount matching.
+
+pub struct Mount {
+    guest: str,
+    host: str,
+}
+
+pub struct Tree {
+    mounts: Vec<Mount>,
+    name: str = "",
+    owner_uid: u32 = 0,
+    owner_gid: u32 = 0,
+}
+
+pub fn trim_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == 47 { end -= 1 }
+    path[0..end].clone()
+}
+
+pub fn normalize_guest(cwd: str, input: str) -> str {
+    let joined = if input.starts_with("/") { input.clone() } else { "$cwd/$input" }
+    let parts = Vec.new<str>()
+    for piece in joined.split("/") {
+        if piece.is_empty() || piece == "." { continue }
+        if piece == ".." {
+            if !parts.is_empty() { let _ = parts.pop() ?? "" }
+        } else {
+            parts.push(piece.clone())
+        }
+    }
+    if parts.is_empty() { return "/" }
+    "/${std.text.join(parts, "/")}"
+}
+
+priv fn below(path: str, folder: str) -> Option<str> {
+    if folder.is_empty() { return .Some(path.clone()) }
+    if path == folder { return .Some("") }
+    if path.starts_with("$folder/") {
+        return .Some(path[folder.len()..path.len()].clone())
+    }
+    .None
+}
+
+pub fn Tree.host_path(tree: Tree, guest_path: str) -> Option<str> {
+    let clean = normalize_guest("/", guest_path)
+    let matched: Option<(u64, str)> = .None
+    for mount in tree.mounts {
+        let base = trim_slashes(mount.guest)
+        if below(clean, base) is .Some(rest) {
+            let score = base.len()
+            let better = match matched { .Some((best, _)) => score >= best, .None => true }
+            if better {
+                let host = trim_slashes(mount.host)
+                let combined = if rest.is_empty() { host } else { "$host$rest" }
+                matched = .Some((score, combined))
+            }
+        }
+    }
+    match matched { .Some((_, p)) => .Some(p), .None => .None }
+}
+
+test "tree normalizes guest paths and matches deepest mount" {
+    assert normalize_guest("/home/user", ".././etc//passwd") == "/home/etc/passwd"
+    assert normalize_guest("/a/b", "../../../../") == "/"
+    let tree = Tree {
+        mounts: [
+            Mount { guest: "/", host: "/var/space/root" },
+            Mount { guest: "/tmp", host: "/var/space/tmp" },
+        ],
+    }
+    assert tree.host_path("/usr/bin/sh") == .Some("/var/space/root/usr/bin/sh")
+    assert tree.host_path("/tmp/demo/../file") == .Some("/var/space/tmp/file")
+}

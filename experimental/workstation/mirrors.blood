@@ -54,7 +54,12 @@ fn mirror_windows(s: State, mut shell: ui.app.Shell<Surface, Msg>) {
 fn mirror_list(mut v: ui.View<Msg>, s: State) {
     text(mut v, "Seamless", 20.0, TEXT, ui.FACE_BOLD)
     text(mut v, "Guest windows open on your desktop. Select Seamless again to return to the guest screen.", 15.0, TEXT, ui.FACE_REGULAR)
-    button(mut v, "Applications", s.mirrors.expanded, .Applications)
+    v.row("seamless-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        button(mut v, "Applications", s.mirrors.expanded, .Applications)
+        if s.mirrors.owner is .Some(owner) {
+            button(mut v, "Console View", false, .Open { index: owner })
+        }
+    }
     if s.mirrors.expanded {
         v.scroll("applications", ui.Box { h: .Fixed(320.0), gap: 4.0 }) { mut v =>
             for app in s.mirrors.apps {

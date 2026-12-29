@@ -50,6 +50,8 @@ fn snapshots_view(mut v: ui.View<Msg>, s: State, index: u64) {
             text(mut v, snap.description, 15.0, TEXT, ui.FACE_REGULAR)
         }
     }
+    v.rect("schedule-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
+    schedule_view(mut v, s, index)
 }
 
 fn request_snapshot(mut s: State, index: u64, action: emupilot.SnapAction, id: str) {

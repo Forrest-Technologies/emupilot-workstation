@@ -1,0 +1,65 @@
+namespace tools
+
+// Portable mirror of crates/tools/src/session.rs. The Windows service, session message
+// loop and main entry point are stubbed below; only the queue logic is testable here.
+
+@derive(Copy, Eq)
+enum GuestMessage {
+    Windows { active: u64 },
+    Icon { id: u64 },
+}
+
+@derive(Eq)
+pub struct OutboxItem {
+    message: GuestMessage,
+    payload: Vec<u8> = [],
+}
+
+pub struct Outbox {
+    bytes: u64 = 0,
+    windows: Option<GuestMessage> = .None,
+    messages: Vec<OutboxItem> = [],
+    head: u64 = 0,
+}
+
+fn Outbox.send(mut outbox: Outbox, move message: GuestMessage, move payload: Vec<u8>) {
+    match message {
+        .Windows { .. } => outbox.windows = .Some(message),
+        _ => {
+            outbox.bytes += payload.len()
+            outbox.messages.push(OutboxItem { message: message, payload: payload })
+        },
+    }
+}
+
+fn Outbox.next(mut outbox: Outbox) -> (GuestMessage, Vec<u8>) {
+    if outbox.windows is .Some(windows) {
+        outbox.windows = .None
+        return (windows, Vec.new<u8>())
+    }
+    let item = outbox.messages[outbox.head].clone()
+    outbox.head += 1
+    outbox.bytes -= item.payload.len()
+    if outbox.head == outbox.messages.len() {
+        outbox.messages.clear()
+        outbox.head = 0
+    }
+    (item.message, item.payload)
+}
+
+fn windows(active: u64) -> GuestMessage { GuestMessage.Windows { active: active } }
+
+test "only the newest windows are sent" {
+    let outbox = Outbox {}
+    outbox.send(windows(1), Vec.new<u8>())
+    let payload = Vec.new<u8>()
+    payload.push(1)
+    outbox.send(GuestMessage.Icon { id: 5 }, move payload)
+    outbox.send(windows(2), Vec.new<u8>())
+    let first = outbox.next()
+    assert first.0 == windows(2)
+    let second = outbox.next()
+    assert second.0 == GuestMessage.Icon { id: 5 }
+    assert second.1 == [1]
+    assert outbox.windows.is_none()
+}

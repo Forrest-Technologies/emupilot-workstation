@@ -14,6 +14,7 @@ pub enum Msg {
     Hardware { index: u64, edit: emupilot.HardwareEdit },
     Fullscreen, StretchGuest { mode: Stretch }, FitGuest, FitWindow,
     MachineSettings { index: u64 }, Options { index: u64, value: emupilot.MachineOptions },
+    Schedule { index: u64, value: Schedule },
     InspectorCpu { index: u64, value: str }, ReadCpu { index: u64 },
     Inspector { index: u64 }, Inspect { index: u64, view: emupilot.Inspection },
     Snapshots { index: u64 }, SnapshotName { value: str },
@@ -62,6 +63,9 @@ pub struct State {
     host_arm: bool = false,
     hardware_edit: Option<(u64, emupilot.HardwareEdit)> = .None,
     option_edit: Option<(u64, emupilot.MachineOptions)> = .None,
+    schedule: Schedule = Schedule {},
+    schedule_loaded: Option<u64> = .None,
+    schedule_edit: Option<(u64, Schedule)> = .None,
     suspending: Option<u64> = .None,
     inspecting: Option<(u64, emupilot.Inspection)> = .None,
     snapshots: Snapshots = Snapshots {},
@@ -311,6 +315,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             if s.viewing is .Some(index) {
                 v.key(.Char { ch: 119 }, mods, .Close { index })
                 v.key(.Char { ch: 100 }, mods, .MachineSettings { index })
+                v.key(.Char { ch: 105 }, mods, .Inspector { index })
                 v.key(.Char { ch: 109 }, mods, .Snapshots { index })
                 let power = s.machines[index].power
                 if !power.is_live() { v.key(.Char { ch: 98 }, mods, .Power { index, op: .Start }) }
@@ -376,6 +381,9 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 fn select(mut s: State, next: Option<u64>) {
+    // Mirror Rust: selecting a machine (or Home) leaves Seamless and releases console input.
+    ungrab(mut s.console)
+    s.mirrors = Mirrors {}
     if next is .Some(i) {
         if i >= s.machines.len() { return }
         if !s.tabs.contains(i) { s.tabs.push(i) }
@@ -510,6 +518,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Options { index, value } => {
             if s.viewing == .Some(index) && (s.page == .MachineSettings || s.page == .Machine || old == .Some(2)) {
                 s.option_edit = .Some((index, value))
+            }
+        },
+        .Schedule { index, value } => {
+            if s.viewing == .Some(index) && index < s.machines.len() && s.page == .Snapshots {
+                s.schedule_edit = .Some((index, value))
             }
         },
         .SnapshotName { value } => s.snapshots.name = move value,
@@ -762,6 +775,36 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
         std.sys.Stdio.eprintln("Keep EmuPilot Blood open while your client connects.")
         return 1u8
     }
+    if std.sys.Env.arg(0) is .Some(mode) && mode == "--devicetree" {
+        let .Some(path) = std.sys.Env.arg(1) else { return 1u8 }
+        let filter = std.sys.Env.arg(2) ?? ""
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) ?? { return 1u8 }
+        let .Some(text) = listing(raw.view_of(), filter) else { return 1u8 }
+        if (try std.sys.Stdio.write_out("$text\n")).is_err() { return 1u8 }
+        return 0u8
+    }
+    if std.sys.Env.arg(0) is .Some(mode) && mode == "--mcp-http-check" {
+        let .Some(path) = std.sys.Env.arg(1) else { return 1u8 }
+        let token = std.sys.Env.arg(2) ?? ""
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) ?? { return 1u8 }
+        let text = std.text.from_utf8_slice(raw.view_of()) ?? { return 1u8 }
+        let split = try { std.text.find(text, "\r\n\r\n")? } catch { std.NotFound { .. } => { return 1u8 } }
+        let head_text = text[0..split + 4].clone()
+        let body_bytes = raw.view_of()[split + 4..raw.len()]
+        let .Ok(.Some(head)) = read_head(head_text) else { return 1u8 }
+        if head.path != PATH { return 1u8 }
+        if head_get(head, "origin") is .Some(origin) && !is_from_here(origin) { return 1u8 }
+        if !token.is_empty() && !same(head_get(head, "authorization") ?? "", token) { return 1u8 }
+        let .Some(body) = read_body(head, body_bytes) else { return 1u8 }
+        let body_text = std.text.from_utf8_slice(body.view_of()) ?? { return 1u8 }
+        let answer = (check_headers(head, std.json.Cursor.new(body_text)) ?? .None) ?? ""
+        if !answer.is_empty() {
+            if (try std.sys.Stdio.write_out("${status(answer, true)}\n$answer\n")).is_err() { return 1u8 }
+            return 1u8
+        }
+        if (try std.sys.Stdio.write_out("200 OK\n")).is_err() { return 1u8 }
+        return 0u8
+    }
     if (try restore(mut state, folder)) is .Err(_) {
         state.status = "Could not read the Blood workspace. Changes will not be saved."
         folder = ""
@@ -781,6 +824,16 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
     state.max_memory = if mib > 8192 { mib - 4096 } else if mib < 1024 { 512 } else { mib / 2 }
     change_guest(mut state, state.selected)
     if std.sys.Env.var("EMUPILOT_BLOOD_CREATE") == .Some("1") { state.page = .Create }
+    if std.sys.Env.var("EMUPILOT_BLOOD_PAGE") is .Some(page_name) {
+        if page_name == "create" { state.page = .Create }
+        else if page_name == "agents" { state.page = .Agents }
+        else if page_name == "settings" { state.page = .Settings }
+        else if page_name == "snapshots" && state.viewing is .Some(i) {
+            state.page = .Snapshots
+            state.schedule = read_schedule(state.machines[i].path)
+            state.schedule_loaded = .Some(i)
+        }
+    }
     let gb = if bytes == 0 { 0 } else { ((bytes - 1) >> 30) + 1 }
     state.host = if gb == 0 { "$cpus CPUs" } else { "$cpus CPUs    /    $gb GB RAM" }
     let machine = emupilot.probe_output("/usr/bin/uname", ["-m"])
@@ -970,6 +1023,17 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                     if state.option_edit is .Some((index, value)) {
                         state.option_edit = .None
                         state.status = apply_options(mut state.machines[index], index, value, mut sessions)
+                        runner.invalidate(MAIN)
+                    }
+                    if state.schedule_edit is .Some((index, value)) {
+                        state.schedule_edit = .None
+                        state.status = apply_schedule(state.machines[index], index, value, mut sessions)
+                        if state.status.is_empty() { state.schedule = value }
+                        runner.invalidate(MAIN)
+                    }
+                    if state.page == .Snapshots && state.viewing is .Some(i) && state.schedule_loaded != .Some(i) {
+                        state.schedule = read_schedule(state.machines[i].path)
+                        state.schedule_loaded = .Some(i)
                         runner.invalidate(MAIN)
                     }
                     if state.inspecting is .Some((index, view)) {

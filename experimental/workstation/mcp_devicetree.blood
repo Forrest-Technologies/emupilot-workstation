@@ -1,0 +1,227 @@
+namespace workstation
+
+// Device trees, which describe ARM machines to their firmware and system,
+// in the notation people write them in. Mirrors crates/mcp/src/devicetree.rs.
+
+const BEGIN: u64 = 1
+const END: u64 = 2
+const PROPERTY: u64 = 3
+const NOTHING: u64 = 4
+const DEEPEST: u64 = 64
+// Longer values are data and of little use in a listing.
+const MOST_CELLS: u64 = 64
+
+priv fn dt_word(blob: [u8], at: u64) -> Option<u64> {
+    if at + 4 > blob.len() { return .None }
+    .Some(std.bytes.load_u32_be(blob, at).to_u64())
+}
+
+// The bytes from `at` until the first zero, as text, or nothing.
+priv fn dt_text(blob: [u8], at: u64) -> Option<str> {
+    if at >= blob.len() { return .None }
+    let end = at
+    while end < blob.len() && blob[end] != 0 { end += 1 }
+    if end == blob.len() { return .None }
+    let raw = std.text.from_utf8_slice(blob[at..end]) ?? { return .None }
+    .Some(raw.clone())
+}
+
+// Round a byte count up to the next multiple of four.
+priv fn padded(len: u64) -> u64 {
+    if len % 4 == 0 { len } else { len + 4 - len % 4 }
+}
+
+priv fn trim_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == 47 { end -= 1 }
+    path[0..end].clone()
+}
+
+priv struct Node {
+    path: str,
+    listed: bool,
+}
+
+priv fn dt_indent(around: Vec<Node>) -> str {
+    let out = ""
+    for node in around {
+        if node.listed { out.push("  ") }
+    }
+    out
+}
+
+// How many of the last bytes are shown, in words for the tail note.
+priv fn cells_note(all: u64) -> str {
+    if all > MOST_CELLS { " /* ${all - MOST_CELLS} more cells */" } else { "" }
+}
+
+priv fn bytes_note(all: u64) -> str {
+    if all > MOST_CELLS { " /* ${all - MOST_CELLS} more bytes */" } else { "" }
+}
+
+// ` = "text"`, ` = <0x1 0x2>` or ` = [01 02 03]`, by what the value looks like.
+fn describe(value: [u8]) -> str {
+    if value.is_empty() { return "" }
+    // A trailing zero marks a list of texts, split on the remaining zeros.
+    if value[value.len() - 1] == 0 {
+        let quoted = Vec.new<str>()
+        let start: u64 = 0
+        let i: u64 = 0
+        let good = true
+        while i <= value.len() - 1 && good {
+            if i == value.len() - 1 || value[i] == 0 {
+                let part = value[start..i]
+                if part.is_empty() { good = false; break }
+                for b in part {
+                    if b < 32 || b > 126 { good = false; break }
+                }
+                if !good { break }
+                quoted.push("\"${std.text.from_utf8_lossy(part)}\"")
+                start = i + 1
+            }
+            i += 1
+        }
+        if good { return " = ${std.text.join(quoted, ", ")}" }
+    }
+    if value.len() % 4 == 0 {
+        let cells = value.len() / 4
+        let shown = Vec.new<str>()
+        let take = std.num.min(cells, MOST_CELLS)
+        for j in 0..take {
+            let cell = std.bytes.load_u32_be(value, j * 4).to_u64()
+            shown.push("0x${std.text.fmt_hex_u64(cell, 1)}")
+        }
+        return " = <${std.text.join(shown, " ")}${cells_note(cells)}>"
+    }
+    let shown = Vec.new<str>()
+    let take = std.num.min(value.len(), MOST_CELLS)
+    for j in 0..take { shown.push(std.text.fmt_hex_u64(value[j].to_u64(), 2)) }
+    " = [${std.text.join(shown, " ")}${bytes_note(value.len())}]"
+}
+
+// Lists the nodes whose path contains `filter`, with what is below them.
+// Nothing if this is no device tree.
+fn listing(blob: [u8], filter: str) -> Option<str> {
+    if (dt_word(blob, 0) ?? { return .None }) != 0xD00DFEED { return .None }
+    let .Some(structure) = dt_word(blob, 8) else { return .None }
+    let .Some(strings) = dt_word(blob, 12) else { return .None }
+    let wanted = std.text.lower(filter)
+    let out = ""
+    let around = Vec.new<Node>()
+    let at = structure
+    loop {
+        let .Some(token) = dt_word(blob, at) else { return .None }
+        at += 4
+        if token == BEGIN {
+            let .Some(name) = dt_text(blob, at) else { return .None }
+            at += padded(name.len() + 1)
+            let parent = if around.is_empty() { "" } else { trim_slashes(around[around.len() - 1].path) }
+            let parent_listed = if around.is_empty() { false } else { around[around.len() - 1].listed }
+            let path = if name.is_empty() { "/" } else { "$parent/$name" }
+            let listed = parent_listed || std.text.lower(path).contains(wanted)
+            if listed {
+                let shown = if name.is_empty() { "/" } else { name.clone() }
+                out.push("${dt_indent(around)}$shown {\n")
+            }
+            if around.len() == DEEPEST { return .None }
+            around.push(Node { path: move path, listed })
+        } else if token == END {
+            let node = around.pop() ?? { return .None }
+            if node.listed { out.push("${dt_indent(around)}};\n") }
+            if around.is_empty() { return .Some(out) }
+        } else if token == PROPERTY {
+            let .Some(length) = dt_word(blob, at) else { return .None }
+            let .Some(name_offset) = dt_word(blob, at + 4) else { return .None }
+            if at + 8 + length > blob.len() { return .None }
+            let value = blob[at + 8..at + 8 + length]
+            at += 8 + padded(length)
+            if !around.is_empty() && around[around.len() - 1].listed {
+                let .Some(name) = dt_text(blob, strings + name_offset) else { return .None }
+                out.push("${dt_indent(around)}$name${describe(value)};\n")
+            }
+        } else if token == NOTHING {
+        } else { return .None }
+    }
+}
+
+test "Device trees are written like their source" {
+    // A hand-built tree: one root property and a pl011 node with two.
+    let strings: [u8] = "compatible\0reg\0"
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(BEGIN.to_u32())
+    body.push_u32_be(0)
+    body.push_u32_be(PROPERTY.to_u32())
+    body.push_u32_be(4)
+    body.push_u32_be(11)
+    body.push_u32_be(2)
+    body.push_u32_be(BEGIN.to_u32())
+    body.push_bytes("pl011@9000000\0\0\0")
+    body.push_u32_be(PROPERTY.to_u32())
+    body.push_u32_be(6)
+    body.push_u32_be(0)
+    body.push_bytes("a\0b,c\0\0\0")
+    body.push_u32_be(PROPERTY.to_u32())
+    body.push_u32_be(8)
+    body.push_u32_be(11)
+    body.push_u32_be(0)
+    body.push_u32_be(0x9000000)
+    body.push_u32_be(NOTHING.to_u32())
+    body.push_u32_be(END.to_u32())
+    body.push_u32_be(END.to_u32())
+    body.push_u32_be(9)
+    let blob = std.bytes.Bytes.new()
+    blob.push_u32_be(0xD00DFEED)
+    blob.push_u32_be(0)
+    blob.push_u32_be(40)
+    blob.push_u32_be((40 + body.len()).to_u32())
+    blob.push_u32_be(0)
+    blob.push_u32_be(17)
+    blob.push_u32_be(16)
+    blob.push_u32_be(0)
+    blob.push_u32_be(0)
+    blob.push_u32_be(0)
+    blob.push_bytes(body.view_of())
+    blob.push_bytes(strings)
+    let all = "/ {\n  reg = <0x2>;\n  pl011@9000000 {\n    compatible = \"a\", \"b,c\";\n    reg = <0x0 0x9000000>;\n  };\n};\n"
+    assert (listing(blob.view_of(), "") ?? "") == all
+    let part = listing(blob.view_of(), "PL011") ?? ""
+    assert part.starts_with("pl011@9000000 {\n  compatible") && part.ends_with("\n};\n")
+    assert (listing(blob.view_of(), "uart") ?? "") == ""
+}
+
+test "Damaged device trees are refused" {
+    let strings: [u8] = "compatible\0reg\0"
+    let blob = std.bytes.Bytes.new()
+    blob.push_u32_be(0xD00DFEED)
+    blob.push_u32_be(0)
+    blob.push_u32_be(40)
+    blob.push_u32_be(50)
+    blob.push_u32_be(0)
+    blob.push_u32_be(17)
+    blob.push_u32_be(16)
+    blob.push_u32_be(0)
+    blob.push_u32_be(0)
+    blob.push_u32_be(0)
+    blob.push_u32_be(BEGIN.to_u32())
+    blob.push_u32_be(0)
+    blob.push_bytes(strings)
+    assert listing("", "").is_none()
+    assert listing(blob.view_of()[4..], "").is_none()
+    let whole = blob.view_of()
+    let end: u64 = 0
+    while end < whole.len() {
+        assert listing(whole[0..end], "").is_none()
+        end += 1
+    }
+}
+
+test "Values look like what they are" {
+    assert describe("") == ""
+    assert describe([1, 2, 3]) == " = [01 02 03]"
+    assert describe([0, 0, 0, 0]) == " = <0x0>"
+    let ones = Vec.new<u8>()
+    for _ in 0..400 { ones.push(1) }
+    let shown = describe(ones)
+    assert shown.ends_with("0x1010101 /* 36 more cells */>")
+    assert shown.starts_with(" = <0x1010101")
+}

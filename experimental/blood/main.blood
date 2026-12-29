@@ -553,7 +553,95 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
             std.sys.Stdio.write_out(result)?
         },
         "type" => std.sys.Stdio.write_out(codes(us_layout(input.to_str()?)))?,
-        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|workspace|settings|catalog|cloud|cloud-cache|cloud-install|cloud-packed|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
+        "copied" => {
+            let text = input.to_str()?
+            if CopiedFiles.parse(input.view_of()) is .Some(list) {
+                let top = list.top()
+                std.sys.Stdio.write_out("${list.encode()}|${top.len()}\n")?
+            } else {
+                let gathered = copied_gather([std.text.trim(text)])?
+                std.sys.Stdio.write_out("${gathered.len()}\n")?
+            }
+        },
+        "disk-proto" => {
+            let text = std.text.trim(input.to_str()?)
+            if FileCall.parse_json(input.view_of()) is .Some(call) {
+                let encoded = call.encode_json()
+                let root = std.sys.Env.arg(1) ?? "."
+                let reply = disk_answer(call, [], { p => std.path.join(root, p) })
+                match reply {
+                    .Ok((rep, data)) => {
+                        let _ = FileReply.parse_json(std.bytes.of_str(rep.encode_json()))
+                        let _ = match try disk_entries_decode(data.view_of()) { .Ok(v) => v.len(), .Err(_) => 0 }
+                        std.sys.Stdio.write_out("$encoded|${rep.encode_json()}\n")?
+                    },
+                    .Err(err) => {
+                        let ejson = err.encode_json()
+                        let _ = FileError.parse_json(std.bytes.of_str(ejson))
+                        std.sys.Stdio.write_out("$encoded|$ejson\n")?
+                    },
+                }
+            } else {
+                std.sys.Stdio.write_out("invalid:$text\n")?
+            }
+        },
+        "clipboard-proto" => {
+            let msg = clipboard_message(Word.Text(input.to_str()?))
+            let decoded: Option<Word> = if msg.len() >= 8 { clipboard_read(msg.view_of()[8..]) } else { .None }
+            std.sys.Stdio.write_out("${msg.len()}|${decoded.is_some()}\n")?
+        },
+        "net-host" => {
+            let sock = std.text.trim(input.to_str()?)
+            if sock.is_empty() {
+                let (a, b) = NetStream.pair()?
+                defer b.close()
+                defer a.close()
+                a.write_all(std.bytes.of_str("ok"))?
+                let got = b.read_exact(2)?
+                a.finish()
+                b.set_read_timeout(.Some(std.time.millis(50)))?
+                std.sys.Stdio.write_out(got)?
+            } else {
+                let listener = NetListener.bind(sock)?
+                defer listener.close()
+                let client = NetStream.connect(sock)?
+                defer client.close()
+                let peer = listener.accept(std.time.seconds(1))?
+                defer peer.close()
+                std.sys.Stdio.write_out("connected\n")?
+            }
+        },
+        "forward" => {
+            let port = match free_port(.None, false) { .Ok(p) => p, .Err(_) => 0u16 }
+            let fwd = Forward { host_port: port, guest_port: 22u16 }
+            let rule = forward_rule(fwd)
+            let taken = taken_forward([], port, false)
+            let existing = existing_forward([], 22u16, false, .None)
+            std.sys.Stdio.write_out("$rule|$taken|${existing.is_some()}\n")?
+        },
+        "host-env" => {
+            let cpus = host_cpus()
+            let host_mib = host_memory_mib()
+            let mem = max_guest_memory_mib(if host_mib > 0 { host_mib } else { 16384 })
+            let ok = suits(2048, 512, mem, false)
+            let accel = match resolve_accel(.Auto, true, .ArmHvf) { .Ok(_) => "ok", .Err(e) => e }
+            std.sys.Stdio.write_out("$cpus|$mem|$ok|$accel\n")?
+        },
+        "hw-gdb" => {
+            let line = std.text.trim(input.to_str()?)
+            let framed = frame(line)
+            let _ = unframe(std.bytes.of_str(framed), 0)
+            let _ = match try halt(line) { .Ok(h) => h.cpu, .Err(_) => 0 }
+            let _ = refused(line, "step")
+            let _ = register_value(line)
+            let _ = register_digits([0x12, 0x34])
+            let _ = system_registers(line)
+            let _ = document_part(line)
+            let _ = match try describe(input.view_of(), "", 4) { .Ok(v) => v.len(), .Err(_) => 0 }
+            let words = Trap.Run.words(0x1000, 4)
+            std.sys.Stdio.write_out("$framed|$words\n")?
+        },
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|copied|disk-proto|clipboard-proto|net-host|forward|host-env|hw-gdb|workspace|settings|catalog|cloud|cloud-cache|cloud-install|cloud-packed|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
     }
 }
 

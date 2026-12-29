@@ -1,0 +1,4 @@
+namespace tools
+
+// Portable mirror of crates/tools/src/setup.rs. Windows-only integration (registry, COM, Win32,
+// console, services) is stubbed for macOS/Linux; portable logic tests live in the other modules.

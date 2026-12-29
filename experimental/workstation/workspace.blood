@@ -92,6 +92,9 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                     button(mut v, "Open a machine      Ctrl+O", false, action(1))
                     button(mut v, "Scan for Virtual Machines...", false, .Choose { folder: true })
                     button(mut v, "Import a machine", false, action(2))
+                    if s.viewing is .Some(i) && s.machines[i].power == .Off {
+                        button(mut v, "Export to OVF...", false, .Export { index: i, disk: .None })
+                    }
                     button(mut v, "Connect an AI agent...", false, .Agents)
                     if s.viewing is .Some(i) { button(mut v, "Close Tab    Ctrl+W", false, .Close { index: i }) }
                     button(mut v, "Refresh library", false, .Refresh)

@@ -1,0 +1,184 @@
+namespace emupilot
+
+// Unix-domain stream sockets for local QEMU channels.
+//
+// Every channel to QEMU (monitor, display, guest agent, saved state) uses one of these rather than
+// loopback TCP. A socket file inherits the ACL of the user's profile directory, so other accounts on
+// the machine cannot reach a VM's monitor, and a well-known path lets a restarted app find its VMs.
+
+// Longest path `sockaddr_un` can carry, excluding the terminator.
+pub const MAX_SOCKET_PATH: u64 = if std.os.macos() { 103 } else { 107 }
+
+pub struct NetStream {
+    fd: std.os.Fd,
+    read_timeout_ns: Option<u64> = .None,
+}
+
+pub fn NetStream.connect(path: str) -> NetStream needs { std.sys.Unix } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    NetStream { fd: move fd }
+}
+
+// Two ends of a connection.
+pub fn NetStream.pair() -> (NetStream, NetStream) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    (NetStream { fd: move a }, NetStream { fd: move b })
+}
+
+// Tells the other end that nothing more will come. What it still has to say gets here.
+pub fn NetStream.finish(s: NetStream) needs { std.sys.Net } {
+    match try std.sys.Net.shutdown_write(s.fd) { .Ok(()) => (), .Err(_) => () }
+}
+
+pub fn NetStream.set_read_timeout(mut s: NetStream, timeout: Option<std.time.Duration>) fails { std.sys.IoError } {
+    match timeout {
+        .None => s.read_timeout_ns = .None,
+        .Some(duration) => {
+            if duration.ns < 0 {
+                fail std.sys.IoError { kind: .Invalid, path: "socket read timeout" }
+            }
+            s.read_timeout_ns = if duration.ns == 0 { .None } else { .Some(duration.ns.to_u64()) }
+        },
+    }
+}
+
+pub fn NetStream.close(move s: NetStream) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move s.fd)
+}
+
+priv fn net_ready_read(fd: std.os.Fd, timeout_ns: Option<u64>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let interest = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, interest)?
+    let events = Vec.new<std.sys.PollEvent>()
+    let _ = std.sys.Poll.wait(mut poller, mut events, timeout_ns)?
+    if events.is_empty() {
+        fail std.sys.IoError { kind: .TimedOut, path: "socket" }
+    }
+}
+
+// Read from the socket, as `Read::read`.
+pub fn NetStream.read_upto(mut s: NetStream, mut into: std.bytes.Bytes, max: u64) -> u64
+    needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    if s.read_timeout_ns is .Some(wait) { net_ready_read(s.fd, .Some(wait))? }
+    std.sys.Net.recv_upto(s.fd, mut into, max)?
+}
+
+pub fn NetStream.read_exact(mut s: NetStream, count: u64) -> Vec<u8>
+    needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < count {
+        let n = s.read_upto(mut bytes, count - bytes.len())?
+        if n == 0 {
+            fail std.sys.IoError { kind: .UnexpectedEof, path: "socket" }
+        }
+    }
+    bytes.into_vec()
+}
+
+pub fn NetStream.write_all(s: NetStream, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(s.fd, bytes)?
+}
+
+pub struct NetListener {
+    fd: std.os.Fd,
+}
+
+pub fn NetListener.bind(path: str) -> NetListener needs { std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.remove(path) { .Ok(()) => (), .Err(_) => () }
+    let fd = std.sys.Unix.listen(path, 16)?
+    NetListener { fd: move fd }
+}
+
+pub fn NetListener.close(move l: NetListener) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move l.fd)
+}
+
+// Waits for one peer, giving up after `timeout`.
+pub fn NetListener.accept(l: NetListener, timeout: std.time.Duration) -> NetStream
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(l.fd, true)?
+    let deadline = std.sys.Clock.now() + timeout.ns.to_u64()
+    loop {
+        match try std.sys.Unix.accept(l.fd) {
+            .Ok(peer) => {
+                try {
+                    std.sys.Net.set_nonblocking(peer, false)?
+                } catch {
+                    err => {
+                        std.sys.Net.close_quiet(move peer)
+                        fail err
+                    }
+                }
+                return NetStream { fd: move peer }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if std.sys.Clock.now() >= deadline {
+                        fail std.sys.IoError { kind: .TimedOut, path: "socket" }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                } else {
+                    fail err
+                }
+            },
+        }
+    }
+}
+
+test "net round trips bytes over a socket file" {
+    provide { std.sys.Host } {
+        let path = "/tmp/ep-net-rt-${std.sys.Clock.now()}.sock"
+        let listener = NetListener.bind(path)?
+        defer listener.close()
+        let client = NetStream.connect(path)?
+        defer client.close()
+        let peer = listener.accept(std.time.seconds(5))?
+        defer peer.close()
+        client.write_all(std.bytes.of_str("ping"))?
+        assert std.text.from_utf8_slice(peer.read_exact(4)?)? == "ping"
+        peer.write_all(std.bytes.of_str("pong"))?
+        assert std.text.from_utf8_slice(client.read_exact(4)?)? == "pong"
+        match try std.sys.Fs.remove(path) { .Ok(()) => (), .Err(_) => () }
+    }
+}
+
+test "net pairs are connected" {
+    provide { std.sys.Host } {
+        let (a, b) = NetStream.pair()?
+        defer b.close()
+        {
+            defer a.close()
+            a.write_all(std.bytes.of_str("there"))?
+            let got = std.text.from_utf8_slice(b.read_exact(5)?)?
+            assert got == "there"
+            b.write_all(std.bytes.of_str("reply"))?
+            let reply = std.text.from_utf8_slice(a.read_exact(5)?)?
+            assert reply == "reply"
+            a.finish()
+            b.set_read_timeout(.Some(std.time.seconds(2)))?
+        }
+        let empty = std.bytes.Bytes.new()
+        assert b.read_upto(mut empty, 1)? == 0
+    }
+}
+
+test "net accept times out" {
+    provide { std.sys.Host } {
+        let path = "/tmp/ep-net-to-${std.sys.Clock.now()}.sock"
+        let listener = NetListener.bind(path)?
+        defer listener.close()
+        match try listener.accept(std.time.millis(50)) {
+            .Ok(peer) => {
+                peer.close()
+                fail std.Malformed { at: 0 }
+            },
+            .Err(err) => {
+                assert err.kind is .TimedOut
+            },
+        }
+        match try std.sys.Fs.remove(path) { .Ok(()) => (), .Err(_) => () }
+        assert MAX_SOCKET_PATH == if std.os.macos() { 103 } else { 107 }
+    }
+}

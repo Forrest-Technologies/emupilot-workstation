@@ -46,6 +46,16 @@ PARTIAL_CHECKS = {
     "crates/core/src/vm.rs": ("offline drive and network edits, AutoProtect, guest port open state and background address polling", "experimental/blood/devices.blood"),
     "crates/desktop/src/tests.rs": ("Home and Create geometry", "experimental/check-window.py"),
     "crates/desktop/src/clipboard.rs": ("two translucent RGBA pixels", "experimental/check-window.py"),
+    "crates/desktop/src/main.rs": ("Inspector shortcut, Seamless/Console switching and AutoProtect schedule wiring", "experimental/workstation/main.blood"),
+    "crates/desktop/src/workspace.rs": ("File menu Export, View menu Console View and workspace persistence", "experimental/workstation/workspace.blood"),
+    "crates/mcp/src/http.rs": ("Streamable HTTP origin, auth, chunked body and header-consistency checks", "experimental/workstation/mcp_http.blood"),
+    "crates/mcp/src/devicetree.rs": ("flattened device tree node listing and filtering", "experimental/workstation/mcp_devicetree.blood"),
+    "crates/space/src/elf.rs": ("ELF64 program header and script parser", "experimental/space/elf.blood"),
+    "crates/space/src/tree.rs": ("guest path normalization and deepest mount lookup", "experimental/space/tree.blood"),
+    "crates/space/src/users.rs": ("Linux root/non-root UID/GID transitions", "experimental/space/users.blood"),
+    "crates/tools/src/session.rs": ("Tools Outbox queue logic", "experimental/tools/session.blood"),
+    "crates/tools/src/drive.rs": ("shared-drive address recognition", "experimental/tools/drive.blood"),
+    "crates/tools/src/remote.rs": ("command-line splitting", "experimental/tools/remote.blood"),
 }
 
 

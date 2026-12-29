@@ -1,0 +1,5 @@
+Package {
+    name: "space"
+    version: "0.1.0"
+    entry: "space.main"
+}

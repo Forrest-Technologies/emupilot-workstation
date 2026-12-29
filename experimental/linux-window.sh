@@ -35,6 +35,9 @@ with zipfile.ZipFile(archive) as bundle:
 PY
 ldconfig
 bash experimental/build-window.sh "$tool" "$PWD/target/experimental"
+if [[ -d /out ]]; then
+    cp "$PWD/target/experimental/emupilot-blood" "$PWD/target/experimental/ui-dependencies.lock" /out/
+fi
 export XDG_RUNTIME_DIR
 XDG_RUNTIME_DIR=$(mktemp -d)
 python3 -B experimental/check-window.py
