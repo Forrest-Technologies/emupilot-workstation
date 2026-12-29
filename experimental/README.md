@@ -57,11 +57,19 @@ guest Desktop. Sending from Files can overwrite files in the selected guest
 folder. Save as requires a new host filename. The preview transfers regular
 files only. Recursive folders and automatic
 clipboard synchronization are pending.
+Snapshots can take, rename and restore points on local disks, including
+firmware variables and guest memory when QEMU permits migration. The preview
+uses QEMU file migration. Restore discards later changes and can power off
+a running guest. Delete requires power off. If a merge stops partway through,
+retry Delete to finish it. After an unconfirmed live disk switch, reopen
+the saved machine and verify the selected point before continuing.
+Use the same QEMU build and accelerator when resuming memory.
+
 Release captured input with Ctrl+Alt. Run in Background keeps the workstation
 process responsible for QEMU. There is no recovery after losing that process.
 Do not run the same VM simultaneously in Rust and Blood. Serial ports,
-custom arguments, compressed disks, saved memory, LAN segments and port
-forwarding are unsupported. Guest tools, snapshots and advanced power policies
+custom arguments, compressed disks, LAN segments and port
+forwarding are unsupported. Guest tools, AutoProtect and advanced power policies
 are incomplete. Only use a disposable copy with networking disabled for boot tests.
 On a Mac with Metal, run `python3 experimental/check-window.py` after the build
 to check native renders, restart behavior and preference isolation. The preview checks the

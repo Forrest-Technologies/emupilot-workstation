@@ -53,7 +53,7 @@ fn saved_cycle(expected: str) -> str
     if tools || agent { fail std.Malformed { at: 3 } }
     let _ = vm.poll_events()?
     let states = vm.command("query-status")?
-    let _ = vm.command("cont")?
+    let _ = vm.begin_execution()?
     states.push("\n${vm.command("query-status")?}")
     for _ in 0..250 {
         if display.refresh(mut screen)? && !screen.pixels.is_empty() { break }
@@ -68,7 +68,7 @@ fn saved_cycle(expected: str) -> str
     let _ = vm.command("stop")?
     states.push("\n${vm.command("query-status")?}")
     let _ = vm.command("system_reset")?
-    let _ = vm.command("cont")?
+    let _ = vm.begin_execution()?
     states.push("\n${vm.command("query-status")?}\n")
     states
 }
@@ -81,7 +81,7 @@ fn device_cycle(expected: str) -> str
     let result = start_vm(path, expected, false, "none")
     let .Ok(vm) = move result else { return "refused" }
     defer vm.close()
-    let _ = vm.command("cont")?
+    let _ = vm.begin_execution()?
     let started = std.sys.Clock.now()
     for _ in 0..100 { let _ = vm.poll_events()? }
     if std.sys.Clock.now() - started > 1000000000 { fail std.Malformed { at: 4 } }
@@ -100,4 +100,37 @@ fn device_cycle(expected: str) -> str
     vm.screenshot(std.sys.Fs.resolve("screen.png")?)?
     vm.ctrl_alt_del()?
     vm.command("query-status")?
+}
+
+// Dump a known page from the disposable guest while stopped on both sides of migration.
+fn memory_cycle(expected: str, take: bool) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.sys.Fs.resolve("saved.ftvm")?
+    let result = start_vm(path, expected, false, "none")
+    let vm = match move result {
+        .Err(reason) => { return reason },
+        .Ok(session) => move session,
+    }
+    defer vm.close()
+    if take {
+        let _ = vm.begin_execution()?
+        for _ in 0..100 {
+            std.sys.Clock.sleep(std.time.millis(100))
+            let _ = vm.execute("pmemsave", "{\"val\":20480,\"size\":2,\"filename\":\"marker.bin\"}")?
+            if std.sys.Fs.read_regular_bounded_nofollow("marker.bin", 2)?.to_str()? == "BL" { break }
+        }
+        let _ = vm.command("stop")?
+        let issue = vm.snapshot(.Take, "", "Paused")
+        if !issue.is_empty() { return issue }
+    }
+    let _ = vm.execute("pmemsave", "{\"val\":20480,\"size\":4096,\"filename\":\"page.bin\"}")?
+    let state = vm.command("query-status")?
+    let _ = vm.begin_execution() ?? { return "QEMU could not start the guest." }
+    if take {
+        let issue = vm.snapshot(.Take, "", "Running")
+        if !issue.is_empty() { return issue }
+    }
+    let after = vm.command("query-status")?
+    "$state|$after"
 }

@@ -16,6 +16,51 @@ fn key(k: keys::Key) -> u16 {
     u16::from(k.scancode) + 256 * u16::from(k.extended)
 }
 
+fn snapshot(input: &str) -> Result<(), String> {
+    use emupilot_core::{
+        host::Host,
+        vm::{Env, Vm},
+    };
+    use emupilot_machine::{host::Qemu, image::Images, model::VmConfig, snapshot::Snapshots};
+
+    let fields: Vec<_> = input.split('\0').collect();
+    let &[expected, action, id, name] = fields.as_slice() else {
+        return Err("Invalid snapshot request.".into());
+    };
+    let folder = std::env::current_dir().unwrap();
+    let path = folder.join("saved.ftvm");
+    let mut config = VmConfig::load(&path).map_err(|e| e.to_string())?;
+    if config.id.simple().to_string() != expected {
+        return Err("The virtual machine identity changed.".into());
+    }
+    if action == "list" {
+        for item in &config.snapshots.items {
+            let current = config.snapshots.current == Some(item.id);
+            println!("{}|{}|{}|{current}", item.id, item.name, item.created.date());
+        }
+        return Ok(());
+    }
+    let parse = || id.parse().map_err(|_| "Invalid snapshot id.");
+    if action == "rename" {
+        let id = parse()?;
+        let item = config.snapshots.get(id).map_err(|e| e.to_string())?;
+        let env = Env { host: Host, run_dir: folder, prefs: Default::default(), sink: Box::new(|_| {}) };
+        return Vm::open(env.into(), &path)
+            .and_then(|vm| vm.rename_snapshot(id, name, &item.description))
+            .map_err(|e| e.to_string());
+    }
+    let qemu = Qemu::locate(None).map_err(|e| e.to_string())?;
+    let images = Images { qemu: &qemu, folder: &folder };
+    let snapshots = Snapshots { images: &images, live: None, save: &|c| c.save(&path), progress: &|_| {} };
+    match action {
+        "take" => snapshots.take(&mut config, name, "", false, Default::default()).map(|_| ()),
+        "restore" => snapshots.go_to(&mut config, parse()?, Some("saved.nvram")),
+        "delete" => snapshots.delete(&mut config, parse()?),
+        _ => return Err("Invalid snapshot action.".into()),
+    }
+    .map_err(|e| e.to_string())
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     if mode == "workspace" {
@@ -30,6 +75,15 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "snapshot" => {
+            if let Err(problem) = snapshot(text()) {
+                print!("{problem}");
+            }
+        }
+        "snapshot-config" => {
+            let config = emupilot_machine::model::VmConfig::load(std::path::Path::new("saved.ftvm")).unwrap();
+            print!("{}", serde_json::to_string(&config).unwrap());
+        }
         "desktop-script" => {
             let source = include_str!("../crates/core/src/transfer.rs");
             let (_, start) = source.split_once("const FIND_DESKTOP: &str = r#\"").unwrap();

@@ -1,6 +1,7 @@
 """Run identical byte streams through the two release binaries."""
 import argparse
 import base64
+import hashlib
 import json
 import os
 import platform
@@ -875,6 +876,308 @@ def compare_configs():
             compare("problems", broken, cwd=tmp)
 
 
+def snapshot_trace(program, folder):
+    (folder / ".saved.ftvm.lock").touch()
+    saved = folder / "saved.ftvm"
+    key = "c17a5d0858ed445db1c9c539cbc12345"
+    disks = [dict(id=f"disk{i}", file=file, bus="virtio", independent=i == 2)
+             for i, file in enumerate(["System disk.qcow2", "Data.qcow2", "Independent.qcow2"])]
+    config = dict(format=1, id=str(uuid.UUID(key)), name="Bench", guest="alpine-x64", arch="x86_64",
+                  firmware="uefi", cpu=dict(sockets=1, cores=2), memory_mib=256, disks=disks,
+                  future_setting={"preserved": True})
+    saved.write_text(json.dumps(config), encoding="utf-8")
+    ids = {}
+    created = {}
+    trace = []
+
+    def qemu(*args):
+        return subprocess.check_output(args, cwd=folder, timeout=30)
+
+    def write(pattern):
+        for i, disk in enumerate(json.loads(saved.read_bytes())["disks"]):
+            qemu("qemu-io", "-f", "qcow2", "-c", f"write -P {pattern + i} {pattern * 8192} 4096", disk["file"])
+
+    def contents():
+        return {p.name: hashlib.sha256(p.read_bytes()).digest() for p in folder.iterdir()}
+
+    def checkpoint():
+        images = {}
+        for image in sorted(folder.glob("*.qcow2")):
+            qemu("qemu-img", "check", "-q", image.name)
+            info = json.loads(qemu("qemu-img", "info", "--output=json", image.name))
+            qemu("qemu-img", "convert", "-O", "raw", image.name, "verify.raw")
+            raw = folder / "verify.raw"
+            images[image.name] = (info.get("backing-filename"), hashlib.sha256(raw.read_bytes()).hexdigest())
+            raw.unlink()
+        trace.append(("disk contents", images))
+
+    def step(action, label="", name="", *, expected=key, reject=False, interrupted=False):
+        before = contents() if reject or action == "list" else None
+        target = ids[label] if action in ("rename", "restore", "delete") else ""
+        request = "\0".join([expected, action, target, name]).encode()
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        (out, err), _ = run(program, "snapshot", request, folder)
+        if err or (action != "list" and bool(out) != (reject or interrupted)):
+            raise ValueError(f"{program.name} unexpected {action} {label} result {out!r} {err!r}")
+        if before is not None and contents() != before:
+            raise ValueError(f"{program.name} modified files during {action} {label}")
+        # Decode both implementations' files with VmConfig::load to apply identical serde defaults.
+        (data, diagnostics), _ = run(PROGRAMS[0], "snapshot-config", b"", folder)
+        if diagnostics:
+            raise ValueError(diagnostics)
+        state = json.loads(data)
+        tree = state.get("snapshots", {})
+        items = tree.get("items", [])
+        if action == "take" and not reject:
+            new_id = items[-1]["id"]
+            if new_id in ids.values() or uuid.UUID(new_id).version != 4:
+                raise ValueError(f"{program.name} invalid new snapshot id")
+            ids[label] = new_id
+            created[label] = items[-1]["created"]
+            if created[label][:10] not in (today, time.strftime("%Y-%m-%d", time.gmtime())):
+                raise ValueError(f"{program.name} incorrect snapshot date")
+        if action == "list":
+            listing = "".join(f"{s['id']}|{s['name']}|{s['created'][:10]}|"
+                              f"{str(s['id'] == tree['current']).lower()}\n" for s in items)
+            if out != listing.encode():
+                raise ValueError(f"{program.name} snapshot list disagrees with saved tree: {out!r}")
+        aliases = {v: k for k, v in ids.items()}
+        if tree:
+            tree["current"] = aliases[tree["current"]] if tree["current"] else None
+        for item in items:
+            item["id"] = aliases[item["id"]]
+            item["parent"] = aliases[item["parent"]] if item["parent"] else None
+            if item.pop("created") != created[item["id"]]:
+                raise ValueError(f"{program.name} changed a snapshot timestamp")
+        trace.append((f"{action} {label}", state, sorted(p.name for p in folder.iterdir())))
+        return state
+
+    for disk in disks:
+        qemu("qemu-img", "create", "-q", "-f", "qcow2", disk["file"], "1M")
+    write(10)
+    step("list")
+    step("take", name="Wrong machine", expected="0" * 32, reject=True)
+    step("take", name="  ", reject=True)
+    data = folder / disks[1]["file"]
+    hidden = data.rename(folder / "missing")
+    step("take", name="Missing second disk", reject=True)
+    hidden.rename(data)
+    step("take", "root", "  Original  ")
+    step("rename", "root", "  ", reject=True)
+    step("rename", "root", "  Café  ")
+    write(20)
+    step("take", "left", "Branch A")
+    write(30)
+    step("list")
+    hidden = data.rename(folder / "missing")
+    step("restore", "root", reject=True)
+    hidden.rename(data)
+    state = json.loads(saved.read_bytes())
+    state.update(name="Renamed VM", description="Keep this", memory_mib=512,
+                 options=dict(auto_protect=dict(enabled=True, interval_minutes=120, keep=5)))
+    saved.write_text(json.dumps(state), encoding="utf-8")
+    step("restore", "root")
+    checkpoint()
+    write(40)
+    step("take", "right", "Branch B")
+    write(50)
+    original = saved.read_bytes()
+    state = json.loads(original)
+    root = state["snapshots"]["items"][0]
+    clone = folder / "linked.ftvm"
+    clone.write_bytes(original)
+    root["clones"] = [clone.name]
+    saved.write_text(json.dumps(state), encoding="utf-8")
+    step("delete", "root", reject=True)
+    clone.unlink()
+    root.update(clones=[], memory="shared.vmsn")
+    state["saved_state"] = dict(file="shared.vmsn", shared=True)
+    memory = folder / "shared.vmsn"
+    memory.write_bytes(b"saved memory")
+    saved.write_text(json.dumps(state), encoding="utf-8")
+    step("delete", "root", reject=True)
+    memory.unlink()
+    saved.write_bytes(original)
+    step("delete", "root")
+    checkpoint()
+    step("restore", "left")
+    step("list")
+    checkpoint()
+    step("delete", "right")
+    step("delete", "right", reject=True)
+    write(60)
+    # Interrupt after disk0 commits. A retry must continue from the saved disk1 entry.
+    active = folder / json.loads(saved.read_bytes())["disks"][1]["file"]
+    hidden = active.rename(folder / "missing")
+    partial = step("delete", "left", interrupted=True)["snapshots"]["items"][0]
+    if not partial["deleting"] or set(partial["disks"]) != {"disk1"}:
+        raise ValueError(f"{program.name} failed to persist deletion progress")
+    hidden.rename(active)
+    step("restore", "left", reject=True)
+    step("delete", "left")
+    step("list")
+    checkpoint()
+    return trace
+
+
+def compare_snapshots():
+    traces = []
+    for program in PROGRAMS:
+        with tempfile.TemporaryDirectory() as tmp:
+            traces.append(snapshot_trace(program, Path(tmp)))
+    if len(traces[0]) != len(traces[1]):
+        raise ValueError("Snapshot trace lengths differ")
+    for index, (rust, blood) in enumerate(zip(*traces), 1):
+        if rust != blood:
+            fields = sorted(k for k in rust[1].keys() | blood[1].keys() if rust[1].get(k) != blood[1].get(k))
+            raise ValueError(f"Snapshot mismatch at step {index} ({rust[0]}), differing fields {fields}, "
+                             f"files {rust[2:]} vs {blood[2:]}")
+
+
+def check_memory():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        run(PROGRAMS[0], "create", b"", root)
+        config = next(c for c in (json.loads(p.read_bytes()) for p in root.glob("*.ftvm")) if c["guest"] == "windows-xp")
+        folder = root / "snapshot"
+        folder.mkdir()
+        config.update(nics=[], memory_mib=128, sound=False, disks=[dict(id="disk0", file="Boot.qcow2", bus="ide")])
+        saved = folder / "saved.ftvm"
+        saved.write_text(json.dumps(config), encoding="utf-8")
+        key = uuid.UUID(config["id"]).hex.encode()
+        # A tiny offline BIOS boot sector marks physical address 0x5000 and halts.
+        sector = bytes.fromhex("fa 31 c0 8e d8 c7 06 00 50 42 4c f4 eb fd")
+        raw = folder / "boot.raw"
+        raw.write_bytes(sector.ljust(510, b"\0") + b"\x55\xaa")
+        with raw.open("ab") as stream:
+            stream.truncate(16 << 20)
+        subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, folder / "Boot.qcow2"],
+                       timeout=30, check=True)
+        def cycle(mode):
+            result, _ = run(PROGRAMS[1], mode, key, folder)
+            expected = b"postmigrate|running" if mode == "capture-memory" else b"paused|running"
+            if result != (expected, b""):
+                raise ValueError(f"{mode} unexpected QEMU state: {result}")
+            return (folder / "page.bin").read_bytes()
+        page = cycle("capture-memory")
+        if len(page) != 4096 or page[:2] != b"BL":
+            raise ValueError(f"Boot memory marker missing: {page[:10]!r}")
+        state = json.loads(saved.read_bytes())
+        if [s["name"] for s in state["snapshots"]["items"]] != ["Paused", "Running"]:
+            raise ValueError("Expected two live snapshots")
+        for item in state["snapshots"]["items"]:
+            (folder / "page.bin").unlink()
+            request = b"\0".join([key, b"restore", item["id"].encode(), b""])
+            result, _ = run(PROGRAMS[1], "snapshot", request, folder)
+            if result != (b"", b"") or cycle("resume-memory") != page:
+                raise ValueError(f"Saved memory mismatch after restore: {result}")
+            if json.loads(saved.read_bytes()).get("saved_state") or not (folder / item["memory"]).is_file():
+                raise ValueError("Shared snapshot memory was discarded or remains pending")
+        check_snapshot_faults(folder, key, json.loads(saved.read_bytes()), state["snapshots"]["items"][-1])
+        for path in folder.glob("*.qcow2"):
+            subprocess.run(["qemu-img", "check", "-q", path], check=True, timeout=30)
+
+
+def check_snapshot_faults(folder, key, config, snapshot):
+    """Relay real QMP traffic and interrupt just one step of the disk or RAM handoff."""
+    binary = shutil.which("qemu-system-x86_64")
+    shim_dir = folder / "relay"
+    shim_dir.mkdir()
+    shim = shim_dir / "qemu-system-x86_64"
+    shim.write_text(f"""#!{sys.executable}
+import json, os, subprocess, sys
+from pathlib import Path
+p = subprocess.Popen([{binary!r}, *sys.argv[1:]], stdin=-1, stdout=-1)
+def reply():
+    while True:
+        line = p.stdout.readline()
+        if not line:
+            raise SystemExit(p.wait())
+        msg = json.loads(line)
+        if "event" not in msg:
+            return line, msg
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+def send(line):
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+send(reply()[0])
+fault = os.environ["SNAP_FAULT"]
+for line in sys.stdin.buffer:
+    request = json.loads(line)
+    op = request["execute"]
+    if fault == "resume-save" and op == "cont":
+        Path("resumed").touch()
+    if fault == "startup" and op == "cont":
+        send(json.dumps(dict(id=request["id"], error=dict(desc="injected"))).encode() + b"\\n")
+        Path("triggered").touch()
+        continue
+    p.stdin.write(line)
+    p.stdin.flush()
+    result, msg = reply()
+    if (fault, op) in [("save", "migrate"), ("resume-save", "pmemsave")]:
+        with open("saved.ftvm", "ab") as f:
+            f.write(b" ")
+        Path("triggered").touch()
+    if fault == "lost" and op == "transaction" and "return" in msg:
+        Path("triggered").touch()
+        send(b"invalid reply\\n")
+    else:
+        send(result)
+    if op == "quit":
+        break
+p.wait(timeout=5)
+""", encoding="utf-8")
+    shim.chmod(0o700)
+    def inject(fault):
+        trigger = folder / "triggered"
+        mode = "resume-memory" if fault in ("startup", "resume-save") else "capture-memory"
+        result = subprocess.run([PROGRAMS[1], mode], input=key, capture_output=True, cwd=folder,
+                                env=dict(os.environ, PATH=str(shim_dir) + os.pathsep + os.environ["PATH"],
+                                         SNAP_FAULT=fault), timeout=45)
+        expected = {"resume-save": b"QEMU could not start the guest.",
+                    "startup": b"QEMU could not start the guest.", "lost": b"Disk switch unconfirmed.",
+                    "save": b"The machine file changed."}
+        if not trigger.exists() or result.returncode or result.stderr or not result.stdout.startswith(expected[fault]):
+            raise ValueError(f"Unexpected {fault} fault result {result}")
+        trigger.unlink()
+
+    saved = folder / "saved.ftvm"
+    memory = folder / snapshot["memory"]
+    private = folder / "saved.vmss"
+    shutil.copyfile(memory, private)
+    config["saved_state"] = dict(file=private.name, shared=False)
+    saved.write_text(json.dumps(config), encoding="utf-8")
+    before = saved.read_bytes()
+    inject("startup")
+    if saved.read_bytes() != before or private.read_bytes() != memory.read_bytes():
+        raise ValueError("Failed startup consumed the saved memory")
+    inject("resume-save")
+    if ((folder / "resumed").exists() or saved.read_bytes() != before + b" "
+            or private.read_bytes() != memory.read_bytes()):
+        raise ValueError("Resume proceeded before the configuration was saved")
+    private.unlink()
+    config["saved_state"] = None
+    saved.write_text(json.dumps(config), encoding="utf-8")
+    before = saved.read_bytes()
+    files = set(folder.iterdir())
+    inject("save")
+    if saved.read_bytes() != before + b" " or set(folder.iterdir()) != files:
+        raise ValueError("Failed save leaked layers or modified the machine")
+    inject("lost")
+    after = json.loads(saved.read_bytes())
+    tree = after["snapshots"]
+    last = tree["items"][-1]
+    if (len(tree["items"]) != len(config["snapshots"]["items"]) + 1 or tree["current"] != last["id"]
+            or last["disks"]["disk0"] != config["disks"][0]["file"]
+            or not (folder / last["memory"]).is_file()):
+        raise ValueError("Lost QMP acknowledgement lost snapshot data")
+    top = after["disks"][0]["file"]
+    info = subprocess.check_output(["qemu-img", "info", "--output=json", top], cwd=folder, timeout=30)
+    if json.loads(info)["backing-filename"] != last["disks"]["disk0"]:
+        raise ValueError("Lost QMP acknowledgement left a stale disk chain")
+
+
 def check_saved():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1094,12 +1397,16 @@ def main():
     if shutil.which("qemu-img") and shutil.which("qemu-io"):
         if os.name == "posix" and shutil.which("qemu-system-x86_64"):
             live.extend(check_saved())
+            check_memory()
+            live.append("snapshot-memory")
         compare_creation(ids, {row.split("|")[0]: int(row.split("|")[6]) << 30 for row in rows})
         live.append("create-disks")
         compare_drafts()
         live.extend(["draft", "packed"])
         live.append(compare_storage())
         live.append("storage")
+        compare_snapshots()
+        live.append("snapshot")
         results = []
         for program in PROGRAMS:
             with tempfile.TemporaryDirectory() as tmp:

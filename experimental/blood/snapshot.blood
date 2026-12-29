@@ -1,0 +1,633 @@
+namespace emupilot
+
+@derive(Copy, Eq)
+pub enum SnapAction { Take, Rename, Restore, Delete }
+
+pub struct SnapInfo {
+    id: str,
+    name: str,
+    description: str,
+    date: str,
+    current: bool,
+}
+
+// Keep the original JSON for fields outside the edit, including future settings.
+priv fn snap_field(obj: str, key: str, fallback: str) -> str fails { std.json.Bad, std.Malformed } {
+    let cursor = std.json.Cursor.new(obj)
+    let .Some(value) = cursor.get_field(key)? else { return fallback.clone() }
+    std.text.from_utf8_slice(value.raw()?)?
+}
+
+priv fn snap_set(obj: str, key: str, value: str) -> str fails { std.json.Bad, std.Malformed } {
+    replacing(std.json.Cursor.new(obj), key, value)?
+}
+
+priv fn snap_items(obj: str, key: str) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+    let values = Vec.new<str>()
+    if std.json.Cursor.new(obj).get_field(key)? is .Some(array) {
+        let cursor = array
+        while cursor.next_elem()? is .Some(value) { values.push(std.text.from_utf8_slice(value.raw()?)?) }
+    }
+    values
+}
+
+priv fn snap_array(items: Vec<str>) -> str {
+    let contents = std.text.join(items, ",")
+    "[$contents]"
+}
+
+priv fn snap_text(obj: str, key: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(obj).opt_str(key)? ?? ""
+}
+
+priv fn snap_id(obj: str) -> str fails { std.json.Bad, std.Malformed } {
+    let id = std.json.Cursor.new(obj).field("id")?.as_str()?
+    if id.is_empty() { fail std.Malformed { at: 0 } }
+    id
+}
+
+priv fn snapshot_tree(config: str, items: Vec<str>, current: str) -> str fails { std.json.Bad, std.Malformed } {
+    let tree = snap_set(snap_field(config, "snapshots", "{}")?, "items", snap_array(items))?
+    let active = if current.is_empty() { "null" } else { std.json.encode(current) }
+    snap_set(config, "snapshots", snap_set(tree, "current", active)?)?
+}
+
+pub fn snapshot_list(config: str) -> Vec<SnapInfo> fails { std.json.Bad, std.Malformed } {
+    let tree = snap_field(config, "snapshots", "{}")?
+    let current = snap_text(tree, "current")?
+    let list = Vec.new<SnapInfo>()
+    for item in snap_items(tree, "items")? {
+        let id = snap_id(item)?
+        let stamp = std.json.Cursor.new(item).field("created")?.as_str()?
+        let _ = std.time.parse_rfc3339(stamp)?
+        list.push(SnapInfo { id: id.clone(), name: snap_text(item, "name")?,
+            description: snap_text(item, "description")?, current: current == id, date: stamp.split("T")[0].clone() })
+    }
+    list
+}
+
+priv fn snap_stem(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1]
+    let pos = std.text.rfind(name, ".") ?? name.len()
+    if pos == 0 { return name.clone() }
+    name[0..pos].clone()
+}
+
+priv fn overlay_name(folder: str, file: str, reserved: Vec<str>) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let stem = snap_stem(file)
+    let end = stem.len()
+    if end >= 7 && stem.byte(end - 7) == 45 {
+        let digits = true
+        for i in end - 6..end {
+            if stem.byte(i) < 48 || stem.byte(i) > 57 { digits = false }
+        }
+        if digits { end -= 7 }
+    }
+    let base = stem[0..end]
+    for n in 1..1000000 {
+        let number = "$n"
+        let zeros = "000000"[number.len()..6]
+        let name = "$base-$zeros$number.qcow2"
+        if reserved.contains(name) || std.sys.Fs.exists("$folder/$name")? { continue }
+        return name
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn snap_image(folder: str, args: Vec<str>) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("qemu-img")
+    cmd.args = args.clone()
+    cmd.cwd = folder.clone()
+    std.sys.Process.run(cmd)?.stdout
+}
+
+priv fn snap_local(file: str) -> bool {
+    own_file(file, false) && !file.starts_with("-") && !file.contains(":") && !file.contains("\x00")
+}
+
+priv fn snap_info(folder: str, file: str) -> (str, u64, str)
+    needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+    if !snap_local(file) || std.sys.Fs.lstat("$folder/$file")?.kind != .File { fail std.Malformed { at: 0 } }
+    let lower = std.text.lower(file)
+    let args: Vec<str> = ["info", "-U", "--output=json"]
+    if lower.ends_with(".img") || lower.ends_with(".raw") { args.push("-f"); args.push("raw") }
+    args.push(file.clone())
+    let info = snap_image(folder, args)?
+    let root = std.json.Cursor.new(info)
+    (root.field("format")?.as_str()?, root.field("virtual-size")?.as_u64()?, root.opt_str("backing-filename")? ?? "")
+}
+
+priv struct SnapPlan {
+    next: str = "",
+    actions: Vec<str> = [],
+    overlays: Vec<str> = [],
+    bases: Vec<str> = [],
+    nvram: str = "",
+    memory: str = "",
+    discard: Vec<str> = [],
+}
+
+priv fn SnapPlan.switch_disks(mut plan: SnapPlan, folder: str, config: str, frozen: str, take: bool) -> (str, str)
+    needs { std.sys.Fs } fails { std.json.Bad, std.Malformed, std.sys.IoError } {
+    let disks = Vec.new<str>()
+    let files = "{}"
+    for disk in snap_items(config, "disks")? {
+        let id = snap_id(disk)?
+        let base = if take { snap_text(disk, "file")? } else { snap_text(frozen, id)? }
+        if (take && std.json.Cursor.new(disk).bool_or("independent", false)?) || (!take && base.is_empty()) {
+            disks.push(disk.clone())
+            continue
+        }
+        if !snap_local(base) || plan.bases.contains(base) || !snap_text(files, id)?.is_empty() { fail std.Malformed { at: 0 } }
+        let file = overlay_name(folder, base, plan.overlays)?
+        let quoted = std.json.encode(file)
+        let device = std.json.encode(id)
+        plan.actions.push("{\"type\":\"blockdev-snapshot-sync\",\"data\":{\"device\":$device,\"snapshot-file\":$quoted,\"mode\":\"existing\",\"format\":\"qcow2\"}}")
+        plan.overlays.push(file.clone())
+        plan.bases.push(base.clone())
+        disks.push(snap_set(disk, "file", quoted)?)
+        let updated = snap_set(files, id, std.json.encode(base))?
+        files = move updated
+    }
+    (snap_set(config, "disks", snap_array(disks))?, move files)
+}
+
+priv fn snapshot_index(items: Vec<str>, id: str) -> u64 fails { std.json.Bad, std.Malformed } {
+    let found = items.len()
+    for i in 0..items.len() {
+        if snap_id(items[i])? == id {
+            if found != items.len() { fail std.Malformed { at: i } }
+            found = i
+        }
+    }
+    found
+}
+
+priv fn snapshot_files(config: str, items: Vec<str>) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+    let result = Vec.new<str>()
+    for disk in snap_items(config, "disks")? { result.push(snap_text(disk, "file")?) }
+    for item in items {
+        let map = std.json.Cursor.new(item).field("disks")?
+        while map.next_field()? is .Some(pair) { result.push(pair.value.as_str()?) }
+        let saved = snap_field(item, "config", "{}")?
+        for disk in snap_items(saved, "disks")? {
+            if std.json.Cursor.new(disk).bool_or("independent", false)? { result.push(snap_text(disk, "file")?) }
+        }
+        result.push(snap_text(item, "nvram")?)
+        result.push(snap_text(item, "memory")?)
+    }
+    if std.json.Cursor.new(config).opt_field("saved_state")? is .Some(saved) { result.push(saved.field("file")?.as_str()?) }
+    result
+}
+
+priv fn SnapPlan.prepare_edit(mut plan: SnapPlan, path: str, config: str, action: SnapAction, id: str, name: str, memory: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.json.Bad, std.Malformed, std.sys.IoError, std.os.Errno } {
+    let tree = snap_field(config, "snapshots", "{}")?
+    let items = snap_items(tree, "items")?
+    let current = snap_text(tree, "current")?
+    let folder = parent_dir(path)
+    let stem = snap_stem(path)
+    let label = std.json.encode(name.trim())
+    if (action == .Rename || action == .Take) && name.trim().is_empty() { return "Enter a name for the snapshot." }
+    if action == .Take {
+        if std.json.Cursor.new(config).opt_field("saved_state")?.is_some() {
+            return "Resume or power off the virtual machine before taking a snapshot."
+        }
+        let problem = problems(config)?
+        if !problem.is_empty() { return problem }
+        let (next, frozen) = plan.switch_disks(folder, config, "{}", true)?
+        let saved = snap_set(snap_set(config, "snapshots", "{}")?, "saved_state", "null")?
+        let uid = new_uuid()?
+        let tag = uid[0..8]
+        let created = std.time.format_rfc3339(std.sys.Clock.wall())
+        let parent = snap_field(tree, "current", "null")?
+        let nvram = "null"
+        if std.sys.Fs.exists("$folder/$stem.nvram")? {
+            plan.nvram = "$stem-$tag.nvram"
+            nvram = std.json.encode(plan.nvram)
+        }
+        plan.memory = memory.clone()
+        let state = if memory.is_empty() { "null" } else { std.json.encode(memory) }
+        items.push("{\"id\":\"$uid\",\"name\":$label,\"description\":\"\",\"created\":\"$created\",\"parent\":$parent,\"auto\":false,\"disks\":$frozen,\"nvram\":$nvram,\"memory\":$state,\"clones\":[],\"deleting\":false,\"config\":$saved}")
+        plan.next = snapshot_tree(next, items, uid)?
+        return ""
+    }
+    let index = snapshot_index(items, id)?
+    if index == items.len() { return "The snapshot no longer exists." }
+    let item = items[index].clone()
+    if action == .Rename {
+        items[index] = snap_set(item, "name", label)?
+        plan.next = snapshot_tree(config, items, current)?
+        return ""
+    }
+    let title = snap_text(item, "name")?
+    if std.json.Cursor.new(item).bool_or("deleting", false)? {
+        return "'$title' was only partly deleted and can no longer be used. Delete it again to finish."
+    }
+    let frozen = snap_field(item, "disks", "{}")?
+    let saved = snap_field(item, "config", "{}")?
+    let restored = saved.clone()
+    for key in ["id", "name", "description"] {
+        let changed = snap_set(restored, key, snap_field(config, key, "\"\"")?)?
+        restored = move changed
+    }
+    let policy = snap_field(snap_field(config, "options", "{}")?, "auto_protect", "{}")?
+    let options = snap_set(snap_field(saved, "options", "{}")?, "auto_protect", policy)?
+    let updated = snap_set(restored, "options", options)?
+    plan.memory = snap_text(item, "memory")?
+    plan.nvram = snap_text(item, "nvram")?
+    let state = "null"
+    if !plan.memory.is_empty() {
+        if !snap_local(plan.memory) || !plan.memory.ends_with(".vmsn") || std.sys.Fs.lstat("$folder/${plan.memory}")?.kind != .File {
+            return "The snapshot's saved memory is unavailable."
+        }
+        let file = std.json.encode(plan.memory)
+        state = "{\"file\":$file,\"shared\":true}"
+    }
+    let (next, _) = plan.switch_disks(folder, updated, frozen, false)?
+    plan.next = snapshot_tree(snap_set(next, "saved_state", state)?, items, id)?
+    let issue = problems(plan.next)?
+    if !issue.is_empty() { return issue }
+    let keep = snapshot_files(plan.next, items)?
+    for disk in snap_items(config, "disks")? {
+        let file = snap_text(disk, "file")?
+        if !snap_text(frozen, snap_id(disk)?)?.is_empty() && !keep.contains(file) && snap_local(file) && file.ends_with(".qcow2") {
+            plan.discard.push(file.clone())
+        }
+    }
+    if std.json.Cursor.new(config).opt_field("saved_state")? is .Some(previous) && !previous.bool_or("shared", false)? {
+        let file = previous.field("file")?.as_str()?
+        if snap_local(file) && file.ends_with(".vmss") && !keep.contains(file) { plan.discard.push(file.clone()) }
+    }
+    ""
+}
+
+priv fn snap_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?.to_str()?
+}
+
+priv fn snap_save(path: str, previous: str, next: str) -> str needs { std.sys.Fs } {
+    if next.len() > 16777216 { return "The machine configuration is too large." }
+    if (snap_read(path) ?? "") != previous { return "The machine file changed. Reopen it before editing snapshots." }
+    if (try std.sys.Fs.write_atomic(path, next)).is_err() { return "Could not save the snapshot tree." }
+    ""
+}
+
+priv fn SnapPlan.create_layers(plan: SnapPlan, folder: str, mut created: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+    for i in 0..plan.overlays.len() {
+        let file = plan.overlays[i]
+        let base = plan.bases[i]
+        let (format, size, _) = snap_info(folder, base)?
+        let handle = std.sys.Fs.open("$folder/$file", .CreateNew)?
+        std.sys.Fs.close_quiet(move handle)
+        created.push(file.clone())
+        let _ = snap_image(folder, ["create", "-q", "-u", "-f", "qcow2", "-b", base.clone(), "-F", format.clone(), file.clone(), "$size"])?
+    }
+}
+
+priv fn snap_clone(item: str) -> str needs { std.sys.Fs }
+    fails { std.json.Bad, std.Malformed, std.sys.IoError } {
+    for value in snap_items(item, "clones")? {
+        let path = std.json.Cursor.new(value).as_str()?
+        if std.sys.Fs.exists(path)? { return path }
+    }
+    ""
+}
+
+priv fn frozen_keys(map: str) -> Vec<str> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(map)
+    let keys = Vec.new<str>()
+    while cursor.next_field()? is .Some(field) { keys.push(field.key_str()?) }
+    keys.sort()
+    keys
+}
+
+priv fn snap_release(folder: str, mut disks: Vec<str>, mut items: Vec<str>, index: u64, key: str, frozen: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+    let files = Vec.new<str>()
+    let linked = Vec.new<str>()
+    for disk in disks {
+        let file = snap_text(disk, "file")?
+        if file == frozen { return "" }
+        if snap_id(disk)? == key { files.push(file.clone()) }
+    }
+    for i in 0..items.len() {
+        if i == index { continue }
+        let map = snap_field(items[i], "disks", "{}")?
+        for disk in frozen_keys(map)? {
+            let file = snap_text(map, disk)?
+            if file == frozen { return "" }
+            if disk != key { continue }
+            if !files.contains(file) { files.push(file.clone()) }
+            if !snap_clone(items[i])?.is_empty() { linked.push(file.clone()) }
+        }
+    }
+    if !snap_local(frozen) { fail std.Malformed { at: 0 } }
+    if !std.sys.Fs.exists("$folder/$frozen")? { return "" }
+    let children = Vec.new<str>()
+    let parents = Vec.new<str>()
+    for file in files {
+        let (_, _, parent) = snap_info(folder, file)?
+        if parent == frozen { children.push(file.clone()) }
+        else if !parent.is_empty() && !snap_local(parent) { fail std.Malformed { at: 0 } }
+        parents.push(parent.clone())
+    }
+    let (format, _, below) = snap_info(folder, frozen)?
+    if children.len() == 1 && format == "qcow2" && !linked.contains(children[0]) {
+        // Keep the top until every dependent has been repointed and the journal is durable.
+        let child = children[0]
+        let _ = snap_image(folder, ["commit", "-q", "-d", child.clone()])?
+        for i in 0..files.len() {
+            if parents[i] == child {
+                let _ = snap_image(folder, ["rebase", "-u", "-b", frozen.clone(), "-F", "qcow2", files[i].clone()])?
+            }
+        }
+        for i in 0..disks.len() {
+            if snap_id(disks[i])? == key && snap_text(disks[i], "file")? == child {
+                let next = snap_set(disks[i], "file", std.json.encode(frozen))?
+                disks[i] = move next
+            }
+        }
+        for i in 0..items.len() {
+            if i == index { continue }
+            let map = snap_field(items[i], "disks", "{}")?
+            if snap_text(map, key)? == child {
+                let next = snap_set(items[i], "disks", snap_set(map, key, std.json.encode(frozen))?)?
+                items[i] = move next
+            }
+        }
+        return child.clone()
+    }
+    // Safe rebase copies differing bytes from the obsolete layer into each branch.
+    for child in children {
+        if below.is_empty() {
+            let _ = snap_image(folder, ["rebase", "-b", "", child.clone()])?
+        } else {
+            let (kind, _, _) = snap_info(folder, below)?
+            let _ = snap_image(folder, ["rebase", "-b", below.clone(), "-F", kind.clone(), child.clone()])?
+        }
+    }
+    frozen.clone()
+}
+
+priv fn delete_snapshot(path: str, config: str, id: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+    let tree = snap_field(config, "snapshots", "{}")?
+    let current = snap_text(tree, "current")?
+    let items = snap_items(tree, "items")?
+    let index = snapshot_index(items, id)?
+    if index == items.len() { return "The snapshot no longer exists." }
+    let item = items[index].clone()
+    let name = snap_text(item, "name")?
+    let dependency = snap_clone(item)?
+    if !dependency.is_empty() {
+        let clone = snap_stem(dependency)
+        return "'$name' cannot be deleted because the linked clone '$clone' depends on it."
+    }
+    let memory = snap_text(item, "memory")?
+    if std.json.Cursor.new(config).opt_field("saved_state")? is .Some(saved) && saved.bool_or("shared", false)? &&
+       saved.field("file")?.as_str()? == memory {
+        return "'$name' holds the memory of the suspended virtual machine. Resume it first."
+    }
+    let folder = parent_dir(path)
+    let frozen = snap_field(item, "disks", "{}")?
+    let keys = frozen_keys(frozen)?
+    let disks = snap_items(config, "disks")?
+    let parent = snap_text(item, "parent")?
+    items[index] = snap_set(item, "deleting", "true")?
+    let journal = snapshot_tree(config, items, current)?
+    let error = snap_save(path, config, journal)
+    if !error.is_empty() { return error }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let obsolete = snap_release(folder, mut disks, mut items, index, key, snap_text(frozen, key)?)?
+        let rest = "{}"
+        for j in i + 1..keys.len() {
+            let more = snap_set(rest, keys[j], snap_field(frozen, keys[j], "null")?)?
+            rest = move more
+        }
+        let updated = snap_set(items[index], "disks", rest)?
+        items[index] = move updated
+        let next = snapshot_tree(snap_set(config, "disks", snap_array(disks))?, items, current)?
+        let problem = snap_save(path, journal, next)
+        if !problem.is_empty() { return problem }
+        journal = move next
+        if !obsolete.is_empty() && !snapshot_files(journal, items)?.contains(obsolete) {
+            cleanup("$folder/$obsolete")
+        }
+    }
+    let remaining = Vec.new<str>()
+    for entry in items {
+        if snap_id(entry)? == id { continue }
+        if snap_text(entry, "parent")? == id {
+            remaining.push(snap_set(entry, "parent", snap_field(item, "parent", "null")?)?)
+        } else { remaining.push(entry.clone()) }
+    }
+    let active = if current == id { parent.clone() } else { current.clone() }
+    let next = snapshot_tree(journal, remaining, active)?
+    let keep = snapshot_files(next, remaining)?
+    let issue = snap_save(path, journal, next)
+    if !issue.is_empty() { return issue }
+    let vars = snap_text(item, "nvram")?
+    if snap_local(vars) && vars.ends_with(".nvram") && vars != "${snap_stem(path)}.nvram" && !keep.contains(vars) { cleanup("$folder/$vars") }
+    if snap_local(memory) && memory.ends_with(".vmsn") && !keep.contains(memory) { cleanup("$folder/$memory") }
+    ""
+}
+
+priv fn snapshot_firmware(path: str, file: str, take: bool, mut backup: std.bytes.Bytes, mut existed: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let folder = parent_dir(path)
+    let vars = "$folder/${snap_stem(path)}.nvram"
+    let archived = "$folder/$file"
+    if !snap_local(file) || !file.ends_with(".nvram") || archived == vars { fail std.Malformed { at: 0 } }
+    if take {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(vars, 67108864)?
+        let fd = std.sys.Fs.open(archived, .CreateNew)?
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_atomic(archived, data.view_of())?
+    } else {
+        existed = std.sys.Fs.exists(vars)?
+        if existed { backup = std.sys.Fs.read_regular_bounded_nofollow(vars, 67108864)? }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(archived, 67108864)?
+        std.sys.Fs.write_atomic(vars, data.view_of())?
+    }
+}
+
+priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if action == .Delete {
+        return delete_snapshot(path, config, id) ?? "The snapshot could not be merged. Check the disks and retry deletion."
+    }
+    let plan = SnapPlan {}
+    let issue = plan.prepare_edit(path, config, action, id, name, "") ?? "Could not read the snapshot configuration."
+    if !issue.is_empty() { return issue }
+    let folder = parent_dir(path)
+    let created = Vec.new<str>()
+    let success = false
+    defer {
+        if !success {
+            for file in created.clone() { cleanup("$folder/$file") }
+        }
+    }
+    plan.create_layers(folder, mut created) ?? { return "Could not create the snapshot disk overlays." }
+    let backup = std.bytes.Bytes.new()
+    let existed = false
+    if !plan.nvram.is_empty() {
+        snapshot_firmware(path, plan.nvram, action == .Take, mut backup, mut existed) ?? { return "Could not copy the firmware settings." }
+        if action == .Take { created.push(plan.nvram.clone()) }
+    }
+    let problem = snap_save(path, config, plan.next)
+    if !problem.is_empty() {
+        if action == .Restore && !plan.nvram.is_empty() {
+            let vars = "$folder/${snap_stem(path)}.nvram"
+            if existed {
+                std.sys.Fs.write_atomic(vars, backup.view_of()) ?? { return "Could not restore the previous firmware after saving failed." }
+            } else { cleanup(vars) }
+        }
+        return problem
+    }
+    success = true
+    for file in plan.discard { cleanup("$folder/$file") }
+    ""
+}
+
+pub fn snapshot_edit(path: str, expected: str, action: SnapAction, id: str, name: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
+    let .Some(lock) = move guard else { return "The virtual machine is already powered on." }
+    defer lock.release()
+    let config = snap_read(path) ?? { return "Cannot read the machine file." }
+    let uid = snap_id(config) ?? { return "Missing machine identity." }
+    let key = std.text.lower(uid).replace("urn:uuid:", "").replace("{", "").replace("}", "").replace("-", "")
+    if expected != key || !valid_uuid(uid) { return "The virtual machine identity changed." }
+    offline_edit(path, config, action, id, name)
+}
+
+fn Vm.wait_memory(mut vm: Vm) -> bool needs { std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 600000000000 {
+        let state = vm.command("query-migrate")?
+        if state == "completed" { return true }
+        if state == "failed" || state == "cancelled" { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+pub fn Vm.begin_execution(mut vm: Vm) -> str needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(saved) = std.json.Cursor.new(vm.config).opt_field("saved_state")? else { return vm.command("cont")? }
+    let file = saved.field("file")?.as_str()?
+    let shared = saved.bool_or("shared", false)?
+    let next = snap_set(vm.config, "saved_state", "null")?
+    // Never replay RAM after the guest may have written to its disks. Only an
+    // explicit QMP rejection proves execution never started and permits rollback.
+    let problem = snap_save(vm.path, vm.config, next)
+    if !problem.is_empty() { fail std.Malformed { at: 0 } }
+    let resumed: Option<str> = try vm.command("cont")
+    if resumed.is_none() {
+        if vm.ports.rejected {
+            let rollback = snap_save(vm.path, next, vm.config)
+            if !rollback.is_empty() { fail std.Malformed { at: 1 } }
+        }
+        fail std.Malformed { at: 2 }
+    }
+    vm.config = move next
+    if !shared && file.ends_with(".vmss") { cleanup("${parent_dir(vm.path)}/$file") }
+    ""
+}
+
+priv fn Vm.write_memory(mut vm: Vm, file: str) -> bool needs { std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let target = "${parent_dir(vm.path)}/$file"
+    let fd = std.sys.Fs.open(target, .CreateNew)?
+    std.sys.Fs.close_quiet(move fd)
+    let _ = vm.execute("migrate-set-parameters", "{\"max-bandwidth\":0}")?
+    let uri = std.json.encode("file:$file")
+    let _ = vm.execute("migrate", "{\"uri\":$uri}")?
+    vm.wait_memory()?
+}
+
+priv fn Vm.freeze(mut vm: Vm, name: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let status = vm.request("query-migrate", "{}", true)?
+    let memory = ""
+    if snap_items(status, "blocked-reasons")?.is_empty() {
+        let uid = new_uuid()?
+        memory = "${snap_stem(vm.path)}-${uid[0..8]}.vmsn"
+    }
+    let plan = SnapPlan {}
+    let problem = plan.prepare_edit(vm.path, vm.config, .Take, "", name, memory)?
+    if !problem.is_empty() { return problem }
+    if plan.next.len() > 16777216 { return "The machine configuration is too large." }
+    let folder = parent_dir(vm.path)
+    let copied = false
+    let published = false
+    let created = Vec.new<str>()
+    defer {
+        if !published {
+            for file in created.clone() { cleanup("$folder/$file") }
+            if copied { cleanup("$folder/${plan.nvram}") }
+        }
+    }
+    plan.create_layers(folder, mut created) ?? { return "Could not create the snapshot disk overlays." }
+    if !plan.nvram.is_empty() {
+        let backup = std.bytes.Bytes.new()
+        let existed = false
+        snapshot_firmware(vm.path, plan.nvram, true, mut backup, mut existed)?
+        copied = true
+    }
+    if !memory.is_empty() && !(vm.write_memory(memory) ?? false) {
+        let _ = vm.command("migrate_cancel") ?? { return "QEMU could not cancel the memory transfer." }
+        return "Could not save the running machine's memory."
+    }
+    let actions = snap_array(plan.actions)
+    if !memory.is_empty() { created.push(memory.clone()) }
+    // The guest is stopped. Publish the complete equivalent chains before QEMU
+    // can write to them. A lost acknowledgement must never revive a frozen disk.
+    let error = snap_save(vm.path, vm.config, plan.next)
+    if !error.is_empty() { return error }
+    published = true
+    vm.config = move plan.next
+    if !plan.actions.is_empty() {
+        vm.switch_pending = true
+        let _ = vm.execute("transaction", "{\"actions\":$actions}")?
+        vm.switch_pending = false
+    }
+    ""
+}
+
+pub fn Vm.snapshot(mut vm: Vm, action: SnapAction, id: str, name: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if (snap_read(vm.path) ?? "") != vm.config { return "The machine file changed. Reopen it before editing snapshots." }
+    if action == .Rename {
+        let plan = SnapPlan {}
+        let issue = plan.prepare_edit(vm.path, vm.config, action, id, name, "") ?? "Cannot read the snapshot tree."
+        if !issue.is_empty() { return issue }
+        let error = snap_save(vm.path, vm.config, plan.next)
+        if error.is_empty() { vm.config = move plan.next }
+        return error
+    }
+    if action != .Take { return "Power off the virtual machine before restoring or deleting a snapshot." }
+    let state = vm.command("query-status") ?? { return "Could not check machine power." }
+    let _ = vm.command("stop") ?? { return "Could not pause the virtual machine." }
+    let result = vm.freeze(name) ?? "The snapshot could not be taken."
+    if vm.switch_pending {
+        let _ = vm.command("quit") ?? { return "Disk switch unconfirmed. Close the paused machine and reopen the saved snapshot." }
+        return "Disk switch unconfirmed. The guest stopped with its snapshot saved."
+    }
+    if state == "running" {
+        let _ = vm.command("cont") ?? { return "QEMU could not resume the virtual machine." }
+    }
+    result
+}

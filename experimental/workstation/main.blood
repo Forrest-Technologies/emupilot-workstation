@@ -1,6 +1,8 @@
 namespace workstation
 
 pub enum Msg {
+    Snapshots { index: u64 }, SnapshotName { value: str },
+    Snapshot { index: u64, action: emupilot.SnapAction, id: str },
     Files { index: u64 }, Folder { index: u64, path: str }, Browse { index: u64, path: str },
     PickFiles { index: u64, choice: FileChoice },
     Console { event: ConsoleEvent }, Tick, Ask { decision: Decision }, Confirm, Background,
@@ -14,8 +16,9 @@ pub enum Msg {
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
 }
-@derive(Copy, Eq) pub enum Page { Home, Create, Machine, Files, Agents, Settings }
+@derive(Copy, Eq) pub enum Page { Home, Create, Machine, Snapshots, Files, Agents, Settings }
 pub struct State {
+    snapshots: Snapshots = Snapshots {},
     devices: Vec<emupilot.Device> = [],
     popup: Option<(u64, f32, f32)> = .None,
     device_action: Option<(u64, DeviceAction)> = .None,
@@ -212,6 +215,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                         v.scroll("surface", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
                             match s.page {
                                 .Home => workspace(mut v, s),
+                                .Snapshots => { if s.viewing is .Some(i) { snapshots_view(mut v, s, i) } },
                                 .Files => { if s.viewing is .Some(i) { files_view(mut v, s, i) } },
                                 .Machine => { if s.viewing is .Some(i) { machine_details(mut v, s, i) } },
                                 .Create => create_page(mut v, s),
@@ -267,6 +271,15 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     s.menu = .None
     s.status = ""
     match move msg {
+        .Snapshots { index } => {
+            if index < s.machines.len() {
+                select(mut s, .Some(index))
+                s.page = .Snapshots
+                s.snapshots = Snapshots { reload: true }
+            }
+        },
+        .SnapshotName { value } => s.snapshots.name = move value,
+        .Snapshot { index, action, id } => request_snapshot(mut s, index, action, id),
         .Refresh => s.refreshing = true,
         .Refreshed { items } => {
             accept(mut s, true, items)
@@ -394,10 +407,10 @@ priv fn probe(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
     std.text.trim(output.stdout)
 }
 
-priv fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, small: bool) -> bool
+fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, small: bool) -> bool
     needs { ui.WindowHost } {
     runner.next(mut state, { s, mut shell =>
-        if running(s) || s.picking { shell.every("console", std.time.millis(33), .Tick) }
+        if running(s) || s.picking || s.busy { shell.every("console", std.time.millis(33), .Tick) }
         let minimum = ui.Size { w: 680.0, h: 460.0 }
         let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
         shell.window_with(ui.app.MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
@@ -450,6 +463,12 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Ra
         defer sessions.drain_with { move session => session.close() }
         while next_frame(mut runner, mut state, small) {
             step_machines(mut runner, mut state, mut sessions)
+            if state.snapshots.reload || state.snapshots.pending.is_some() {
+                provide { std.tasks.PoolTasks } {
+                    step_snapshots(mut runner, mut state, mut sessions, small)
+                }
+                runner.invalidate(ui.app.MAIN)
+            }
             for index in 0..state.machines.len() {
                 let .Some(choice) = state.machines[index].picker.clone() else { continue }
                 let name = if choice is .Save(value) { value.clone() } else { "" }
@@ -609,4 +628,23 @@ test "Busy creation keeps the workstation open and rejects duplicate requests" {
     state.busy = false
     on(mut state, .Quit, mut commands)
     assert state.closing
+}
+
+test "Snapshot toolbar opens the page and its name field accepts typing" {
+    let scene = ui.Scene.open<Msg>(512, 1180.0, 780.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", guest: "alpine-arm64", status: "" }] }
+    select(mut s, .Some(0))
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 197.0, y: 83.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 197.0, y: 83.0 }, draw, dispatch)
+    assert s.page == .Snapshots
+    s.snapshots.reload = false
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 60.0, y: 150.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 60.0, y: 150.0 }, draw, dispatch)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'a' } }, draw, dispatch)
+    assert s.snapshots.name == "a"
 }

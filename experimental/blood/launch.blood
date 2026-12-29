@@ -74,7 +74,6 @@ priv struct Hardware {
 }
 
 priv fn inspect_launch(mut hw: Hardware, root: std.json.Cursor) -> str fails { std.json.Bad } {
-    if root.opt_field("saved_state")?.is_some() { return "Resuming suspended machines is unsupported." }
     if nonempty(root, "serial_ports")? { return "Serial ports are unsupported." }
     if root.get_field("options")? is .Some(options) {
         if nonempty(options, "extra_args")? { return "Custom QEMU arguments are unsupported." }
@@ -332,6 +331,13 @@ pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails {
     if hw.input == "uhci.0" || arm && windows { hw.storage = "ehci.0" }
 
     let args: Vec<str> = ["-nodefaults", "-no-user-config", "-S", "-qmp", "stdio"]
+    if root.opt_field("saved_state")? is .Some(saved) {
+        let file = saved.field("file")?.as_str()?
+        if !snap_local(file) || (!file.ends_with(".vmss") && !file.ends_with(".vmsn")) {
+            return ([], "Invalid saved memory path.")
+        }
+        pair(mut args, "-incoming", "file:$file")
+    }
     let name = root.field("name")?.as_str()?.replace(",", ",,")
     pair(mut args, "-name", "guest=$name,debug-threads=on")
     let id = lower_ascii(root.field("id")?.as_str()?, false).replace("urn:uuid:", "").replace("{", "").replace("}", "").replace("-", "")

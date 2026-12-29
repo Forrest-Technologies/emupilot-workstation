@@ -10,6 +10,7 @@ pub linear struct Vm {
     path: str,
     config: str,
     ports: Ports = Ports {},
+    switch_pending: bool = false,
 }
 
 pub fn Vm.socket(vm: Vm) -> str { "${vm.directory}/display" }
@@ -21,11 +22,18 @@ pub fn Vm.command(mut vm: Vm, operation: str) -> str
 
 fn Vm.execute(mut vm: Vm, operation: str, args: str) -> str
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    vm.request(operation, args, false)?
+}
+
+fn Vm.request(mut vm: Vm, operation: str, args: str, raw: bool) -> str
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if vm.switch_pending && operation != "transaction" && operation != "quit" { fail std.Malformed { at: 0 } }
+    vm.ports.rejected = false
     vm.seq += 1
     let id = vm.seq
     let name = std.json.encode(operation)
     vm.child.write_all("{\"execute\":$name,\"arguments\":$args,\"id\":$id}\n")?
-    response(mut vm.child, mut vm.pending, mut vm.ports, id)?
+    monitor_result(mut vm.child, mut vm.pending, mut vm.ports, id, raw)?
 }
 
 pub fn Vm.exited(mut vm: Vm) -> bool fails { std.sys.IoError } {
@@ -103,7 +111,7 @@ priv fn prepare_vars(folder: str, stem: str, share: str, arm: bool)
 }
 
 priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str) -> Result<Vm, str>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
     let log = "$directory/errors"
     let options = std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .File { path: log.clone() }, own_group: true, reset_sigpipe: true
@@ -118,6 +126,10 @@ priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, director
     if greeting.is_some() {
         let caps: Option<str> = try vm.command("qmp_capabilities")
         if caps.is_some() {
+            if (std.json.Cursor.new(config).opt_field("saved_state") ?? .None).is_some() && !(vm.wait_memory() ?? false) {
+                vm.close()
+                return .Err("QEMU could not resume the saved memory.")
+            }
             vm.restore_links() ?? {
                 vm.close()
                 return .Err("Could not restore the network adapter state.")
@@ -145,8 +157,12 @@ priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str
     let id = root.field("id")?.as_str()?
     let key = std.text.lower(id).replace("urn:uuid:", "").replace("{", "").replace("}", "").replace("-", "")
     if key != expected { return (std.sys.command(""), "The selected machine changed. Reopen its configuration.") }
-    if root.get_field("saved_state")? is .Some(saved) && !(try saved.as_null()).is_ok() {
-        return (std.sys.command(""), "A saved state must be resumed before a cold boot.")
+    if root.opt_field("saved_state")? is .Some(saved) {
+        let file = saved.field("file")?.as_str()?
+        if !snap_local(file) || (!file.ends_with(".vmss") && !file.ends_with(".vmsn")) ||
+           std.sys.Fs.lstat("${parent_dir(path)}/$file")?.kind != .File {
+            return (std.sys.command(""), "The saved memory file is unavailable.")
+        }
     }
     let arch = root.field("arch")?.as_str()?
     let firmware = root.field("firmware")?.as_str()?
@@ -180,7 +196,7 @@ priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str
 }
 
 pub fn start_vm(path: str, expected: str, hvf: bool, audio: str) -> Result<Vm, str>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
     let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
     let .Some(lock) = move guard else { return .Err("The virtual machine is already powered on.") }
     let id = new_uuid() ?? { lock.release(); return .Err("Cannot allocate a session identifier.") }

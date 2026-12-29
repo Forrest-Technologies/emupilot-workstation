@@ -2,6 +2,7 @@ namespace emupilot
 
 @derive(Copy)
 pub struct Ports {
+    rejected: bool = false,
     shutting_down: bool = false,
     guest_shutdown: bool = false,
     tools: bool = false,
@@ -30,6 +31,11 @@ fn Ports.event(mut ports: Ports, msg: std.json.Cursor) fails { std.json.Bad } {
 // QMP is line-delimited. Preserve partial messages and bytes following a reply.
 fn response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut ports: Ports, id: u64) -> str
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    monitor_result(mut child, mut pending, mut ports, id, false)?
+}
+
+fn monitor_result(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut ports: Ports, id: u64, raw: bool) -> str
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     while true {
         let end: u64 = 0
         while true {
@@ -46,7 +52,12 @@ fn response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut ports:
         }
         if (try msg.field("event")).is_ok() { ports.event(msg)?; continue }
         if msg.field("id")?.as_u64()? != id { fail std.Malformed { at: id } }
+        if msg.get_field("error")?.is_some() {
+            ports.rejected = true
+            fail std.Malformed { at: id }
+        }
         let answer = msg.field("return")?
+        if raw { return std.text.from_utf8_slice(answer.raw()?)? }
         if (try answer.as_str()) is .Ok(text) { return text.clone() }
         if (try answer.field("status")) is .Ok(status) { return status.as_str()? }
         return ""
