@@ -68,6 +68,7 @@ def check_geometry(preview, width, height, create=False):
         # See creation_geometry in crates/desktop/src/tests.rs. Test both
         # edges of controls while allowing for font metrics and corner radii.
         for x, y, span, depth in [(8, 69, 224, 28), (56, 106, 288, 21),
+                                  (116, 137, 40, 28), (116, 171, 44, 28), (116, 205, 40, 28),
                                   (8, 147, 100, 8), (8, 181, 100, 8), (8, 215, 100, 8),
                                   (8, 239, 100, 28), (8, 280, 14, 14), (129, 307, 37, 28),
                                   (8, 361, 303, 28), (8, 402, 14, 14),

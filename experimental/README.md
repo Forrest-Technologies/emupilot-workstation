@@ -9,6 +9,9 @@ In an extracted benchmark archive run `python3 compare.py` with Python 3.10 or n
 The macOS ARM64 archive also includes `./emupilot-blood`, a native Blood
 workstation preview. Choose Create a machine (Ctrl+N) to select a guest, adjust
 CPU, memory, storage and networking, and optionally attach an installation ISO.
+Type a value beside a slider to set CPU cores, memory in MiB or disk size
+in GiB. Valid values update immediately within the machine limits. Enter,
+Escape and leaving the field display the last valid bounded value.
 Create machine saves a new folder in the Blood workspace and opens the configuration.
 Creation requires qemu-img on PATH. It runs in a worker while the window shows
 Working… and pauses further actions, including closing, as Rust does.

@@ -16,9 +16,37 @@ fn change_guest(mut s: State, index: u64) {
     }
     next.iso = s.draft.iso.clone()
     s.draft = move next
+    s.number = .None
     s.ready = false
     focus_password(mut s, false)
     s.selected = index
+}
+
+pub struct NumberEdit {
+    control: u64,
+    value: str,
+}
+
+// Keep partial entry separate from the bounded values used for creation.
+fn type_number(mut s: State, control: u64, move value: str) {
+    if s.page != .Create || control > 2 || s.busy { return }
+    let cleaned = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let end = i + std.text.scalar_len(value.byte(i))
+        let part = value[i..end]
+        if !std.text.trim(part).is_empty() { cleaned.push(if part == "−" { "-" } else { part }) }
+        i = end
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(cleaned)
+    if parsed is .Some(num) && !std.f64.is_nan(num) {
+        let low = if control == 1 { 64u64 } else { 1u64 }
+        let high = match control { 0 => std.num.max(1, s.cpus), 1 => std.num.max(512, s.max_memory), _ => 2048u64 }
+        let bounded = if num <= low.to_f64() { low } else if num >= high.to_f64() { high }
+            else { std.f64.round(num).to_u64() }
+        edit(mut s, control, "$bounded")
+    }
+    s.number = .Some(NumberEdit { control, value: move value })
 }
 
 fn edit(mut s: State, control: u64, value: str) {
@@ -174,7 +202,7 @@ priv fn combo(mut v: ui.View<Msg>, d: emupilot.Draft, arm: bool, nic: bool) {
     }
 }
 
-priv fn slider(mut v: ui.View<Msg>, label: str, control: u64, value: u64, low: u64, high: u64) {
+priv fn slider(mut v: ui.View<Msg>, number: Option<NumberEdit>, label: str, control: u64, value: u64, low: u64, high: u64) {
     let log = control != 0
     let start = if log { std.f32.log2(low.to_f32()) } else { low.to_f32() }
     let end = if log { std.f32.log2(high.to_f32()) } else { high.to_f32() }
@@ -192,8 +220,17 @@ priv fn slider(mut v: ui.View<Msg>, label: str, control: u64, value: u64, low: u
             .Some(Msg.Change { control, value: "$n" })
         })
         v.describe_range(value.to_f32(), low.to_f32(), high.to_f32(), true, true)
-        v.row("value", ui.Box { w: .Fixed(if value < 1000 { 40.0 } else if value < 10000 { 44.0 } else { 54.0 }), h: .Fixed(28.0), align: .Center, justify: .Center, style: fill(mut v, PANEL) }) { mut v =>
-            text(mut v, "$value", 15.0, TEXT, ui.FACE_REGULAR)
+        let width = if value < 1000 { 40.0f32 } else if value < 10000 { 44.0f32 } else { 54.0f32 }
+        let shown = if number is .Some(n) && n.control == control { n.value.clone() } else { "$value" }
+        let style = v.style(ui.Style { bg: .Some(ink(PANEL)), color: .Some(ink(TEXT)),
+            pad: ui.Insets.xy(2.0, 0.0), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+        v.field("value", label, shown, ui.FieldSpec { w: .Fixed(width), h: .Fixed(28.0), style }) { move value =>
+            Msg.Number { control, value: move value }
+        }
+        v.on_key(.Enter, ui.Mods {}, .EndNumber { control, clear: true })
+        v.on_key(.Escape, ui.Mods {}, .EndNumber { control, clear: true })
+        v.on_input { move e =>
+            if e.kind is .Blur { .Send(.EndNumber { control, clear: false }) } else { .Pass }
         }
         text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR)
     }
@@ -230,9 +267,9 @@ fn create_page(mut v: ui.View<Msg>, s: State) {
         text(mut v, "Name", 15.0, TEXT, ui.FACE_REGULAR)
         v.field("input", "Name", d.name, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value => Msg.DraftName { value: move value } }
     }
-    slider(mut v, "CPU cores", 0, d.cores, 1, s.cpus)
-    slider(mut v, "Memory (MiB)", 1, d.memory, 64, s.max_memory)
-    slider(mut v, "Disk (GiB)", 2, d.gib, 1, 2048)
+    slider(mut v, s.number, "CPU cores", 0, d.cores, 1, s.cpus)
+    slider(mut v, s.number, "Memory (MiB)", 1, d.memory, 64, s.max_memory)
+    slider(mut v, s.number, "Disk (GiB)", 2, d.gib, 1, 2048)
     if !arm { buttons(mut v, "Firmware", d.firmware, 3, ["bios|BIOS", "uefi|UEFI", "uefi-secure|Secure Boot"]) }
     combo(mut v, d, arm, false)
     checkbox(mut v, "Compress disk", d.compressed, .Compressed { value: !d.compressed })
@@ -310,9 +347,32 @@ test "Create controls respond in workstation order and reject invalid names" {
     scene.input_with(mut state, .Up { x: 107.0, y: 154.0 }, draw, dispatch)
     assert state.draft.cores == 8
     let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 133.0, y: 154.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 133.0, y: 154.0 }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
+    scene.input_with(mut state, .Commit { text: "4" }, draw, dispatch)
+    assert state.draft.cores == 4
+    scene.input_with(mut state, .Key { key: .Escape }, draw, dispatch)
+    assert state.draft.cores == 4 && state.number.is_none()
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 133.0, y: 185.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 133.0, y: 185.0 }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
+    scene.input_with(mut state, .Commit { text: "1" }, draw, dispatch)
+    assert state.draft.memory == 64
+    scene.input_with(mut state, .Commit { text: "024" }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Enter }, draw, dispatch)
+    assert state.draft.memory == 1024 && state.number.is_none()
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 133.0, y: 219.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 133.0, y: 219.0 }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
+    scene.input_with(mut state, .Commit { text: "9999" }, draw, dispatch)
+    assert state.draft.gib == 2048
+    let _ = scene.step_with(state, mut window, font, draw)
     scene.input_with(mut state, .Down { x: 30.0, y: 288.0 }, draw, dispatch)
     scene.input_with(mut state, .Up { x: 30.0, y: 288.0 }, draw, dispatch)
-    assert state.draft.compressed
+    assert state.draft.compressed && state.number.is_none()
     let _ = scene.step_with(state, mut window, font, draw)
     scene.input_with(mut state, .Down { x: 100.0, y: 320.0 }, draw, dispatch)
     scene.input_with(mut state, .Up { x: 100.0, y: 320.0 }, draw, dispatch)
@@ -327,4 +387,20 @@ test "Create controls respond in workstation order and reject invalid names" {
     scene.input_with(mut state, .Down { x: 56.0, y: 406.0 }, draw, dispatch)
     scene.input_with(mut state, .Up { x: 56.0, y: 406.0 }, draw, dispatch)
     assert state.submitting
+}
+
+test "Create controls normalize typed sizes and keep invalid entry out of the machine" {
+    let state = State { page: .Create, cpus: 8, max_memory: 8192 }
+    type_number(mut state, 1, "2 048")
+    assert state.draft.memory == 2048
+    type_number(mut state, 1, "2e4")
+    assert state.draft.memory == 8192
+    type_number(mut state, 2, "22.7")
+    assert state.draft.gib == 23
+    type_number(mut state, 2, "oops")
+    assert state.draft.gib == 23
+    type_number(mut state, 2, "−3")
+    assert state.draft.gib == 1
+    type_number(mut state, 0, "10")
+    assert state.draft.cores == 8
 }

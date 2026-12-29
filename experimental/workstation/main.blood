@@ -18,6 +18,7 @@ pub enum Msg {
     Devices { index: u64, x: f32, y: f32 }, DeviceAction { index: u64, action: DeviceAction },
     Power { index: u64, op: Operation },
     PollCreation, Ready, User { value: str }, Password { value: str }, PasswordEdit { action: PasswordAction, extend: bool }, PasswordFocus { active: bool },
+    Number { control: u64, value: str }, EndNumber { control: u64, clear: bool },
     DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
     Install, Media { path: str, suggestion: Option<u64> }, Submit, Failed { reason: str },
     Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
@@ -56,6 +57,7 @@ pub struct State {
     close_after_stop: Option<Decision> = .None,
     hide: bool = false,
     hvf: bool = false,
+    number: Option<NumberEdit> = .None,
     draft: emupilot.Draft = emupilot.Draft {},
     cpus: u64 = 1,
     max_memory: u64 = 512,
@@ -467,7 +469,17 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.page = .Create
         },
         .DraftName { value } => s.draft.name = move value,
-        .Change { control, value } => edit(mut s, control, value),
+        .Number { control, value } => type_number(mut s, control, move value),
+        .EndNumber { control, clear } => {
+            if s.number is .Some(n) && n.control == control {
+                s.number = .None
+            }
+            if clear { cmds.focus(ui.Id.none()) }
+        },
+        .Change { control, value } => {
+            if control <= 2 { s.number = .None }
+            edit(mut s, control, value)
+        },
         .Compressed { value } => s.draft.compressed = value,
         .Ready => {
             s.ready = !s.ready
