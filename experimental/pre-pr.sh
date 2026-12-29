@@ -24,7 +24,7 @@ print(f"Passed on this host for {results['guest_profiles']} guest profiles, disk
 for case in ["vm-arm64", "vm-x64", "vm-arm64-reports", "vm-x64-reports", "saved-windows-xp", "saved-alpine-x64", "saved-alpine-arm64", "arm64-auto", "arm64-emulated", "arm64-hardware", "devices", "offline-devices", "inspector-monitor", "network", "disk", "create-disks", "draft", "packed", "packed-launch", "cloud-install", "cloud-packed", "storage", "import", "import-packed", "export", "disk-conversion", "store-changes", "clone", "delete-machine", "snapshot", "power-off-policy", "snapshot-memory", "suspend-resume", "auto-protect", "packed-live-merge", "snapshot-live-delete", "snapshot-live-clone"]:
     status = "passed" if case in results["live_qemu"] else "skipped, required tools, firmware or platform unavailable"
     print(f"- {case} {status}")
-print("Guest address ranking and local agent machine and folder decisions matched Rust on the shared fixtures.")
+print("Guest address ranking, fragmented QEMU agent network replies and local machine and folder decisions matched Rust.")
 print("Tools power frames and guest-agent requests matched Rust. Rejection, malformed reply and timeout cases passed.")
 print("File names and paths matched Rust. Nine simulated Tools sessions passed and Rust accepted the message transcripts.")
 print("Guest file routing and Desktop lookup matched Rust. Eight simulated QEMU guest-agent file sessions passed.")

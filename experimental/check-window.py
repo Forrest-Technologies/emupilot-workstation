@@ -294,7 +294,7 @@ def check_agents(program, source, reference=None):
             rules = {"enabled": enabled, "operate": policy, "machines": {machines[1]["id"]: {"operate": "deny"}}}
             prefs.write_text(json.dumps({"agents": rules}))
             # Vulkan waits between frames. Metal drains simulated frames immediately.
-            frames = "300000" if sys.platform == "darwin" else "240"
+            frames = "300000" if sys.platform == "darwin" else "720"
             cmd = [program, "--headless-render", home / "test.png", "--frames", frames]
             with subprocess.Popen(cmd, cwd=home, env=env, stdin=subprocess.DEVNULL) as desktop:
                 try:
@@ -354,8 +354,12 @@ def check_agents(program, source, reference=None):
                                         relay.terminate()
                     else:
                         messages.append(read)
-                    reply = subprocess.run([program, "mcp"], cwd=home, env=env, check=True, timeout=10,
+                    reply = subprocess.run([program, "mcp"], cwd=home, env=env, check=False, timeout=10,
                                            input="".join(json.dumps(m)+"\n" for m in messages), capture_output=True, text=True)
+                    if reply.returncode:
+                        raise ValueError(f"MCP relay failed for {enabled=} {policy=}, desktop exit={desktop.poll()}, "
+                                         f"socket={path.is_socket()}, replies={len(reply.stdout.splitlines())}, "
+                                         f"stderr={reply.stderr.strip()}")
                     answers = [json.loads(line) for line in reply.stdout.splitlines()]
                     hello, listing = [row["result"] for row in answers[:2]]
                     if enabled and policy == "allow":
@@ -424,7 +428,7 @@ def check_agents(program, source, reference=None):
                                 content["text"] = json.loads(content["text"])
                         if listing != original[1]:
                             raise ValueError(f"MCP inventory differs from Rust: {listing} vs {original[1]}")
-                    desktop.wait(timeout=120)
+                    desktop.wait(timeout=180)
                     if desktop.returncode or path.exists():
                         raise ValueError("MCP socket was not released")
                 finally:

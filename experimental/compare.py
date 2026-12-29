@@ -230,7 +230,7 @@ def compare_drafts():
                     raise ValueError(f"{mode} left files after a partial qemu-img write")
 
 
-def agent_sync(conn, stream):
+def agent_sync(conn, stream, command="guest-ping"):
     if stream.read(1) != b"\xff":
         raise ValueError("Missing sync delimiter")
     sync = json.loads(stream.readline(4096))
@@ -240,8 +240,8 @@ def agent_sync(conn, stream):
     conn.sendall(b'partial\xff{"return":-1}\n\xff{"ret')
     time.sleep(0.005)
     conn.sendall(b'urn":' + str(token).encode() + b'}\n')
-    if json.loads(stream.readline(4096)) != {"execute": "guest-ping"}:
-        raise ValueError("Missing agent ping")
+    if json.loads(stream.readline(4096)) != {"execute": command}:
+        raise ValueError(f"Missing agent command {command}")
 
 
 def power_exchange(program, channel, mode, case="ok"):
@@ -296,7 +296,41 @@ def power_exchange(program, channel, mode, case="ok"):
                     proc.wait()
 
 
+def agent_addresses(program, interfaces):
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(Path(tmp) / "guest.sock"))
+        server.listen(1)
+        server.settimeout(8)
+        with subprocess.Popen([program, "agent-addresses"], cwd=tmp, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                conn, _ = server.accept()
+                with conn, conn.makefile("rb") as stream:
+                    conn.settimeout(8)
+                    agent_sync(conn, stream, "guest-network-get-interfaces")
+                    data = json.dumps({"return": interfaces}).encode() + b"\n"
+                    conn.sendall(data[:-2])
+                    time.sleep(0.005)
+                    conn.sendall(data[-2:])
+                output, errors = proc.communicate(timeout=8)
+                if proc.returncode or errors:
+                    raise ValueError(f"{program.name} failed to read agent interfaces")
+                return json.loads(output)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+
 def compare_agent_policy():
+    for interfaces in [
+        [], [None, {}, {"ip-addresses": 2}, {"ip-addresses": [None, {"ip-address": 42}]}],
+        [{"ip-addresses": [{"ip-address": ip} for ip in group]} for group in
+         [["::1", "10.0.2.15", "fe80::1%eth0", "2001:db8::4"], ["10.0.2.15", "192.168.1.1", "bad"]]],
+    ]:
+        reference, actual = [agent_addresses(program, interfaces) for program in PROGRAMS]
+        if actual != reference:
+            raise ValueError(f"Agent interface addresses differ: {actual} vs {reference}")
     for addresses in [
         [], ["127.1.2.3", "0.0.0.0", "169.254.9.2", "::", "::1", "fe80::a%en1", "febf::3", "bad"],
         ["2001:DB8:0:0::9%eth0", "10.1.1.1", "10.1.1.1", "192.168.2.1", "10.1.1.1", "2001:db8::9"],

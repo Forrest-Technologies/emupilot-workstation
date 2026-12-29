@@ -20,13 +20,16 @@ linear struct Live {
     file_link: Vec<emupilot.GuestLink>,
     file_route: FileRoute = .None,
     listed_on_agent: bool = false,
+    queries: Vec<emupilot.Agent>,
+    next_addresses: u64 = 0,
     agent_generation: u64 = 0,
     next_probe: u64 = 0,
     generation: u64 = 0,
 }
 
 fn Live.close(move live: Live) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
-    let Live { vm, display, pending, tools, syncing, file_link, clipboard, .. } = move live
+    let Live { vm, display, pending, tools, syncing, file_link, clipboard, queries, .. } = move live
+    queries.drain_with { move agent => agent.close() }
     clipboard.close()
     syncing.drain_with { move agent => agent.close() }
     file_link.drain_with { move link => link.close() }
@@ -63,7 +66,7 @@ fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
             state.machines[index].hardware = emupilot.hardware(vm.config) ?? state.machines[index].hardware
             state.machines[index].options = emupilot.machine_options(vm.config) ?? state.machines[index].options
             sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>(), tools: Vec.new<emupilot.GuestLink>(),
-                clipboard: ClipboardQueue { images: Vec.new<ImageCopy>() }, syncing: Vec.new<emupilot.Agent>(), file_link: Vec.new<emupilot.GuestLink>() })
+                queries: Vec.new<emupilot.Agent>(), clipboard: ClipboardQueue { images: Vec.new<ImageCopy>() }, syncing: Vec.new<emupilot.Agent>(), file_link: Vec.new<emupilot.GuestLink>() })
             state.machines[index].power = .Running
         },
     }
@@ -176,6 +179,7 @@ priv fn request_power(mut live: Live, reboot: bool) -> str
         return ""
     }
     if agent {
+        cancel_query(mut live)
         let connection: Option<emupilot.Agent> = try emupilot.agent_start("$prefix.qga", reboot)
         if move connection is .Some(pending) {
             live.pending.push(move pending)
@@ -198,7 +202,44 @@ priv fn poll_agent(mut live: Live) -> str needs { std.sys.Net, std.sys.Clock } {
     fallback(mut live, reboot)
 }
 
-priv fn poll_tools(mut live: Live, foreground: bool) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn cancel_query(mut live: Live) needs { std.sys.Net } {
+    if (try live.queries.pop()) is .Ok(client) { client.close() }
+}
+
+// QEMU accepts only one agent connection. Power and file requests take
+// priority, and every replacement starts with a fresh sync delimiter.
+priv fn poll_addresses(mut live: Live, mut m: Machine, lost: bool)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    if lost {
+        cancel_query(mut live)
+        live.next_addresses = now + 1000000000
+        return
+    }
+    if !files_idle(m) || live.file_route == .Agent || !live.pending.is_empty() {
+        cancel_query(mut live)
+        return
+    }
+    if live.queries.is_empty() {
+        if now < live.next_addresses { return }
+        live.next_addresses = now + 15000000000
+        let prefix = live.vm.socket()
+        let client = emupilot.agent_start("$prefix.qga", false) ?? { return }
+        client.network = true
+        live.queries.push(move client)
+    }
+    let result: Option<bool> = try live.queries[0].ready()
+    if result == .Some(false) { return }
+    let .Ok(client) = try live.queries.pop() else { return }
+    defer client.close()
+    if result == .Some(true) && m.identity.addresses != client.addresses {
+        m.identity.addresses = client.addresses.clone()
+        m.identity.revision += 1
+        if !live.tools.is_empty() { live.tools[0].identity = m.identity.clone() }
+    }
+}
+
+priv fn poll_tools(mut live: Live, foreground: bool, identity: emupilot.GuestIdentity) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if live.vm.ports.generation != live.generation {
         if (try live.tools.pop()) is .Ok(link) { link.close() }
@@ -209,7 +250,10 @@ priv fn poll_tools(mut live: Live, foreground: bool) -> bool needs { std.sys.Fs,
         live.next_probe = now + 2000000000
         let prefix = live.vm.socket()
         let result = try emupilot.open_tools("$prefix.ftt", workstation_version())
-        if move result is .Ok(link) { live.tools.push(move link) }
+        if move result is .Ok(link) {
+            link.identity = identity.clone()
+            live.tools.push(move link)
+        }
     }
     if live.tools.is_empty() { return false }
     let allowed = live.vm.ports.tools && (live.vm.clipboard_allowed() ?? false)
@@ -381,7 +425,7 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
         }
         let generation = sessions[i].generation
         let foreground = runner.window(MAIN) is .Some(info) && accepts_clipboard(state, index, info.focused)
-        let enabled = poll_tools(mut sessions[i], foreground)
+        let enabled = poll_tools(mut sessions[i], foreground, state.machines[index].identity)
         state.machines[sessions[i].index].tools_ready = !sessions[i].tools.is_empty() && sessions[i].tools[0].ready
         state.machines[index].emulated = sessions[i].vm.accelerator == "tcg"
         state.machines[index].agent_ready = sessions[i].vm.ports.agent
@@ -390,8 +434,6 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
             if generation != sessions[i].generation || state.machines[index].identity.revision != identity.revision {
                 state.machines[index].identity = identity.clone()
             }
-        } else if state.machines[index].identity.revision != 0 {
-            state.machines[index].identity = emupilot.GuestIdentity {}
         }
         update_mirrors(mut runner, mut state, mut sessions[i])
         let lost_tools = generation != sessions[i].generation || sessions[i].tools.is_empty()
@@ -421,6 +463,7 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
         let ports = sessions[i].vm.ports
         let lost_agent = sessions[i].agent_generation != ports.agent_generation || !ports.agent
         sessions[i].agent_generation = ports.agent_generation
+        poll_addresses(mut sessions[i], mut state.machines[index], lost_agent)
         let stale = if sessions[i].listed_on_agent { lost_agent } else { lost_tools }
         if !files_idle(state.machines[index]) || sessions[i].file_route != .None ||
             (!state.machines[index].files.folder.is_empty() && stale) {

@@ -51,7 +51,9 @@ pub linear struct Agent {
     reboot: bool,
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     marked: bool = false,
-    ping: bool = false,
+    requested: bool = false,
+    network: bool = false,
+    addresses: Vec<str> = [],
     skipped: u64 = 0,
     scanned: u64 = 0,
 }
@@ -95,17 +97,19 @@ pub fn Agent.ready(mut a: Agent) -> bool needs { std.sys.Clock, std.sys.Net }
                 document.skip_value()?
                 if !document.at_end() { fail std.Malformed { at: end } }
                 let reply = std.json.Cursor.new(line)
-                if a.ping {
+                if a.requested {
                     if reply.get_field("error")?.is_some() { fail std.Malformed { at: end } }
-                    let _ = reply.field("return")?
+                    let result = reply.field("return")?
+                    if a.network { a.addresses = interface_addresses(result) }
                     return true
                 }
                 if (try { reply.field("return")?.as_u64()? }) is .Ok(value) && value == a.token {
                     if !a.rx.is_empty() { fail std.Malformed { at: end } }
+                    let command = if a.network { "guest-network-get-interfaces" } else { "guest-ping" }
                     let ping = std.bytes.Bytes.new()
-                    ping.push_str("{\"execute\":\"guest-ping\"}\n")
+                    ping.push_str("{\"execute\":\"$command\"}\n")
                     send_packet(a.fd, ping)?
-                    a.ping = true
+                    a.requested = true
                 } else { a.marked = false }
                 continue
             }
@@ -120,6 +124,26 @@ pub fn Agent.ready(mut a: Agent) -> bool needs { std.sys.Clock, std.sys.Net }
         if count == 0 { fail std.Malformed { at: 0 } }
     }
     false
+}
+
+priv fn interface_addresses(result: std.json.Cursor) -> Vec<str> {
+    let values = Vec.new<str>()
+    let interfaces = result
+    while (try interfaces.next_elem()) is .Ok(.Some(item)) {
+        let .Ok(ips) = try item.field("ip-addresses") else { continue }
+        while (try ips.next_elem()) is .Ok(.Some(entry)) {
+            if (try { entry.field("ip-address")?.as_str()? }) is .Ok(ip) { values.push(move ip) }
+        }
+    }
+    let info = GuestIdentity {}
+    ranked_addresses(mut info, values)
+    move info.addresses
+}
+
+test "Guest agent ignores missing and malformed interface fields" {
+    let reply = std.json.Cursor.new(r#"[null,{},{"ip-addresses":1},{"ip-addresses":[null,{"ip-address":42},{"ip-address":"10.0.2.15"},{"ip-address":"::1"}]}]"#)
+    let ips = interface_addresses(reply)
+    assert ips.len() == 1 && ips[0] == "10.0.2.15"
 }
 
 // Send on the synchronized channel. A replacement client may have joined
@@ -139,4 +163,33 @@ test "Guest software must open its side of a port" {
     assert !guest_port(adjacent, "tools-port")
     assert guest_port(adjacent, "qga-port")
     assert guest_port(tree.replace("guest off", "guest on"), "tools-port")
+}
+
+test "Dropping a partial address reply closes its connection before a fresh exchange" {
+    provide { std.sys.Host } {
+        for pass in 0..2 {
+            let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            {
+                let a = Agent { fd, token: 17, started: std.sys.Clock.now(), reboot: false, network: true }
+                defer a.close()
+                let greeting = std.bytes.Bytes.new()
+                greeting.push_byte(255)
+                greeting.push_str("{\"return\":17}\n")
+                send_packet(peer, greeting)?
+                assert !a.ready()?
+                let request = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_upto(peer, mut request, 256)? > 0
+                assert std.text.from_utf8_lossy(request.view_of()) == "{\"execute\":\"guest-network-get-interfaces\"}\n"
+                std.sys.Net.send(peer, "{\"return\":[{\"ip-addresses\":[")?
+                assert !a.ready()? && a.addresses.is_empty()
+                if pass == 1 {
+                    std.sys.Net.send(peer, "{\"ip-address\":\"10.0.2.15\"}]}]}\n")?
+                    assert a.ready()? && a.addresses.len() == 1 && a.addresses[0] == "10.0.2.15"
+                }
+            }
+            let request = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(peer, mut request, 256)? == 0
+        }
+    }
 }

@@ -377,6 +377,11 @@ fn main() {
         }
         #[cfg(unix)]
         "agent-inventory" => inventory_reference(text()),
+        #[cfg(unix)]
+        "agent-addresses" => {
+            let agent = emupilot_machine::guest::Agent(std::path::Path::new("guest.sock"));
+            print!("{}", serde_json::to_string(&agent.addresses().unwrap()).unwrap());
+        }
         "guest-addresses" => {
             let frame: serde_json::Value = serde_json::from_str(text()).unwrap();
             let ips = serde_json::from_value(frame["ips"].clone()).unwrap();

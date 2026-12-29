@@ -14,6 +14,11 @@ read prompts for one-time approval. Deny hides the machine. Disable agent access
 to hide all machines. Blood disables access after setting damaged preferences
 aside.
 
+The machine summary uses addresses from Tools and the QEMU guest agent. After
+the agent opens its port, Blood waits one second before the first query and
+polls every 15 seconds. Power and file operations take priority. A failed
+query leaves the last known addresses in place until the VM shuts down.
+
 Desktop launches rotate the previous QEMU log. During a session the application
 reads the private stderr file and saves it with the command header on shutdown.
 If archiving fails, it retains the private file and reports its path. Blood

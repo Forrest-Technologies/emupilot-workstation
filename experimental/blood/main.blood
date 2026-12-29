@@ -80,6 +80,14 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "agent-addresses" {
+        let agent = agent_start("guest.sock", false)?
+        defer agent.close()
+        agent.network = true
+        while !agent.ready()? { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Stdio.write_out(std.json.encode(agent.addresses))?
+        return
+    }
     if mode == "guest-addresses" {
         let info = GuestIdentity {}
         guest_addresses(mut info, input.view_of())?

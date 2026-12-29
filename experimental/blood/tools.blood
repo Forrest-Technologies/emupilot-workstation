@@ -39,11 +39,16 @@ fn guest_addresses(mut info: GuestIdentity, header: [u8]) fails { std.json.Bad }
     let check = root
     check.skip_value()?
     if !check.at_end() { return }
+    let ips = root.field("ips")?
+    let values = Vec.new<str>()
+    while ips.next_elem()? is .Some(ip) { values.push(ip.as_str()?) }
+    ranked_addresses(mut info, values)
+}
+
+fn ranked_addresses(mut info: GuestIdentity, values: Vec<str>) {
     let v4 = Vec.new<str>()
     let v6 = Vec.new<str>()
-    let ips = root.field("ips")?
-    while ips.next_elem()? is .Some(ip) {
-        let name = ip.as_str()?
+    for name in values {
         let pieces = name.split("%")
         if pieces.is_empty() { continue }
         let .Ok(addr) = try std.sys.IpAddr.parse(pieces[0]) else { continue }
