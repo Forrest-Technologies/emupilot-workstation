@@ -8,7 +8,7 @@ pub enum Msg {
     Export { index: u64, disk: Option<str> },
     Dropdown { index: u64, rect: ui.Rect },
     Hardware { index: u64, edit: emupilot.HardwareEdit },
-    Fullscreen,
+    Fullscreen, StretchGuest { mode: Stretch }, FitGuest, FitWindow,
     MachineSettings { index: u64 }, Options { index: u64, value: emupilot.MachineOptions },
     Snapshots { index: u64 }, SnapshotName { value: str },
     Snapshot { index: u64, action: emupilot.SnapAction, id: str },
@@ -45,6 +45,8 @@ pub struct State {
     device_action: Option<(u64, DeviceAction)> = .None,
     console: Console = Console {},
     capture: Capture = Capture {},
+    stretch: Stretch = .KeepAspect,
+    fit: Option<(u64, Fit)> = .None,
     displayed: Option<u64> = .None,
     operation: Option<(u64, Operation)> = .None,
     decision: Option<Decision> = .None,
@@ -377,7 +379,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         },
         .Options { index, value } => {
-            if s.viewing == .Some(index) && (s.page == .MachineSettings || s.page == .Machine) {
+            if s.viewing == .Some(index) && (s.page == .MachineSettings || s.page == .Machine || old == .Some(2)) {
                 s.option_edit = .Some((index, value))
             }
         },
@@ -400,6 +402,9 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 cmds.focus(guest_focus())
             }
         },
+        .StretchGuest { mode } => { s.stretch = mode; s.save_preferences = true },
+        .FitGuest => { if s.viewing is .Some(i) { s.fit = .Some((i, .Guest)) } },
+        .FitWindow => { if s.viewing is .Some(i) { s.fit = .Some((i, .Window)) } },
         .CaptureOptions { value } => { s.capture = value; s.save_preferences = true },
         .Files { index } => {
             if index < s.machines.len() && s.machines[index].power.is_live() {
@@ -923,4 +928,25 @@ test "Guest focus, host escape shortcuts and capture preferences in the desktop 
     scene.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw, dispatch)
     scene.input_with(mut s, .Key { key: .Char { ch: 'w' } }, draw, dispatch)
     assert s.search == "w" && !s.console.grab
+}
+
+test "Guest View menu selects fit and saves stretch separately from Autofit" {
+    let s = State { machines: [Machine { name: "VM", path: "test.ftvm", status: "", power: .Running }],
+        page: .Machine, viewing: .Some(0), tabs: [0], displayed: .Some(0) }
+    let commands = ui.Cmds.new<Msg>()
+    on(mut s, .Menu { index: 2 }, mut commands)
+    on(mut s, .FitGuest, mut commands)
+    assert s.fit == .Some((0, .Guest)) && s.menu.is_none() && s.option_edit.is_none()
+    on(mut s, .FitWindow, mut commands)
+    assert s.fit == .Some((0, .Window))
+    on(mut s, .StretchGuest { mode: .None }, mut commands)
+    assert s.save_preferences && s.stretch == .None && s.option_edit.is_none()
+    let scene = ui.Scene.open<Msg>(768, 1180.0, 780.0)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    on(mut s, .Menu { index: 2 }, mut commands)
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 158.0, y: 266.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 158.0, y: 266.0 }, draw, dispatch)
+    assert s.menu == .Some(14)
 }

@@ -78,7 +78,7 @@ priv fn workspace_content(mut v: ui.View<Msg>, s: State) {
 }
 
 fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
-    let positions: Vec<f32> = [39.0, 75.0, 114.0, 159.0, 193.0, 237.0, 12.0, 12.0, 12.0, 8.0, 8.0, 8.0, 8.0, 8.0]
+    let positions: Vec<f32> = [39.0, 75.0, 114.0, 159.0, 193.0, 237.0, 12.0, 12.0, 12.0, 8.0, 8.0, 8.0, 8.0, 8.0, 114.0]
     let style = v.style(ui.Style { bg: .Some(ink(PANEL)), radius: 5.0 })
     v.rect("dismiss", ui.Box { h: .Fill })
     v.on_click(.Dismiss)
@@ -104,6 +104,15 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                     button(mut v, "Machines     F9", s.sidebar, .Sidebar)
                     button(mut v, "Tabs", s.show_tabs, .Tabs)
                     button(mut v, "Status Bar", s.show_status, .Status)
+                    if s.viewing is .Some(i) && s.machines[i].power.is_live() {
+                        button(mut v, "Console View", false, .Open { index: i })
+                        button(mut v, "Fit Guest Now", false, .FitGuest)
+                        button(mut v, "Fit Window Now", false, .FitWindow)
+                        let opts = s.machines[i].options
+                        checkbox(mut v, "Autofit Guest", opts.autofit, .Options { index: i,
+                            value: emupilot.MachineOptions { autofit: !opts.autofit, ..opts } })
+                    }
+                    selector(mut v, "Stretch Guest", 14)
                     button(mut v, "Full screen    Ctrl+Alt+Enter", s.fullscreen, .Fullscreen)
                 },
                 3 => {
@@ -123,6 +132,11 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                             button(mut v, guest_name(profiles[i]), i == s.selected, .Select { index: i })
                         }
                     }
+                },
+                14 => {
+                    button(mut v, "One pixel per pixel", s.stretch == .None, .StretchGuest { mode: .None })
+                    button(mut v, "Keep aspect ratio", s.stretch == .KeepAspect, .StretchGuest { mode: .KeepAspect })
+                    button(mut v, "Fill window", s.stretch == .Free, .StretchGuest { mode: .Free })
                 },
                 13 => {
                     v.scroll("saved", ui.Box { w: .Fixed(220.0), h: .Fixed(120.0) }) { mut v =>

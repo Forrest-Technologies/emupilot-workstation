@@ -167,13 +167,13 @@ def check_window():
                         host_only=dict(base="192.168.81.0", dhcp_first=128), segments=[])
         if initial != dict(library=[local], open_tabs=[], show_library=True, show_status_bar=True,
                            reopen_tabs=True, on_close="ask", networks=defaults,
-                           grab_on_motion=True, grab_on_click=True, grab_on_key=True):
+                           stretch="keep-aspect", grab_on_motion=True, grab_on_click=True, grab_on_key=True):
             raise ValueError("Unexpected fresh workspace")
         production.write_bytes(b"production preferences must stay untouched")
         initial.update(library=[external, local, str(root / "missing.ftvm")],
                        open_tabs=[external, local, external, str(root / "missing.ftvm")],
                        show_library=False, show_status_bar=False, on_close="run-in-background",
-                       grab_on_motion=False, grab_on_click=False, grab_on_key=False,
+                       stretch="free", grab_on_motion=False, grab_on_click=False, grab_on_key=False,
                        networks=dict(nat=dict(base="172.31.3.0", dhcp_first=239),
                                      host_only=dict(base="10.0.1.0", dhcp_first=4), segments=["Lab, A", "Étage"]))
         prefs.write_text(json.dumps(initial))

@@ -74,7 +74,11 @@ sparse VMDK, VDI and VHDX sources are also supported. Keep the source
 unchanged during conversion. Packed disks, external data files and split VMDKs
 remain unsupported. Single-disk export needs a destination with hard links.
 
-Full screen (Ctrl+Alt+Enter) keeps the console controls visible. Autofit
+Full screen (Ctrl+Alt+Enter) keeps the console controls visible. Under View,
+Stretch Guest keeps the aspect ratio by default. Fill window stretches both
+axes. One pixel per pixel centers the guest and clips any excess at the edges.
+Fit Window Now resizes the workstation around the guest. Fit Guest Now makes
+a single resolution request even with automatic fitting disabled. Autofit
 requests a resolution through EmuPilot Tools and, when supported, the RFB
 server. The guest decides whether to accept it. Display scaling is saved
 for seamless mode, which the Blood preview does not yet implement.

@@ -1,6 +1,7 @@
 namespace workstation
 
 struct Session {
+    stretch: Stretch = .KeepAspect,
     capture: Capture = Capture {},
     networks: emupilot.Networks = emupilot.Networks {},
     library: Vec<str> = [],
@@ -53,6 +54,10 @@ priv fn decode_session(raw: [u8]) -> Session fails { std.json.Bad, std.Malformed
     cursor.skip_value()?
     if !cursor.at_end() { fail std.Malformed { at: 0 } }
     Session {
+        stretch: match root.str_or("stretch", "keep-aspect")? {
+            "none" => .None, "keep-aspect" => .KeepAspect, "free" => .Free,
+            _ => { fail std.Malformed { at: 0 } },
+        },
         capture: Capture {
             motion: root.bool_or("grab_on_motion", true)?,
             click: root.bool_or("grab_on_click", true)?,
@@ -83,6 +88,8 @@ fn encode_session(s: State) -> str {
     let paths = std.json.encode(library)
     let open = std.json.encode(tabs)
     let doc = "{\"library\":$paths,\"open_tabs\":$open,"
+    let stretch = match s.stretch { .None => "none", .KeepAspect => "keep-aspect", .Free => "free" }
+    doc.push("\"stretch\":\"$stretch\",")
     doc.push("\"grab_on_motion\":${s.capture.motion},\"grab_on_click\":${s.capture.click},\"grab_on_key\":${s.capture.key},")
     doc.push("\"on_close\":${std.json.encode(s.on_close.code())},")
     doc.push("\"networks\":${encode_networks(s.networks)},")
@@ -91,6 +98,7 @@ fn encode_session(s: State) -> str {
 }
 
 priv fn restore_tabs(mut s: State, prefs: Session) {
+    s.stretch = prefs.stretch
     s.capture = prefs.capture
     s.networks = prefs.networks.clone()
     s.sidebar = prefs.sidebar
@@ -192,4 +200,14 @@ test "Close preferences default to asking and preserve the selected policy" {
     }
     let unknown: Option<Session> = try decode_session(r#"{"on_close":"unknown"}"#)
     assert unknown.is_none()
+}
+
+test "Guest stretch defaults to aspect fit and persists independently of tab restoration" {
+    assert decode_session("{}")?.stretch == .KeepAspect
+    for mode in [Stretch.None, Stretch.KeepAspect, Stretch.Free] {
+        let saved = decode_session(encode_session(State { stretch: mode, reopen: false }))?
+        let state = State {}
+        restore_tabs(mut state, saved)
+        assert state.stretch == mode && !state.reopen
+    }
 }

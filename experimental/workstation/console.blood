@@ -7,7 +7,24 @@ pub enum GuestInput {
     Pointer { x: u64, y: u64, buttons: u8 },
 }
 
+@derive(Copy, Eq)
+pub enum Stretch { None, KeepAspect, Free }
+
+@derive(Copy, Eq)
+pub enum Fit { Guest, Window }
+
+@derive(Copy, Eq)
+pub struct Crop {
+    x: u64 = 0,
+    y: u64 = 0,
+    width: u64 = 0,
+    height: u64 = 0,
+}
+
 pub struct Console {
+    crop: Crop = Crop {},
+    viewport: Option<(f32, f32, f32, Stretch)> = .None,
+    scale: f32 = 1.0,
     image: ui.ImageId = ui.ImageId.none(),
     width: u64 = 0,
     height: u64 = 0,
@@ -61,31 +78,42 @@ fn route_console(mut s: State, move event: ConsoleEvent, mut cmds: ui.Cmds<Msg>)
 
 pub struct ConsoleEvent { input: ui.InputEvent }
 
-priv fn rgba_frame(pixels: [u8]) -> Vec<u8> {
-    let rgba = Vec.with_capacity<u8>(pixels.len())
-    for i in 0..(pixels.len() / 4) {
-        let at = i * 4
-        rgba.push(pixels[at + 2])
-        rgba.push(pixels[at + 1])
-        rgba.push(pixels[at])
-        // RFB's unused high byte is not a reliable alpha channel.
-        rgba.push(255)
+fn guest_crop(mode: Stretch, width: u64, height: u64, w: f32, h: f32, scale: f32) -> Crop {
+    if mode != .None || scale <= 0.0 { return Crop { width, height } }
+    let cw = if w <= 0.0 { 0 } else { std.num.min(width, (w * scale).to_u64()) }
+    let ch = if h <= 0.0 { 0 } else { std.num.min(height, (h * scale).to_u64()) }
+    Crop { x: (width - cw) / 2, y: (height - ch) / 2, width: cw, height: ch }
+}
+
+priv fn rgba_frame(pixels: [u8], width: u64, crop: Crop) -> Vec<u8> {
+    let rgba = Vec.with_capacity<u8>(crop.width * crop.height * 4)
+    for y in 0..crop.height {
+        let row = ((crop.y + y) * width + crop.x) * 4
+        for x in 0..crop.width {
+            let at = row + x * 4
+            rgba.push(pixels[at + 2])
+            rgba.push(pixels[at + 1])
+            rgba.push(pixels[at])
+            // RFB's unused high byte is not a reliable alpha channel.
+            rgba.push(255)
+        }
     }
     move rgba
 }
 
-fn upload_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut c: Console, pixels: [u8], width: u64, height: u64)
+fn upload_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut c: Console, frame: emupilot.Screen, crop: Crop)
     needs { ui.WindowHost } {
-    if width == 0 || height == 0 || pixels.len() % 4 != 0 ||
-        pixels.len() / 4 / width != height || pixels.len() / 4 % width != 0 { return }
+    if crop.width == 0 || crop.height == 0 || crop.x + crop.width > frame.width ||
+        crop.y + crop.height > frame.height || frame.pixels.len() != frame.width * frame.height * 4 { return }
     let _ = runner.with_window(ui.app.MAIN) { mut window =>
-        let rgba = rgba_frame(pixels)
-        let image = if c.image.is_none() { window.upload_image(rgba, width, height) }
-            else { window.replace_image(c.image, rgba, width, height) }
+        let rgba = rgba_frame(frame.pixels, frame.width, crop)
+        let image = if c.image.is_none() { window.upload_image(rgba, crop.width, crop.height) }
+            else { window.replace_image(c.image, rgba, crop.width, crop.height) }
         if !image.is_none() {
             c.image = image
-            c.width = width
-            c.height = height
+            c.width = crop.width
+            c.height = crop.height
+            c.crop = crop
         }
     }
 }
@@ -104,7 +132,7 @@ priv fn guest_size(w: f32, h: f32, width: u64, height: u64) -> ui.Size {
     ui.Size { w: width.to_f32() * scale, h: height.to_f32() * scale }
 }
 
-priv fn available(s: State, width: f32, height: f32, controls_height: f32) -> (f32, f32) {
+fn available(s: State, width: f32, height: f32, controls_height: f32) -> (f32, f32) {
     if !s.chrome() { return (width - 16.0, height - 16.0 - controls_height) }
     let w = width - (if s.sidebar { s.panel } else { 0.0 }) - 16.0
     let h = height - 50.0 - controls_height - (if s.show_tabs { 32.0 } else { 0.0 }) -
@@ -116,7 +144,11 @@ fn console_view(mut v: ui.View<Msg>, s: State, controls_height: f32) {
     let (w, h) = available(s, v.width(), v.height(), controls_height)
     v.col("console", ui.Box { h: .Fill, align: .Center, justify: .Center, style: fill(mut v, 0) }) { mut v =>
         if !s.console.image.is_none() && w > 0.0 && h > 0.0 {
-            let size = guest_size(w, h, s.console.width, s.console.height)
+            let size = match s.stretch {
+                .KeepAspect => guest_size(w, h, s.console.width, s.console.height),
+                .Free => ui.Size { w, h },
+                .None => ui.Size { w: s.console.width.to_f32() / s.console.scale, h: s.console.height.to_f32() / s.console.scale },
+            }
             v.image("guest", size, s.console.image)
             v.on_input({ move input =>
                 if input.mods.ctrl && input.mods.opt &&
@@ -217,8 +249,8 @@ fn console_event(mut c: Console, move event: ConsoleEvent) {
         .Move => {},
         .Wheel { dy, .. } => {
             if dy != 0.0 {
-                c.x = guest_coord(e.x, e.rect.w, c.width)
-                c.y = guest_coord(e.y, e.rect.h, c.height)
+                c.x = c.crop.x + guest_coord(e.x, e.rect.w, c.width)
+                c.y = c.crop.y + guest_coord(e.y, e.rect.h, c.height)
                 pointer(mut c, c.buttons | (if dy < 0.0 { 8u8 } else { 16u8 }))
                 pointer(mut c, c.buttons)
             }
@@ -226,8 +258,8 @@ fn console_event(mut c: Console, move event: ConsoleEvent) {
         _ => {},
     }
     if e.kind is .Down { .. } || e.kind is .Up { .. } || e.kind is .Move {
-        c.x = guest_coord(e.x, e.rect.w, c.width)
-        c.y = guest_coord(e.y, e.rect.h, c.height)
+        c.x = c.crop.x + guest_coord(e.x, e.rect.w, c.width)
+        c.y = c.crop.y + guest_coord(e.y, e.rect.h, c.height)
         pointer(mut c, c.buttons)
         // Pointer capture can defer Leave until after the last button is up.
         if c.hovering && c.buttons == 0 && e.kind is .Up { .. } &&
@@ -238,7 +270,7 @@ fn console_event(mut c: Console, move event: ConsoleEvent) {
 }
 
 test "Guest frame is opaque RGBA and fits both wide and tall containers" {
-    assert rgba_frame([1u8, 2, 3, 0, 4, 5, 6, 255]) == [3u8, 2, 1, 255, 6, 5, 4, 255]
+    assert rgba_frame([1u8, 2, 3, 0, 4, 5, 6, 255], 2, Crop { width: 2, height: 1 }) == [3u8, 2, 1, 255, 6, 5, 4, 255]
     let wide = guest_size(800.0, 300.0, 640, 480)
     let tall = guest_size(400.0, 800.0, 640, 480)
     assert wide.w == 400.0 && wide.h == 300.0
@@ -301,32 +333,79 @@ priv fn fit_size(w: f32, h: f32, scale: f32) -> (u64, u64) {
     (width - width % 16, height - height % 2)
 }
 
-fn fit_guest(mut runner: ui.app.Runner<ui.app.Main, Msg>, state: State, mut live: Live) needs { ui.WindowHost } {
-    let machine = state.machines[live.index]
-    if !machine.options.autofit {
-        live.display_size = .None
-        live.tools_size = .None
-        return
+priv fn controls_height(mut runner: ui.app.Runner<ui.app.Main, Msg>, power: Power, w: f32) -> f32 needs { ui.WindowHost } {
+    let rows: f32 = 1.0
+    let _ = runner.with_window(ui.app.MAIN) { mut window =>
+        let used: f32 = 0.0
+        for label in actions(power) {
+            let item = window.measure_text(label, 15.0, 0, "") + 10.0
+            if used > 0.0 && used + item > w { rows += 1.0; used = 0.0 }
+            used += item + 8.0
+        }
     }
+    rows * 34.0
+}
+
+// A scripted Metal window can have a 2x backing surface without an attached
+// display. Ignore stale backing dimensions during an in-flight resize.
+priv fn backing_scale(info: ui.WindowInfo, pixels: ui.PixelSize) -> f32 {
+    if info.w > 0.0 && info.h > 0.0 && pixels.w > 0 && pixels.h > 0 {
+        let scale = pixels.w.to_f32() / info.w
+        let delta = pixels.h.to_f32() - info.h * scale
+        if delta > -1.0 && delta < 1.0 { return scale }
+    }
+    info.scale
+}
+
+fn fit_guest(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut live: Live) needs { ui.WindowHost } {
+    let machine = state.machines[live.index]
     let .Some(info) = runner.window(ui.app.MAIN) else { return }
+    let scale = info.scale
+    let _ = runner.with_window(ui.app.MAIN) { mut window =>
+        if window.window_display().is_none() { scale = backing_scale(info, window.pixel_size()) }
+    }
+    if scale <= 0.0 { return }
+    if state.console.scale != scale {
+        state.console.scale = scale
+        runner.invalidate(ui.app.MAIN)
+    }
     let (w, _) = available(state, info.w, info.h, 0.0)
     if live.fit_width != w || live.fit_power != machine.power {
-        let rows: f32 = 1.0
-        let _ = runner.with_window(ui.app.MAIN) { mut window =>
-            let used: f32 = 0.0
-            for label in actions(machine.power) {
-                let item = window.measure_text(label, 15.0, 0, "") + 10.0
-                if used > 0.0 && used + item > w { rows += 1.0; used = 0.0 }
-                used += item + 8.0
-            }
-        }
         live.fit_width = w
         live.fit_power = machine.power
-        live.fit_controls = rows * 34.0
+        live.fit_controls = controls_height(mut runner, machine.power, w)
     }
     let (_, h) = available(state, info.w, info.h, live.fit_controls)
-    let (width, height) = fit_size(w, h, info.scale)
+    if state.fit == .Some((live.index, .Window)) {
+        if live.screen.width == 0 || live.screen.height == 0 { return }
+        // A narrower window can wrap the controls onto additional rows.
+        let wanted = info.w - w + live.screen.width.to_f32() / scale
+        let ww = std.num.max(680u32, std.num.min(16384u32, wanted.to_u32())).to_f32()
+        let (next_w, _) = available(state, ww, info.h, 0.0)
+        let rows = controls_height(mut runner, machine.power, next_w)
+        let (_, next_h) = available(state, ww, info.h, rows)
+        let height = info.h - next_h + live.screen.height.to_f32() / scale
+        let wh = std.num.max(460u32, std.num.min(16384u32, height.to_u32()))
+        let posted = false
+        let _ = runner.with_window(ui.app.MAIN) { mut window =>
+            // Standard windows suppress the resize event for set_logical_size.
+            // Update the scene in the window protocol's sixteenths of a point.
+            posted = window.post_event(ui.engine.EV_RESIZE, 0, ww.to_i32() * 16, wh.to_i32() * 16)
+            if posted { window.set_logical_size(ww.to_u32(), wh) }
+        }
+        if !posted { state.status = "Could not resize the workstation." }
+        state.fit = .None
+        return
+    }
+    let force = state.fit == .Some((live.index, .Guest))
+    if force || !machine.options.autofit {
+        live.display_size = .None
+        live.tools_size = .None
+        if !force { return }
+    }
+    let (width, height) = fit_size(w, h, scale)
     if width == 0 || height == 0 || width > 16384 || height > 16384 || width * height > 33554432 { return }
+    if force { state.fit = .None }
     let target: Option<(u64, u64)> = .Some((width, height))
     if live.screen.width == width && live.screen.height == height {
         live.display_size = target
@@ -344,4 +423,24 @@ test "RFB autofit uses backing pixels, sixteen-pixel columns and even rows" {
     assert fit_size(0.0, 600.0, 1.0) == (0, 0)
     let s = State { fullscreen: true, page: .Machine }
     assert available(s, 1180.0, 780.0, 34.0) == (1164.0, 730.0)
+}
+
+test "Guest native pixel crops use backing scale and preserve guest input coordinates" {
+    let native = guest_crop(.None, 1920, 1080, 640.0, 400.0, 2.0)
+    assert native == Crop { x: 320, y: 140, width: 1280, height: 800 }
+    for mode in [Stretch.KeepAspect, Stretch.Free] {
+        assert guest_crop(mode, 1920, 1080, 640.0, 400.0, 2.0) == Crop { width: 1920, height: 1080 }
+    }
+    let c = Console { crop: native, width: native.width, height: native.height }
+    console_event(mut c, sample_input(.Down { button: .Left, clicks: 1 }, ui.Mods {}))
+    assert c.inputs[0] == GuestInput.Pointer { x: 640, y: 340, buttons: 1 }
+    let small = guest_crop(.None, 3, 2, 1.0, 2.0, 1.0)
+    let bytes: Vec<u8> = [0,0,0,0,1,2,3,0,0,0,0,0, 0,0,0,0,4,5,6,0,0,0,0,0]
+    assert rgba_frame(bytes, 3, small) == [3u8,2,1,255,6,5,4,255]
+}
+
+test "Guest backing size falls back to the display when a viewport resize is in flight" {
+    let info = ui.WindowInfo { w: 886.0, h: 664.0, scale: 1.0, focused: true }
+    assert backing_scale(info, ui.PixelSize { w: 1772, h: 1328 }) == 2.0
+    assert backing_scale(info, ui.PixelSize { w: 2360, h: 1560 }) == 1.0
 }

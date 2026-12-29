@@ -230,6 +230,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             state.machines[index].picker = .None
             if state.page == .Files && state.viewing == .Some(index) { state.page = .Machine }
             state.machines[index].send_image = false
+            if state.fit is .Some((target, _)) && target == index { state.fit = .None }
             state.machines[index].power = if suspended { .Suspended } else { .Off }
             if visible == .Some(index) {
                 clear_frame(mut runner, mut state.console)
@@ -276,7 +277,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             runner.invalidate(ui.app.MAIN)
         }
         if visible == .Some(index) {
-            fit_guest(mut runner, state, mut sessions[i])
+            fit_guest(mut runner, mut state, mut sessions[i])
             let refresh: Option<bool> = try poll_screen(mut sessions[i])
             if state.console.absolute != sessions[i].display.absolute {
                 state.console.absolute = sessions[i].display.absolute
@@ -294,10 +295,16 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
                     }
                 } else { sessions[i].display_lost = .Some(now) }
             } else { sessions[i].display_lost = .None }
-            if refresh == .Some(true) || changed {
-                let frame = sessions[i].screen
-                if !frame.pixels.is_empty() {
-                    upload_frame(mut runner, mut state.console, frame.pixels, frame.width, frame.height)
+            if runner.window(ui.app.MAIN) is .Some(info) {
+                let (w, h) = available(state, info.w, info.h, sessions[i].fit_controls)
+                let crop = guest_crop(state.stretch, sessions[i].screen.width, sessions[i].screen.height, w, h, state.console.scale)
+                let viewport: Option<(f32, f32, f32, Stretch)> = .Some((w, h, state.console.scale, state.stretch))
+                if state.console.crop != crop || state.console.viewport != viewport {
+                    sessions[i].display.previous = .None
+                    state.console.viewport = viewport
+                }
+                if !sessions[i].screen.pixels.is_empty() && (refresh == .Some(true) || changed || state.console.crop != crop) {
+                    upload_frame(mut runner, mut state.console, sessions[i].screen, crop)
                     runner.invalidate(ui.app.MAIN)
                 }
             }
