@@ -83,7 +83,7 @@ fn read_packed_image(fd: std.os.Fd) -> PackedImage needs { std.sys.Fs } fails { 
     move image
 }
 
-extern service Decoder {
+pub extern service Decoder {
     @target(os: "macos")
     fn apple(mut output: [u8], input: [u8], @ptr scratch: Option<[u8]>, algorithm: u32) -> u64 = "compression_decode_buffer"
     @target(os: "linux")

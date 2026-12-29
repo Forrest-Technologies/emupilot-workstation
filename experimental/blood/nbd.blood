@@ -1,0 +1,128 @@
+namespace emupilot
+
+// One read-only connection for a single image. Only the caller supplies
+// the path. Client requests may name only this image's ID.
+priv fn nbd_receive(fd: std.os.Fd, size: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < size {
+        if std.sys.Net.recv_upto(fd, mut bytes, size - bytes.len())? == 0 {
+            fail std.sys.IoError { kind: .BrokenPipe, path: "Packed disk" }
+        }
+    }
+    move bytes
+}
+
+priv fn nbd_option(fd: std.os.Fd, option: u32, kind: u32, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let reply = std.bytes.Bytes.new()
+    reply.push_u64_be(0x0003e889045565a9)
+    reply.push_u32_be(option)
+    reply.push_u32_be(kind)
+    reply.push_u32_be(data.len().to_u32())
+    reply.push_bytes(data)
+    send_packet(fd, reply)?
+}
+
+priv fn negotiate_disk(fd: std.os.Fd, image: PackedImage) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let greeting = std.bytes.Bytes.new()
+    greeting.push_str("NBDMAGICIHAVEOPT")
+    greeting.push_u16_be(3)
+    send_packet(fd, greeting)?
+    let _ = nbd_receive(fd, 4)?
+    loop {
+        let head = nbd_receive(fd, 16)?
+        let option = std.bytes.load_u32_be(head.view_of(), 8)
+        let n = std.bytes.load_u32_be(head.view_of(), 12).to_u64()
+        if std.bytes.load_u64_be(head.view_of(), 0) != 0x49484156454f5054 || n > 65536 { return false }
+        let data = nbd_receive(fd, n)?
+        if option == 2 { nbd_option(fd, option, 1, [])?; return false }
+        if option != 6 && option != 7 {
+            nbd_option(fd, option, 0x80000001, [])?
+            continue
+        }
+        if n < 4 || std.bytes.load_u32_be(data.view_of(), 0).to_u64() > n - 4 {
+            nbd_option(fd, option, 0x80000003, [])?
+            continue
+        }
+        let length = std.bytes.load_u32_be(data.view_of(), 0).to_u64()
+        if std.text.from_utf8_lossy(data.view_of()[4..4 + length]) != image.key {
+            nbd_option(fd, option, 0x80000006, std.bytes.of_str("There is no such disk here."))?
+            continue
+        }
+        let info = std.bytes.Bytes.new()
+        info.push_u16_be(0)
+        info.push_u64_be(image.size)
+        info.push_u16_be(7)
+        nbd_option(fd, option, 3, info.view_of())?
+        info.clear()
+        info.push_u16_be(3)
+        info.push_u32_be(1)
+        info.push_u32_be(4096)
+        info.push_u32_be(33554432)
+        nbd_option(fd, option, 3, info.view_of())?
+        nbd_option(fd, option, 1, [])?
+        if option == 7 { return true }
+    }
+}
+
+priv fn nbd_data(file: std.os.Fd, image: PackedImage, offset: u64, length: u64, mut result: std.bytes.Bytes) -> bool
+    needs { std.sys.Fs, Decoder } fails { std.sys.IoError, std.Malformed } {
+    let pos = offset
+    while pos < offset + length {
+        let block = packed_block(file, image, pos / 131072)?
+        let start = pos % 131072
+        let count = std.num.min(131072 - start, offset + length - pos)
+        result.push_bytes(block[start..start + count])
+        pos += count
+    }
+    true
+}
+
+priv fn serve_disk(fd: std.os.Fd, file: std.os.Fd, image: PackedImage)
+    needs { std.sys.Net, std.sys.Fs, Decoder } fails { std.sys.IoError } {
+    if !negotiate_disk(fd, image)? { return }
+    loop {
+        let head = nbd_receive(fd, 28)?
+        if std.bytes.load_u32_be(head.view_of(), 0) != 0x25609513 { return }
+        let op = std.bytes.load_u16_be(head.view_of(), 6)
+        if op == 2 { return }
+        let cookie = std.bytes.load_u64_be(head.view_of(), 8)
+        let offset = std.bytes.load_u64_be(head.view_of(), 16)
+        let length = std.bytes.load_u32_be(head.view_of(), 24).to_u64()
+        let inside = offset <= image.size && length <= image.size - offset && length <= 33554432
+        let reply = std.bytes.Bytes.new()
+        reply.push_u32_be(0x67446698)
+        let error = 22u32
+        if op == 0 && inside {
+            reply.push_u32_be(0)
+            reply.push_u64_be(cookie)
+            if (nbd_data(file, image, offset, length, mut reply) ?? false) {
+                send_packet(fd, reply)?
+                continue
+            }
+            reply.clear()
+            reply.push_u32_be(0x67446698)
+            error = 5
+        }
+        if op == 1 {
+            if length > 33554432 { return }
+            let _ = nbd_receive(fd, length)?
+            if inside { error = 1 }
+        }
+        if op == 3 { error = 0 }
+        reply.push_u32_be(error)
+        reply.push_u64_be(cookie)
+        send_packet(fd, reply)?
+    }
+}
+
+pub fn disk_helper(path: str)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, Decoder } fails { std.sys.IoError, std.Malformed } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    let image = read_packed_image(file)?
+    let listener = std.sys.Unix.listen_with_mode("emupilot.sock", 1, 384)?
+    defer std.sys.Net.close_quiet(move listener)
+    let fd = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    serve_disk(fd, file, image)?
+}

@@ -288,7 +288,11 @@ checks both header generations, interrupted writes, sparse indexes and
 duplicate records against Rust. Blood verifies block checksums and the Brotli
 window before decoding with macOS Compression or Linux libbrotlidec
 (install libbrotli-dev on Debian or Ubuntu). Block tests compare exact bytes
-and invalid streams. Blood still needs its own packed disk server. Run
+and invalid streams. For powered-off export, Blood serves a direct packed
+base over a private read-only NBD socket. QEMU converts the overlay and
+the suite checks the resulting QCOW2, VMDK and OVF capacity against a
+resized fixture with guest writes. Normal VM launch, extra snapshot layers,
+multi-client serving, structured replies and folding writes remain open. Run
 creation modes only in private, empty temporary folders.
 
 The storage comparison exercises existing files inside and outside the VM

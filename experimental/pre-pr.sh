@@ -40,14 +40,14 @@ elif "preallocation-unsupported" in results["live_qemu"]:
 PYTHON
     if [[ $(uname -s) == Darwin && -z ${CI:-} ]]; then
         if python3 -W error experimental/check-window.py; then
-            echo 'Home and Create geometry, private pasteboard conversion, library render and restart checks passed.' | tee -a "$report"
+            echo 'Packed disk server, Home and Create geometry, private pasteboard conversion, library render and restart checks passed.' | tee -a "$report"
         else
             echo 'Home and Create geometry, private pasteboard conversion, library render and restart checks failed.' | tee -a "$report"
             outcome=1
         fi
     elif [[ $(uname -s) == Linux && ${EMUPILOT_CHECK_LINUX_WINDOW:-0} == 1 ]]; then
         if bash experimental/check-linux-window.sh; then
-            echo 'Linux Vulkan Home and Create geometry, library and restart checks passed.' | tee -a "$report"
+            echo 'Linux packed disk server, Vulkan Home and Create geometry, library and restart checks passed.' | tee -a "$report"
         else
             echo 'Linux Vulkan workstation check failed.' | tee -a "$report"
             outcome=1

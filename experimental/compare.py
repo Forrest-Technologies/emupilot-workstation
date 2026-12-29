@@ -1605,6 +1605,66 @@ def compare_clones():
         raise ValueError(f"Clone configuration differs from Rust {results}")
 
 
+def compare_packed_exports(profile):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        block = 131072
+        identity = bytes(range(16))
+        compressed = bytes.fromhex("53ffff01003e80d3c48331a87a1f00482c6a1e593d7b0f")
+        raw = bytes([79]) * block
+        index = (struct.pack("<QQII", 0, 8192, len(compressed), zlib.crc32(compressed)) +
+                 struct.pack("<QQII", 2, 8192 + len(compressed), block, zlib.crc32(raw)))
+        header = struct.pack("<8sII16sQQQQI8x", b"EPBRDISK", 1, block, identity, 1, block * 4,
+                             8192 + len(compressed) + block, len(index), zlib.crc32(index))
+        image = header + struct.pack("<I", zlib.crc32(header)) + bytes(8192 - 80) + compressed + raw + index
+        expected = bytearray(bytes(range(16)) * 8192 + bytes(block) + raw + bytes(2 * block))
+        expected[block:block + 1024] = bytes([37]) * 1024
+        (root / "expected.raw").write_bytes(expected)
+        disk = dict(id="disk0", file="VM disk.qcow2", bus="virtio", compressed="base.brimg")
+        config = dict(profile, name="Packed VM", disks=[disk])
+        backing = f"nbd+unix:///{identity.hex()}?socket=emupilot.sock"
+
+        for program in PROGRAMS:
+            vm = root / program.name
+            vm.mkdir()
+            base = vm / disk["compressed"]
+            base.write_bytes(image)
+            (vm / "saved.ftvm").write_text(json.dumps(config))
+
+            def tool(*args):
+                subprocess.run(args, cwd=vm, check=True, capture_output=True, timeout=30)
+
+            def export(which, target, reject=False):
+                request = "\0".join([uuid.UUID(config["id"]).hex, which, str(target)]).encode()
+                (out, err), _ = run(program, "export", request, vm)
+                if err or bool(out) != reject:
+                    raise ValueError(f"Packed export mismatch for {program.name} {out!r} {err!r}")
+
+            tool("qemu-img", "create", "-q", "-f", "qcow2", disk["file"], str(len(expected)))
+            tool("qemu-io", "-f", "qcow2", "-c", "write -P 37 131072 1024", disk["file"])
+            tool("qemu-img", "rebase", "-u", "-f", "qcow2", "-F", "raw", "-b", backing, disk["file"])
+            if program == PROGRAMS[1]:
+                (vm / "emupilot.sock").write_bytes(b"keep")
+            overlay = (vm / disk["file"]).read_bytes()
+            export("disk0", vm / "standalone.qcow2")
+            export("", vm)
+            for path in ["standalone.qcow2", "Packed VM/Packed VM-disk1.vmdk"]:
+                tool("qemu-img", "compare", "-q", path, str(root / "expected.raw"))
+            descriptor = (vm / "Packed VM/Packed VM.ovf").read_text()
+            if f'ovf:capacity="{len(expected)}"' not in descriptor:
+                raise ValueError(f"Wrong resized overlay capacity for {program.name}")
+            if base.read_bytes() != image or (vm / disk["file"]).read_bytes() != overlay:
+                raise ValueError("Packed export changed a source disk")
+            if program == PROGRAMS[1]:
+                if (vm / "emupilot.sock").read_bytes() != b"keep":
+                    raise ValueError("Packed export touched a pre-existing socket path")
+                for invalid in [image[:8192] + b"!" + image[8193:], image[:-1]]:
+                    base.write_bytes(invalid)
+                    export("disk0", vm / "invalid.qcow2", reject=True)
+                    if (vm / "invalid.qcow2").exists():
+                        raise ValueError("Packed export published a damaged image")
+
+
 def compare_exports():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1617,6 +1677,7 @@ def compare_exports():
         vm = root / "VM"
         vm.mkdir()
         config = next(p for p in profiles if p["guest"] == "alpine-x64")
+        compare_packed_exports(config)
         disks = [dict(id=f"disk{i}", file=name, bus="virtio", independent=i == 1)
                  for i, name in enumerate(["active, café.qcow2", "independent.raw"])]
         config.update(name="Apps & données", disks=disks, cpu=dict(sockets=2, cores=3))

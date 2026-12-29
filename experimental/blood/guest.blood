@@ -19,7 +19,7 @@ pub fn Vm.guest_ports(mut vm: Vm) -> (bool, bool)
     (guest_port(tree, "tools-port"), guest_port(tree, "qga-port"))
 }
 
-priv fn send_packet(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+fn send_packet(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
     let offset: u64 = 0
     while offset < bytes.len() {
         let n = std.sys.Net.send_from(fd, bytes, offset)?

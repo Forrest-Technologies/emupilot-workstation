@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import socket
 import struct
+import time
 import sys
 import subprocess
 import tempfile
@@ -158,7 +160,85 @@ def check_guest_clipboard(preview):
         raise ValueError(f"Unexpected guest RGBA pixels {proc.stdout!r}")
 
 
+def check_disk_server(program):
+    """Exercise the desktop executable's private NBD connection without a VM."""
+    size = 131072
+    key = bytes(range(16))
+    pattern = bytes(range(16)) * 8192
+    stream = bytes.fromhex("53ffff01003e80d3c48331a87a1f00482c6a1e593d7b0f")
+    raw = bytes([79]) * size
+    payload = bytearray()
+    index = bytearray()
+    for number, data in enumerate([stream, None, raw, stream[:8], bytes.fromhex("53feff010002201e0b04f73e00"),
+                                   bytes.fromhex("530000020002201e0b44f73e00"), b"\x11" + stream,
+                                   b"\x07" + stream, stream, raw]):
+        if data is not None:
+            index.extend(struct.pack("<QQII", number, 8192 + len(payload), len(data), zlib.crc32(data) ^ (number >= 8)))
+            payload.extend(data)
+    header = struct.pack("<8sII16sQQQQI8x", b"EPBRDISK", 1, size, key, 1, size * 10,
+                         8192 + len(payload), len(index), zlib.crc32(index))
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        base = Path(tmp) / "disk.brimg"
+        base.write_bytes(header + struct.pack("<I", zlib.crc32(header)) + bytes(8192 - 80) + payload + index)
+        with subprocess.Popen([program, "--disk-server", base], cwd=tmp,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as server:
+            try:
+                address = Path(tmp) / "emupilot.sock"
+                end = time.monotonic() + 15
+                while not address.exists() and time.monotonic() < end and server.poll() is None:
+                    time.sleep(.01)
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(10)
+                    client.connect(str(address))
+
+                    def expect(data):
+                        received = bytearray()
+                        while len(received) < len(data):
+                            part = client.recv(len(data) - len(received))
+                            if not part:
+                                raise ValueError("Short packed disk response")
+                            received.extend(part)
+                        if received != data:
+                            raise ValueError(f"Unexpected packed disk response on {len(data)} bytes")
+
+                    def reject_unknown_export(name, data):
+                        client.sendall(b"IHAVEOPT" + struct.pack(">II", 7, len(name)) + name)
+                        expect(struct.pack(">QIII", 0x3e889045565a9, 7, 0x80000006, len(data)) + data)
+
+                    expect(b"NBDMAGICIHAVEOPT\x00\x03")
+                    client.sendall(struct.pack(">I", 3))
+                    reject_unknown_export(struct.pack(">I", 5) + b"other\0\0", b"There is no such disk here.")
+                    client.sendall(b"IHAVEOPT" + struct.pack(">III", 7, 38, 32) + key.hex().encode() + b"\0\0")
+                    for kind, info in [(3, struct.pack(">HQH", 0, 10 * size, 7)),
+                                       (3, struct.pack(">HIII", 3, 1, 4096, 33554432)), (1, b"")]:
+                        expect(struct.pack(">QIII", 0x3e889045565a9, 7, kind, len(info)) + info)
+
+                    def request(op, offset, length, error=0, data=b""):
+                        client.sendall(struct.pack(">IHHQQI", 0x25609513, 0, op, 42, offset, length))
+                        if op == 1:
+                            client.sendall(bytes(length))
+                        if op != 2:
+                            expect(struct.pack(">IIQ", 0x67446698, error, 42) + data)
+
+                    request(0, 0, size * 3, data=pattern + bytes(size) + raw)
+                    request(0, size - 9, 12, data=pattern[-9:] + bytes(3))
+                    request(1, 0, 512, 1)
+                    request(3, 0, 0)
+                    request(0, 2**64 - 1, 1, 22)
+                    for i in range(3, 10):
+                        request(0, i * size, 1, 5)
+                    request(0, 0, 16, data=pattern[:16])
+                    request(2, 0, 0)
+                if server.communicate(timeout=10) != (b"", b"") or server.returncode:
+                    raise ValueError("Packed disk server failed or emitted diagnostics")
+            finally:
+                if server.poll() is None:
+                    server.kill()
+
+
 def check_window():
+    check_disk_server(BUILD / "emupilot-blood")
+    print("Blood packed disk reads and error handling passed")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         library = root / "library"

@@ -13,7 +13,7 @@ fn export_view(mut v: ui.View<Msg>, m: Machine, index: u64, width: f32) {
         if wrap { text(mut v, disk.file, 15.0, TEXT, ui.FACE_REGULAR) }
         v.row(disk.id, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
             if !wrap { text(mut v, disk.file, 15.0, TEXT, ui.FACE_REGULAR) }
-            if m.power == .Off && !disk.packed {
+            if m.power == .Off {
                 button(mut v, "Export", false, .Export { index, disk: .Some(disk.id.clone()) })
             } else { text(mut v, "Export", 15.0, DIM, ui.FACE_REGULAR) }
         }
@@ -34,7 +34,6 @@ fn request_export(mut s: State, index: u64, disk: Option<str>) {
     let found = disk.is_none()
     for item in m.disks {
         if disk is .Some(id) && item.id != id { continue }
-        if item.packed { s.status = "Exporting compressed disks is unavailable."; return }
         found = true
     }
     if found { s.exporting = .Some(ExportRequest { path: m.path.clone(), expected: m.id.clone(), disk: disk.clone() }) }
@@ -91,6 +90,8 @@ test "Disk export targets a specific offline machine and disk" {
         assert s.exporting.is_none()
     }
     s.machines[0].power = .Off
+    s.machines[0].disks[0].packed = true
+    s.machines[0].disks[0].base = "boot.brimg"
     on(mut s, .Export { index: 0, disk: .Some("disk0") }, mut cmds)
     let .Some(request) = s.exporting.take() else { assert false; return }
     assert request.expected == "chosen" && request.path == "Test.ftvm" && request.disk == .Some("disk0")
