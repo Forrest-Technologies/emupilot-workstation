@@ -3,7 +3,9 @@ import hashlib
 import json
 import platform
 import re
+import shutil
 import subprocess
+import tempfile
 import tarfile
 from pathlib import Path
 
@@ -13,8 +15,9 @@ HOSTS = {("Linux", "x86_64"): "linux-x86_64", ("Linux", "aarch64"): "linux-arm64
 
 
 def fetch(url, dest):
+    timeout = "300" if url.endswith("/latest") else "1200"
     subprocess.run(["curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
-                    "--retry", "3", "--max-time", "300", "-o", dest, url], check=True)
+                    "--retry", "3", "--max-time", timeout, "-o", dest, url], check=True)
 
 
 def asset(release, host):
@@ -29,19 +32,41 @@ def asset(release, host):
     return tag, name, digest[7:]
 
 
-def install(directory):
+def matches(archive, expected):
+    digest = hashlib.sha256()
+    with archive.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == expected
+
+
+def verified_archive(directory, cache=None):
     host = HOSTS[platform.system(), platform.machine()]
     metadata = directory / "latest.json"
     fetch(f"https://api.github.com/repos/{REPO}/releases/latest", metadata)
     tag, name, expected = asset(json.loads(metadata.read_bytes()), host)
     archive = directory / name
+    if cache is not None:
+        cached = cache / f"{expected}.tar.gz"
+        if cached.is_file():
+            # Hash the exact private copy that will be unpacked.
+            shutil.copyfile(cached, archive)
+            if matches(archive, expected):
+                return tag, archive, expected
     fetch(f"https://github.com/{REPO}/releases/download/{tag}/{name}", archive)
-    digest = hashlib.sha256()
-    with archive.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != expected:
+    if not matches(archive, expected):
         raise ValueError("Blood archive checksum mismatch")
+    if cache is not None:
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as staging:
+            verified = Path(staging) / name
+            shutil.copyfile(archive, verified)
+            verified.replace(cached)
+    return tag, archive, expected
+
+
+def install(directory, cache=None):
+    tag, archive, expected = verified_archive(directory, cache)
     with tarfile.open(archive) as bundle:
         for member in bundle:
             if not (member.isfile() or member.isdir()):
@@ -56,6 +81,6 @@ def install(directory):
 if __name__ == "__main__":
     import sys
     directory = Path(sys.argv[1])
-    version, digest = install(directory)
+    version, digest = install(directory, Path("target/blood-archives"))
     print(version)
     print(f"Blood archive SHA256 {digest}")

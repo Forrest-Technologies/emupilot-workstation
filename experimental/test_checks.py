@@ -105,6 +105,40 @@ class Checks(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     diagnostics.run("blood", "build")
 
+    def test_cache_checks_latest_digest_each_time(self):
+        import hashlib
+        import json
+        host = toolchain.HOSTS[toolchain.platform.system(), toolchain.platform.machine()]
+        calls = []
+        payload = b"first"
+
+        def download(url, dest):
+            calls.append(url)
+            if url.endswith("/latest"):
+                digest = hashlib.sha256(payload).hexdigest()
+                asset = dict(name=f"blood-99.7.1-{host}.tar.gz", digest="sha256:" + digest)
+                dest.write_text(json.dumps(dict(tag_name="v99.7.1", draft=False, prerelease=False, assets=[asset])))
+            else:
+                dest.write_bytes(payload)
+
+        with tempfile.TemporaryDirectory() as directory, patch("toolchain.fetch", download):
+            root = Path(directory)
+            cache = root / "cache"
+            _, archive, expected = toolchain.verified_archive(root, cache)
+            archive.unlink()
+            _, archive, _ = toolchain.verified_archive(root, cache)
+            self.assertEqual(archive.read_bytes(), payload)
+            self.assertEqual([url.endswith("/latest") for url in calls], [True, False, True])
+            (cache / f"{expected}.tar.gz").write_bytes(b"damaged")
+            toolchain.verified_archive(root, cache)
+            self.assertEqual((cache / f"{expected}.tar.gz").read_bytes(), payload)
+            payload = b"replacement"
+            _, archive, _ = toolchain.verified_archive(root, cache)
+            self.assertEqual(archive.read_bytes(), payload)
+            self.assertEqual(len(calls), 7)
+            with patch("toolchain.fetch", side_effect=OSError("unavailable")), self.assertRaises(OSError):
+                toolchain.verified_archive(root, cache)
+
     def test_release_and_checksum(self):
         host = toolchain.HOSTS[toolchain.platform.system(), toolchain.platform.machine()]
         name = f"blood-99.7.1-{host}.tar.gz"
