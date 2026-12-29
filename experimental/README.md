@@ -123,7 +123,14 @@ without guests. Rust and Blood use separate socket directories. On QEMU 8.x
 and 9.0–9.1, Blood uses `reconnect=1` at launch for the same one-second
 retry as `reconnect-ms=1000` in the Rust plan.
 
-Release captured input with Ctrl+Alt. Preferences controls what happens when
+Use Ctrl+G to capture input and Ctrl+Alt to release it. Preferences → Input
+controls automatic capture on click, key press and hover. Hover capture
+requires an absolute pointer and ends when the pointer leaves the image
+with no buttons down. Ctrl+Alt+Insert sends Ctrl+Alt+Delete to the guest.
+Ctrl+Alt+Left and Ctrl+Alt+Right switch tabs. Ctrl+M opens snapshots when
+the host has keyboard control.
+
+Preferences also controls what happens when
 you close a tab or quit while guests are running. Ask me is the default.
 Run in Background keeps the workstation process responsible for QEMU.
 Power Off stops the affected guests without asking and loses unsaved work.

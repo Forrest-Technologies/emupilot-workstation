@@ -66,6 +66,7 @@ fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
 priv fn send_input(mut live: Live, inputs: Vec<GuestInput>) needs { std.sys.Net } fails { std.sys.IoError } {
     for input in inputs {
         match input {
+            .ResetMotion => live.display.previous = .None,
             .Key { symbol, down } => live.display.key(symbol, down)?,
             .Pointer { x, y, buttons } => live.display.pointer(x, y, buttons)?,
         }
@@ -277,6 +278,11 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
         if visible == .Some(index) {
             fit_guest(mut runner, state, mut sessions[i])
             let refresh: Option<bool> = try poll_screen(mut sessions[i])
+            if state.console.absolute != sessions[i].display.absolute {
+                state.console.absolute = sessions[i].display.absolute
+                if state.console.hovering { ungrab(mut state.console) }
+                runner.invalidate(ui.app.MAIN)
+            }
             // QEMU closes RFB just before it exits. Give the process a chance
             // to finish before treating EOF as a lost display.
             if refresh.is_none() && !sessions[i].vm.ports.shutting_down {

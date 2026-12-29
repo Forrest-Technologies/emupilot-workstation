@@ -161,4 +161,13 @@ fn preferences(mut v: ui.View<Msg>, s: State) {
     if s.on_close == .PowerOff {
         text(mut v, "Closing will force power off. Unsaved work will be lost.", 15.0, TEXT, ui.FACE_REGULAR)
     }
+    text(mut v, "Input", 20.0, TEXT, ui.FACE_BOLD)
+    let input = s.capture
+    checkbox(mut v, "Give the guest the keyboard while the pointer is over it", input.motion,
+        .CaptureOptions { value: Capture { motion: !input.motion, ..input } })
+    checkbox(mut v, "Give the guest keyboard and pointer on mouse click", input.click,
+        .CaptureOptions { value: Capture { click: !input.click, ..input } })
+    checkbox(mut v, "Give the guest the keyboard on key press", input.key,
+        .CaptureOptions { value: Capture { key: !input.key, ..input } })
+    text(mut v, "Press Ctrl+Alt to release input. Press Ctrl+G to capture it.", 15.0, TEXT, ui.FACE_REGULAR)
 }

@@ -22,6 +22,8 @@ pub linear struct Display {
     full: bool = true,
     resized: bool = false,
     resizable: bool = false,
+    absolute: bool = true,
+    previous: Option<(u64, u64)> = .None,
 }
 
 pub fn Display.close(move d: Display) needs { std.sys.Net } {
@@ -80,6 +82,7 @@ fn Display.dimensions(mut d: Display, w: u64, h: u64) fails { std.Malformed } {
     if w == 0 || h == 0 || w > 16384 || h > 16384 || w * h > 33554432 {
         fail std.Malformed { at: 0 }
     }
+    d.previous = .None
     d.width = w
     d.height = h
     d.full = true
@@ -118,9 +121,9 @@ pub fn connect_display(path: str) -> Display needs { std.sys.Unix, std.sys.Net, 
     let name = std.bytes.load_u32_be(d.rx.view_of(), 20).to_u64()
     if name > 1048576 { fail std.Malformed { at: 20 } }
     d.exchange(name, start)?
-    // Little-endian BGRX, then Raw, ExtendedDesktopSize (-308) and DesktopSize (-223).
+    // Little-endian BGRX, then Raw, CopyRect, ExtendedDesktopSize (-308), DesktopSize (-223) and QEMU pointer mode (-257).
     let setup: Vec<u8> = [0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
-                          2, 0, 0, 3, 0, 0, 0, 0, 255, 255, 254, 204, 255, 255, 255, 33]
+                          2, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 254, 204, 255, 255, 255, 33, 255, 255, 254, 255]
     d.tx.push_bytes(setup)
     d.request()
     d.exchange(0, start)?
@@ -149,8 +152,18 @@ pub fn Display.pointer(mut d: Display, x: u64, y: u64, buttons: u8)
     if d.tx.len() > 65530 { fail std.sys.IoError { kind: .WouldBlock, path: "RFB" } }
     d.tx.push_byte(5)
     d.tx.push_byte(buttons)
-    d.tx.push_u16_be(if x >= d.width { (d.width - 1).to_u16() } else { x.to_u16() })
-    d.tx.push_u16_be(if y >= d.height { (d.height - 1).to_u16() } else { y.to_u16() })
+    let px = std.num.min(x, d.width - 1)
+    let py = std.num.min(y, d.height - 1)
+    if d.absolute {
+        d.tx.push_u16_be(px.to_u16())
+        d.tx.push_u16_be(py.to_u16())
+    } else {
+        // QEMU biases relative deltas by 32767. Dimensions are bounded to 16384.
+        let (last_x, last_y) = d.previous ?? (px, py)
+        d.tx.push_u16_be((32767 + px - last_x).to_u16())
+        d.tx.push_u16_be((32767 + py - last_y).to_u16())
+        d.previous = .Some((px, py))
+    }
     d.flush()?
 }
 
@@ -214,8 +227,30 @@ fn Display.decode(mut d: Display, mut screen: Screen) -> bool fails { std.Malfor
                 at += layout
                 d.resizable = true
             }
+            if encoding == 1 && left < 16 { break }
             d.rectangles -= 1
-            if extended && x == 1 && y != 0 {
+            if encoding == 1 {
+                let sx = std.bytes.load_u16_be(d.rx.view_of(), at + 12).to_u64()
+                let sy = std.bytes.load_u16_be(d.rx.view_of(), at + 14).to_u64()
+                if sx + w > d.width || sy + h > d.height || x + w > d.width || y + h > d.height {
+                    fail std.Malformed { at }
+                }
+                if w > 0 && h > 0 {
+                    if screen.width != d.width || screen.height != d.height || screen.pixels.len() != stride * d.height {
+                        screen.blank(d.width, d.height)
+                    }
+                    // Move downward from the bottom. copy_within handles overlapping columns.
+                    for i in 0..h {
+                        let row = if y > sy { h - 1 - i } else { i }
+                        screen.pixels.copy_within((y + row) * stride + x * 4, (sy + row) * stride + sx * 4, w * 4)
+                    }
+                    changed = true
+                }
+                at += 4
+            } else if encoding == 0xfffffeff {
+                d.absolute = x != 0
+                d.previous = .None
+            } else if extended && x == 1 && y != 0 {
                 // Rejected requests leave the existing framebuffer intact.
             } else if extended || encoding == 0xffffff21 {
                 d.dimensions(w, h)?
@@ -335,5 +370,56 @@ test "Extended DesktopSize negotiates requests and preserves a rejected frame" {
         d.rx.set(7, 3)
         d.rx.set(9, 32)
         assert !d.refresh(mut screen)? && screen.width == 4 && screen.height == 2
+    }
+}
+
+test "Fragmented pointer mode updates switch between relative deltas and absolute positions" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let d = Display { fd, width: 640, height: 480 }
+        defer d.close()
+        let screen = Screen {}
+        let mode: Vec<u8> = [0,0,0,1, 0,0,0,0, 0,0,0,0, 255,255,254,255]
+        for i in 0..mode.len() {
+            d.rx.push_byte(mode[i])
+            let _ = d.refresh(mut screen)?
+            assert d.absolute == (i < 15)
+        }
+        d.pointer(300, 240, 1)?
+        d.pointer(298, 243, 0)?
+        mode[5] = 1
+        d.rx.push_bytes(mode)
+        let _ = d.refresh(mut screen)?
+        assert d.absolute
+        d.pointer(100, 135, 4)?
+        let sent = std.bytes.Bytes.new()
+        while sent.len() < 38 { assert std.sys.Net.recv_upto(peer, mut sent, 38 - sent.len())? > 0 }
+        let expected: Vec<u8> = [5,1,127,255,127,255,5,0,127,253,128,2]
+        for i in 0..expected.len() { assert sent.byte(i+10) == expected[i] }
+        assert sent.byte(32) == 5 && sent.byte(33) == 4 && sent.byte(35) == 100 && sent.byte(37) == 135
+    }
+}
+
+test "RFB CopyRect overlaps rows and columns, waits for complete sources and rejects invalid bounds" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let d = Display { fd, width: 3, height: 3 }
+        defer d.close()
+        let screen = Screen {}
+        // Same first column and downward move as Rust raw_and_overlapping_copy.
+        d.rx.push_bytes([0u8,0,0,2, 0,0,0,0,0,1,0,3,0,0,0,0, 1,0,0,0,2,0,0,0,3,0,0,0,
+            0,0,0,1,0,1,0,2,0,0,0,1, 0,0,0])
+        assert d.decode(mut screen)? && d.rectangles == 1 && screen.pixels[24] == 3
+        d.rx.push_byte(0)
+        assert d.decode(mut screen)? && screen.pixels[0] == 1 && screen.pixels[12] == 1 && screen.pixels[24] == 2
+        screen.pixels[4] = 5
+        let copy: Vec<u8> = [0,0,0,1, 0,1,0,0,0,2,0,1,0,0,0,1, 0,0,0,0]
+        d.rx.push_bytes(copy)
+        assert d.decode(mut screen)? && screen.pixels[4] == 1 && screen.pixels[8] == 5
+        copy[17] = 2
+        d.rx.push_bytes(copy)
+        assert (try d.decode(mut screen)).is_err()
     }
 }

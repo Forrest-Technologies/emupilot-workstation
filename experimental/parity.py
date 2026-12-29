@@ -24,6 +24,7 @@ PORTS = {
     "crates/machine/src/guest.rs": "guest.blood",
     "crates/tools-proto/src/lib.rs": "guest.blood",
     "crates/machine/src/snapshot.rs": "snapshot.blood",
+    "crates/machine/src/display/rfb.rs": "rfb.blood",
     "crates/machine/src/qmp.rs": "qmp.blood",
     "crates/machine/src/image.rs": "image.blood",
     "crates/machine/src/base64.rs": "base64.blood",

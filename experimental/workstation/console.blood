@@ -2,6 +2,7 @@ namespace workstation
 
 @derive(Copy, Eq)
 pub enum GuestInput {
+    ResetMotion,
     Key { symbol: u32, down: bool },
     Pointer { x: u64, y: u64, buttons: u8 },
 }
@@ -11,11 +12,51 @@ pub struct Console {
     width: u64 = 0,
     height: u64 = 0,
     grab: bool = false,
+    absolute: bool = true,
+    hovering: bool = false,
+    arm_key: bool = true,
     inputs: Vec<GuestInput> = [],
     held: Vec<u32> = [],
     buttons: u8 = 0,
     x: u64 = 0,
     y: u64 = 0,
+}
+
+@derive(Copy, Eq)
+pub struct Capture {
+    motion: bool = true,
+    click: bool = true,
+    key: bool = true,
+}
+
+fn guest_focus() -> ui.Id {
+    ui.Id.root().child("desktop").child("chrome").child("body").child("work").child("live").child("console").child("guest")
+}
+
+fn can_capture(s: State) -> bool {
+    !s.console.image.is_none() && s.popup.is_none() && s.menu.is_none() && s.decision.is_none() &&
+        s.review.is_none() && !s.busy && !s.picking && !s.hide && !s.closing && s.close_after_stop.is_none()
+}
+
+priv fn starts_capture(s: State, e: ui.InputEvent) -> bool {
+    if !can_capture(s) || (e.mods.ctrl && e.mods.opt) { return false }
+    if e.kind is .Down { .. } { return s.capture.click }
+    if s.search_focused { return false }
+    if e.kind is .Move { return s.console.absolute && s.capture.motion }
+    if !s.capture.key || e.mods.ctrl || e.mods.opt || e.mods.cmd { return false }
+    if e.kind is .Key { key, repeat } { return !repeat && !(key is .F { n: 9 }) }
+    e.kind is .Text { .. }
+}
+
+fn route_console(mut s: State, move event: ConsoleEvent, mut cmds: ui.Cmds<Msg>) {
+    if !s.console.grab {
+        if !starts_capture(s, event.input) { return }
+        s.console.grab = true
+        s.console.hovering = event.input.kind is .Move
+        if s.console.hovering { cmds.focus(guest_focus()) }
+    }
+    if event.input.kind is .Down { .. } && s.capture.click { s.console.hovering = false }
+    console_event(mut s.console, move event)
 }
 
 pub struct ConsoleEvent { input: ui.InputEvent }
@@ -78,7 +119,10 @@ fn console_view(mut v: ui.View<Msg>, s: State, controls_height: f32) {
             let size = guest_size(w, h, s.console.width, s.console.height)
             v.image("guest", size, s.console.image)
             v.on_input({ move input =>
-                if s.console.grab || input.kind is .Down { .. } {
+                if input.mods.ctrl && input.mods.opt &&
+                    (input.kind is .Key { key: .Enter, .. } || input.kind is .Key { key: .Insert, .. } ||
+                     input.kind is .Key { key: .Left, .. } || input.kind is .Key { key: .Right, .. }) { .Pass }
+                else if s.console.grab || starts_capture(s, input) {
                     .Send(Msg.Console { event: ConsoleEvent { input: move input } })
                 } else { .Pass }
             })
@@ -112,7 +156,9 @@ fn ungrab(mut c: Console) {
     }
     if c.buttons != 0 { pointer(mut c, 0) }
     c.buttons = 0
+    if c.grab && !c.absolute { c.inputs.push(.ResetMotion) }
     c.grab = false
+    c.hovering = false
 }
 
 priv fn keysym(ch: u32) -> u32 {
@@ -144,7 +190,8 @@ fn console_event(mut c: Console, move event: ConsoleEvent) {
     if c.width == 0 || c.height == 0 { return }
     if e.kind is .Down { .. } { c.grab = true }
     if !c.grab { return }
-    if e.mods.ctrl && e.mods.opt || e.kind is .Blur || e.kind is .Cancel {
+    if e.mods.ctrl && e.mods.opt || e.kind is .Blur || e.kind is .Cancel ||
+        (e.kind is .Leave && c.hovering && c.buttons == 0) {
         ungrab(mut c)
         return
     }
@@ -182,6 +229,11 @@ fn console_event(mut c: Console, move event: ConsoleEvent) {
         c.x = guest_coord(e.x, e.rect.w, c.width)
         c.y = guest_coord(e.y, e.rect.h, c.height)
         pointer(mut c, c.buttons)
+        // Pointer capture can defer Leave until after the last button is up.
+        if c.hovering && c.buttons == 0 && e.kind is .Up { .. } &&
+            (e.x < 0.0 || e.y < 0.0 || e.x >= e.rect.w || e.y >= e.rect.h) {
+            ungrab(mut c)
+        }
     }
 }
 

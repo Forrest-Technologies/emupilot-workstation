@@ -1,6 +1,7 @@
 namespace workstation
 
 pub enum Msg {
+    SearchFocus { focused: bool }, CaptureGuest, CaptureOptions { value: Capture },
     ClosePolicy { choice: OnClose }, Networks, NetworkField { index: u64, value: str }, ApplyNetworks, CloseNetworks,
     Import, ImportName { value: str }, Location { value: str }, BrowseImport,
     ImportGuest { profile: str }, Firmware { value: str }, Convert,
@@ -43,6 +44,7 @@ pub struct State {
     popup: Option<(u64, f32, f32)> = .None,
     device_action: Option<(u64, DeviceAction)> = .None,
     console: Console = Console {},
+    capture: Capture = Capture {},
     displayed: Option<u64> = .None,
     operation: Option<(u64, Operation)> = .None,
     decision: Option<Decision> = .None,
@@ -77,6 +79,7 @@ pub struct State {
     show_tabs: bool = true,
     show_status: bool = true,
     search: str = "",
+    search_focused: bool = false,
     menu: Option<u64> = .None,
     status: str = "",
     host: str = "",
@@ -166,6 +169,9 @@ priv fn machines(mut v: ui.View<Msg>, s: State) {
         v.row("filter", ui.Box { pad: ui.Insets { left: 4.0, right: 8.0 }, gap: 6.0, align: .Center }) { mut v =>
             symbol(mut v, "magnifyingglass", 18.0, DIM)
             v.field("search", "Type here to search", s.search, ui.FieldSpec { h: .Fixed(38.0) }) { move value => Msg.Search { value: move value } }
+            v.on_input_masked(ui.InputMask.focus_change(), { move e =>
+                .Send(Msg.SearchFocus { focused: e.kind is .Focus })
+            })
         }
         v.scroll("list", ui.Box { style: fill(mut v, 0x000000), h: .Fill, pad: ui.Insets.xy(8.0, 1.0), gap: 6.0 }) { mut v =>
             let query = std.text.lower(s.search)
@@ -210,23 +216,33 @@ fn State.status_visible(s: State) -> bool { s.show_status || !s.status.is_empty(
 fn draw(s: State, mut v: ui.View<Msg>) {
     if !s.console.grab {
         v.key(.F { n: 9 }, ui.Mods {}, .Sidebar)
-        v.key(.Enter, ui.Mods { ctrl: true, opt: true }, .Fullscreen)
         v.key(.Escape, ui.Mods {}, if s.fullscreen && s.review.is_none() && s.menu.is_none() && s.decision.is_none() && s.popup.is_none() { .Fullscreen } else { .Dismiss })
-        v.key(.Char { ch: 110 }, ui.Mods { ctrl: true }, .Create)
-        v.key(.Char { ch: 111 }, ui.Mods { ctrl: true }, .Choose { folder: false })
-        v.key(.Char { ch: 112 }, ui.Mods { ctrl: true }, .Settings)
-        v.key(.Tab, ui.Mods { ctrl: true }, .Cycle { reverse: false })
-        v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Cycle { reverse: true })
-        if s.viewing is .Some(i) { v.key(.Char { ch: 119 }, ui.Mods { ctrl: true }, .Close { index: i }) }
-        if s.viewing is .Some(index) {
-            v.key(.Char { ch: 100 }, ui.Mods { ctrl: true }, .MachineSettings { index })
-            let power = s.machines[index].power
-            if !power.is_live() { v.key(.Char { ch: 98 }, ui.Mods { ctrl: true }, .Power { index, op: .Start }) }
-            else {
-                v.key(.Char { ch: 112 }, ui.Mods { ctrl: true, shift: true },
-                      .Power { index, op: if power == .Paused { .Resume } else { .Pause } })
+        for mods in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] {
+            v.key(.Char { ch: 110 }, mods, .Create)
+            v.key(.Char { ch: 111 }, mods, .Choose { folder: false })
+            v.key(.Char { ch: 112 }, mods, .Settings)
+            v.key(.Tab, mods, .Cycle { reverse: false })
+            let shifted = ui.Mods { shift: true, ..mods }
+            v.key(.Tab, shifted, .Cycle { reverse: true })
+            if s.viewing is .Some(index) {
+                v.key(.Char { ch: 119 }, mods, .Close { index })
+                v.key(.Char { ch: 100 }, mods, .MachineSettings { index })
+                v.key(.Char { ch: 109 }, mods, .Snapshots { index })
+                let power = s.machines[index].power
+                if !power.is_live() { v.key(.Char { ch: 98 }, mods, .Power { index, op: .Start }) }
+                else {
+                    if s.page == .Machine { v.key(.Char { ch: 103 }, mods, .CaptureGuest) }
+                    v.key(.Char { ch: 112 }, shifted, .Power { index, op: if power == .Paused { .Resume } else { .Pause } })
+                }
             }
         }
+    }
+    let release = ui.Mods { ctrl: true, opt: true }
+    v.key(.Enter, release, .Fullscreen)
+    v.key(.Left, release, .Cycle { reverse: true })
+    v.key(.Right, release, .Cycle { reverse: false })
+    if s.viewing is .Some(index) && s.machines[index].power.is_live() {
+        v.key(.Insert, release, .DeviceAction { index, action: .Keys })
     }
     v.stack("desktop", ui.Box { h: .Fill, style: fill(mut v, BG) }) { mut v =>
         v.col("chrome", ui.Box { h: .Fill }) { mut v =>
@@ -282,7 +298,30 @@ fn select(mut s: State, next: Option<u64>) {
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    if msg is .Tick { return }
+    if msg is .SearchFocus { focused } {
+        s.search_focused = focused
+        if focused { ungrab(mut s.console) } else { s.console.arm_key = true }
+        return
+    }
+    if msg is .Tick {
+        // Arm the first key after opening a display or leaving host controls.
+        if s.console.arm_key && !s.search_focused && s.capture.key && active(s).is_some() && can_capture(s) {
+            s.console.arm_key = false
+            if !s.console.grab { cmds.focus(guest_focus()) }
+        }
+        return
+    }
+    if msg is .Console { event } {
+        route_console(mut s, event.clone(), mut cmds)
+        return
+    }
+    if msg is .Menu { .. } || msg is .Dismiss || msg is .Devices { .. } {
+        ungrab(mut s.console)
+        s.console.arm_key = true
+    }
+    if msg is .Cycle { .. } || msg is .Fullscreen || msg is .DeviceAction { action: .Keys, .. } {
+        ungrab(mut s.console)
+    }
     if s.review.is_some() {
         if msg is .Quit {
             if !s.busy { s.review = .None; s.importing = .None }
@@ -353,7 +392,15 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             request_close(mut s, .Exit)
         },
         .Fullscreen | .Tick | .Confirm | .Background => {},
-        .Console { event } => console_event(mut s.console, move event),
+        .Console { .. } | .SearchFocus { .. } => {},
+        .CaptureGuest => {
+            if active(s).is_some() && can_capture(s) {
+                s.console.grab = true
+                s.console.hovering = false
+                cmds.focus(guest_focus())
+            }
+        },
+        .CaptureOptions { value } => { s.capture = value; s.save_preferences = true },
         .Files { index } => {
             if index < s.machines.len() && s.machines[index].power.is_live() {
                 select(mut s, .Some(index))
@@ -806,4 +853,74 @@ test "Snapshot toolbar opens the page and its name field accepts typing" {
     scene.input_with(mut s, .Up { x: 60.0, y: 150.0 }, draw, dispatch)
     scene.input_with(mut s, .Key { key: .Char { ch: 'a' } }, draw, dispatch)
     assert s.snapshots.name == "a"
+}
+
+test "Guest focus, host escape shortcuts and capture preferences in the desktop scene" {
+    let scene = ui.Scene.open<Msg>(768, 1180.0, 780.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let s = State { machines: [Machine { name: "VM", path: "test.ftvm", status: "", power: .Running }],
+        page: .Machine, viewing: .Some(0), tabs: [0], displayed: .Some(0),
+        console: Console { image: ui.ImageId { raw: 1 }, width: 640, height: 480 } }
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw, dispatch)
+    assert s.console.hovering && s.console.grab
+    let _ = scene.step_with(s, mut window, font, draw)
+    assert scene.focused() == guest_focus()
+    scene.input_with(mut s, .Key { key: .Enter }, draw, dispatch)
+    assert s.console.held.contains(0xff0d)
+    scene.input_with(mut s, .Move { x: 1000.0, y: 110.0 }, draw, dispatch)
+    assert !s.console.grab && s.console.held.is_empty()
+    s.capture.click = false
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw, dispatch)
+    scene.input_with(mut s, .Down { x: 400.0, y: 300.0 }, draw, dispatch)
+    scene.input_with(mut s, .Move { x: 1000.0, y: 110.0 }, draw, dispatch)
+    assert s.console.grab && s.console.buttons == 1
+    scene.input_with(mut s, .Up { x: 1000.0, y: 110.0 }, draw, dispatch)
+    assert !s.console.grab && s.console.buttons == 0
+    s.console.absolute = false
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw, dispatch)
+    assert !s.console.grab
+    scene.input_with(mut s, .Key { key: .Enter }, draw, dispatch)
+    assert s.console.grab && s.console.held.contains(0xff0d)
+    provide { ui.WindowHost } {
+        // The window ABI uses bits 4 and 8 for Option and Control.
+        let chord = ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: 12, a: 0, b: 0, t_ns: 2000 }
+        assert window.route_event_with(chord, mut scene, mut s, draw, dispatch)
+    }
+    assert !s.console.grab && s.console.held.is_empty()
+    let count = s.console.inputs.len()
+    assert s.console.inputs[count-2] == GuestInput.Key { symbol: 0xff0d, down: false }
+    assert s.console.inputs[count-1] == .ResetMotion
+    s.capture = Capture { motion: false, click: false, key: false }
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 400.0, y: 300.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 400.0, y: 300.0 }, draw, dispatch)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, dispatch)
+    assert !s.console.grab
+    scene.input_with(mut s, .Key { key: .Char { ch: 'g' }, mods: ui.Mods { ctrl: true } }, draw, dispatch)
+    assert s.console.grab
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Key { key: .Insert, mods: ui.Mods { ctrl: true, opt: true } }, draw, dispatch)
+    assert s.device_action == .Some((0, .Keys)) && !s.console.grab
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'm' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
+    assert s.page == .Snapshots
+    s.page = .Machine
+    s.capture = Capture {}
+    s.console.absolute = true
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 985.0, y: 88.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 985.0, y: 88.0 }, draw, dispatch)
+    assert s.search_focused
+    scene.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw, dispatch)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'w' } }, draw, dispatch)
+    assert s.search == "w" && !s.console.grab
 }

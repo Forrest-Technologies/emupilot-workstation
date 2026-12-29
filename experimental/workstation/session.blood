@@ -1,6 +1,7 @@
 namespace workstation
 
 struct Session {
+    capture: Capture = Capture {},
     networks: emupilot.Networks = emupilot.Networks {},
     library: Vec<str> = [],
     tabs: Vec<str> = [],
@@ -52,6 +53,11 @@ priv fn decode_session(raw: [u8]) -> Session fails { std.json.Bad, std.Malformed
     cursor.skip_value()?
     if !cursor.at_end() { fail std.Malformed { at: 0 } }
     Session {
+        capture: Capture {
+            motion: root.bool_or("grab_on_motion", true)?,
+            click: root.bool_or("grab_on_click", true)?,
+            key: root.bool_or("grab_on_key", true)?,
+        },
         networks: read_networks(root)?,
         library: path_list(root, "library")?,
         tabs: path_list(root, "open_tabs")?,
@@ -77,6 +83,7 @@ fn encode_session(s: State) -> str {
     let paths = std.json.encode(library)
     let open = std.json.encode(tabs)
     let doc = "{\"library\":$paths,\"open_tabs\":$open,"
+    doc.push("\"grab_on_motion\":${s.capture.motion},\"grab_on_click\":${s.capture.click},\"grab_on_key\":${s.capture.key},")
     doc.push("\"on_close\":${std.json.encode(s.on_close.code())},")
     doc.push("\"networks\":${encode_networks(s.networks)},")
     doc.push("\"show_library\":${s.sidebar},\"show_status_bar\":${s.show_status},\"reopen_tabs\":${s.reopen}}\n")
@@ -84,6 +91,7 @@ fn encode_session(s: State) -> str {
 }
 
 priv fn restore_tabs(mut s: State, prefs: Session) {
+    s.capture = prefs.capture
     s.networks = prefs.networks.clone()
     s.sidebar = prefs.sidebar
     s.show_status = prefs.status_bar
