@@ -323,14 +323,20 @@ streaming onto a compressed base. Tests verify power state and restored data. Ge
 writes into the compressed base remain open.
 
 **Compress** and **Decompress** operate on a powered-off machine with no
-snapshots. The initial implementation handles standalone local QCOW2 disks.
-It needs space for a temporary raw file and a replacement disk. It refuses
-shared overlays, stages the replacement beside the original, and keeps a
-backup until the machine file is saved. After an interruption, starting the
-machine checks for a standalone disk or a direct overlay with one matching
-compressed base. Ambiguous references are left untouched. An interruption
-can leave a private backup directory or an unused base. General conversion
-of external disks and automatic folding of guest writes remain open.
+snapshots. Standalone QCOW2, raw, IMG, VDI, VHDX and single-file sparse
+VMDK disks can be compressed. External absolute paths and shared raw sources
+are copied and retained. Decompression produces a local QCOW2 disk.
+The converter needs space for a temporary raw file and the replacement.
+Interrupted local QCOW2 conversions are reconciled at start when the backing
+file can be identified unambiguously. An interruption can leave a private
+backup directory or an unused base.
+
+After power-off and snapshot deletion the desktop queues compressed overlays
+of at least 4 MiB for background storage. Blood rebuilds the full base from
+the merged guest view and preserves its backing address. It flushes the
+directory before replacing the dirty overlay. Rust can fold only the changed
+blocks, so temporary space and timing can differ. Unsupported directory
+flushes stop the operation. Physical power loss remains untested.
 
 A full clone converts the source to a temporary sparse raw file in the new
 folder and writes a fresh compressed base. This requires room for the temporary

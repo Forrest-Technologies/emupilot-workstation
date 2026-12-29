@@ -326,6 +326,30 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         std.sys.Stdio.write_out(reconcile_conversion(path, input.to_str()?)?)?
         return
     }
+    if mode == "cancel-storage" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let key = input.to_str()?
+        let stop = std.sync.Atomic.new(false)
+        provide { Encoder, Decoder, std.tasks.PoolTasks } {
+            scope {
+                let job = fork { store_changes(path, key, Qemu {}, stop) }
+                let started = std.sys.Clock.now()
+                while !job.is_finished() && std.sys.Clock.now() - started < 10000000000 &&
+                    !(std.sys.Fs.exists("copy-running") ?? false) {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                stop.store(true, .Release)
+                let issue = job.join_ok()
+                std.sys.Stdio.write_out(issue)?
+            }
+        }
+        return
+    }
+    if mode == "store-changes" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        provide { Encoder, Decoder } { std.sys.Stdio.write_out(store_changes(path, input.to_str()?))? }
+        return
+    }
     if mode == "compress-disk" || mode == "decompress-disk" {
         let path = std.sys.Fs.resolve("saved.ftvm")?
         let disks = export_choices(std.sys.Fs.read_text(path)?)?

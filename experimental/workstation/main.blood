@@ -82,6 +82,8 @@ pub struct State {
     password_pending: Vec<PasswordInput> = [],
     password_edit: PasswordEditState = PasswordEditState {},
     busy: bool = false,
+    pending_storage: Vec<(str, str)> = [],
+    storing: bool = false,
     picking: bool = false,
     submitting: bool = false,
     machine_folder: str = "",
@@ -672,7 +674,7 @@ fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, sma
     runner.next(mut state, { s, mut shell =>
         if s.display_pending { shell.every("frame", std.time.millis(1), .Tick) }
         else if s.input_pending { shell.every("keyboard", std.time.millis(10), .Tick) }
-        else if running(s) || s.picking || s.busy { shell.every("console", std.time.millis(33), .Tick) }
+        else if running(s) || s.picking || s.busy || s.storing || !s.pending_storage.is_empty() { shell.every("console", std.time.millis(33), .Tick) }
         let minimum = ui.Size { w: 680.0, h: 460.0 }
         let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
         shell.window_with(ui.app.MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
@@ -744,199 +746,232 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
         let sessions = Vec.new<Live>()
         defer sessions.drain_with { move session => session.close() }
         let last_check = std.sys.Clock.now()
-        while next_frame(mut runner, mut state, small) {
-            step_machines(mut runner, mut state, mut sessions)
-            let now = std.sys.Clock.now()
-            if !state.busy && state.operation.is_none() && now - last_check >= 60000000000 {
-                last_check = now
-                provide { std.tasks.PoolTasks } {
-                    scheduled_captures(mut runner, mut state, mut sessions, small)
-                }
-            }
-            if !state.password_pending.is_empty() {
-                if password_active(state) && runner.window(ui.app.MAIN) is .Some(info) && info.focused {
-                    let clipboard: Option<str> = .None
-                    let _ = runner.with_window(ui.app.MAIN) { mut window =>
-                        clipboard = window.clipboard_read()
+        let saved = false
+        provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+            let storage = std.sync.Channel.new<(str, str, str)>(1)
+            defer storage.release()
+            let stop_storage = std.sync.Atomic.new(false)
+            scope {
+                let jobs = Vec.new<std.tasks.Task<str, std.tasks.NoError>>()
+                while next_frame(mut runner, mut state, small) {
+                    if !jobs.is_empty() && (state.operation.is_some() || state.closing) { stop_storage.store(true, .Release) }
+                    if !jobs.is_empty() && (jobs[0].is_finished() || stop_storage.load(.Acquire)) {
+                        if (try jobs.pop()) is .Ok(job) {
+                            let issue = job.join_ok()
+                            if !issue.is_empty() { state.status = move issue; runner.invalidate(ui.app.MAIN) }
+                        }
+                        state.storing = false
                     }
-                    finish_password_input(mut state, clipboard)
-                    runner.invalidate(ui.app.MAIN)
-                } else { focus_password(mut state, false) }
-            }
-            if state.preview_delete.is_some() || state.deleting.is_some() {
-                provide { std.tasks.PoolTasks } {
-                    step_deletion(mut runner, mut state, mut sessions, small)
-                }
-                runner.invalidate(ui.app.MAIN)
-            }
-            if state.save_preferences || state.hide {
-                state.save_preferences = false
-                if folder.is_empty() || !save(state, folder) {
-                    state.hide = false
-                    state.status = "Could not save preferences."
-                } else if state.hide {
-                    let _ = runner.with_window(ui.app.MAIN) { mut window =>
-                        if !window.hide_to_app(0) { state.status = "Guests are running. Minimize this window to continue in the background." }
-                    }
-                    state.hide = false
-                }
-                runner.invalidate(ui.app.MAIN)
-            }
-            if state.apply_networks {
-                apply_networks(mut state, folder)
-                runner.invalidate(ui.app.MAIN)
-            }
-            if check_destination(mut state) { runner.invalidate(ui.app.MAIN) }
-            if state.importing.take() is .Some(action) {
-                provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
-                    run_import(mut runner, mut state, mut sessions, small, action, folder)
-                }
-                runner.invalidate(ui.app.MAIN)
-            }
-            if state.cloning.take() is .Some(request) {
-                provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
-                    run_clone(mut runner, mut state, mut sessions, small, request)
-                }
-                runner.invalidate(ui.app.MAIN)
-            }
-            if state.converting.take() is .Some((index, disk)) {
-                provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
-                    run_conversion(mut runner, mut state, mut sessions, small, index, disk)
-                }
-                runner.invalidate(ui.app.MAIN)
-            }
-            if state.exporting.take() is .Some(request) {
-                provide { std.tasks.PoolTasks } {
-                    run_export(mut runner, mut state, mut sessions, small, request)
-                }
-                runner.invalidate(ui.app.MAIN)
-            }
-            if state.hardware_edit.take() is .Some((index, edit)) {
-                if index < state.machines.len() && state.machines[index].power == .Off && state.machines[index].stopped.is_empty() {
-                    let m = state.machines[index]
-                    state.status = emupilot.edit_hardware(m.path, m.id, m.hardware, edit, state.host_arm)
-                    if state.status.is_empty() {
-                        let refreshed: Option<Machine> = try read_machine(m.path)
-                        if move refreshed is .Some(machine) && machine.id == m.id {
-                            state.machines[index] = move machine
-                        } else { state.status = "Hardware saved. Reopen the machine to refresh its settings." }
-                    }
-                    runner.invalidate(ui.app.MAIN)
-                }
-            }
-            if state.option_edit is .Some((index, value)) {
-                state.option_edit = .None
-                state.status = apply_options(mut state.machines[index], index, value, mut sessions)
-                runner.invalidate(ui.app.MAIN)
-            }
-            if state.inspecting is .Some((index, view)) {
-                state.inspecting = .None
-                provide { std.tasks.PoolTasks } {
-                    live_job(mut runner, mut state, mut sessions, small, index, .Inspect(view))
-                }
-                state.busy = false
-                runner.invalidate(ui.app.MAIN)
-            }
-            if state.suspending is .Some(index) {
-                provide { std.tasks.PoolTasks } {
-                    live_job(mut runner, mut state, mut sessions, small, index, .Suspend)
-                }
-                if state.status.is_empty() {
-                    state.operation = .Some((index, .Suspend))
                     step_machines(mut runner, mut state, mut sessions)
-                }
-                state.suspending = .None
-                state.busy = false
-                runner.invalidate(ui.app.MAIN)
-            }
-            if state.snapshots.reload || state.snapshots.pending.is_some() {
-                provide { std.tasks.PoolTasks } {
-                    step_snapshots(mut runner, mut state, mut sessions, small)
-                }
-                runner.invalidate(ui.app.MAIN)
-            }
-            if has_stops(state) {
-                provide { std.tasks.PoolTasks } {
-                    process_stops(mut runner, mut state, mut sessions, small)
-                }
-                runner.invalidate(ui.app.MAIN)
-            }
-            if state.close_after_stop.is_some() {
-                finish_close(mut state)
-                runner.invalidate(ui.app.MAIN)
-            }
-            for index in 0..state.machines.len() {
-                let .Some(choice) = state.machines[index].picker.clone() else { continue }
-                let name = if choice is .Save(value) { value.clone() } else { "" }
-                state.picking = true
-                let result = provide { std.tasks.PoolTasks } {
-                    scope {
-                        let job = fork { pick_files(name) }
-                        while !job.is_finished() {
-                            if !next_frame(mut runner, mut state, small) { break }
+                    if !state.busy && jobs.is_empty() && (try state.pending_storage.pop()) is .Ok(item) {
+                        let (path, expected) = move item
+                        stop_storage.store(false, .Release)
+                        let request = (move path, move expected, state.qemu_dir.clone())
+                        let _ = storage.try_send(move request)
+                        let job = fork {
+                            if storage.try_recv() is .Ok(work) {
+                                let (file, key, directory) = move work
+                                emupilot.store_changes(file, key, emupilot.Qemu { directory: move directory }, stop_storage)
+                            } else { "Could not schedule disk compression." }
+                        }
+                        jobs.push(move job)
+                        state.storing = true
+                    }
+                    let now = std.sys.Clock.now()
+                    if !state.busy && state.operation.is_none() && now - last_check >= 60000000000 {
+                        last_check = now
+                        provide { std.tasks.PoolTasks } {
+                            scheduled_captures(mut runner, mut state, mut sessions, small)
+                        }
+                    }
+                    if !state.password_pending.is_empty() {
+                        if password_active(state) && runner.window(ui.app.MAIN) is .Some(info) && info.focused {
+                            let clipboard: Option<str> = .None
+                            let _ = runner.with_window(ui.app.MAIN) { mut window =>
+                                clipboard = window.clipboard_read()
+                            }
+                            finish_password_input(mut state, clipboard)
+                            runner.invalidate(ui.app.MAIN)
+                        } else { focus_password(mut state, false) }
+                    }
+                    if state.preview_delete.is_some() || state.deleting.is_some() {
+                        provide { std.tasks.PoolTasks } {
+                            step_deletion(mut runner, mut state, mut sessions, small)
+                        }
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    if state.save_preferences || state.hide {
+                        state.save_preferences = false
+                        if folder.is_empty() || !save(state, folder) {
+                            state.hide = false
+                            state.status = "Could not save preferences."
+                        } else if state.hide {
+                            let _ = runner.with_window(ui.app.MAIN) { mut window =>
+                                if !window.hide_to_app(0) { state.status = "Guests are running. Minimize this window to continue in the background." }
+                            }
+                            state.hide = false
+                        }
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    if state.apply_networks {
+                        apply_networks(mut state, folder)
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    if check_destination(mut state) { runner.invalidate(ui.app.MAIN) }
+                    if state.importing.take() is .Some(action) {
+                        provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+                            run_import(mut runner, mut state, mut sessions, small, action, folder)
+                        }
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    if state.cloning.take() is .Some(request) {
+                        provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+                            run_clone(mut runner, mut state, mut sessions, small, request)
+                        }
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    if state.converting.take() is .Some((index, disk)) {
+                        provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+                            run_conversion(mut runner, mut state, mut sessions, small, index, disk)
+                        }
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    if state.exporting.take() is .Some(request) {
+                        provide { std.tasks.PoolTasks } {
+                            run_export(mut runner, mut state, mut sessions, small, request)
+                        }
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    if state.hardware_edit.take() is .Some((index, edit)) {
+                        if index < state.machines.len() && state.machines[index].power == .Off && state.machines[index].stopped.is_empty() {
+                            let m = state.machines[index]
+                            state.status = emupilot.edit_hardware(m.path, m.id, m.hardware, edit, state.host_arm)
+                            if state.status.is_empty() {
+                                let refreshed: Option<Machine> = try read_machine(m.path)
+                                if move refreshed is .Some(machine) && machine.id == m.id {
+                                    state.machines[index] = move machine
+                                } else { state.status = "Hardware saved. Reopen the machine to refresh its settings." }
+                            }
+                            runner.invalidate(ui.app.MAIN)
+                        }
+                    }
+                    if state.option_edit is .Some((index, value)) {
+                        state.option_edit = .None
+                        state.status = apply_options(mut state.machines[index], index, value, mut sessions)
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    if state.inspecting is .Some((index, view)) {
+                        state.inspecting = .None
+                        provide { std.tasks.PoolTasks } {
+                            live_job(mut runner, mut state, mut sessions, small, index, .Inspect(view))
+                        }
+                        state.busy = false
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    if state.suspending is .Some(index) {
+                        provide { std.tasks.PoolTasks } {
+                            live_job(mut runner, mut state, mut sessions, small, index, .Suspend)
+                        }
+                        if state.status.is_empty() {
+                            state.operation = .Some((index, .Suspend))
                             step_machines(mut runner, mut state, mut sessions)
                         }
-                        job.join_ok()
+                        state.suspending = .None
+                        state.busy = false
+                        runner.invalidate(ui.app.MAIN)
                     }
-                }
-                state.picking = false
-                finish_picker(mut state.machines[index], result)
-                if result.is_none() { state.status = state.machines[index].files.problem.clone() }
-                runner.invalidate(ui.app.MAIN)
-                break
-            }
-            if state.closing {
-                state.closing = false
-                if save(state, folder) { return 0u8 }
-                let _ = runner.send(mut state, ui.app.MAIN, .SaveFailed, on)
-            }
-            if state.submitting {
-                state.submitting = false
-                let account: Option<emupilot.Account> = if state.ready { .Some(state.account.clone()) } else { .None }
-                if state.ready {
-                    state.account = emupilot.Account {}
-                    focus_password(mut state, false)
-                    state.password_edit = PasswordEditState {}
-                }
-                let draft = state.draft.clone()
-                let destination = state.machine_folder.clone()
-                let qemu_dir = state.qemu_dir.clone()
-                let result = provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
-                    scope {
-                        let job = fork { submit(destination, draft, account, qemu_dir) }
-                        while !job.is_finished() {
-                            if !next_frame(mut runner, mut state, small) { break }
+                    if state.snapshots.reload || state.snapshots.pending.is_some() {
+                        provide { std.tasks.PoolTasks } {
+                            step_snapshots(mut runner, mut state, mut sessions, small)
                         }
-                        job.join_ok()
+                        runner.invalidate(ui.app.MAIN)
                     }
-                }
-                state.busy = false
-                let _ = runner.send(mut state, ui.app.MAIN, move result, on)
-            }
-            if state.chooser.take() is .Some(choice) {
-                let arm = state.host_arm
-                let start = if choice == .Location { state.machine_folder.clone() } else { folder.clone() }
-                state.busy = true
-                let result = provide { std.tasks.PoolTasks } {
-                    scope {
-                        let job = fork { choose(choice, start, arm, host) }
-                        while !job.is_finished() {
-                            if !next_frame(mut runner, mut state, small) { break }
-                            step_machines(mut runner, mut state, mut sessions)
+                    if has_stops(state) {
+                        provide { std.tasks.PoolTasks } {
+                            process_stops(mut runner, mut state, mut sessions, small)
                         }
-                        job.join_ok()
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    if state.close_after_stop.is_some() {
+                        finish_close(mut state)
+                        runner.invalidate(ui.app.MAIN)
+                    }
+                    for index in 0..state.machines.len() {
+                        let .Some(choice) = state.machines[index].picker.clone() else { continue }
+                        let name = if choice is .Save(value) { value.clone() } else { "" }
+                        state.picking = true
+                        let result = provide { std.tasks.PoolTasks } {
+                            scope {
+                                let job = fork { pick_files(name) }
+                                while !job.is_finished() {
+                                    if !next_frame(mut runner, mut state, small) { break }
+                                    step_machines(mut runner, mut state, mut sessions)
+                                }
+                                job.join_ok()
+                            }
+                        }
+                        state.picking = false
+                        finish_picker(mut state.machines[index], result)
+                        if result.is_none() { state.status = state.machines[index].files.problem.clone() }
+                        runner.invalidate(ui.app.MAIN)
+                        break
+                    }
+                    if state.closing {
+                        state.closing = false
+                        if save(state, folder) { saved = true; break }
+                        let _ = runner.send(mut state, ui.app.MAIN, .SaveFailed, on)
+                    }
+                    if state.submitting {
+                        state.submitting = false
+                        let account: Option<emupilot.Account> = if state.ready { .Some(state.account.clone()) } else { .None }
+                        if state.ready {
+                            state.account = emupilot.Account {}
+                            focus_password(mut state, false)
+                            state.password_edit = PasswordEditState {}
+                        }
+                        let draft = state.draft.clone()
+                        let destination = state.machine_folder.clone()
+                        let qemu_dir = state.qemu_dir.clone()
+                        let result = provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+                            scope {
+                                let job = fork { submit(destination, draft, account, qemu_dir) }
+                                while !job.is_finished() {
+                                    if !next_frame(mut runner, mut state, small) { break }
+                                }
+                                job.join_ok()
+                            }
+                        }
+                        state.busy = false
+                        let _ = runner.send(mut state, ui.app.MAIN, move result, on)
+                    }
+                    if state.chooser.take() is .Some(choice) {
+                        let arm = state.host_arm
+                        let start = if choice == .Location { state.machine_folder.clone() } else { folder.clone() }
+                        state.busy = true
+                        let result = provide { std.tasks.PoolTasks } {
+                            scope {
+                                let job = fork { choose(choice, start, arm, host) }
+                                while !job.is_finished() {
+                                    if !next_frame(mut runner, mut state, small) { break }
+                                    step_machines(mut runner, mut state, mut sessions)
+                                }
+                                job.join_ok()
+                            }
+                        }
+                        state.busy = false
+                        let _ = runner.send(mut state, ui.app.MAIN, move result, on)
+                    }
+                    if state.refreshing {
+                        state.refreshing = false
+                        let items = discover(folder)
+                        let _ = runner.send(mut state, ui.app.MAIN, .Refreshed { items: move items }, on)
                     }
                 }
-                state.busy = false
-                let _ = runner.send(mut state, ui.app.MAIN, move result, on)
-            }
-            if state.refreshing {
-                state.refreshing = false
-                let items = discover(folder)
-                let _ = runner.send(mut state, ui.app.MAIN, .Refreshed { items: move items }, on)
+                stop_storage.store(true, .Release)
+                jobs.drain_with { move job => let _ = job.join_ok() }
             }
         }
-        if save(state, folder) { 0u8 } else { 1u8 }
+        if saved || save(state, folder) { 0u8 } else { 1u8 }
     }
 }
 

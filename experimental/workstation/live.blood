@@ -227,6 +227,17 @@ priv fn accepts_clipboard(s: State, index: u64, focused: bool) -> bool {
         active(s) == .Some(index) && s.machines[index].options.clipboard
 }
 
+fn queue_storage(mut s: State, index: u64) {
+    if index >= s.machines.len() || s.machines[index].power != .Off { return }
+    for disk in s.machines[index].disks {
+        if disk.packed {
+            let item = (s.machines[index].path.clone(), s.machines[index].id.clone())
+            if !s.pending_storage.contains(item) { s.pending_storage.push(move item) }
+            return
+        }
+    }
+}
+
 fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>)
     needs { ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
@@ -350,6 +361,7 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             state.machines[index].send_image = false
             if state.fit is .Some((target, _)) && target == index { state.fit = .None }
             state.machines[index].power = if suspended { .Suspended } else { .Off }
+            if !restoring && state.machines[index].stopped.is_empty() { queue_storage(mut state, index) }
             if visible == .Some(index) {
                 clear_frame(mut runner, mut state.console)
                 state.displayed = .None
@@ -691,4 +703,21 @@ test "Guest text requires a focused, captured and visible machine with sharing e
     s.console.grab = true
     s.page = .Home
     assert !accepts_clipboard(s, 0, true)
+}
+
+test "Storage queues a stopped compressed machine once and ignores running or suspended disks" {
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", id: "chosen", status: "",
+        disks: [emupilot.DiskChoice { id: "disk0", file: "boot.qcow2", packed: false }] }] }
+    queue_storage(mut s, 0)
+    assert s.pending_storage.is_empty()
+    s.machines[0].disks[0].packed = true
+    for power in [Power.Paused, Power.Running, Power.Suspended] {
+        s.machines[0].power = power
+        queue_storage(mut s, 0)
+        assert s.pending_storage.is_empty()
+    }
+    s.machines[0].power = .Off
+    queue_storage(mut s, 0)
+    queue_storage(mut s, 0)
+    assert s.pending_storage.len() == 1 && s.pending_storage[0] == ("Test.ftvm", "chosen")
 }

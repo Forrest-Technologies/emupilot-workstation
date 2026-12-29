@@ -1691,6 +1691,178 @@ def compare_clones():
         raise ValueError(f"Clone configuration differs from Rust {results}")
 
 
+def compare_store_changes(profile):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        key = uuid.UUID(profile["id"]).hex.encode()
+        for program in PROGRAMS:
+            folder = root / program.name
+            folder.mkdir()
+            source = folder / "Data.qcow2"
+            base = folder / "Data.brimg"
+            saved = folder / "saved.ftvm"
+            saved.write_text(json.dumps(dict(profile, disks=[dict(id="disk0", file=source.name, bus="virtio")])))
+            raw = root / "expected.raw"
+            raw.write_bytes(bytes([87]) * 65536 + bytes(8 * 1024 * 1024) + bytes([45]) * 65536)
+
+            def tool(*args):
+                return subprocess.check_output(args, cwd=folder, stderr=subprocess.PIPE, timeout=30)
+
+            def store(reject=False):
+                out, err = run(program, "store-changes", key, folder)[0]
+                if err or bool(out) != reject:
+                    raise ValueError(f"Unexpected fold result for {program.name}: {out!r} {err!r}")
+
+            tool("qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, source)
+            if run(program, "compress-disk", key, folder)[0] != (b"", b""):
+                raise ValueError("Could not create disk for folding")
+            committed = saved.read_bytes()
+            before = base.read_bytes()
+            overlay = source.read_bytes()
+            store()
+            if base.read_bytes() != before or source.read_bytes() != overlay:
+                raise ValueError("Small overlays should wait")
+            address = json.loads(tool("qemu-img", "info", "--output=json", source))["backing-filename"]
+            tool("qemu-img", "rebase", "-u", "-b", "", source)
+            tool("qemu-io", "-f", "qcow2", "-c", "write -P 99 65536 5242880", source)
+            tool("qemu-img", "rebase", "-u", "-F", "raw", "-b", address, source)
+            with raw.open("r+b") as stream:
+                stream.seek(65536)
+                stream.write(bytes([99]) * 5242880)
+            dirty = source.read_bytes()
+            if program == PROGRAMS[1]:
+                shim = folder / "qemu-img"
+                marker = folder / "copy-running"
+                shim.write_text(f"""#!{sys.executable}
+import os, sys, time
+from pathlib import Path
+if sys.argv[1] == "convert":
+    Path({str(marker)!r}).touch()
+    time.sleep(45)
+real = {shutil.which("qemu-img")!r}
+os.execv(real, [real, *sys.argv[1:]])
+""")
+                shim.chmod(0o700)
+                result = subprocess.run([program, "cancel-storage"], cwd=folder, capture_output=True, check=True,
+                                        input=key, timeout=20, env=dict(os.environ, PATH=str(folder) + os.pathsep + os.environ["PATH"]))
+                shim.unlink()
+                if (result.stdout or result.stderr or not marker.exists() or source.read_bytes() != dirty
+                        or base.read_bytes() != before or list(folder.glob(".fold-*"))):
+                    raise ValueError("Storage cancellation did not preserve the original pair")
+            dependent = folder / "Other.qcow2"
+            shutil.copyfile(source, dependent)
+            store(True)
+            dependent.unlink()
+            if source.read_bytes() != dirty or base.read_bytes() != before:
+                raise ValueError("Folding changed a shared base")
+            store()
+            if (saved.read_bytes() != committed or base.read_bytes() == before or source.stat().st_size >= 4194304
+                    or json.loads(tool("qemu-img", "info", "--output=json", source))["backing-filename"] != address):
+                raise ValueError("Fold did not preserve the backing address and reset the overlay")
+
+            def verify():
+                target = root / f"{program.name}.qcow2"
+                request = "\0".join([key.decode(), "disk0", str(target)]).encode()
+                if run(PROGRAMS[0], "export", request, folder)[0] != (b"", b""):
+                    raise ValueError("Rust could not read the folded disk")
+                tool("qemu-img", "compare", "-q", target, raw)
+                target.unlink()
+
+            verify()
+            if program == PROGRAMS[1]:
+                # Simulate an interruption after replacing the base, with the old overlay still present.
+                source.write_bytes(dirty)
+                verify()
+                store()
+                verify()
+                if list(folder.glob(".fold-*")):
+                    raise ValueError("Folding leaked temporary data")
+
+
+def compare_conversion_formats(profile):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        raw = root / "reference.raw"
+        raw.write_bytes(random.Random(234).randbytes(131072) + bytes(1966080))
+        for extension, fmt in (("raw", "raw"), ("IMG", "raw"), ("vdi", "vdi"),
+                               ("vmdk", "vmdk"), ("vhdx", "vhdx"), ("qcow2", "qcow2")):
+            for external in (True, False):
+                if not external and fmt == "qcow2":
+                    continue
+                for program in PROGRAMS:
+                    folder = root / f"{extension}-{external}-{program.name}"
+                    folder.mkdir()
+                    source = (root if external else folder) / f"Data.{extension}"
+                    subprocess.run(["qemu-img", "convert", "-O", fmt, raw, source],
+                                   capture_output=True, check=True, timeout=30)
+                    digest = hashlib.sha256(source.read_bytes()).digest()
+                    collision = folder / "Data.qcow2"
+                    collision.write_bytes(b"existing")
+                    disk = dict(id="disk0", file=str(source) if external else source.name, bus="virtio")
+                    key = uuid.UUID(profile["id"]).hex.encode()
+                    saved = folder / "saved.ftvm"
+                    saved.write_text(json.dumps(dict(profile, disks=[disk])))
+                    out, err = run(program, "compress-disk", key, folder)[0]
+                    if out or err:
+                        raise ValueError(f"{folder.name} could not compress disk: {out!r} {err!r}")
+                    result = json.loads(saved.read_bytes())["disks"][0]
+                    if result["file"] != "Data-2.qcow2" or result["compressed"] != "Data.brimg":
+                        raise ValueError(f"{folder.name} selected unexpected names {result}")
+                    if external != source.exists() or (external and hashlib.sha256(source.read_bytes()).digest() != digest):
+                        raise ValueError(f"{folder.name} lost external data or leaked an unused local disk")
+                    if run(program, "decompress-disk", key, folder)[0] != (b"", b""):
+                        raise ValueError(f"{folder.name} could not decompress disk")
+                    subprocess.run(["qemu-img", "compare", "-q", folder / result["file"], raw],
+                                   capture_output=True, check=True, timeout=30)
+                    if collision.read_bytes() != b"existing" or list(folder.glob(".convert-*")):
+                        raise ValueError(f"{folder.name} replaced an unrelated disk or leaked staging files")
+
+
+def compare_conversion_conflicts(profile):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        key = uuid.UUID(profile["id"]).hex.encode()
+        for case in ("shared", "source", "settings", "base", "overlay"):
+            for program in (PROGRAMS if case == "shared" else PROGRAMS[1:]):
+                folder = root / f"{program.name}-{case}"
+                folder.mkdir()
+                source = folder / "Data.raw"
+                source.write_bytes(bytes(range(256)) * 1024)
+                original = source.read_bytes()
+                config = dict(profile, disks=[dict(id="disk0", file=source.name, bus="virtio")])
+                saved = folder / "saved.ftvm"
+                saved.write_text(json.dumps(config))
+                before = saved.read_bytes()
+                base = folder / "Data.brimg"
+                overlay = folder / "Data.qcow2"
+                if case == "shared":
+                    sibling = folder / "Other.ftvm"
+                    sibling.write_text(json.dumps(dict(config, id=str(uuid.uuid4()))))
+                    if run(program, "compress-disk", key, folder)[0] != (b"", b""):
+                        raise ValueError(f"{program.name} could not copy a shared raw disk")
+                    if source.read_bytes() != original or not base.is_file() or not overlay.is_file():
+                        raise ValueError(f"{program.name} damaged a shared source")
+                    continue
+                changed = dict(source=source, settings=saved, base=base, overlay=overlay)[case]
+                shim = folder / "qemu-img"
+                shim.write_text(f"""#!{sys.executable}
+import subprocess, sys
+from pathlib import Path
+subprocess.run([{shutil.which('qemu-img')!r}, *sys.argv[1:]], check=True)
+if sys.argv[1] == "create":
+    Path({str(changed)!r}).write_bytes(b"changed")
+""")
+                shim.chmod(0o700)
+                result = subprocess.run([program, "compress-disk"], cwd=folder, capture_output=True, check=True,
+                                        input=key, timeout=30, env=dict(os.environ, PATH=str(folder) + os.pathsep + os.environ["PATH"]))
+                if (result.stderr or not result.stdout or changed.read_bytes() != b"changed"
+                        or (case != "settings" and saved.read_bytes() != before)
+                        or (case != "source" and source.read_bytes() != original)
+                        or (case != "base" and base.exists()) or (case != "overlay" and overlay.exists())
+                        or list(folder.glob(".convert-*"))):
+                    raise ValueError(f"Conversion mishandled concurrent change to {case}")
+
+
 def compare_disk_conversion(profile):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1995,6 +2167,9 @@ def compare_exports():
         vm.mkdir()
         config = next(p for p in profiles if p["guest"] == "alpine-x64")
         compare_disk_conversion(config)
+        compare_conversion_formats(config)
+        compare_conversion_conflicts(config)
+        compare_store_changes(config)
         compare_packed_exports(config)
         disks = [dict(id=f"disk{i}", file=name, bus="virtio", independent=i == 1)
                  for i, name in enumerate(["active, café.qcow2", "independent.raw"])]
@@ -2980,7 +3155,7 @@ def main():
         compare_imports()
         live.extend(["import", "import-packed"])
         compare_exports()
-        live.extend(["export", "disk-conversion"])
+        live.extend(["export", "disk-conversion", "store-changes"])
         if os.name == "posix" and shutil.which("qemu-system-x86_64"):
             live.append("packed-live-merge")
         compare_clones()

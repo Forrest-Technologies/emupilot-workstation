@@ -82,6 +82,7 @@ fn process_stops(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             }
             state.status = ""
             reload_machine(mut state, mut sessions, i)
+            queue_storage(mut state, i)
             if !state.status.is_empty() { failures.push(state.status.clone()) }
             else if state.close_after_stop == .Some(.Exit) && state.machines[i].options.close_tab { close_tab(mut state, i) }
             if state.page == .Snapshots && state.viewing == .Some(i) { state.snapshots.reload = true }

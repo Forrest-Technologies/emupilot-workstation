@@ -185,7 +185,7 @@ fn main() {
             vm.set_media("cd0", Media::None, false).unwrap();
             vm.set_nic_connected("net0", true).unwrap();
         }
-        "compress-disk" | "decompress-disk" => {
+        "compress-disk" | "decompress-disk" | "store-changes" => {
             use emupilot_core::{
                 host::Host,
                 vm::{Env, Vm},
@@ -196,7 +196,11 @@ fn main() {
             let env = Env { host: Host, run_dir: folder, prefs: Default::default(), sink: Box::new(|_| {}) };
             let vm = Vm::open(env.into(), &path).unwrap();
             assert_eq!(vm.id.simple().to_string(), text());
-            let result = if mode == "compress-disk" { vm.compress_disk("disk0") } else { vm.decompress_disk("disk0") };
+            let result = match mode.as_str() {
+                "compress-disk" => vm.compress_disk("disk0"),
+                "decompress-disk" => vm.decompress_disk("disk0"),
+                _ => vm.store_changes(),
+            };
             if let Err(error) = result {
                 print!("{error}");
             }

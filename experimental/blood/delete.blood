@@ -180,7 +180,7 @@ priv fn config_uses_base(path: str, base: str) -> bool
 
 // Check again after deleting overlays. Keep the base on any ambiguity,
 // including another configuration that may refer to external disks.
-priv fn unused_base(folder: str, base: str, key: str, except_overlay: Option<str> = .None) -> bool
+priv fn unused_base(folder: str, base: str, key: str, except_overlay: Option<str> = .None, owner: Option<str> = .None) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let path = "$folder/$base"
     if std.sys.Fs.lstat(path)?.kind != .File || packed_image(path)?.key != key { return false }
@@ -194,7 +194,7 @@ priv fn unused_base(folder: str, base: str, key: str, except_overlay: Option<str
         let meta = std.sys.Fs.lstat(other)?
         if meta.kind == .Symlink { return false }
         if meta.kind != .File { continue }
-        if vm_filename(entry.name) && (config_uses_base(other, base) ?? true) { return false }
+        if vm_filename(entry.name) && owner != .Some(other.clone()) && (config_uses_base(other, base) ?? true) { return false }
         let fd = std.sys.Fs.open(other, .ReadNonBlock)?
         defer std.sys.Fs.close_quiet(move fd)
         let data = std.bytes.Bytes.new()

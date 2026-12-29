@@ -8,6 +8,7 @@ struct PackedBlock {
 }
 
 struct PackedImage {
+    id: Vec<u8> = [],
     key: str,
     size: u64,
     generation: u64,
@@ -37,7 +38,7 @@ priv fn packed_header(data: [u8]) -> PackedImage fails { std.Malformed } {
     }
     let id = Vec.new<u8>()
     for i in 16..32 { id.push(data[at + i]) }
-    PackedImage { key: std.text.to_hex(id), size, generation: std.bytes.load_u64_le(data, at + 32),
+    PackedImage { key: std.text.to_hex(id), id: move id, size, generation: std.bytes.load_u64_le(data, at + 32),
         offset: std.bytes.load_u64_le(data, at + 48), length, checksum: std.bytes.load_u32_le(data, at + 64),
         blocks: Map.new<u64, PackedBlock>(), live: 8192 + length }
 }
