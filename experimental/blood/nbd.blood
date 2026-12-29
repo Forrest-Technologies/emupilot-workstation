@@ -22,7 +22,7 @@ priv fn nbd_option(fd: std.os.Fd, option: u32, kind: u32, data: [u8]) needs { st
     send_packet(fd, reply)?
 }
 
-priv fn negotiate_disk(fd: std.os.Fd, image: PackedImage) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn negotiate_disk(fd: std.os.Fd, image: PackedImage, mut structured: bool) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     let greeting = std.bytes.Bytes.new()
     greeting.push_str("NBDMAGICIHAVEOPT")
     greeting.push_u16_be(3)
@@ -35,7 +35,12 @@ priv fn negotiate_disk(fd: std.os.Fd, image: PackedImage) -> bool needs { std.sy
         if std.bytes.load_u64_be(head.view_of(), 0) != 0x49484156454f5054 || n > 65536 { return false }
         let data = nbd_receive(fd, n)?
         if option == 2 { nbd_option(fd, option, 1, [])?; return false }
-        if option != 6 && option != 7 {
+        if option == 8 {
+            structured = true
+            nbd_option(fd, option, 1, [])?
+            continue
+        }
+        if option != 6 && option != 7 && option != 10 {
             nbd_option(fd, option, 0x80000001, [])?
             continue
         }
@@ -44,6 +49,16 @@ priv fn negotiate_disk(fd: std.os.Fd, image: PackedImage) -> bool needs { std.sy
             continue
         }
         let length = std.bytes.load_u32_be(data.view_of(), 0).to_u64()
+        if option == 10 {
+            if structured && std.text.from_utf8_lossy(data.view_of()[4 + length..n]).contains("base:allocation") {
+                let context = std.bytes.Bytes.new()
+                context.push_u32_be(1)
+                context.push_str("base:allocation")
+                nbd_option(fd, option, 4, context.view_of())?
+            }
+            nbd_option(fd, option, 1, [])?
+            continue
+        }
         if std.text.from_utf8_lossy(data.view_of()[4..4 + length]) != image.key {
             nbd_option(fd, option, 0x80000006, std.bytes.of_str("There is no such disk here."))?
             continue
@@ -77,9 +92,41 @@ priv fn nbd_data(file: std.os.Fd, image: PackedImage, offset: u64, length: u64, 
     true
 }
 
+priv fn nbd_chunk(mut reply: std.bytes.Bytes, kind: u16, cookie: u64, length: u64) {
+    reply.push_u32_be(0x668e33ef)
+    reply.push_u16_be(1)
+    reply.push_u16_be(kind)
+    reply.push_u64_be(cookie)
+    reply.push_u32_be(length.to_u32())
+}
+
+// Report only complete runs. Adjacent absent blocks form a single zero extent.
+priv fn nbd_status(image: PackedImage, offset: u64, length: u64, only_one: bool, cookie: u64) -> std.bytes.Bytes {
+    let extents = std.bytes.Bytes.new()
+    let pos = offset
+    let end = offset + length
+    while pos < end {
+        let start = pos
+        let empty = (try image.blocks.get(pos / 131072)).is_err()
+        loop {
+            pos += std.num.min(end - pos, 131072 - pos % 131072)
+            if pos == end || (try image.blocks.get(pos / 131072)).is_err() != empty { break }
+        }
+        extents.push_u32_be((pos - start).to_u32())
+        extents.push_u32_be(if empty { 3 } else { 0 })
+        if only_one || extents.len() == 4096 * 8 { break }
+    }
+    let reply = std.bytes.Bytes.new()
+    nbd_chunk(mut reply, 5, cookie, extents.len() + 4)
+    reply.push_u32_be(1)
+    reply.push_bytes(extents.view_of())
+    move reply
+}
+
 priv fn serve_disk(fd: std.os.Fd, file: std.os.Fd, image: PackedImage)
     needs { std.sys.Net, std.sys.Fs, Decoder } fails { std.sys.IoError } {
-    if !negotiate_disk(fd, image)? { return }
+    let structured = false
+    if !negotiate_disk(fd, image, mut structured)? { return }
     loop {
         let head = nbd_receive(fd, 28)?
         if std.bytes.load_u32_be(head.view_of(), 0) != 0x25609513 { return }
@@ -88,21 +135,38 @@ priv fn serve_disk(fd: std.os.Fd, file: std.os.Fd, image: PackedImage)
         let cookie = std.bytes.load_u64_be(head.view_of(), 8)
         let offset = std.bytes.load_u64_be(head.view_of(), 16)
         let length = std.bytes.load_u32_be(head.view_of(), 24).to_u64()
-        let inside = offset <= image.size && length <= image.size - offset && length <= 33554432
+        let inside = offset <= image.size && length <= image.size - offset
+        if structured && op == 7 && inside && length > 0 {
+            let one = std.bytes.load_u16_be(head.view_of(), 4) & 8 != 0
+            send_packet(fd, nbd_status(image, offset, length, one, cookie))?
+            continue
+        }
         let reply = std.bytes.Bytes.new()
-        reply.push_u32_be(0x67446698)
         let error = 22u32
-        if op == 0 && inside {
-            reply.push_u32_be(0)
-            reply.push_u64_be(cookie)
+        if op == 0 && inside && length <= 33554432 {
+            if structured {
+                nbd_chunk(mut reply, 1, cookie, length + 8)
+                reply.push_u64_be(offset)
+            } else {
+                reply.push_u32_be(0x67446698)
+                reply.push_u32_be(0)
+                reply.push_u64_be(cookie)
+            }
             if (nbd_data(file, image, offset, length, mut reply) ?? false) {
                 send_packet(fd, reply)?
                 continue
             }
             reply.clear()
-            reply.push_u32_be(0x67446698)
             error = 5
         }
+        if structured && op == 0 {
+            nbd_chunk(mut reply, 0x8001, cookie, 6)
+            reply.push_u32_be(error)
+            reply.push_u16_be(0)
+            send_packet(fd, reply)?
+            continue
+        }
+        reply.push_u32_be(0x67446698)
         if op == 1 {
             if length > 33554432 { return }
             let _ = nbd_receive(fd, length)?

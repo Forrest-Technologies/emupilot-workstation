@@ -34,7 +34,12 @@ priv fn clone_config(config: str, name: str) -> str needs { std.sys.Random }
         let id = snap_id(disk)?
         let file = if disks.is_empty() { "$name.qcow2" } else { "$name-$id.qcow2" }
         if !own_file(file, false) || file.contains("\x00") { fail std.Malformed { at: 0 } }
-        disks.push(snap_set(disk, "file", std.json.encode(file))?)
+        let changed = snap_set(disk, "file", std.json.encode(file))?
+        if std.json.Cursor.new(disk).opt_field("compressed")?.is_some() {
+            disks.push(snap_set(changed, "compressed", std.json.encode("${snap_stem(file)}.brimg"))?)
+        } else {
+            disks.push(move changed)
+        }
     }
     result.push("\"id\":${std.json.encode(new_uuid()?)},\"name\":${std.json.encode(name)},")
     result.push("\"nics\":${snap_array(adapters)},\"disks\":${snap_array(disks)}}")
@@ -82,7 +87,7 @@ priv fn clone_source(request: CloneRequest, original: str, target: str, mut sour
 }
 
 priv fn clone_files(request: CloneRequest, original: str, selected: CloneSource, target: str) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.Clock, Encoder, Decoder }
     fails { std.sys.IoError, std.json.Bad, std.Malformed, std.sys.Nonzero, std.os.Errno } {
     let source = std.sys.Fs.resolve(parent_dir(request.path))?
     let config = selected.config
@@ -113,6 +118,23 @@ priv fn clone_files(request: CloneRequest, original: str, selected: CloneSource,
             let (format, size, _) = snap_info(source, frozen, request.qemu)?
             let _ = snap_image(source, ["create", "-q", "-u", "-f", "qcow2", "-b", "$source/$frozen",
                 "-F", format.clone(), temp.clone(), "$size"], request.qemu)?
+        } else if from[i].packed {
+            let raw = "$target/.${new_uuid()?}.raw"
+            defer cleanup(raw)
+            let base = "$target/${to[i].base}"
+            let partial = "$target/.${new_uuid()?}.partial"
+            let disk = DiskChoice { file: frozen.clone(), id: from[i].id.clone(), packed: true, base: from[i].base.clone() }
+            let size = export_disk(source, disk, raw, false, request.qemu, true)?
+            let ranges = snap_image(target, ["map", "--output=json", "-f", "raw", raw.clone()], request.qemu)?
+            defer cleanup(partial)
+            let key = pack_raw(raw, partial, size, ranges)?
+            let packed = packed_image(partial)?
+            if packed.key != key || packed.size != size { fail std.Malformed { at: 0 } }
+            std.os.link(partial, base)?
+            outputs.push(move base)
+            let address = "nbd+unix:///$key?socket=emupilot.sock"
+            let _ = snap_image(target, ["create", "-q", "-u", "-f", "qcow2", "-b", address,
+                "-F", "raw", temp.clone(), "$size"], request.qemu)?
         } else {
             let _ = copy_image(source, frozen, temp, false, request.qemu)?
         }
@@ -160,7 +182,7 @@ priv fn clone_files(request: CloneRequest, original: str, selected: CloneSource,
 }
 
 pub fn clone_machine(request: CloneRequest) -> Result<str, str>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, Encoder, Decoder } {
     let problem = name_problem(request.name)
     if !problem.is_empty() { return .Err(move problem) }
     let guard = std.sys.Fs.try_lock_path(request.path) ?? { return .Err("Could not lock the machine.") }
@@ -171,7 +193,7 @@ pub fn clone_machine(request: CloneRequest) -> Result<str, str>
 }
 
 priv fn clone_locked(request: CloneRequest, mut config: str) -> Result<str, str>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, Encoder, Decoder } {
     let issue = check_identity(config, request.expected)
     if !issue.is_empty() { return .Err(move issue) }
     if request.snapshot.is_empty() {
@@ -190,7 +212,7 @@ priv fn clone_locked(request: CloneRequest, mut config: str) -> Result<str, str>
     }
     let disks = export_choices(selected.config) ?? { return .Err("Could not read the disks.") }
     for disk in disks {
-        if disk.packed { return .Err("Cloning compressed disks is unavailable.") }
+        if disk.packed && request.linked { return .Err("Linked clones of compressed disks are unavailable.") }
     }
     let path = clone_files(request, config, selected, target) ?? { return .Err("Cloning failed. Check the source files, disk space and permissions.") }
     if !selected.update.is_empty() { config = move selected.update }

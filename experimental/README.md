@@ -115,7 +115,7 @@ Linked copies require a snapshot. The comparison suite exercises full and
 linked copies from snapshots through the Blood engine. The desktop Clone row
 uses the current machine, as in Rust. Engine checks also copy frozen disks
 while the source is paused or running. The separate snapshot selection
-dialog, live independent disks and compressed clones remain open.
+dialog, live independent disks and linked compressed clones remain open.
 Blood rolls back if a board file would overwrite a cloned disk. Use a
 destination that supports hard links.
 
@@ -293,7 +293,15 @@ NBD socket for export and VM launch. It validates the local QCOW2 chain
 and passes the socket to QEMU without changing any backing filenames. QEMU converts the overlay and
 the suite checks the resulting QCOW2, VMDK and OVF capacity against a
 resized fixture with guest writes. Launch tests exercise direct overlays and two successive
-snapshots, startup failures and a damaged base. Multi-client serving, structured replies and folding writes remain open. Run
+snapshots, startup failures and a damaged base. The helper negotiates simple and structured replies, including allocation
+extents and first-extent queries. Multi-client serving and folding writes remain open.
+
+A full clone converts the source to a temporary sparse raw file in the new
+folder and writes a fresh compressed base. This requires room for the temporary
+file as well as the clone. Blood verifies each encoded block before storing it
+and falls back to raw bytes when needed. macOS uses Compression and Linux
+uses libbrotlienc. Rust then reads the test clone with its original base hidden
+and QEMU compares all guest bytes. Run
 creation modes only in private, empty temporary folders.
 
 The storage comparison exercises existing files inside and outside the VM

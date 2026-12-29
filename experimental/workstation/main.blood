@@ -776,7 +776,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                 runner.invalidate(ui.app.MAIN)
             }
             if state.cloning.take() is .Some(request) {
-                provide { std.tasks.PoolTasks } {
+                provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
                     run_clone(mut runner, mut state, mut sessions, small, request)
                 }
                 runner.invalidate(ui.app.MAIN)

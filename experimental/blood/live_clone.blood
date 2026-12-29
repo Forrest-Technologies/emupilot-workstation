@@ -3,7 +3,7 @@ namespace emupilot
 // The session already owns the machine lock. Keep the registration in the
 // session's copy too so later snapshot edits cannot discard it.
 pub fn Vm.clone_snapshot(mut vm: Vm, id: str, parent: str, name: str, linked: bool) -> Result<str, str>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, Encoder, Decoder } {
     let problem = name_problem(name)
     if !problem.is_empty() { return .Err(move problem) }
     if id.is_empty() { return .Err("Choose a snapshot to clone, or power off the virtual machine first.") }

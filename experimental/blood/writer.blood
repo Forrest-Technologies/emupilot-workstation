@@ -1,0 +1,117 @@
+namespace emupilot
+
+// One-shot calls own their buffers and use no shared scratch space or codec state.
+pub shareable extern service Encoder {
+    @target(os: "macos")
+    fn apple(mut output: [u8], input: [u8], @ptr scratch: Option<[u8]>, algorithm: u32) -> u64 = "compression_encode_buffer"
+    @target(os: "linux")
+    fn encode(quality: i32, window: i32, mode: i32, size: u64, @ptr input: [u8], mut count: u64, @ptr mut output: [u8]) -> i32 = "BrotliEncoderCompress"
+}
+
+// Store a block verbatim if compression costs space or fails verification.
+priv fn pack_bytes(raw: [u8], mut output: Vec<u8>, mut check: Vec<u8>) -> u64 needs { Encoder, Decoder } {
+    let n = output.len()
+    if std.os.linux() {
+        if Encoder.encode(5, 18, 0, raw.len(), raw, mut n, mut output) != 1 { return 0 }
+    } else {
+        n = Encoder.apple(mut output, raw, .None, 0xb02)
+        // A standalone 128 KiB block fits an 18-bit window. For the four-bit
+        // WBITS encoding, narrowing a larger window preserves the bit alignment
+        // and every available backward distance. Verify the entire decode below.
+        if n > 0 && output[0] & 1 != 0 && output[0] & 15 > 3 {
+            output[0] = (output[0] & 240) | 3
+        }
+    }
+    if n == 0 || n >= raw.len() || !packed_window(output[0]) { return 0 }
+    if !decode_packed(output[0..n], mut check) { return 0 }
+    for i in 0..raw.len() { if raw[i] != check[i] { return 0 } }
+    n
+}
+
+priv fn pack_raw(input: str, target: str, size: u64, ranges: str) -> str
+    needs { std.sys.Fs, std.sys.Random, Decoder, Encoder }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, std.json.Bad } {
+    if size == 0 || size > 35184372088832 { fail std.Malformed { at: size } }
+    let source = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let file = std.sys.Fs.open(target, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    let index = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    scratch.resize(131072, 0)
+    let output = scratch.into_vec()
+    let verify = std.bytes.Bytes.new()
+    verify.resize(131073, 0)
+    let check = verify.into_vec()
+    let offset: u64 = 8192
+    let next: u64 = 0
+    let cursor = std.json.Cursor.new(ranges)
+    let covered: u64 = 0
+    while cursor.next_elem()? is .Some(range) {
+        let start = range.field("start")?.as_u64()?
+        let length = range.field("length")?.as_u64()?
+        if start != covered || length == 0 || length > size - start { fail std.Malformed { at: start } }
+        covered += length
+        if range.field("zero")?.as_bool()? { continue }
+        next = std.num.max(next, start / 131072)
+        while next * 131072 < covered {
+            let block = next
+            next += 1
+            let data = std.bytes.Bytes.new()
+            let count = std.num.min(size - block * 131072, 131072)
+            if std.sys.Fs.read_at(source, block * 131072, count, mut data)? != count { fail std.Malformed { at: block } }
+            data.resize(131072, 0)
+            let zero = for byte in data.view_of() { if byte != 0 { break false } } else { true }
+            if zero { continue }
+            let n = pack_bytes(data.view_of(), mut output, mut check)
+            let stored = if n == 0 { data.view_of() } else { output[0..n] }
+            if std.sys.Fs.write_at(file, offset, stored)? != stored.len() { fail std.Malformed { at: offset } }
+            index.push_u64_le(block)
+            index.push_u64_le(offset)
+            index.push_u32_le(stored.len().to_u32())
+            index.push_u32_le(std.hash.crc32(stored))
+            offset += stored.len()
+        }
+    }
+    if covered != size { fail std.Malformed { at: covered } }
+    if index.len() > 0 && std.sys.Fs.write_at(file, offset, index.view_of())? != index.len() { fail std.Malformed { at: offset } }
+    let id = std.sys.Random.bytes(16)?
+    id[6] = (id[6] & 15) | 64
+    id[8] = (id[8] & 63) | 128
+    let header = std.bytes.Bytes.new()
+    header.push_u64_le(0x4b53494452425045)
+    header.push_u32_le(1)
+    header.push_u32_le(131072)
+    for i in 0..16 { header.push_byte(id[i]) }
+    header.push_u64_le(1)
+    header.push_u64_le(size)
+    header.push_u64_le(offset)
+    header.push_u64_le(index.len())
+    header.push_u32_le(std.hash.crc32(index.view_of()))
+    header.resize(76, 0)
+    let crc = std.hash.crc32(header.view_of())
+    header.push_u32_le(crc)
+    header.resize(8192, 0)
+    if std.sys.Fs.write_at(file, 0, header.view_of())? != 8192 { fail std.Malformed { at: 0 } }
+    std.sys.Fs.sync(file, .Stable)?
+    std.text.to_hex(id)
+}
+
+test "Brotli writer verifies a complete block and falls back when storage is too small" {
+    provide { Encoder, Decoder } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.resize(131072, 37)
+        let raw = bytes.into_vec()
+        let scratch = std.bytes.Bytes.new()
+        scratch.resize(131072, 0)
+        let output = scratch.into_vec()
+        let verify = std.bytes.Bytes.new()
+        verify.resize(131073, 0)
+        let check = verify.into_vec()
+        let n = pack_bytes(raw, mut output, mut check)
+        assert n > 0 && n < 131072 && packed_window(output[0])
+        for i in 0..131072 { assert check[i] == 37 }
+        let small: Vec<u8> = [0]
+        assert pack_bytes(raw, mut small, mut check) == 0
+    }
+}

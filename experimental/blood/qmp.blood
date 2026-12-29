@@ -187,7 +187,7 @@ fn memory_cycle(expected: str, mode: str) -> str
 }
 
 fn live_snapshot_cycle(fields: Vec<str>, copying: bool) -> str
-    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
+    needs { Encoder, Decoder, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let count: u64 = if copying { 5 } else { 3 }
     if fields.len() != count || (fields[2] != "paused" && fields[2] != "running") { fail std.Malformed { at: 0 } }

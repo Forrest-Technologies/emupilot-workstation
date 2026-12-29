@@ -97,7 +97,7 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         return
     }
     if mode == "live-clone" || mode == "live-delete" {
-        std.sys.Stdio.write_out(live_snapshot_cycle(input.to_str()?.split("\x00"), mode == "live-clone")?)?
+        provide { Encoder, Decoder } { std.sys.Stdio.write_out(live_snapshot_cycle(input.to_str()?.split("\x00"), mode == "live-clone")?)? }
         return
     }
     if mode == "ovf" {
@@ -149,7 +149,8 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         let request = CloneRequest { path: std.sys.Fs.resolve("saved.ftvm")?, expected: fields[0].clone(),
             name: fields[1].clone(), parent: std.sys.Fs.resolve(".")?, linked: fields[2] == "linked",
             snapshot: if fields.len() == 4 { fields[3].clone() } else { "" }, qemu: Qemu {} }
-        match clone_machine(request) {
+        let result = provide { Encoder, Decoder } { clone_machine(request) }
+        match result {
             .Ok(_) => std.sys.Stdio.write_out("ok")?,
             .Err(reason) => std.sys.Stdio.write_out(reason)?,
         }

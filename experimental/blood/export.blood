@@ -100,7 +100,7 @@ priv fn discard_export(target: str, created: Vec<str>) needs { std.sys.Fs, std.s
     if (try std.os.rmdir(target)).is_err() { std.sys.Stdio.eprintln("Could not remove $target") }
 }
 
-priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool, qemu: Qemu) -> u64
+priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool, qemu: Qemu, raw: bool = false) -> u64
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad, std.os.Errno } {
     if !disk.packed { return copy_image(folder, disk.file, target, appliance, qemu)? }
@@ -110,7 +110,8 @@ priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool,
     let source = packed_source(root, disk, dir)?
     let server = start_disk_server(source)?
     defer server.close()
-    let args: Vec<str> = ["convert", "-p", "-O", if appliance { "vmdk" } else { "qcow2" }]
+    let format = if raw { "raw" } else if appliance { "vmdk" } else { "qcow2" }
+    let args: Vec<str> = ["convert", "-p", "-O", format.clone()]
     if appliance { args.push("-o"); args.push("subformat=streamOptimized") }
     args.push("-f")
     args.push("qcow2")
@@ -119,7 +120,6 @@ priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool,
     let _ = snap_image(dir, args, qemu)?
     if server.child.wait_within(5000000000)? != .Some(.Code { code: 0 }) { fail std.Malformed { at: 0 } }
     // A resized overlay can have a different capacity from its base.
-    let format = if appliance { "vmdk" } else { "qcow2" }
     let info = snap_image(dir, ["info", "-f", format, "--output=json", target.clone()], qemu)?
     std.json.Cursor.new(info).field("virtual-size")?.as_u64()?
 }

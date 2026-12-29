@@ -160,7 +160,7 @@ def check_guest_clipboard(preview):
         raise ValueError(f"Unexpected guest RGBA pixels {proc.stdout!r}")
 
 
-def check_disk_server(program):
+def check_disk_server(program, structured=False):
     """Exercise the desktop executable's private NBD connection without a VM."""
     size = 131072
     key = bytes(range(16))
@@ -207,6 +207,14 @@ def check_disk_server(program):
 
                     expect(b"NBDMAGICIHAVEOPT\x00\x03")
                     client.sendall(struct.pack(">I", 3))
+                    if structured:
+                        client.sendall(b"IHAVEOPT" + struct.pack(">II", 8, 0))
+                        expect(struct.pack(">QIII", 0x3e889045565a9, 8, 1, 0))
+                        name = struct.pack(">I", 32) + key.hex().encode()
+                        query = name + struct.pack(">II", 1, 15) + b"base:allocation"
+                        client.sendall(b"IHAVEOPT" + struct.pack(">II", 10, len(query)) + query)
+                        expect(struct.pack(">QIIII", 0x3e889045565a9, 10, 4, 19, 1) + b"base:allocation")
+                        expect(struct.pack(">QIII", 0x3e889045565a9, 10, 1, 0))
                     reject_unknown_export(struct.pack(">I", 5) + b"other\0\0", b"There is no such disk here.")
                     client.sendall(b"IHAVEOPT" + struct.pack(">III", 7, 38, 32) + key.hex().encode() + b"\0\0")
                     for kind, info in [(3, struct.pack(">HQH", 0, 10 * size, 7)),
@@ -217,7 +225,11 @@ def check_disk_server(program):
                         client.sendall(struct.pack(">IHHQQI", 0x25609513, 0, op, 42, offset, length))
                         if op == 1:
                             client.sendall(bytes(length))
-                        if op != 2:
+                        if structured and op == 0:
+                            payload = struct.pack(">IH", error, 0) if error else struct.pack(">Q", offset) + data
+                            kind = 0x8001 if error else 1
+                            expect(struct.pack(">IHHQI", 0x668e33ef, 1, kind, 42, len(payload)) + payload)
+                        elif op != 2:
                             expect(struct.pack(">IIQ", 0x67446698, error, 42) + data)
 
                     request(0, 0, size * 3, data=pattern + bytes(size) + raw)
@@ -228,6 +240,14 @@ def check_disk_server(program):
                     for i in range(3, 10):
                         request(0, i * size, 1, 5)
                     request(0, 0, 16, data=pattern[:16])
+                    request(7, 0, 0, 22)
+                    if structured:
+                        for flags, runs in [(0, [9, 0, size, 3, 2 * size - 9, 0]), (8, [9, 0])]:
+                            client.sendall(struct.pack(">IHHQQI", 0x25609513, flags, 7, 99, size - 9, 3 * size))
+                            payload = struct.pack(">I" + "I" * len(runs), 1, *runs)
+                            expect(struct.pack(">IHHQI", 0x668e33ef, 1, 5, 99, len(payload)) + payload)
+                    else:
+                        request(7, 0, size, 22)
                     request(2, 0, 0)
                 if server.communicate(timeout=10) != (b"", b"") or server.returncode:
                     raise ValueError("Packed disk server failed or emitted diagnostics")
@@ -238,7 +258,8 @@ def check_disk_server(program):
 
 def check_window():
     check_disk_server(BUILD / "emupilot-blood")
-    print("Blood packed disk reads and error handling passed")
+    check_disk_server(BUILD / "emupilot-blood", structured=True)
+    print("Blood packed disk reads, structured replies and allocation checks passed")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         library = root / "library"

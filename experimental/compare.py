@@ -1619,6 +1619,8 @@ def compare_packed_exports(profile):
         image = header + struct.pack("<I", zlib.crc32(header)) + bytes(8192 - 80) + compressed + raw + index
         expected = bytearray(bytes(range(16)) * 8192 + bytes(block) + raw + bytes(2 * block))
         expected[block:block + 1024] = bytes([37]) * 1024
+        noise = random.Random(41).randbytes(block)
+        expected[4 * block:] = noise + bytes([103]) * 512
         (root / "expected.raw").write_bytes(expected)
         disk = dict(id="disk0", file="VM disk.qcow2", bus="virtio", compressed="base.brimg")
         config = dict(profile, name="Packed VM", disks=[disk])
@@ -1642,6 +1644,9 @@ def compare_packed_exports(profile):
 
             tool("qemu-img", "create", "-q", "-f", "qcow2", disk["file"], str(len(expected)))
             tool("qemu-io", "-f", "qcow2", "-c", "write -P 37 131072 1024", disk["file"])
+            (vm / "noise").write_bytes(noise)
+            tool("qemu-io", "-f", "qcow2", "-c", f"write -s noise {4 * block} {block}",
+                 "-c", f"write -P 103 {5 * block} 512", disk["file"])
             tool("qemu-img", "rebase", "-u", "-f", "qcow2", "-F", "raw", "-b", backing, disk["file"])
             if program == PROGRAMS[1]:
                 (vm / "emupilot.sock").write_bytes(b"keep")
@@ -1653,6 +1658,30 @@ def compare_packed_exports(profile):
             descriptor = (vm / "Packed VM/Packed VM.ovf").read_text()
             if f'ovf:capacity="{len(expected)}"' not in descriptor:
                 raise ValueError(f"Wrong resized overlay capacity for {program.name}")
+            request = "\0".join([uuid.UUID(config["id"]).hex, "Independent", "full"]).encode()
+            result, _ = run(program, "clone", request, vm)
+            if result != (b"ok", b""):
+                raise ValueError(f"Packed clone failed for {program.name}: {result}")
+            clone = vm / "Independent"
+            saved = clone / "Independent.ftvm"
+            copied = json.loads(saved.read_bytes())
+            drive = copied["disks"][0]
+            if drive["compressed"] != "Independent.brimg" or drive["file"] != "Independent.qcow2":
+                raise ValueError(f"Unexpected compressed clone names: {drive}")
+            packed = (clone / drive["compressed"]).read_bytes()
+            if packed[16:32] == identity or not block < len(packed) < 2 * block:
+                raise ValueError("Clone did not recompress with an independent identity")
+            saved.rename(clone / "saved.ftvm")
+            base.rename(vm / "hidden.brimg")
+            try:
+                target = clone / "verify.qcow2"
+                request = "\0".join([uuid.UUID(copied["id"]).hex, "disk0", str(target)]).encode()
+                result, _ = run(PROGRAMS[0], "export", request, clone)
+                if result != (b"", b""):
+                    raise ValueError(f"Rust could not read the clone: {result}")
+                tool("qemu-img", "compare", "-q", target, str(root / "expected.raw"))
+            finally:
+                (vm / "hidden.brimg").rename(base)
             if base.read_bytes() != image or (vm / disk["file"]).read_bytes() != overlay:
                 raise ValueError("Packed export changed a source disk")
             if program == PROGRAMS[1]:
