@@ -203,6 +203,12 @@ fn main() {
             )
             .unwrap();
             while !matches!(read_frame::<GuestMessage>(&mut wire).unwrap().0, GuestMessage::Hello { .. }) {}
+            let (GuestMessage::Clipboard { kind: ClipboardKind::Text }, payload) =
+                read_frame::<GuestMessage>(&mut wire).unwrap()
+            else {
+                panic!("expected guest clipboard text")
+            };
+            print!("{}", String::from_utf8_lossy(&payload));
             write_frame(&mut wire, &HostMessage::SetResolution { width: 1280, height: 720 }, &[]).unwrap();
             write_frame(
                 &mut wire,

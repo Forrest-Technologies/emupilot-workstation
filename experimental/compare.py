@@ -268,7 +268,10 @@ def tools_session(program, payload):
                     else:
                         raise ValueError("Tools acted before receiving a complete greeting")
                     conn.settimeout(10)
-                    conn.sendall(greeting[-1:])
+                    incoming = "Guest 🩸\n第二行".encode() + b"\xff!"
+                    clipboard = frame(b'{"type":"clipboard","kind":"text"}', incoming)
+                    conn.sendall(greeting[-1:] + clipboard[:-1])
+                    conn.sendall(clipboard[-1:])
                     if program == PROGRAMS[1]:
                         # Force full-duplex pressure while the outgoing image is still queued.
                         conn.sendall(frame(b'{"type":"addresses","ips":[]}', payload))
@@ -280,8 +283,9 @@ def tools_session(program, payload):
                     power = read(stream)
                     if image[1] != payload or stream.read(1):
                         raise ValueError("Unexpected Tools image or trailing bytes")
-                if proc.communicate(timeout=10) != (b"", b"") or proc.returncode:
-                    raise ValueError("Unexpected Tools client diagnostics")
+                expected = incoming.decode(errors="replace").encode()
+                if proc.communicate(timeout=10) != (expected, b"") or proc.returncode:
+                    raise ValueError("Unexpected guest clipboard text or Tools client diagnostics")
                 return hello, resolution, text, image, power
             finally:
                 if proc.poll() is None:

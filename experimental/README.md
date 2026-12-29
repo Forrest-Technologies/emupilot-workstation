@@ -135,7 +135,11 @@ after QEMU advertises extended key events. Committed text uses RFB symbols.
 Command+C, X and V send the corresponding Control shortcuts to a captured
 guest. A paste requests host text only for the visible machine with clipboard
 sharing enabled and a connected Tools service. The keyboard shortcut still
-works with the guest's own clipboard when sharing is off.
+works with the guest's own clipboard when sharing is off. Blood waits for
+Tools to send the text before pressing V. Tools has no acknowledgement
+that the guest applied it. The workstation accepts guest text only while the
+window is focused and that guest is visible, captured and sharing. It drops
+other text updates and does not yet copy guest images to the host.
 
 The keyboard queue spaces key events by at least 10 ms. Ctrl+Alt+Insert sends Ctrl+Alt+Delete to the guest.
 Ctrl+Alt+Left and Ctrl+Alt+Right switch tabs. Ctrl+M opens snapshots when

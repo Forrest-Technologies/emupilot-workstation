@@ -215,6 +215,11 @@ priv fn poll_tools(mut live: Live) -> bool needs { std.sys.Fs, std.sys.Unix, std
     live.tools[0].ready && (live.vm.clipboard_allowed() ?? false)
 }
 
+priv fn accepts_clipboard(s: State, index: u64, focused: bool) -> bool {
+    focused && s.console.grab && can_capture(s) && s.displayed == .Some(index) &&
+        active(s) == .Some(index) && s.machines[index].options.clipboard
+}
+
 fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>)
     needs { ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
             std.sys.Net, std.sys.Unix, std.sys.Clock } {
@@ -343,6 +348,15 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
         let enabled = poll_tools(mut sessions[i])
         let lost_tools = generation != sessions[i].generation || sessions[i].tools.is_empty()
         if lost_tools { sessions[i].tools_size = .None }
+        // Consume even when ignored. A later focus change must never replay
+        // data received from a background or disconnected machine.
+        if !sessions[i].tools.is_empty() && sessions[i].tools[0].incoming.take() is .Some(text) &&
+            enabled && !lost_tools && sessions[i].vm.ports.tools && runner.window(ui.app.MAIN) is .Some(info) &&
+            accepts_clipboard(state, index, info.focused) {
+            let _ = runner.with_window(ui.app.MAIN) { mut window =>
+                if !window.clipboard_write(text) { state.status = "Could not copy guest text to the clipboard." }
+            }
+        }
         if sessions[i].keyboard.paste_deadline != 0 {
             let allowed = enabled && !lost_tools && state.machines[index].options.clipboard &&
                 visible == .Some(index) && state.console.grab
@@ -638,4 +652,21 @@ test "Guest paste waits for Tools under pressure with Ctrl already held and canc
             assert q.pending.is_empty() && q.paste_deadline == 0
         }
     }
+}
+
+test "Guest text requires a focused, captured and visible machine with sharing enabled" {
+    let s = State { page: .Machine, viewing: .Some(0), displayed: .Some(0) }
+    s.machines.push(Machine { name: "Guest", path: "sample", status: "", power: .Running })
+    s.console.grab = true
+    s.console.image = ui.ImageId { raw: 1 }
+    assert accepts_clipboard(s, 0, true)
+    assert !accepts_clipboard(s, 0, false) && !accepts_clipboard(s, 1, true)
+    s.machines[0].options.clipboard = false
+    assert !accepts_clipboard(s, 0, true)
+    s.machines[0].options.clipboard = true
+    s.console.grab = false
+    assert !accepts_clipboard(s, 0, true)
+    s.console.grab = true
+    s.page = .Home
+    assert !accepts_clipboard(s, 0, true)
 }

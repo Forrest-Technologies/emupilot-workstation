@@ -25,7 +25,15 @@ priv fn greeting(header: [u8]) -> bool fails { std.json.Bad } {
     true
 }
 
-fn receive_frames(mut rx: std.bytes.Bytes, mut call: GuestCall) -> bool {
+priv fn clipboard_text(header: [u8]) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(header)
+    if root.field("type")?.as_str()? != "clipboard" || root.field("kind")?.as_str()? != "text" { return false }
+    let check = root
+    check.skip_value()?
+    check.at_end()
+}
+
+fn receive_frames(mut rx: std.bytes.Bytes, mut call: GuestCall, mut incoming: Option<str>, ready: bool) -> bool {
     let found = false
     let at: u64 = 0
     while at < rx.len() {
@@ -40,7 +48,9 @@ fn receive_frames(mut rx: std.bytes.Bytes, mut call: GuestCall) -> bool {
         if end + payload > data.len() { break }
         let json = data[at + 12..end]
         if greeting(json) ?? false { found = true }
-        else if call.waiting && !call.received {
+        else if (ready || found) && (clipboard_text(json) ?? false) {
+            incoming = .Some(std.text.from_utf8_lossy(data[end..end + payload]))
+        } else if call.waiting && !call.received {
             call.accept(json, data[end..end + payload]) ?? { at = end + payload; continue }
         }
         at = end + payload
@@ -56,6 +66,7 @@ pub linear struct GuestLink {
     files: Vec<std.os.Fd>,
     temporary: str = "",
     ready: bool = false,
+    incoming: Option<str> = .None,
     call: GuestCall = GuestCall {},
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     tx: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -139,7 +150,7 @@ pub fn GuestLink.poll(mut link: GuestLink) needs { std.sys.Net } fails { std.sys
             err => { if err.kind is .WouldBlock { return }; fail err },
         }
         if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Tools" } }
-        if receive_frames(mut link.rx, mut link.call) { link.ready = true }
+        if receive_frames(mut link.rx, mut link.call, mut link.incoming, link.ready) { link.ready = true }
         if link.call.received { return }
     }
 }
@@ -153,6 +164,7 @@ pub fn Vm.clipboard_allowed(vm: Vm) -> bool fails { std.json.Bad } {
 test "Tools skips corrupt frames and preserves partial payloads" {
     let rx = std.bytes.Bytes.new()
     let call = GuestCall {}
+    let incoming: Option<str> = .None
     rx.push_str("discard")
     rx.push_byte(241)
     rx.push_str("FTV")
@@ -164,7 +176,7 @@ test "Tools skips corrupt frames and preserves partial payloads" {
     append_frame(mut message, "{\"type\":\"hello\",\"protocol\":1,\"version\":\"v\",\"os\":\"Linux\",\"hostname\":\"guest\",\"unity\":false}", "test")
     for i in 0..message.len() {
         rx.push_byte(message.view_of()[i])
-        assert receive_frames(mut rx, mut call) == (i + 1 == message.len())
+        assert receive_frames(mut rx, mut call, mut incoming, false) == (i + 1 == message.len())
     }
     assert rx.is_empty()
 }
@@ -186,4 +198,31 @@ test "Guest text paste requires a ready Tools connection with room in the queue"
         let before = link.tx.len()
         assert !link.paste_text("busy") && link.tx.len() == before
     }
+}
+
+test "Guest clipboard waits for greeting and full text frames and keeps only the latest value" {
+    let rx = std.bytes.Bytes.new()
+    let call = GuestCall { waiting: true }
+    let incoming: Option<str> = .None
+    let text = "{\"type\":\"clipboard\",\"kind\":\"text\"}"
+    append_frame(mut rx, text, "before handshake")
+    assert !receive_frames(mut rx, mut call, mut incoming, false) && incoming.is_none()
+    append_frame(mut rx, "{\"type\":\"hello\",\"protocol\":1,\"version\":\"v\",\"os\":\"Linux\",\"hostname\":\"guest\",\"unity\":false}", "")
+    append_frame(mut rx, text, "old")
+    assert receive_frames(mut rx, mut call, mut incoming, false)
+    assert incoming == .Some("old")
+    let update = std.bytes.Bytes.new()
+    append_frame(mut update, text, "Étage 🩸")
+    for i in 0..update.len() {
+        rx.push_byte(update.byte(i))
+        assert !receive_frames(mut rx, mut call, mut incoming, true)
+        if i + 1 < update.len() { assert incoming == .Some("old") }
+    }
+    append_frame(mut rx, "{\"type\":\"clipboard\",\"kind\":\"files\"}", "files")
+    append_frame(mut rx, "{\"type\":\"clipboard\",\"kind\":\"text\"} trailing", "invalid")
+    assert !receive_frames(mut rx, mut call, mut incoming, true) && !call.received
+    assert incoming.take() == .Some("Étage 🩸")
+    append_frame(mut rx, text, "one")
+    append_frame(mut rx, text, "")
+    assert !receive_frames(mut rx, mut call, mut incoming, true) && incoming == .Some("")
 }

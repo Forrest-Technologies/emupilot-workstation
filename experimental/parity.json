@@ -17,7 +17,7 @@
       "rust": "c24aa0595acb5200cff1de37e02b1633e489c2ee184583d7ae1d95f701089844"
     },
     "crates/core/src/remote.rs": {
-      "blood": "0b92b8caf7304e924f972623e39e3c77f0aff2ebf29da22d360239e0cd089d49",
+      "blood": "36764ac9ef4769247ad10c7f64b912f5de11dae290c06da1458b9c183972a571",
       "rust": "58ce85ded47f1a20ffe51b85e6816a6cd534057c2ea6564434977fae9c891a8b"
     },
     "crates/core/src/setup.rs": {
@@ -25,7 +25,7 @@
       "rust": "8c690844cbdfc22755dee16b457d27b4d4ae2c6244f2e04b2719fc08e8fa1438"
     },
     "crates/core/src/transfer.rs": {
-      "blood": "0b92b8caf7304e924f972623e39e3c77f0aff2ebf29da22d360239e0cd089d49",
+      "blood": "36764ac9ef4769247ad10c7f64b912f5de11dae290c06da1458b9c183972a571",
       "rust": "80002ac50fa84be3a926ef3f51aa89871d01f12efd4d72be3658bc1566564248"
     },
     "crates/machine/src/base64.rs": {
@@ -41,7 +41,7 @@
       "rust": "e1456c9f2f5a313505a875a6aa10a416d85679718217ed3ee5f0fb130569b4e2"
     },
     "crates/machine/src/guest.rs": {
-      "blood": "e787ea3b6ca048a8b7c9e21ade7a3dc35296057bf3a55a6bd7a7e7a4b6e4062d",
+      "blood": "0909ccdca8474e0547ed83ae0d8a9531342613b77dac89b5fbecd7cc515977b0",
       "rust": "b9af469dfe2e25b1b48f99e6e48409b5debdd553e4f96b01d6bc997180ad08f7"
     },
     "crates/machine/src/image.rs": {
@@ -85,7 +85,7 @@
       "rust": "e5c4ec80f59b917634b525829e82524d59d32f60d99777c6d14efba358dadd7e"
     },
     "crates/tools-proto/src/lib.rs": {
-      "blood": "e787ea3b6ca048a8b7c9e21ade7a3dc35296057bf3a55a6bd7a7e7a4b6e4062d",
+      "blood": "0909ccdca8474e0547ed83ae0d8a9531342613b77dac89b5fbecd7cc515977b0",
       "rust": "465bef7648bd249d92fb4d5f46de101e8c6a8c11c5dd2f071a9655ae52145a0d"
     },
     "crates/workspace-ui/src/lib.rs": {
@@ -98,8 +98,8 @@
     "app": "d36c8dca79b72d1160bd3bbc4c74b7f82ed4059701c618c7222a195606edd468",
     "core": "7d531cc7080786a8d8114b17379274bdc1c94f722d38e269c70a1bc948351bfb",
     "desktop": "62bef46da352d9fec922a700d567e8d70090f70f76c4aad5be95959f59757779",
-    "experimental/blood": "6f1dd94fe99c940b268764a7d27cbe35695c78804b2f52799eb7bed766e42b6c",
-    "experimental/workstation": "1471cc216ab7371b6b6ce0db004a146478b353b16a491bcaa01fc86c7fdf45e1",
+    "experimental/blood": "cfe85c78060c1ee28d9f547c6c8f4aaa0001c29942e198f623ac99289c0a3732",
+    "experimental/workstation": "195f2f00a52cecd15097ae2b217ef6fe05cdd9456693aaf902c270051edb072a",
     "machine": "bda6305d99bfb0876e58760fa1115fd75a236b7cb9c2647f348f2249f4acbf30",
     "mcp": "760199a05dfe2d3cb9d4b19baa7636e002d7c9c043ef19b88ae66fcbf396bbbd",
     "space": "f042f73d79b6712dc7f47131d2030b32809f5f8c64ef04f0eb9f5aaf9cd8a627",
