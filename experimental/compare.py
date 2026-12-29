@@ -297,6 +297,12 @@ def power_exchange(program, channel, mode, case="ok"):
 
 
 def compare_agent_policy():
+    for addresses in [
+        [], ["127.1.2.3", "0.0.0.0", "169.254.9.2", "::", "::1", "fe80::a%en1", "febf::3", "bad"],
+        ["2001:DB8:0:0::9%eth0", "10.1.1.1", "10.1.1.1", "192.168.2.1", "10.1.1.1", "2001:db8::9"],
+        ["::ffff:192.0.2.1", "10.01.1.1", "fec0::1", "1.2.3.4%tap", "ff02::1", "fd00:0::5"],
+    ]:
+        compare("guest-addresses", json.dumps({"type": "addresses", "ips": addresses}).encode())
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         grant = root / "Work"

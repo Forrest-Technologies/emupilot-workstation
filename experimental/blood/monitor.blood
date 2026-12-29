@@ -2,6 +2,9 @@ namespace emupilot
 
 @derive(Copy)
 pub struct Ports {
+    capture: u64 = 0,
+    captured: bool = false,
+    failed: bool = false,
     rejected: bool = false,
     shutting_down: bool = false,
     guest_shutdown: bool = false,
@@ -9,6 +12,23 @@ pub struct Ports {
     agent: bool = false,
     generation: u64 = 0,
     agent_generation: u64 = 0,
+}
+
+// UI commands and the idle poll share the same QMP stream. A pending
+// screen reply must never be mistaken for a synchronous command response.
+fn Ports.screen_reply(mut ports: Ports, msg: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if ports.capture == 0 || ports.captured || msg.field("id")?.as_u64()? != ports.capture { return false }
+    ports.failed = msg.get_field("error")?.is_some() || msg.get_field("return")?.is_none()
+    ports.captured = true
+    true
+}
+
+test "Only the matching QMP reply completes an asynchronous screen request" {
+    let ports = Ports { capture: 8 }
+    assert !ports.screen_reply(std.json.Cursor.new(r#"{"id":9,"return":{}}"#))?
+    assert !ports.captured
+    assert ports.screen_reply(std.json.Cursor.new(r#"{"id":8,"error":{}}"#))?
+    assert ports.failed && ports.captured && !ports.rejected
 }
 
 fn Ports.event(mut ports: Ports, msg: std.json.Cursor) fails { std.json.Bad } {
@@ -51,6 +71,7 @@ fn monitor_result(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut 
             return ""
         }
         if (try msg.field("event")).is_ok() { ports.event(msg)?; continue }
+        if ports.screen_reply(msg)? { continue }
         if msg.field("id")?.as_u64()? != id { fail std.Malformed { at: id } }
         if msg.get_field("error")?.is_some() {
             ports.rejected = true
@@ -97,7 +118,7 @@ pub fn Vm.poll_events(mut vm: Vm) -> bool fails { std.sys.IoError, std.Malformed
             if msg.get_field("event")?.is_some() {
                 vm.ports.event(msg)?
                 changed = true
-            }
+            } else if vm.ports.screen_reply(msg)? { changed = true }
             continue
         }
         if vm.pending.len() > 1048576 { fail std.Malformed { at: end } }

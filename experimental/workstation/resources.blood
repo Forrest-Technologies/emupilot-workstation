@@ -62,7 +62,7 @@ priv fn read_tail(path: str, header: str) -> str needs { std.sys.Fs } fails { st
     log_tail(bytes.view_of())
 }
 
-fn answer_resource(mut client: Conversation, reply: str, sessions: Vec<Live>) -> str needs { std.sys.Fs, std.os.Libc } {
+fn answer_resource(mut client: Conversation, reply: str, mut sessions: Vec<Live>, mut screen: ScreenJob, now: u64) -> str needs { std.sys.Fs, std.os.Libc } {
     let .Some(q) = client.approved.take() else { return reply.clone() }
     let uri = std.json.encode(q.uri)
     let fields = ""
@@ -88,12 +88,19 @@ fn answer_resource(mut client: Conversation, reply: str, sessions: Vec<Live>) ->
         }
         fields = "\"mimeType\":\"text/plain\",\"text\":${std.json.encode(contents)}"
     } else {
-        let encoded = for session in sessions {
-            if session.vm.path != q.path { continue }
-            let .Some(png) = guest_picture(session.screen) else { return read_error(q.rpc_id, q.uri, "The screen is not ready.") }
-            break std.text.from_utf8_slice(emupilot.encode(png.view_of())) ?? { return read_error(q.rpc_id, q.uri, "Could not encode the screen.") }
-        } else { return read_error(q.rpc_id, q.uri, "The virtual machine is not powered on. Start it with set_power.") }
-        fields = "\"mimeType\":\"image/png\",\"blob\":\"$encoded\""
+        for i in 0..sessions.len() {
+            if sessions[i].vm.path != q.path { continue }
+            if !screen.directory.is_empty() { return read_error(q.rpc_id, q.uri, "The screen is busy.") }
+            let directory = sessions[i].vm.directory.clone()
+            let path = "$directory/mcp-screen.ppm"
+            if (try std.sys.Fs.lstat(path)) is .Ok(_) { return read_error(q.rpc_id, q.uri, "The screen is not ready.") }
+            sessions[i].vm.screenshot(path, true) ?? { return read_error(q.rpc_id, q.uri, "The screen is not ready.") }
+            screen.directory = move directory
+            screen.deadline = now + 10000000000
+            client.screen = .Some(move q)
+            return ""
+        }
+        return read_error(q.rpc_id, q.uri, "The virtual machine is not powered on. Start it with set_power.")
     }
     mcp_complete(q.rpc_id, "\"contents\":[{\"uri\":$uri,$fields}],\"ttlMs\":0,\"cacheScope\":\"private\"")
 }
@@ -105,4 +112,46 @@ test "Agent log follows Rust line boundaries and retains the final 500 lines" {
     for i in 0..500 { big.push("$i\n") }
     let tail = log_tail(big)
     assert tail.starts_with("0\n") && tail.ends_with("499")
+}
+
+// Keep the slot until QEMU or the worker finishes even if the client leaves.
+struct ScreenJob {
+    directory: str = "",
+    deadline: u64 = 0,
+    encode: bool = false,
+    encoding: bool = false,
+    done: bool = false,
+    result: str = "",
+}
+
+fn ScreenJob.poll(mut job: ScreenJob, mut sessions: Vec<Live>, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    if job.directory.is_empty() || job.encoding || job.done { return }
+    for i in 0..sessions.len() {
+        if sessions[i].vm.directory != job.directory { continue }
+        if !sessions[i].vm.ports.captured { return }
+        sessions[i].vm.ports.capture = 0
+        if sessions[i].vm.ports.failed || now >= job.deadline {
+            emupilot.cleanup("${job.directory}/mcp-screen.ppm")
+            job.done = true
+        } else { job.encode = true }
+        return
+    }
+    job.done = true
+}
+
+fn screen_response(s: State, q: AgentRequest, sessions: Vec<Live>, job: ScreenJob) -> str {
+    if s.permissions_epoch != q.generation || !s.agents.enabled || s.agents.decide(.Operate, q.machine) == .Deny {
+        return read_error(q.rpc_id, q.uri, "Permission was not granted.")
+    }
+    for m in s.machines {
+        if m.id != q.machine || m.path != q.path || m.name != q.name { continue }
+        for session in sessions {
+            if session.vm.directory == job.directory && session.vm.path == q.path && !job.result.is_empty() {
+                let uri = std.json.encode(q.uri)
+                let fields = "\"mimeType\":\"image/png\",\"blob\":\"${job.result}\""
+                return mcp_complete(q.rpc_id, "\"contents\":[{\"uri\":$uri,$fields}],\"ttlMs\":0,\"cacheScope\":\"private\"")
+            }
+        }
+    }
+    read_error(q.rpc_id, q.uri, "The screen is not ready.")
 }

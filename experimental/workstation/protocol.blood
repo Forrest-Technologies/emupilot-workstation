@@ -23,13 +23,20 @@ fn mcp_summary(m: Machine, profiles: Vec<str>) -> str {
     let name = std.json.encode(m.name)
     let id = mcp_uuid(emupilot.machine_key(m.id))
     let guest = m.guest.clone()
+    let windows = false
     for profile in profiles {
         let parts = profile.split("|")
-        if parts[0] == m.guest { guest = parts[1].clone(); break }
+        if parts[0] == m.guest { guest = parts[1].clone(); windows = parts[2] == "Windows"; break }
     }
-    let commands = if m.tools_ready && m.power == .Running { "ready (EmuPilot Tools)" } else if m.power == .Running { "not ready (starting, or without EmuPilot Tools or agent)" } else { "not ready" }
+    let commands = if m.tools_ready { "ready (EmuPilot Tools)" }
+        else if m.agent_ready && !windows { "ready (qemu-guest-agent)" }
+        else if m.power == .Running { "not ready (starting, or without EmuPilot Tools or agent)" }
+        else { "not ready" }
     let item = "{\"name\":$name,\"id\":\"$id\",\"guest\":${std.json.encode(guest)},\"power\":${std.json.encode(power_label(m.power))},\"commands\":${std.json.encode(commands)}"
     if !m.description.is_empty() { item.push(",\"description\":${std.json.encode(m.description)}") }
+    if !m.identity.addresses.is_empty() { item.push(",\"addresses\":${std.json.encode(m.identity.addresses)}") }
+    if !m.identity.os.is_empty() { item.push(",\"running\":${std.json.encode(m.identity.os)}") }
+    if m.emulated { item.push(",\"emulated\":true") }
     item.push("}")
     item
 }
@@ -156,4 +163,21 @@ test "MCP notifications, errors, version selection and permission changes" {
     s.agents.enabled = false
     let disabled = answer_agent(s, call)
     assert std.json.Cursor.new(disabled).field("result")?.field("isError")?.as_bool()?
+}
+
+test "MCP readiness respects paused Tools, TCG, and the Windows guest agent exception" {
+    let profiles = emupilot.catalog()
+    let m = Machine { name: "Test", id: "00000000000000000000000000000001", path: "", status: "",
+        power: .Paused, guest: "alpine-arm64", emulated: true, agent_ready: true }
+    assert mcp_summary(m, profiles).contains("ready (qemu-guest-agent)")
+    m.guest = "windows11-x64"
+    assert !mcp_summary(m, profiles).contains("ready (qemu-guest-agent)")
+    m.tools_ready = true
+    m.identity.os = "Windows 11"
+    m.identity.addresses.push("192.168.2.2")
+    let summary = mcp_summary(m, profiles)
+    let json = std.json.Cursor.new(summary)
+    assert json.field("commands")?.as_str()? == "ready (EmuPilot Tools)"
+    assert json.field("emulated")?.as_bool()? && json.field("running")?.as_str()? == "Windows 11"
+    assert summary.contains("192.168.2.2")
 }

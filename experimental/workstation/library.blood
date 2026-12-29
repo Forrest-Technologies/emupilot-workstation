@@ -2,6 +2,9 @@ namespace workstation
 
 pub struct Machine {
     tools_ready: bool = false,
+    agent_ready: bool = false,
+    emulated: bool = false,
+    identity: emupilot.GuestIdentity = emupilot.GuestIdentity {},
     unity: bool = false,
     devices: Vec<emupilot.Device> = [],
     inspection_cpu: str = "0",

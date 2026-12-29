@@ -58,8 +58,18 @@ priv fn Vm.set_link(mut vm: Vm, id: str, up: bool) fails { std.sys.IoError, std.
     let _ = vm.execute("set_link", "{\"name\":$name,\"up\":$up}")?
 }
 
-pub fn Vm.screenshot(mut vm: Vm, path: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn Vm.screenshot(mut vm: Vm, path: str, raw_rgb: bool = false) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let file = std.json.encode(path.replace("\\", "/"))
+    if raw_rgb {
+        if vm.switch_pending || vm.ports.capture != 0 { fail std.Malformed { at: vm.seq } }
+        vm.seq += 1
+        let id = vm.seq
+        vm.child.write_all("{\"execute\":\"screendump\",\"arguments\":{\"filename\":$file,\"format\":\"ppm\"},\"id\":$id}\n")?
+        vm.ports.capture = id
+        vm.ports.captured = false
+        vm.ports.failed = false
+        return
+    }
     let _ = vm.execute("screendump", "{\"filename\":$file,\"format\":\"png\"}")?
 }
 

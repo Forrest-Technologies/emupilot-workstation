@@ -347,6 +347,10 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
                 state.machines[index].stopped = session.vm.config.clone()
             }
             session.close()
+            state.machines[index].tools_ready = false
+            state.machines[index].agent_ready = false
+            state.machines[index].emulated = false
+            state.machines[index].identity = emupilot.GuestIdentity {}
             state.machines[index].unity = false
             if state.mirrors.owner == .Some(index) { state.mirrors = Mirrors {} }
             if state.fullscreen && state.viewing == .Some(index) {
@@ -379,6 +383,16 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
         let foreground = runner.window(MAIN) is .Some(info) && accepts_clipboard(state, index, info.focused)
         let enabled = poll_tools(mut sessions[i], foreground)
         state.machines[sessions[i].index].tools_ready = !sessions[i].tools.is_empty() && sessions[i].tools[0].ready
+        state.machines[index].emulated = sessions[i].vm.accelerator == "tcg"
+        state.machines[index].agent_ready = sessions[i].vm.ports.agent
+        if state.machines[index].tools_ready {
+            let identity = sessions[i].tools[0].identity
+            if generation != sessions[i].generation || state.machines[index].identity.revision != identity.revision {
+                state.machines[index].identity = identity.clone()
+            }
+        } else if state.machines[index].identity.revision != 0 {
+            state.machines[index].identity = emupilot.GuestIdentity {}
+        }
         update_mirrors(mut runner, mut state, mut sessions[i])
         let lost_tools = generation != sessions[i].generation || sessions[i].tools.is_empty()
         if lost_tools { sessions[i].tools_size = .None }

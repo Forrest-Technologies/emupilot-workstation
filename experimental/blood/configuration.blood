@@ -151,7 +151,7 @@ priv fn blank_base(path: str, bytes: u64) -> str needs { std.sys.Fs, std.sys.Ran
     "nbd+unix:///$key?socket=emupilot.sock"
 }
 
-fn cleanup(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+pub fn cleanup(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     if std.sys.Fs.exists(path) ?? true {
         if (try std.sys.Fs.remove(path)) is .Err(_) { std.sys.Stdio.eprintln("Could not remove $path") }
     }

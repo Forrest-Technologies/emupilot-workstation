@@ -125,3 +125,58 @@ test "Guest picture keeps channel order and fractional coverage" {
     assert fits_picture(w,h) && w*h > 1000000
     assert picture_size(1080,1920) == (h,w)
 }
+
+// QMP emits a binary Netpbm P6 header followed immediately by RGB triples.
+// Never trim the payload. Its first channel can be a whitespace byte.
+priv fn capture_pixels(data: [u8]) -> Option<emupilot.Screen> {
+    if data.len() < 11 || data[0] != 80 || data[1] != 54 || data[2] != 10 { return .None }
+    let pos: u64 = 3
+    let sizes = Vec.new<u64>()
+    for i in 0..2 {
+        let first = pos
+        while pos < data.len() && data[pos] >= 48 && data[pos] <= 57 {
+            pos += 1
+            if pos - first > 5 { return .None }
+        }
+        if first == pos || pos == data.len() || data[pos] != (if i == 0 { 32u8 } else { 10u8 }) { return .None }
+        let digits = std.text.from_utf8_slice(data[first..pos]) ?? { return .None }
+        let size = std.text.parse_u64(digits) ?? { return .None }
+        if size == 0 || size > 16384 { return .None }
+        sizes.push(size)
+        pos += 1
+    }
+    let pixels = sizes[0]*sizes[1]
+    if pixels > 33554432 || data.len() != pos + 4 + pixels*3 { return .None }
+    if data[pos] != 50 || data[pos+1] != 53 || data[pos+2] != 53 || data[pos+3] != 10 { return .None }
+    pos += 4
+    let frame = emupilot.Screen { width: sizes[0], height: sizes[1], pixels: Vec.with_capacity<u8>(pixels*4) }
+    while pos < data.len() {
+        frame.pixels.push(data[pos+2])
+        frame.pixels.push(data[pos+1])
+        frame.pixels.push(data[pos])
+        frame.pixels.push(255)
+        pos += 3
+    }
+    .Some(move frame)
+}
+
+fn encode_capture(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    defer emupilot.cleanup(path)
+    let .Some(png) = capture_now(path) else { return "" }
+    std.text.from_utf8_slice(emupilot.encode(png.view_of())) ?? ""
+}
+
+priv fn capture_now(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read_regular_bounded_nofollow(path, 100663328) ?? { return .None }
+    let .Some(frame) = capture_pixels(file.view_of()) else { return .None }
+    guest_picture(frame)
+}
+
+test "QEMU capture preserves a first red channel equal to newline and rejects an incomplete frame" {
+    let .Some(frame) = capture_pixels("P6\n1 1\n255\n\n B") else { assert false; return }
+    let expected: Vec<u8> = [66,32,10,255]
+    assert frame.pixels == expected
+    assert capture_pixels("P6\n1 1\n255\n\n ").is_none()
+    assert capture_pixels("P6\n16385 1\n255\n").is_none()
+    assert capture_pixels("P6\n1 1\n255\n1234").is_none()
+}

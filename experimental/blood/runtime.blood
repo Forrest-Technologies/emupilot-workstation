@@ -45,6 +45,7 @@ pub fn Vm.exited(mut vm: Vm) -> bool fails { std.sys.IoError } {
 }
 
 priv fn clear_run(directory: str) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    cleanup("$directory/mcp-screen.ppm")
     cleanup("$directory/display.qga")
     cleanup("$directory/display.ftt")
     cleanup("$directory/display")

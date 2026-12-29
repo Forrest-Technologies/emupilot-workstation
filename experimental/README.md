@@ -18,8 +18,10 @@ Desktop launches rotate the previous QEMU log. During a session the application
 reads the private stderr file and saves it with the command header on shutdown.
 If archiving fails, it retains the private file and reports its path. Blood
 declines offline log requests when the folder contains multiple configurations.
-Live screenshots use the most recent framebuffer. Cursor and frame freshness
-still need a live comparison. Requests are limited to 1 MiB and replies to 8 MiB.
+Screen reads request a fresh QEMU frame and apply the Rust MCP sizing rules in a worker.
+The desktop accepts one capture at a time and stops waiting for the client after ten seconds.
+If QEMU never replies, the capture slot stays reserved until that VM exits.
+Cursor behavior still needs a live comparison. Requests are limited to 1 MiB and replies to 8 MiB.
 
 The comparison suite exercises permissions with temporary files and machine
 IDs. Blood refuses resolved paths that cannot be represented as UTF-8.

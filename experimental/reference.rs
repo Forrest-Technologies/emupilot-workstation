@@ -377,6 +377,12 @@ fn main() {
         }
         #[cfg(unix)]
         "agent-inventory" => inventory_reference(text()),
+        "guest-addresses" => {
+            let frame: serde_json::Value = serde_json::from_str(text()).unwrap();
+            let ips = serde_json::from_value(frame["ips"].clone()).unwrap();
+            let addresses = emupilot_machine::guest::rank_addresses(ips);
+            print!("{}", serde_json::to_string(&addresses).unwrap());
+        }
         "agent-policy" => {
             use emupilot_machine::agents::{Agents, Permission, Right, real_path};
             let mut a = Agents::default();
