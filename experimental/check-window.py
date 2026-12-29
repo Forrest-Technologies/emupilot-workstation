@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import zlib
 
 BUILD = Path(__file__).resolve().parents[1] / "target/experimental"
 
@@ -114,6 +115,43 @@ def check_clipboard_conversion(preview):
             raise ValueError(f"Unexpected {kind} clipboard conversion")
 
 
+def check_guest_clipboard(preview):
+    source = (Path(__file__).parent / "workstation/devices.blood").read_text()
+    body = source.split("fn begin_guest_image(", 1)[1]
+    args = json.loads(body.split("cmd.args = ", 1)[1].split("\n    cmd.timeout_ns", 1)[0])
+    board = args.index("const board = $.NSPasteboard.generalPasteboard")
+    args[board] = "const board = $.NSPasteboard.pasteboardWithUniqueName; try {"
+    args[-1] = "} finally { board.releaseGlobally } }"
+    written = args.index("if (board.setDataForType(encoded, $.NSPasteboardTypePNG)) return 'copied'")
+    args[written] = ("if (board.setDataForType(encoded, $.NSPasteboardTypePNG) && "
+                     "board.dataForType($.NSPasteboardTypePNG).isEqualToData(encoded)) return 'copied'")
+    if "generalPasteboard" in "".join(args):
+        raise ValueError("Guest clipboard fixture must be isolated")
+    for data, grant, expected in [(preview.read_bytes(), b"Y", b"Rcopied\n"),
+                                  (preview.read_bytes(), b"", b"R"), (b"invalid", b"Y", b"")]:
+        proc = subprocess.run(["/usr/bin/osascript", *args, str(len(data))], input=data + grant, capture_output=True, timeout=8, check=True)
+        if proc.stderr or proc.stdout != expected:
+            raise ValueError("Unexpected guest image clipboard result")
+
+    # Same non-opaque RGBA pair as desktop/src/clipboard.rs.
+    def chunk(tag, body):
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+
+    pixels = bytes.fromhex("ff2080e010305070")
+    header = struct.pack(">IIBBBBB", 2, 1, 8, 6, 0, 0, 0)
+    png = (bytes.fromhex("89504e470d0a1a0a") + chunk(b"IHDR", header)
+           + chunk(b"IDAT", zlib.compress(bytes([0]) + pixels)) + chunk(b"IEND", b""))
+    args[written] = ("if (!board.setDataForType(encoded, $.NSPasteboardTypePNG)) return; "
+                     "const rep = $.NSBitmapImageRep.imageRepWithData(board.dataForType($.NSPasteboardTypePNG)); "
+                     "let values = []; for (let x=0;x<2;x++) { const c = rep.colorAtXY(x,0); "
+                     "values.push(c.redComponent,c.greenComponent,c.blueComponent,c.alphaComponent) } "
+                     "return values.map(v => Math.round(v*255)).join(',')")
+    proc = subprocess.run(["/usr/bin/osascript", *args, str(len(png))], input=png + b"Y",
+                          capture_output=True, timeout=8, check=True)
+    if proc.stderr or proc.stdout != b"R" + b",".join(str(c).encode() for c in pixels) + b"\n":
+        raise ValueError(f"Unexpected guest RGBA pixels {proc.stdout!r}")
+
+
 def check_window():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -142,6 +180,7 @@ def check_window():
         empty = render()
         check_geometry(preview, 1180, 780)
         check_clipboard_conversion(preview)
+        check_guest_clipboard(preview)
         selected = library / "machine.ftvm"
         selected.symlink_to(source / "missing.ftvm")
         broken = render()

@@ -15,6 +15,7 @@ linear struct Live {
     display_lost: Option<u64> = .None,
     pending: Vec<emupilot.Agent>,
     tools: Vec<emupilot.GuestLink>,
+    clipboard: ClipboardQueue,
     syncing: Vec<emupilot.Agent>,
     file_link: Vec<emupilot.GuestLink>,
     file_route: FileRoute = .None,
@@ -25,7 +26,8 @@ linear struct Live {
 }
 
 fn Live.close(move live: Live) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
-    let Live { vm, display, pending, tools, syncing, file_link, .. } = move live
+    let Live { vm, display, pending, tools, syncing, file_link, clipboard, .. } = move live
+    clipboard.close()
     syncing.drain_with { move agent => agent.close() }
     file_link.drain_with { move link => link.close() }
     tools.drain_with { move link => link.close() }
@@ -59,7 +61,7 @@ fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
             }
             state.machines[index].options = emupilot.machine_options(vm.config) ?? state.machines[index].options
             sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>(), tools: Vec.new<emupilot.GuestLink>(),
-                syncing: Vec.new<emupilot.Agent>(), file_link: Vec.new<emupilot.GuestLink>() })
+                clipboard: ClipboardQueue { images: Vec.new<ImageCopy>() }, syncing: Vec.new<emupilot.Agent>(), file_link: Vec.new<emupilot.GuestLink>() })
             state.machines[index].power = .Running
         },
     }
@@ -194,7 +196,7 @@ priv fn poll_agent(mut live: Live) -> str needs { std.sys.Net, std.sys.Clock } {
     fallback(mut live, reboot)
 }
 
-priv fn poll_tools(mut live: Live) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn poll_tools(mut live: Live, foreground: bool) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if live.vm.ports.generation != live.generation {
         if (try live.tools.pop()) is .Ok(link) { link.close() }
@@ -208,11 +210,14 @@ priv fn poll_tools(mut live: Live) -> bool needs { std.sys.Fs, std.sys.Unix, std
         if move result is .Ok(link) { live.tools.push(move link) }
     }
     if live.tools.is_empty() { return false }
-    if (try live.tools[0].poll()).is_err() {
+    let allowed = live.vm.ports.tools && (live.vm.clipboard_allowed() ?? false)
+    let mode: emupilot.ClipboardMode = if !allowed || !foreground { .Discard }
+        else if !live.clipboard.images.is_empty() { .Converting } else { .Receive }
+    if (try live.tools[0].poll_clipboard(mode)).is_err() {
         if (try live.tools.pop()) is .Ok(link) { link.close() }
         return false
     }
-    live.tools[0].ready && (live.vm.clipboard_allowed() ?? false)
+    live.tools[0].ready && allowed
 }
 
 priv fn accepts_clipboard(s: State, index: u64, focused: bool) -> bool {
@@ -345,16 +350,20 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             sessions[i].tools[0].sync_time()
         }
         let generation = sessions[i].generation
-        let enabled = poll_tools(mut sessions[i])
+        let foreground = runner.window(ui.app.MAIN) is .Some(info) && accepts_clipboard(state, index, info.focused)
+        let enabled = poll_tools(mut sessions[i], foreground)
         let lost_tools = generation != sessions[i].generation || sessions[i].tools.is_empty()
         if lost_tools { sessions[i].tools_size = .None }
         // Consume even when ignored. A later focus change must never replay
         // data received from a background or disconnected machine.
-        if !sessions[i].tools.is_empty() && sessions[i].tools[0].incoming.take() is .Some(text) &&
-            enabled && !lost_tools && sessions[i].vm.ports.tools && runner.window(ui.app.MAIN) is .Some(info) &&
-            accepts_clipboard(state, index, info.focused) {
+        let clipboard = enabled && !lost_tools && foreground
+        let incoming = if sessions[i].tools.is_empty() { Option<emupilot.GuestClipboard>.None }
+            else { sessions[i].tools[0].incoming.take() }
+        let copy = route_clipboard(mut sessions[i].clipboard, clipboard, move incoming, mut state.status)
+        if !sessions[i].clipboard.images.is_empty() { state.input_pending = true }
+        if copy is .Some(value) {
             let _ = runner.with_window(ui.app.MAIN) { mut window =>
-                if !window.clipboard_write(text) { state.status = "Could not copy guest text to the clipboard." }
+                if !window.clipboard_write(value) { state.status = "Could not copy guest text to the clipboard." }
             }
         }
         if sessions[i].keyboard.paste_deadline != 0 {

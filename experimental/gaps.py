@@ -21,6 +21,24 @@ def code(path):
     return "`" + path.replace("`", "'").replace("\n", " ") + "`"
 
 
+# These checks cover specific behavior only. Keep them outside PORTS so
+# changes still flag unmapped files and never increase the mapping count.
+PARTIAL_CHECKS = {
+    "crates/core/src/vm.rs": ("guest port open state", "experimental/blood/guest.blood"),
+    "crates/desktop/src/tests.rs": ("Home and Create geometry", "experimental/check-window.py"),
+    "crates/desktop/src/clipboard.rs": ("two translucent RGBA pixels", "experimental/check-window.py"),
+}
+
+
+def unmapped(path):
+    message = "no mapped Blood comparison"
+    if path in PARTIAL_CHECKS:
+        behavior, check = PARTIAL_CHECKS[path]
+        if (ROOT / check).is_file():
+            return f"{message}. Recheck {behavior} in {code(check)} and review the remaining behavior."
+    return message + ". Port or document the gap."
+
+
 def target_changes(start, tip, delta):
     if start == tip:
         print("The working branch includes the target tip.\n")
@@ -35,7 +53,7 @@ def target_changes(start, tip, delta):
         elif path in PORTS:
             impact = "rerun comparisons for " + ", ".join(map(code, port_units(PORTS[path])))
         elif path.startswith("crates/") and path.endswith(".rs"):
-            impact = "no mapped Blood comparison"
+            impact = unmapped(path)
         elif path.startswith(("experimental/", ".github/", ".cargo/", "crates/")) or path in {
             "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build.ps1"
         }:
@@ -81,7 +99,7 @@ def report(base):
             note = "changed together" if delta.intersection(ports) else "Blood unchanged, review behavior"
             print(f"- {code(path)} paired with {', '.join(map(code, ports))} ({note})")
         elif path.endswith(".rs"):
-            print(f"- {code(path)} has no Blood comparison. Port or document the gap.")
+            print(f"- {code(path)} has {unmapped(path)}")
         else:
             print(f"- {code(path)} needs build or resource review.")
     print("\n### Compared behavior\n")
@@ -106,7 +124,7 @@ Use the run results below to see which checks passed on this host.
 | Area | Evidence | Remaining work |
 |---|---|---|
 | Guest files | Rust path, name and collision comparisons. Rust decodes the simulated Tools conversations. Non-Windows fallback and Desktop lookup compared with Rust. Separate isolated Alpine runs returned matching 524,544-byte files through a Tools fixture and the real QEMU guest agent. | Test Windows Tools, interactive native dialogs and other guest distributions. Implement recursive copies. Guest handle release is best effort on connection loss. |
-| Guest integration | Tools greeting, clock, power, resolution and bidirectional text and outgoing image frames. Tests cover guest focus, disabled sharing, invalid UTF-8 and backpressure. An instrumented workstation sent synthetic text to a simulated Tools peer and Ctrl+V to a disposable guest. An Alpine fixture verified a private PNG digest. An Alpine guest running the QEMU agent rebooted and powered off. | Real guest application paste, incoming images, guest login and complete service integration. |
+| Guest integration | Tools greeting, clock, power, resolution and bidirectional text and PNG frames. Tests cover guest focus, disabled sharing, invalid UTF-8 and backpressure. An instrumented workstation sent synthetic text to a simulated Tools peer and Ctrl+V to a disposable guest. A private Mac pasteboard checks both RGBA pixels from the Rust fixture, grant and cancellation. An Alpine fixture verified a private PNG digest. An Alpine guest running the QEMU agent rebooted and powered off. | Real guest application paste, large image performance, native focus changes, guest login and complete service integration. Tools replies can wait behind image conversion while captured. |
 | Networking | Compared subnet validation, DHCP limits, custom networks and saved NAT, host-only, bridged TAP and named LAN arguments with Rust. Tested TCP and UDP forwarding at startup and both switches with fragmented frames, MAC moves and disconnects. | Physical TAP traffic, guest forwarding end to end, per-adapter rule editing, Windows host transport. |
 | VM controls | Saved machine launch, serial QMP and RFB frames. Socket tests exercise fragmented pointer mode changes, relative motion, overlapping CopyRect updates, extended key negotiation, keyboard LED messages, key releases under backpressure and visible versus hidden refresh timing. Disposable VM checks cover media, adapter toggles, capture, Ctrl+Alt+Del, save rollback and startup link ordering. Running and paused guests resume with matching RAM under x86 TCG. Tests cover file collisions and failed suspend rollback. | Host lock synchronization, physical keyboard layouts, IME, relative motion at screen edges, guest carrier and key behavior, display recovery, nonblocking startup, Windows ARM optical drives on resume, advanced networking. |
 | Machine options | Offline and live option edits, full screen state, RFB resize negotiation and guest resolution frames. Rust and Blood disk comparisons exercise all three power-off policies. Two simultaneous guest shutdowns took snapshots while a monitor exit skipped the action. | Verify native full screen transitions, resizing inside interactive guests, and settings geometry. Display scaling is persisted pending seamless mode. |

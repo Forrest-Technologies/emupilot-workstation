@@ -101,8 +101,7 @@ agent, which runs file operations with system privileges. A transfer stays on
 its selected connection. Sending from Devices chooses available names on the
 guest Desktop. Sending from Files can overwrite files in the selected guest
 folder. Save as requires a new host filename. The preview transfers regular
-files only. Recursive folders and automatic
-clipboard synchronization are pending.
+files only. Recursive folders and automatic host clipboard monitoring are pending.
 Snapshots can take, rename and restore points on local disks, including
 firmware variables and guest memory when QEMU permits migration. The preview
 uses QEMU file migration. Restore discards later changes and can power off
@@ -142,9 +141,12 @@ guest. A paste requests host text only for the visible machine with clipboard
 sharing enabled and a connected Tools service. The keyboard shortcut still
 works with the guest's own clipboard when sharing is off. Blood waits for
 Tools to send the text before pressing V. Tools has no acknowledgement
-that the guest applied it. The workstation accepts guest text only while the
-window is focused and that guest is visible, captured and sharing. It drops
-other text updates and does not yet copy guest images to the host.
+that the guest applied it. The workstation accepts guest text and PNG images only
+while the window is focused and that guest is visible, captured and sharing.
+It discards other updates. The Mac helper decodes a bounded PNG without
+ancillary metadata and waits for the workstation to recheck focus, capture
+and the guest connection before writing to the pasteboard. The maximum
+image dimensions are 16,384 pixels per edge and 16,777,216 total pixels.
 
 The keyboard queue spaces key events by at least 10 ms. Ctrl+Alt+Insert sends Ctrl+Alt+Delete to the guest.
 Ctrl+Alt+Left and Ctrl+Alt+Right switch tabs. Ctrl+M opens snapshots when

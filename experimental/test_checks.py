@@ -26,6 +26,16 @@ class Checks(unittest.TestCase):
             self.assertIn(expected, text)
         self.assertNotIn("README.md", text)
 
+    def test_partial_checks_keep_unmapped_status(self):
+        for path, (behavior, check) in gaps.PARTIAL_CHECKS.items():
+            self.assertNotIn(path, gaps.PORTS)
+            message = gaps.unmapped(path)
+            self.assertIn("no mapped Blood comparison", message)
+            self.assertIn(behavior, message)
+            self.assertIn(check, message)
+        with patch.object(Path, "is_file", return_value=False):
+            self.assertNotIn("Recheck", gaps.unmapped("crates/desktop/src/tests.rs"))
+
     def test_target_already_included(self):
         with patch("gaps.paths") as diff, contextlib.redirect_stdout(io.StringIO()) as output:
             gaps.target_changes("tip", "tip", set())
