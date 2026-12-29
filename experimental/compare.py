@@ -7,6 +7,7 @@ import os
 import platform
 import random
 import re
+import select
 import shutil
 import socket
 import statistics
@@ -649,6 +650,129 @@ def compare_plan(raw, directory):
         pos = next((i for i, pair in enumerate(zip(expected, actual)) if pair[0] != pair[1]),
                    min(len(expected), len(actual)))
         raise ValueError(f"{config['guest']} plan argument {pos}: {expected[pos:pos+2]} != {actual[pos:pos+2]}")
+
+
+def lan_connect(path):
+    deadline = time.monotonic() + 5
+    while True:
+        peer = socket.socket(socket.AF_UNIX)
+        peer.settimeout(4)
+        try:
+            peer.connect(str(path))
+            return peer
+        except (FileNotFoundError, ConnectionRefusedError):
+            peer.close()
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
+def lan_frame(to, source, data=b"test"):
+    packet = bytes([to]) * 6 + bytes([source]) * 6 + data
+    return len(packet).to_bytes(4, "big") + packet
+
+
+def lan_expect(peer, frame):
+    data = bytearray()
+    while len(data) < len(frame):
+        part = peer.recv(len(frame) - len(data))
+        if not part:
+            raise ValueError("LAN peer disconnected early")
+        data.extend(part)
+    if data != frame:
+        raise ValueError("LAN switch delivered an unexpected frame")
+
+
+def check_lan_switch(program, folder, blood):
+    key = uuid.uuid4().hex[:8]
+    path = (Path(f"/tmp/ep-blood-{os.geteuid()}") if blood else folder) / f"lan-{key}"
+    if path.exists() or path.with_name(f".{path.name}.lock").exists():
+        raise ValueError("Test segment already exists")
+    with subprocess.Popen([program, "--lan-switch", key], cwd=folder, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            with lan_connect(path) as a, lan_connect(path) as b, lan_connect(path) as c:
+                # Connecting does not guarantee the switch has accepted every peer.
+                time.sleep(0.2)
+                broadcast = lan_frame(255, 2)
+                a.sendall(broadcast[:2])
+                a.sendall(broadcast[2:9])
+                a.sendall(broadcast[9:])
+                for peer in (b, c):
+                    lan_expect(peer, broadcast)
+                reply = lan_frame(2, 4)
+                b.sendall(reply * 3)
+                lan_expect(a, reply * 3)
+                b.sendall(lan_frame(4, 4))
+                if select.select([a, b, c], [], [], 0.15)[0]:
+                    raise ValueError("Learned unicast leaked to another LAN port")
+                # A MAC can move between ports. An oversized packet disconnects its sender.
+                moved = lan_frame(4, 2, bytes(68 * 1024 - 12))
+                c.sendall(moved[:3])
+                c.sendall(moved[3:127])
+                c.sendall(moved[127:])
+                lan_expect(b, moved)
+                b.sendall(reply)
+                lan_expect(c, reply)
+                c.sendall((68 * 1024 + 1).to_bytes(4, "big"))
+                if c.recv(1):
+                    raise ValueError("Switch accepted oversized frame")
+                with lan_connect(path) as d:
+                    time.sleep(0.15)
+                    b.sendall(reply)
+                    for peer in (a, d):
+                        lan_expect(peer, reply)
+        finally:
+            proc.terminate()
+            out, err = proc.communicate(timeout=5)
+            if out or err:
+                raise ValueError(f"LAN switch emitted diagnostics {out!r} {err!r}")
+            if path.is_socket():
+                path.unlink()
+            if blood:
+                path.with_name(f".{path.name}.lock").unlink(missing_ok=True)
+
+
+def compare_networks():
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp).resolve()
+        run(PROGRAMS[0], "create", b"", folder)
+        config = next(c for c in (json.loads(p.read_bytes()) for p in folder.glob("*.ftvm"))
+                      if c["guest"] == "windows-xp")
+        rules = [dict(udp=False, host_port=2222, guest_port=22),
+                 dict(udp=True, host_ip="0.0.0.0", host_port=5353, guest_port=53)]
+        networks = [dict(kind="nat"), dict(kind="host-only"), dict(kind="bridged", name="Tap, Test"),
+                    dict(kind="lan-segment", name="Lab Étage"), dict(kind="lan-segment", name="lab étage")]
+        config["nics"] = [dict(id=f"net{i}", mac=f"52:54:00:11:22:{i:02x}", model=model, network=net,
+                               connect_at_power_on=i != 2, forwards=rules)
+                          for i, (net, model) in enumerate(zip(networks, ["ne2k-pci", "e1000", "ne2k-isa",
+                                                                          "rtl8139", "pcnet"], strict=True))]
+        compare_plan(json.dumps(config).encode(), folder)
+        for i, program in enumerate(PROGRAMS):
+            check_lan_switch(program, folder, bool(i))
+        name = f"Lab {uuid.uuid4().hex}"
+        key = hashlib.sha256(name.lower().encode()).hexdigest()[:8]
+        path = Path(f"/tmp/ep-blood-{os.geteuid()}/lan-{key}")
+        config.update(memory_mib=256, sound=False)
+        config["nics"] = [dict(config["nics"][3], network=dict(kind="lan-segment", name=name), forwards=[]),
+                          dict(config["nics"][0], network=dict(kind="nat"), forwards=[
+                              dict(udp=udp, host_ip="127.0.0.1", host_port=0, guest_port=5555) for udp in (False, True)])]
+        saved = folder / "saved.ftvm"
+        saved.write_text(json.dumps(config))
+        compare_plan(saved.read_bytes(), folder)
+        output, _ = run(PROGRAMS[1], "saved", uuid.UUID(config["id"]).hex.encode(), folder)
+        if output != (b"prelaunch\nrunning\npaused\nrunning\n", b"") or not path.is_socket():
+            raise ValueError(f"LAN and forwarding startup failed {output!r}")
+        inode = path.stat().st_ino
+        with lan_connect(path) as first, lan_connect(path) as second:
+            duplicate = subprocess.run([PROGRAMS[1], "--start-lan", key], capture_output=True,
+                                       timeout=5, check=True)
+            if duplicate.stdout or duplicate.stderr or inode != path.stat().st_ino:
+                raise ValueError("Duplicate startup disturbed the existing LAN switch")
+            time.sleep(0.1)
+            frame = lan_frame(255, 2)
+            first.sendall(frame)
+            lan_expect(second, frame)
 
 
 def compare_creation(ids, sizes=None):
@@ -1861,6 +1985,8 @@ def main():
             live.append(mode)
     if shutil.which("qemu-img") and shutil.which("qemu-io"):
         if os.name == "posix" and shutil.which("qemu-system-x86_64"):
+            compare_networks()
+            live.append("network")
             live.extend(check_saved())
             check_memory()
             live.extend(["snapshot-memory", "suspend-resume"])

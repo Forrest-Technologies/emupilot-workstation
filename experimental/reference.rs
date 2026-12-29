@@ -77,6 +77,13 @@ fn snapshot(input: &str) -> Result<(), String> {
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
+    if mode == "--lan-switch" {
+        let key = std::env::args().nth(2).unwrap();
+        assert!(key.len() == 8 && key.bytes().all(|b| b.is_ascii_hexdigit()));
+        let socket = std::env::current_dir().unwrap().join(format!("lan-{key}"));
+        emupilot_machine::lan::serve(&socket).unwrap();
+        return;
+    }
     if mode == "workspace" {
         println!("{BRAND}|{TITLE}|{WIDTH}|{PAGE}|{BAR}|{TEXT}|{MUTED}|{HEADING}|{ACCENT}");
         for action in HOME {

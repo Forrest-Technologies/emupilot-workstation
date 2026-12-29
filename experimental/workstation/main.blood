@@ -487,7 +487,11 @@ fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, sma
     }, { _id, s, mut v => draw(s, mut v) }, on)
 }
 
-pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if std.sys.Env.arg(0) is .Some(mode) && (mode == "--start-lan" || mode == "--lan-switch") {
+        let .Some(key) = std.sys.Env.arg(1) else { return 1u8 }
+        return if emupilot.lan_helper(mode, key) { 0u8 } else { 1u8 }
+    }
     let state = State {}
     let folder = session_root()
     if (try restore(mut state, folder)) is .Err(_) {

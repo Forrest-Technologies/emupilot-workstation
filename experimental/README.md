@@ -21,7 +21,7 @@ cached image for that guest. As in Rust, previously cached images are trusted.
 Keep the workspace private. The cloud-init setup disk in the VM folder contains
 the guest password in plain text. The password field supports text entry and
 backspace. Paste and cursor editing remain missing. Installed images currently
-require compression to be off. Saved LAN segments are also pending.
+require compression to be off.
 
 Open a machine (Ctrl+O) selects a saved configuration. File → Scan for Virtual
 Machines adds configurations from a folder. Both use the macOS chooser
@@ -81,7 +81,7 @@ for seamless mode, which the Blood preview does not yet implement.
 
 Shutdown and restart try EmuPilot Tools first, then the QEMU guest agent.
 Shutdown can fall back to the virtual power button. Restart needs guest software.
-Devices can insert or eject an image, toggle NAT or host-only adapters,
+Devices can insert or eject an image, toggle saved network adapters,
 send Ctrl+Alt+Del and save a guest PNG. Image and link changes update the
 machine file. Disconnected adapters start with the link down before guest
 execution. Send clipboard image to guest becomes available when the guest
@@ -109,11 +109,19 @@ after the guest starts. Shared snapshot memory stays available. Suspend
 refuses to overwrite an existing file. Keep the machine and its disks
 together and use the same QEMU build and accelerator when resuming memory.
 
+Saved NAT adapters support TCP and UDP forwarding. An omitted host address binds
+to loopback. Review saved forwards before starting a guest. Host-only adapters
+use restricted networking. Bridged adapters need a preconfigured TAP interface.
+Named LAN segments connect Blood guests on the same host through a private
+per-user switch. Segment names ignore case. The switch exits after one minute
+without guests. Rust and Blood use separate socket directories. On QEMU 8.x
+and 9.0–9.1, Blood uses `reconnect=1` at launch for the same one-second
+retry as `reconnect-ms=1000` in the Rust plan.
+
 Release captured input with Ctrl+Alt. Run in Background keeps the workstation
 process responsible for QEMU. There is no recovery after losing that process.
 Do not run the same VM simultaneously in Rust and Blood. Serial ports,
-custom arguments, compressed disks, LAN segments and port
-forwarding are unsupported. Guest tools, AutoProtect and hardware editing
+custom arguments and compressed disks are unsupported. Guest tools, AutoProtect and hardware editing
 are incomplete. Only use a disposable copy with networking disabled for boot tests.
 On a Mac with Metal, run `python3 experimental/check-window.py` after the build
 to check native renders, restart behavior and preference isolation. The preview checks the

@@ -25,8 +25,17 @@ fn device_list(config: str) -> Vec<Device> fails { std.json.Bad } {
     if root.get_field("nics")? is .Some(nics) {
         let cursor = nics
         while cursor.next_elem()? is .Some(nic) {
-            let nat = nic.field("network")?.field("kind")?.as_str()? == "nat"
-            items.push(Device { id: nic.field("id")?.as_str()?, network: if nat { "NAT" } else { "Host-only" },
+            let network = nic.field("network")?
+            let label = match network.field("kind")?.as_str()? {
+                "nat" => "NAT",
+                "host-only" => "Host-only",
+                "bridged" => "Bridged",
+                _ => {
+                    let name = network.field("name")?.as_str()?
+                    "LAN Segment ($name)"
+                },
+            }
+            items.push(Device { id: nic.field("id")?.as_str()?, network: move label,
                 connected: nic.bool_or("connect_at_power_on", true)? })
         }
     }

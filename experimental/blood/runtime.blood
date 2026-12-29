@@ -146,6 +146,20 @@ priv fn launch_child(move guard: std.sys.Fs.Lock, cmd: std.sys.Command, director
     .Err(move reason)
 }
 
+// NetdevStreamOptions measured reconnect delays in seconds before QEMU 9.2.
+priv fn seconds_reconnect(version: str) -> bool {
+    version.starts_with("QEMU emulator version 8.") ||
+        version.starts_with("QEMU emulator version 9.0.") ||
+        version.starts_with("QEMU emulator version 9.1.")
+}
+
+test "QEMU stream reconnect units change at 9.2" {
+    assert seconds_reconnect("QEMU emulator version 8.2.2 (Debian)")
+    assert seconds_reconnect("QEMU emulator version 9.1.0")
+    assert !seconds_reconnect("QEMU emulator version 9.2.0")
+    assert !seconds_reconnect("QEMU emulator version 10.1.0")
+}
+
 priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str, socket: str) -> (std.sys.Command, str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.json.Bad, std.Malformed, std.sys.Nonzero, std.os.Errno } {
@@ -185,9 +199,22 @@ priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str
     let seed = root.opt_str("setup_volume")? ?? ""
     let present = !seed.is_empty() && own_file(seed, false) && std.sys.Fs.exists("$folder/$seed")?
     let (args, error) = launch_plan(raw.view_of(), LaunchOptions {
-        accel, code: code.clone(), nvram: vars, display: socket.clone(), channels: socket.clone(), audio: audio.clone(), seed_present: present
+        accel, run_dir: lan_root(), code: code.clone(), nvram: vars, display: socket.clone(), channels: socket.clone(), audio: audio.clone(), seed_present: present
     })?
     if !error.is_empty() { return (std.sys.command(""), move error) }
+    let checked = false
+    let seconds = false
+    for i in 1..args.len() {
+        if args[i-1] != "-netdev" || !args[i].starts_with("stream,id=") { continue }
+        if !checked {
+            let probe = std.sys.command(binary)
+            probe.args = ["--version"]
+            probe.timeout_ns = 5000000000
+            seconds = seconds_reconnect(std.sys.Process.run(probe)?.stdout)
+            checked = true
+        }
+        if seconds { args[i] = args[i].replace(",reconnect-ms=1000,", ",reconnect=1,") }
+    }
     if !code.is_empty() { prepare_vars(folder, stem, parent_dir(code), arm)? }
     let command = std.sys.command(binary)
     command.args = move args
@@ -196,7 +223,7 @@ priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str
 }
 
 pub fn start_vm(path: str, expected: str, hvf: bool, audio: str) -> Result<Vm, str>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Unix, std.sys.Net } {
     let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
     let .Some(lock) = move guard else { return .Err("The virtual machine is already powered on.") }
     let id = new_uuid() ?? { lock.release(); return .Err("Cannot allocate a session identifier.") }
@@ -208,6 +235,10 @@ pub fn start_vm(path: str, expected: str, hvf: bool, audio: str) -> Result<Vm, s
         return .Err("Could not prepare this configuration and its firmware. Check the files and QEMU installation.")
     }
     if !error.is_empty() { lock.release(); return .Err(move error) }
+    if !(ensure_segments(config) ?? false) {
+        lock.release()
+        return .Err("Could not start the LAN segment switch.")
+    }
     if (try std.sys.Fs.create_dir_mode(directory, 448)) is .Err(_) {
         lock.release()
         return .Err("Could not create a private QEMU session directory.")

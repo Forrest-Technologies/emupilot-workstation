@@ -79,7 +79,7 @@ fn saved_cycle(expected: str) -> str
 
 // Exercise devices against the comparison runner's isolated host-only VM.
 fn device_cycle(expected: str) -> str
-    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.sys.Fs.resolve("saved.ftvm")?
     let result = start_vm(path, expected, false, "none")
@@ -108,7 +108,7 @@ fn device_cycle(expected: str) -> str
 
 // Dump a known page from the disposable guest while stopped on both sides of migration.
 fn memory_cycle(expected: str, mode: str) -> str
-    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.sys.Fs.resolve("saved.ftvm")?
     let result = start_vm(path, expected, false, "none")
@@ -149,7 +149,7 @@ fn memory_cycle(expected: str, mode: str) -> str
 }
 
 fn live_delete_cycle(fields: Vec<str>) -> str
-    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if fields.len() != 3 || (fields[2] != "paused" && fields[2] != "running") { fail std.Malformed { at: 0 } }
     let path = std.sys.Fs.resolve("saved.ftvm")?
@@ -169,7 +169,7 @@ fn live_delete_cycle(fields: Vec<str>) -> str
 }
 
 fn options_cycle(expected: str) -> str
-    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.sys.Fs.resolve("saved.ftvm")?
     let initial = hardware(std.sys.Fs.read_text(path)?)?

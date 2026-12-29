@@ -229,7 +229,45 @@ priv fn storage_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, se
     ""
 }
 
-priv fn network_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, first: u64)
+fn segment_key(name: str) -> str {
+    let digest = std.crypto.sha256(std.text.lower(name))
+    let hex = ""
+    for i in 0..4 { std.text.push_hex_u64(mut hex, digest[i].to_u64(), 2) }
+    move hex
+}
+
+priv fn network_backend(nic: std.json.Cursor, id: str, run_dir: str) -> str fails { std.json.Bad } {
+    let network = nic.field("network")?
+    let kind = network.field("kind")?.as_str()?
+    if kind == "bridged" {
+        let tap = escaped_path(network.field("name")?.as_str()?)
+        return "tap,id=$id,ifname=$tap"
+    }
+    if kind == "lan-segment" {
+        let key = segment_key(network.field("name")?.as_str()?)
+        let path = escaped_path("$run_dir/lan-$key")
+        return "stream,id=$id,server=off,reconnect-ms=1000,addr.type=unix,addr.path=$path"
+    }
+    let backend = match kind {
+        "nat" => "user,id=$id,net=192.168.80.0/24,dhcpstart=192.168.80.128",
+        "host-only" => "user,id=$id,net=192.168.81.0/24,dhcpstart=192.168.81.128,restrict=on",
+        _ => return "",
+    }
+    if nic.get_field("forwards")? is .Some(rules) {
+        let cursor = rules
+        while cursor.next_elem()? is .Some(rule) {
+            let host = rule.str_or("host_ip", "")?
+            let ip = if host.is_empty() { "127.0.0.1" } else { host.clone() }
+            let transport = if rule.field("udp")?.as_bool()? { "udp" } else { "tcp" }
+            let from = rule.field("host_port")?.as_u64()?
+            let to = rule.field("guest_port")?.as_u64()?
+            backend.push(",hostfwd=$transport:$ip:$from-:$to")
+        }
+    }
+    move backend
+}
+
+priv fn network_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, first: u64, run_dir: str)
     -> str fails { std.json.Bad } {
     let .Some(nics) = root.get_field("nics")? else { return "" }
     // ISA must precede PCI NE2000 devices, preserving their original boot priorities.
@@ -241,16 +279,11 @@ priv fn network_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, fi
             boot += 1
             let model = nic.field("model")?.as_str()?
             if (pass == 0) != (model == "ne2k-isa") { continue }
-            if nonempty(nic, "forwards")? { return "Network port forwarding is unsupported." }
             let id = nic.field("id")?.as_str()?
             let mac = nic.field("mac")?.as_str()?
-            let kind = nic.field("network")?.field("kind")?.as_str()?
-            let net = match kind {
-                "nat" => "net=192.168.80.0/24,dhcpstart=192.168.80.128",
-                "host-only" => "net=192.168.81.0/24,dhcpstart=192.168.81.128,restrict=on",
-                _ => return "Only NAT and host-only networking are supported.",
-            }
-            pair(mut args, "-netdev", "user,id=$id,$net")
+            let backend = network_backend(nic, id, run_dir)?
+            if backend.is_empty() { return "Unknown network type." }
+            pair(mut args, "-netdev", backend)
             let port = hw.input
             let card = match model {
                 "virtio" => "virtio-net-pci",
@@ -304,6 +337,7 @@ pub struct LaunchOptions {
     channels: str = "",
     audio: str = "none",
     seed_present: bool = true,
+    run_dir: str = "/run",
 }
 
 // The caller validates with problems(), checks setup_volume existence and sets QEMU's working directory.
@@ -390,7 +424,7 @@ pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails {
     let boot: u64 = 1
     let disk_error = storage_args(mut args, root, hw, serial, seed, mut boot)?
     if !disk_error.is_empty() { return ([], disk_error) }
-    let net_error = network_args(mut args, root, hw, boot)?
+    let net_error = network_args(mut args, root, hw, boot, options.run_dir)?
     if !net_error.is_empty() { return ([], net_error) }
     let display_error = screen_args(mut args, root, arm, guest[11], options.display)?
     if !display_error.is_empty() { return ([], display_error) }
@@ -485,7 +519,7 @@ test "launch rejects unsupported host options without returning partial argument
         raw.replace("\"file\":", "\"compressed\":\"base.brimg\",\"file\":"),
         raw.replace("\"format\":", "\"options\":{\"extra_args\":[\"-daemonize\"]},\"format\":"),
         raw.replace("setup.iso", "nbd:example"),
-        raw.replace("nat", "bridged"),
+        raw.replace("nat", "unknown"),
     ]
     for doc in rejected {
         let (args, error) = launch_plan(doc, options)?

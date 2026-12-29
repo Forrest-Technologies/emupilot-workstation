@@ -17,6 +17,7 @@ PORTS = {
     "crates/core/src/library.rs": "library.blood",
     "crates/machine/src/model.rs": "model.blood",
     "crates/machine/src/catalog.rs": "catalog.blood",
+    "crates/machine/src/lan.rs": "lan.blood",
     "crates/machine/src/plan.rs": "launch.blood",
     "crates/machine/src/iso.rs": "iso.blood",
     "crates/machine/src/guest.rs": "guest.blood",
@@ -33,12 +34,13 @@ PORTS = {
 
 def port_units(port):
     shared = {
-        "launch.blood": ["catalog.blood"],
+        "launch.blood": ["catalog.blood", "lan.blood"],
+        "lan.blood": ["launch.blood", "runtime.blood", "devices.blood"],
         "model.blood": ["options.blood", "hardware.blood"],
         "files.blood": ["agent_files.blood", "base64.blood", "guest.blood", "tools.blood", "launch.blood", "catalog.blood"],
         "guest.blood": ["agent_files.blood", "files.blood", "monitor.blood", "runtime.blood", "tools.blood"],
         "snapshot.blood": ["options.blood", "configuration.blood", "devices.blood", "runtime.blood", "monitor.blood", "launch.blood"],
-        "qmp.blood": ["hardware.blood", "options.blood", "snapshot.blood", "monitor.blood", "runtime.blood", "rfb.blood", "devices.blood"],
+        "qmp.blood": ["lan.blood", "hardware.blood", "options.blood", "snapshot.blood", "monitor.blood", "runtime.blood", "rfb.blood", "devices.blood"],
         "iso.blood": ["volume.blood"],
         "library.blood": ["discovery.blood", "configuration.blood", "export.blood", "ovf.blood"],
         "ovf.blood": ["appliance.blood", "descriptor.blood", "ova.blood", "vmx.blood", "configuration.blood", "model.blood", "snapshot.blood", "export.blood", "hardware.blood", "catalog.blood", "launch.blood", "volume.blood"],

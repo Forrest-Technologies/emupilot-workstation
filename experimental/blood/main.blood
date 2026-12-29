@@ -7,8 +7,12 @@ fn codes(values: Option<Vec<u64>>) -> str {
     result
 }
 
-pub fn main() needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random } fails { std.os.Errno, std.Overflow, std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
+pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random } fails { std.os.Errno, std.Overflow, std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
     let args = std.os.args()
+    if args.len() == 2 && (args[0] == "--start-lan" || args[0] == "--lan-switch") {
+        if !lan_helper(args[0], args[1]) { fail std.Malformed { at: 0 } }
+        return
+    }
     if args.is_empty() {
         std.sys.Stdio.write_out("  /\\     EmuPilot BLOOD  /  EXPERIMENTAL\n ( ~ )    Benchmark tools\n  \\/     Run python3 compare.py for the comparison suite.\n")?
         return
