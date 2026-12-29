@@ -1,0 +1,119 @@
+namespace emupilot
+
+// What a desktop and we say about our clipboards, by the extension of the protocol for more than Latin letters. Both
+// only tell that there is something, and send it when the other one asks.
+
+const CLIPBOARD_TEXT: u32 = 1
+const CLIPBOARD_CAPS: u32 = 1 << 24
+const CLIPBOARD_REQUEST: u32 = 1 << 25
+const CLIPBOARD_PEEK: u32 = 1 << 26
+const CLIPBOARD_NOTIFY: u32 = 1 << 27
+const CLIPBOARD_PROVIDE: u32 = 1 << 28
+// Longer texts are left out. The server is started with the same limit.
+pub const CLIPBOARD_MOST: u64 = 4 << 20
+
+@derive(Eq)
+pub enum Word {
+    // It knows the extension.
+    Hello,
+    // Whether there is a text.
+    Has(bool),
+    Asks,
+    Text(str),
+}
+
+// Reads what follows the length of a message. None for what we have no use for.
+pub fn clipboard_read(body: [u8]) -> Option<Word> {
+    if body.len() < 4 { return .None }
+    let flags = std.bytes.load_u32_be(body, 0)
+    if flags & CLIPBOARD_CAPS != 0 { return .Some(Word.Hello) }
+    if flags & CLIPBOARD_NOTIFY != 0 { return .Some(Word.Has(flags & CLIPBOARD_TEXT != 0)) }
+    if flags & CLIPBOARD_TEXT == 0 { return .None }
+    if flags & CLIPBOARD_REQUEST != 0 { return .Some(Word.Asks) }
+    if flags & CLIPBOARD_PROVIDE == 0 { return .None }
+    let options = std.compress.deflate.Options { max_out: CLIPBOARD_MOST + 4 }
+    let unpacked = (try std.compress.deflate.inflate_zlib(body[4..], options)).ok() ?? { return .None }
+    if unpacked.len() < 4 { return .None }
+    let length = std.bytes.load_u32_be(unpacked, 0).to_u64()
+    if length > CLIPBOARD_MOST || 4 + length > unpacked.len() { return .None }
+    let raw = unpacked[4..4 + length]
+    let text = std.text.from_utf8_lossy(raw)
+    let end = trim_nul_end(text)
+    let trimmed = text[0..end].clone()
+    .Some(Word.Text(trimmed.replace("\r\n", "\n")))
+}
+
+priv fn trim_nul_end(text: str) -> u64 {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == 0 { end -= 1 }
+    end
+}
+
+// A whole message.
+pub fn clipboard_message(word: Word) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    match word {
+        .Hello => {
+            // Nobody may send us a text without being asked, which is what the length of 0 says.
+            body.push_u32_be(CLIPBOARD_CAPS | CLIPBOARD_REQUEST | CLIPBOARD_PEEK | CLIPBOARD_NOTIFY | CLIPBOARD_PROVIDE | CLIPBOARD_TEXT)
+            body.push_u32_be(0)
+        },
+        .Has(true) => body.push_u32_be(CLIPBOARD_NOTIFY | CLIPBOARD_TEXT),
+        .Has(false) => body.push_u32_be(CLIPBOARD_NOTIFY),
+        .Asks => body.push_u32_be(CLIPBOARD_REQUEST | CLIPBOARD_TEXT),
+        .Text(text) => {
+            body.push_u32_be(CLIPBOARD_PROVIDE | CLIPBOARD_TEXT)
+            body.push_bytes(clipboard_pack(text))
+        },
+    }
+    // A length below zero is what tells the extension apart.
+    let payload = body.view_of()
+    let length = payload.len().to_u32().wrapping_neg().to_i32()
+    let message = std.bytes.Bytes.new()
+    message.push_byte(6)
+    message.push_byte(0)
+    message.push_byte(0)
+    message.push_byte(0)
+    message.push_u32_be(length.to_u32())
+    message.push_bytes(payload)
+    message.into_vec()
+}
+
+priv fn clipboard_pack(text: str) -> Vec<u8> {
+    let normalized = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    let packed = std.bytes.Bytes.new()
+    packed.push_u32_be((normalized.len() + 1).to_u32())
+    packed.push_str(normalized)
+    packed.push_byte(0)
+    std.compress.deflate.deflate_zlib_level(packed.view_of(), 1)
+}
+
+test "clipboard both sides understand each other" {
+    let words: Vec<Word> = [Word.Has(true), Word.Has(false), Word.Asks, Word.Text("Grüße\n日本\n"), Word.Hello]
+    for word in words {
+        let message = clipboard_message(word)
+        let length = std.bytes.load_u32_be(message.view_of(), 4).to_i32().to_i64()
+        assert length == -(message.len().to_i64() - 8)
+        assert clipboard_read(message.view_of()[8..]) == .Some(word.clone())
+    }
+}
+
+test "clipboard strange messages are left out" {
+    assert clipboard_read([]) == .None
+    let asking = std.bytes.Bytes.new()
+    asking.push_u32_be(CLIPBOARD_REQUEST | 2)
+    assert clipboard_read(asking.view_of()) == .None
+    let nonsense = std.bytes.Bytes.new()
+    nonsense.push_u32_be(CLIPBOARD_PROVIDE | CLIPBOARD_TEXT)
+    nonsense.push_str("nonsense")
+    assert clipboard_read(nonsense.view_of()) == .None
+    // Something small that would become very large.
+    let packed = std.bytes.Bytes.new()
+    packed.push_u32_be(4294967295)
+    for _ in 0..999 { packed.push_byte(97) }
+    let compressed = std.compress.deflate.deflate_zlib_level(packed.view_of(), 1)
+    let huge = std.bytes.Bytes.new()
+    huge.push_u32_be(CLIPBOARD_PROVIDE | CLIPBOARD_TEXT)
+    huge.push_bytes(compressed)
+    assert clipboard_read(huge.view_of()) == .None
+}

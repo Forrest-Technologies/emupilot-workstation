@@ -1,0 +1,95 @@
+namespace workstation
+
+priv fn deletable(s: State, index: u64) -> bool {
+    s.viewing == .Some(index) && index < s.machines.len() &&
+    (s.page == .MachineSettings || s.page == .Machine) && !s.machines[index].power.is_live() &&
+    s.machines[index].stopped.is_empty() && !s.machines[index].id.is_empty() &&
+    s.operation.is_none() && s.option_edit.is_none() && s.hardware_edit.is_none() &&
+    s.device_action.is_none() && s.suspending.is_none() && s.snapshots.pending.is_none() &&
+    s.close_after_stop.is_none() && !s.busy
+}
+
+fn forget_deleted(mut s: State, index: u64) {
+    close_tab(mut s, index)
+    let tabs = Vec.new<u64>()
+    for tab in s.tabs { tabs.push(if tab > index { tab - 1 } else { tab }) }
+    s.tabs = move tabs
+    let _ = s.machines.remove(index) ?? { return }
+    s.permissions_epoch += 1
+    s.snapshots = Snapshots {}
+    s.popup = .None
+    s.displayed = .None
+    s.fit = .None
+    s.save_preferences = true
+}
+
+fn step_deletion(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool)
+    needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    if s.deleting.take() is .Some(index) {
+        let .Some(plan) = s.deletion.take() else { return }
+        if !deletable(s, index) || s.machines[index].path != plan.path || s.machines[index].id != plan.expected { return }
+        for i in 0..sessions.len() { if sessions[i].index == index { return } }
+        s.busy = true
+        defer { s.busy = false }
+        s.status = "Deleting…"
+        runner.invalidate(MAIN)
+        let result = scope {
+            let job = fork { emupilot.delete_machine(plan) }
+            while !job.is_finished() {
+                if !next_frame(mut runner, mut s, small) { break }
+                step_machines(mut runner, mut s, mut sessions)
+            }
+            job.join_ok()
+        }
+        s.status = move result
+        if s.status.is_empty() || s.status.starts_with("Some files could not be deleted:") {
+            for i in 0..sessions.len() {
+                if sessions[i].index > index { sessions[i].index -= 1 }
+            }
+            forget_deleted(mut s, index)
+        }
+    } else if s.preview_delete.take() is .Some(index) && deletable(s, index) && s.decision.is_none() {
+        let result = emupilot.plan_deletion(s.machines[index].path, s.machines[index].id)
+        match move result {
+            .Err(message) => s.status = move message,
+            .Ok(plan) => {
+                s.deletion = .Some(move plan)
+                s.decision = .Some(.Delete(index))
+            },
+        }
+    }
+}
+
+test "Deleting a machine removes its tab and preserves the order of other open tabs" {
+    let s = State { machines: [Machine { name: "First", path: "First.ftvm", status: "" },
+        Machine { name: "Second", path: "Second.ftvm", status: "" },
+        Machine { name: "Third", path: "Third.ftvm", status: "" }], tabs: [2, 1, 0], viewing: .Some(1) }
+    forget_deleted(mut s, 1)
+    assert s.machines.len() == 2 && s.machines[1].name == "Third"
+    assert s.tabs.len() == 2 && s.tabs[0] == 1 && s.tabs[1] == 0
+    assert s.save_preferences && s.viewing.is_none() && s.page == .Home
+}
+
+
+test "Machine deletion is bound to confirmation and cancellation clears its plan" {
+    let s = State { machines: [Machine { name: "Test", path: "/test/Test.ftvm", status: "", id: "test" }],
+        page: .Machine, viewing: .Some(0) }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .DeleteMachine { index: 0 }, mut cmds)
+    assert s.preview_delete.take() == .Some(0) && s.deleting.is_none()
+    let plan = emupilot.Deletion { path: "/test/Test.ftvm", expected: "test", original: "{}", files: [] }
+    s.deletion = .Some(plan.clone())
+    s.decision = .Some(.Delete(0))
+    on(mut s, .Dismiss, mut cmds)
+    on(mut s, .Confirm, mut cmds)
+    assert s.deletion.is_none() && s.decision.is_none() && s.deleting.is_none()
+    s.deletion = .Some(move plan)
+    s.decision = .Some(.Delete(0))
+    on(mut s, .Confirm, mut cmds)
+    assert s.deleting == .Some(0) && s.deletion.is_some()
+    for power in [Power.Off, Power.Suspended, Power.Running, Power.Paused] {
+        s.machines[0].power = power
+        assert deletable(s, 0) == !power.is_live()
+    }
+}

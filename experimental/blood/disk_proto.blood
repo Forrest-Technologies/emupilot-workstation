@@ -1,0 +1,557 @@
+namespace emupilot
+
+// What both ends do with files on their own disks: the host for shared folders, the guest for whoever
+// controls it from outside.
+
+pub const MAX_ENTRIES: u64 = 100000
+pub const FILE_CHUNK: u64 = 256 << 10
+
+@derive(Copy, Eq)
+pub enum FileError {
+    NotFound,
+    // The host's user may not do this, or the folder is shared for reading only.
+    Denied,
+    Exists,
+    InUse,
+    Full,
+    Other,
+}
+
+@derive(Eq)
+pub struct FileEntry {
+    name: str,
+    folder: bool,
+    size: u64,
+    // Seconds since the Unix epoch.
+    modified: i64,
+    created: i64,
+    read_only: bool,
+    hidden: bool,
+}
+
+@derive(Eq)
+pub enum FileCall {
+    List { path: str },
+    Look { path: str },
+    // At most FILE_CHUNK bytes; fewer at the end of the file.
+    Read { path: str, offset: u64, length: u32 },
+    // The payload goes into a file that exists.
+    Write { path: str, offset: u64 },
+    // Makes an empty file, or empties one.
+    Create { path: str },
+    MakeFolder { path: str },
+    // Folders go with everything in them.
+    Remove { path: str },
+    Move { from: str, to: str, replace: bool },
+    // Of a folder, only the folder itself.
+    Copy { from: str, to: str, replace: bool },
+    // Seconds since the Unix epoch.
+    SetTimes { path: str, created: Option<i64>, modified: Option<i64> },
+    Space { path: str },
+    Unknown,
+}
+
+@derive(Eq)
+pub enum FileReply {
+    Done,
+    // The payload is a JSON list of FileEntry.
+    Entries,
+    Entry { entry: FileEntry },
+    // The payload is what was read.
+    Data,
+    Space { free: u64, total: u64 },
+}
+
+pub fn disk_explain(error: std.sys.IoError) -> FileError {
+    // EBUSY and ETXTBSY.
+    if error.kind is .Other { code } && (code == 16 || code == 26) { return .InUse }
+    match error.kind {
+        .NotFound | .NotDir | .Invalid => .NotFound,
+        .Denied | .NotPermitted => .Denied,
+        .Other { code } if code == 30 => .Denied,
+        .Exists => .Exists,
+        .Other { code } if code == 28 || code == 122 || code == 27 => .Full,
+        _ => .Other,
+    }
+}
+
+pub fn disk_seconds(time: std.time.Timestamp) -> i64 {
+    time.ns / 1000000000
+}
+
+pub fn disk_marks(name: str, m: std.sys.Stat) -> (bool, bool) {
+    (m.mode & 146 == 0, name.starts_with("."))
+}
+
+pub fn disk_entry(name: str, m: std.sys.Stat, read_only: bool) -> FileEntry {
+    let (locked, hidden) = disk_marks(name, m)
+    let folder = m.kind == .Dir
+    FileEntry {
+        name: name.clone(),
+        folder,
+        size: if folder { 0 } else { m.len },
+        modified: disk_seconds(m.modified),
+        created: disk_seconds(m.changed),
+        // On folders the attribute means something else.
+        read_only: read_only || !folder && locked,
+        hidden,
+    }
+}
+
+pub fn disk_read(path: str, offset: u64, length: u32) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let wanted = std.num.min(length.to_u64(), FILE_CHUNK)
+    let bytes = std.bytes.Bytes.new()
+    let filled: u64 = 0
+    while filled < wanted {
+        let n = std.sys.Fs.read_at(file, offset + filled, wanted - filled, mut bytes)?
+        if n == 0 { break }
+        filled += n
+    }
+    bytes.into_vec()
+}
+
+pub fn disk_write(path: str, offset: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .WriteOnly)?
+    defer std.sys.Fs.close_quiet(move file)
+    let at = offset
+    let done: u64 = 0
+    while done < bytes.len() {
+        let written = std.sys.Fs.write_at(file, at, bytes[done..bytes.len()])?
+        if written == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: path.clone() } }
+        done += written
+        at += written
+    }
+}
+
+pub fn disk_remove(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let m = std.sys.Fs.lstat(path)?
+    if m.kind == .Dir {
+        std.sys.Fs.remove_tree(path)?
+    } else {
+        // Only the link goes, and links to folders are removed like folders.
+        std.sys.Fs.remove(path)?
+    }
+}
+
+// Files replace files if the caller says so. Folders are never merged or replaced.
+pub fn disk_make_room(from: str, to: str, replace: bool) -> Result<(), FileError> needs { std.sys.Fs } {
+    let source = match try std.sys.Fs.lstat(from) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(disk_explain(err)),
+    }
+    let target = match try std.sys.Fs.lstat(to) {
+        .Ok(m) => m,
+        .Err(_) => return .Ok(()),
+    }
+    let same = false
+    let from_real: Option<str> = try std.path.resolve(from)
+    let to_real: Option<str> = try std.path.resolve(to)
+    if from_real is .Some(a) && to_real is .Some(b) && a == b { same = true }
+    if same || (replace && target.kind == .File && source.kind == .File) {
+        .Ok(())
+    } else {
+        .Err(.Exists)
+    }
+}
+
+pub fn disk_relocate(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let renamed = try std.sys.Fs.rename(from, to)
+    match renamed {
+        .Ok(_) => (),
+        .Err(err) => {
+            let cross = err.kind is .Other { code } && code == 18
+            let is_file = match try std.sys.Fs.stat(from) {
+                .Ok(m) => m.kind == .File,
+                .Err(_) => false,
+            }
+            if cross && is_file {
+                let _ = std.sys.Fs.copy_file(from, to)?
+                std.sys.Fs.remove(from)?
+            } else {
+                fail err
+            }
+        },
+    }
+}
+
+pub fn disk_set_times(path: str, created: Option<i64>, modified: Option<i64>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Windows counts from 1601 and refuses what lies before.
+    let mtime: std.sys.FileTime = .Omit
+    let _ = created
+    if modified is .Some(s) {
+        let secs = std.num.clamp(s, 0, 1 << 36)
+        let bounded = std.num.min(secs, 9223372036)
+        mtime = .At { value: std.time.Timestamp { ns: bounded * 1000000000 } }
+    }
+    std.sys.Fs.set_times(path, .Omit, mtime)?
+}
+
+priv fn disk_space(path: str) -> Result<FileReply, FileError> needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    cmd.args = ["-Pk", path.clone()]
+    cmd.timeout_ns = 5000000000
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return .Err(.Other) }
+    let lines = result.stdout.split("\n")
+    if lines.len() < 2 { return .Err(.Other) }
+    let fields = lines[1].split_whitespace()
+    if fields.len() < 4 { return .Err(.Other) }
+    let total = std.num.parse_u64(fields[1]) ?? { return .Err(.Other) }
+    let free = std.num.parse_u64(fields[3]) ?? { return .Err(.Other) }
+    .Ok(FileReply.Space { free: free * 1024, total: total * 1024 })
+}
+
+priv fn disk_done(result: Result<(), std.sys.IoError>) -> Result<(FileReply, Vec<u8>), FileError> {
+    match result {
+        .Ok(_) => .Ok((FileReply.Done, Vec.new<u8>())),
+        .Err(err) => .Err(disk_explain(err)),
+    }
+}
+
+// Carries out a call on the paths as they are. `resolve` has the last word on what they mean.
+pub fn disk_answer(call: FileCall, payload: [u8], resolve: str -> str from { resolve })
+    -> Result<(FileReply, Vec<u8>), FileError> needs { std.sys.Fs, std.sys.Process } {
+    match call {
+        .List { path } => {
+            let folder_path = resolve(path)
+            let folder = match try std.sys.Fs.list(folder_path) {
+                .Ok(entries) => entries,
+                .Err(err) => return .Err(disk_explain(err)),
+            }
+            let entries = Vec.new<FileEntry>()
+            let considered: u64 = 0
+            for item in folder {
+                if considered >= MAX_ENTRIES { break }
+                considered += 1
+                // Links show what they lead to, and themselves when that is gone.
+                let child = std.path.join(folder_path, item.name.clone())
+                let metadata = match try std.sys.Fs.stat(child) {
+                    .Ok(m) => m,
+                    .Err(_) => match try std.sys.Fs.lstat(child) {
+                        .Ok(m) => m,
+                        .Err(_) => continue,
+                    },
+                }
+                entries.push(disk_entry(item.name.clone(), metadata, false))
+            }
+            entries.sort_by { a, b =>
+                if a.folder == b.folder {
+                    std.text.cmp(std.text.lower(a.name), std.text.lower(b.name))
+                } else if a.folder { .Less } else { .Greater }
+            }
+            let listed = disk_entries_encode(entries)
+            .Ok((FileReply.Entries, std.bytes.of_str(listed)))
+        },
+        .Look { path } => {
+            let real = resolve(path)
+            let metadata = match try std.sys.Fs.stat(real) {
+                .Ok(m) => m,
+                .Err(err) => return .Err(disk_explain(err)),
+            }
+            let item = disk_entry(real.clone(), metadata, false)
+            .Ok((FileReply.Entry { entry: item }, Vec.new<u8>()))
+        },
+        .Read { path, offset, length } => {
+            let real = resolve(path)
+            match try disk_read(real, offset, length) {
+                .Ok(data) => .Ok((FileReply.Data, data)),
+                .Err(err) => .Err(disk_explain(err)),
+            }
+        },
+        .Write { path, offset } => {
+            let real = resolve(path)
+            disk_done(try disk_write(real, offset, payload))
+        },
+        .Create { path } => {
+            let real = resolve(path)
+            let opened = try std.sys.Fs.open(real, .ReadWriteCreateTrunc)
+            let result: Result<(), std.sys.IoError> = match opened {
+                .Ok(fd) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    .Ok(())
+                },
+                .Err(err) => .Err(err),
+            }
+            disk_done(result)
+        },
+        .MakeFolder { path } => {
+            let real = resolve(path)
+            disk_done(try std.sys.Fs.make_dir_all(real))
+        },
+        .Remove { path } => {
+            let real = resolve(path)
+            disk_done(try disk_remove(real))
+        },
+        .Move { from, to, replace } => {
+            let (source, target) = (resolve(from), resolve(to))
+            match disk_make_room(source, target, replace) {
+                .Ok(_) => (),
+                .Err(err) => return .Err(err),
+            }
+            disk_done(try disk_relocate(source, target))
+        },
+        .Copy { from, to, replace } => {
+            let (source, target) = (resolve(from), resolve(to))
+            match disk_make_room(source, target, replace) {
+                .Ok(_) => (),
+                .Err(err) => return .Err(err),
+            }
+            let is_dir = match try std.sys.Fs.stat(source) {
+                .Ok(m) => m.kind == .Dir,
+                .Err(_) => false,
+            }
+            if is_dir {
+                disk_done(try std.sys.Fs.create_dir(target))
+            } else {
+                let copied = try { std.sys.Fs.copy_file(source, target)?; () }
+                disk_done(copied)
+            }
+        },
+        .SetTimes { path, created, modified } => {
+            let real = resolve(path)
+            disk_done(try disk_set_times(real, created, modified))
+        },
+        .Space { path } => {
+            let real = resolve(path)
+            match disk_space(real) {
+                .Ok(reply) => .Ok((reply, Vec.new<u8>())),
+                .Err(err) => .Err(err),
+            }
+        },
+        .Unknown => .Err(.Other),
+    }
+}
+
+pub fn FileError.encode_json(e: FileError) -> str {
+    std.json.encode(match e {
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .Exists => "exists",
+        .InUse => "in_use",
+        .Full => "full",
+        .Other => "other",
+    })
+}
+
+pub fn FileError.parse_json(payload: [u8]) -> Option<FileError> {
+    let root = std.json.Cursor.new(payload)
+    let check = root
+    let .Ok(()) = try { check.skip_value()? } else { return .None }
+    if !check.at_end() { return .None }
+    let name = try { root.as_str()? } catch { std.json.Bad { .. } => return .None }
+    match name {
+        "not_found" => .Some(.NotFound),
+        "denied" => .Some(.Denied),
+        "exists" => .Some(.Exists),
+        "in_use" => .Some(.InUse),
+        "full" => .Some(.Full),
+        "other" => .Some(.Other),
+        _ => .None,
+    }
+}
+
+pub fn FileEntry.encode_json(e: FileEntry) -> str {
+    "{\"name\":${std.json.encode(e.name)},\"folder\":${e.folder},\"size\":${e.size},\"modified\":${e.modified},\"created\":${e.created},\"read_only\":${e.read_only},\"hidden\":${e.hidden}}"
+}
+
+priv fn file_entry_parse(item: std.json.Cursor) -> FileEntry fails { std.json.Bad } {
+    FileEntry {
+        name: item.field("name")?.as_str()?,
+        folder: item.field("folder")?.as_bool()?,
+        size: item.field("size")?.as_u64()?,
+        modified: item.field("modified")?.as_i64()?,
+        created: item.field("created")?.as_i64()?,
+        read_only: item.field("read_only")?.as_bool()?,
+        hidden: item.field("hidden")?.as_bool()?,
+    }
+}
+
+pub fn disk_entries_encode(entries: Vec<FileEntry>) -> str {
+    let items = Vec.new<str>()
+    for e in entries { items.push(e.encode_json()) }
+    "[${std.text.join(items, ",")}]"
+}
+
+pub fn disk_entries_decode(payload: [u8]) -> Vec<FileEntry> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(payload)
+    let check = root
+    check.skip_value()?
+    if !check.at_end() { fail std.json.Bad { at: check.offset(), expected: "end of JSON", found: .Other } }
+    let entries = Vec.new<FileEntry>()
+    let cursor = root
+    while cursor.next_elem()? is .Some(item) { entries.push(file_entry_parse(item)?) }
+    entries
+}
+
+pub fn FileCall.encode_json(call: FileCall) -> str {
+    match call {
+        .List { path } => "{\"op\":\"list\",\"path\":${std.json.encode(path)}}",
+        .Look { path } => "{\"op\":\"look\",\"path\":${std.json.encode(path)}}",
+        .Read { path, offset, length } => "{\"op\":\"read\",\"path\":${std.json.encode(path)},\"offset\":$offset,\"length\":$length}",
+        .Write { path, offset } => "{\"op\":\"write\",\"path\":${std.json.encode(path)},\"offset\":$offset}",
+        .Create { path } => "{\"op\":\"create\",\"path\":${std.json.encode(path)}}",
+        .MakeFolder { path } => "{\"op\":\"make_folder\",\"path\":${std.json.encode(path)}}",
+        .Remove { path } => "{\"op\":\"remove\",\"path\":${std.json.encode(path)}}",
+        .Move { from, to, replace } => "{\"op\":\"move\",\"from\":${std.json.encode(from)},\"to\":${std.json.encode(to)},\"replace\":$replace}",
+        .Copy { from, to, replace } => "{\"op\":\"copy\",\"from\":${std.json.encode(from)},\"to\":${std.json.encode(to)},\"replace\":$replace}",
+        .SetTimes { path, created, modified } => {
+            let c = match created { .Some(v) => "$v", .None => "null" }
+            let m = match modified { .Some(v) => "$v", .None => "null" }
+            "{\"op\":\"set_times\",\"path\":${std.json.encode(path)},\"created\":$c,\"modified\":$m}"
+        },
+        .Space { path } => "{\"op\":\"space\",\"path\":${std.json.encode(path)}}",
+        .Unknown => "{\"op\":\"unknown\"}",
+    }
+}
+
+pub fn FileCall.parse_json(payload: [u8]) -> Option<FileCall> {
+    let call = try { file_call_parse(payload)? } catch { std.json.Bad { .. } => return .None }
+    .Some(call)
+}
+
+priv fn file_call_parse(payload: [u8]) -> FileCall fails { std.json.Bad } {
+    let root = std.json.Cursor.new(payload)
+    let check = root
+    check.skip_value()?
+    if !check.at_end() { fail std.json.Bad { at: check.offset(), expected: "end of JSON", found: .Other } }
+    let op = root.field("op")?.as_str()?
+    match op {
+        "list" => FileCall.List { path: root.field("path")?.as_str()? },
+        "look" => FileCall.Look { path: root.field("path")?.as_str()? },
+        "read" => {
+            let length = root.field("length")?.as_u64()?
+            if length > 4294967295 { fail std.json.Bad { at: 0, expected: "u32", found: .Number } }
+            FileCall.Read {
+                path: root.field("path")?.as_str()?,
+                offset: root.field("offset")?.as_u64()?,
+                length: length.to_u32(),
+            }
+        },
+        "write" => FileCall.Write { path: root.field("path")?.as_str()?, offset: root.field("offset")?.as_u64()? },
+        "create" => FileCall.Create { path: root.field("path")?.as_str()? },
+        "make_folder" => FileCall.MakeFolder { path: root.field("path")?.as_str()? },
+        "remove" => FileCall.Remove { path: root.field("path")?.as_str()? },
+        "move" => FileCall.Move {
+            from: root.field("from")?.as_str()?,
+            to: root.field("to")?.as_str()?,
+            replace: root.field("replace")?.as_bool()?,
+        },
+        "copy" => FileCall.Copy {
+            from: root.field("from")?.as_str()?,
+            to: root.field("to")?.as_str()?,
+            replace: root.field("replace")?.as_bool()?,
+        },
+        "set_times" => FileCall.SetTimes {
+            path: root.field("path")?.as_str()?,
+            created: root.opt_i64("created")?,
+            modified: root.opt_i64("modified")?,
+        },
+        "space" => FileCall.Space { path: root.field("path")?.as_str()? },
+        _ => FileCall.Unknown,
+    }
+}
+
+pub fn FileReply.encode_json(reply: FileReply) -> str {
+    match reply {
+        .Done => "{\"reply\":\"done\"}",
+        .Entries => "{\"reply\":\"entries\"}",
+        .Entry { entry } => "{\"reply\":\"entry\",\"entry\":${entry.encode_json()}}",
+        .Data => "{\"reply\":\"data\"}",
+        .Space { free, total } => "{\"reply\":\"space\",\"free\":$free,\"total\":$total}",
+    }
+}
+
+pub fn FileReply.parse_json(payload: [u8]) -> Option<FileReply> {
+    let reply = try { file_reply_parse(payload)? } catch { std.json.Bad { .. } => return .None }
+    .Some(reply)
+}
+
+priv fn file_reply_parse(payload: [u8]) -> FileReply fails { std.json.Bad } {
+    let root = std.json.Cursor.new(payload)
+    let check = root
+    check.skip_value()?
+    if !check.at_end() { fail std.json.Bad { at: check.offset(), expected: "end of JSON", found: .Other } }
+    let kind = root.field("reply")?.as_str()?
+    match kind {
+        "done" => FileReply.Done,
+        "entries" => FileReply.Entries,
+        "entry" => FileReply.Entry { entry: file_entry_parse(root.field("entry")?)? },
+        "data" => FileReply.Data,
+        "space" => FileReply.Space { free: root.field("free")?.as_u64()?, total: root.field("total")?.as_u64()? },
+        _ => fail std.json.Bad { at: 0, expected: "reply", found: .Str },
+    }
+}
+
+test "disk answers calls on full paths" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("ftp-disk-")?
+        defer root.close_quiet()
+        let root_path = root.path().clone()
+        let a_b = root.join("a/b")?
+        let a_two = root.join("a/two.txt")?
+        let a = root.join("a")?
+        let one = root.join("one.txt")?
+        let nothing = root.join("nothing")?
+        let .Ok(folder) = disk_answer(FileCall.MakeFolder { path: a_b.clone() }, [], { p => p.clone() }) else { fail std.Malformed { at: 0 } }
+        assert folder.0 == FileReply.Done
+        let .Ok(created) = disk_answer(FileCall.Create { path: a_two.clone() }, [], { p => p.clone() }) else { fail std.Malformed { at: 0 } }
+        assert created.0 == FileReply.Done
+        let .Ok(written) = disk_answer(FileCall.Write { path: a_two.clone(), offset: 0 }, std.bytes.of_str("hello"), { p => p.clone() }) else { fail std.Malformed { at: 0 } }
+        assert written.0 == FileReply.Done
+        let read_call = FileCall.Read { path: a_two.clone(), offset: 1, length: 3 }
+        let .Ok((read_reply, data)) = disk_answer(read_call, [], { p => p.clone() }) else { fail std.Malformed { at: 0 } }
+        assert read_reply == FileReply.Data && data == std.bytes.of_str("ell")
+        let .Ok((_, listed)) = disk_answer(FileCall.List { path: a.clone() }, [], { p => p.clone() }) else { fail std.Malformed { at: 0 } }
+        let entries = disk_entries_decode(listed)?
+        assert entries.len() == 2
+        assert entries[0].name == "b" && entries[0].folder && entries[0].size == 0
+        assert entries[1].name == "two.txt" && !entries[1].folder && entries[1].size == 5
+        let first_move = FileCall.Move { from: a_two.clone(), to: one.clone(), replace: false }
+        let .Ok(moved) = disk_answer(first_move, [], { p => p.clone() }) else { fail std.Malformed { at: 0 } }
+        assert moved.0 == FileReply.Done
+        let missing_once = disk_answer(FileCall.Move { from: a_two.clone(), to: one.clone(), replace: false }, [], { p => p.clone() })
+        let missing_error = match missing_once { .Ok(_) => FileError.Other, .Err(e) => e }
+        assert missing_error == .NotFound
+        let missing_look = disk_answer(FileCall.Look { path: nothing.clone() }, [], { p => p.clone() })
+        let look_error = match missing_look { .Ok(_) => FileError.Other, .Err(e) => e }
+        assert look_error == .NotFound
+        let .Ok(removed) = disk_answer(FileCall.Remove { path: root_path.clone() }, [], { p => p.clone() }) else { fail std.Malformed { at: 0 } }
+        assert removed.0 == FileReply.Done
+        assert !std.sys.Fs.exists(root_path)?
+    }
+}
+
+test "disk JSON types round trip" {
+    let entry = FileEntry { name: "a.txt", folder: false, size: 12, modified: -3, created: 8, read_only: true, hidden: false }
+    let text = entry.encode_json()
+    let entries = disk_entries_decode(std.bytes.of_str("[$text]").view_of())?
+    assert entries.len() == 1 && entries[0] == entry
+    for call in [
+        FileCall.List { path: "a" }, FileCall.Look { path: "a" },
+        FileCall.Read { path: "a", offset: 2, length: 3 },
+        FileCall.Write { path: "a", offset: 2 },
+        FileCall.Create { path: "a" }, FileCall.MakeFolder { path: "a" }, FileCall.Remove { path: "a" },
+        FileCall.Move { from: "a", to: "b", replace: true },
+        FileCall.Copy { from: "a", to: "b", replace: false },
+        FileCall.SetTimes { path: "a", created: .Some(1), modified: .None },
+        FileCall.Space { path: "a" }, FileCall.Unknown,
+    ] {
+        let encoded = call.encode_json()
+        let bytes = std.bytes.of_str(encoded)
+        let decoded = FileCall.parse_json(bytes.view_of()) ?? { fail std.Malformed { at: 0 } }
+        assert decoded == call
+    }
+    let _ = FileReply.Done.encode_json()
+    let reply_text = FileReply.Entry { entry: entry.clone() }.encode_json()
+    let reply_bytes = std.bytes.of_str(reply_text)
+    let parsed = FileReply.parse_json(reply_bytes.view_of()) ?? { fail std.Malformed { at: 0 } }
+    assert parsed == FileReply.Entry { entry: entry.clone() }
+    let space = FileReply.Space { free: 1, total: 2 }
+    assert FileReply.parse_json(std.bytes.of_str(space.encode_json()).view_of()) == .Some(space)
+    for error in [FileError.NotFound, .Denied, .Exists, .InUse, .Full, .Other] {
+        let text = error.encode_json()
+        assert FileError.parse_json(std.bytes.of_str(text).view_of()) == .Some(error)
+    }
+}

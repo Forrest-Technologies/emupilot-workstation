@@ -1,0 +1,265 @@
+namespace emupilot
+
+// OVF uses several interchangeable namespace prefixes. Match the local names,
+// but require each closing tag to match its opening tag including its prefix.
+priv struct Element {
+    tag: str,
+    local: str,
+    attributes: Vec<(str, str)> = [],
+    fields: Vec<(str, str)> = [],
+    text: str = "",
+}
+
+priv fn local_tag(tag: str) -> str {
+    let colon = std.text.rfind(tag, ":") ?? { return tag.clone() }
+    tag[colon + 1..tag.len()].clone()
+}
+
+priv fn xml_scalar(code: str) -> u32 fails { std.Malformed } {
+    let hex = code.starts_with("#x")
+    let first: u64 = if hex { 2 } else { 1 }
+    if !code.starts_with("#") || code.len() <= first { fail std.Malformed { at: 0 } }
+    let value: u32 = 0
+    for i in first..code.len() {
+        let c = code.byte(i).to_u32()
+        let digit = if c >= 48 && c <= 57 { c - 48 }
+            else if hex && c >= 65 && c <= 70 { c - 55 }
+            else if hex && c >= 97 && c <= 102 { c - 87 }
+            else { fail std.Malformed { at: i } }
+        value = value * (if hex { 16 } else { 10 }) + digit
+        if value > 0x10ffff { fail std.Malformed { at: i } }
+    }
+    if (value < 32 && value != 9 && value != 10 && value != 13) ||
+        (value >= 0xd800 && value <= 0xdfff) || value == 0xfffe || value == 0xffff { fail std.Malformed { at: 0 } }
+    value
+}
+
+priv fn unescape_xml(input: str) -> str fails { std.Malformed } {
+    let at: u64 = 0
+    let result = ""
+    while std.text.find_sub_in(input, at, input.len(), "&") is .Some(amp) {
+        result.push(input[at..amp])
+        let end = std.text.find_from(input, ";", amp + 1) ?? { fail std.Malformed { at: amp } }
+        let code = input[amp + 1..end]
+        match code {
+            "amp" => result.push("&"), "quot" => result.push("\""), "apos" => result.push("'"),
+            "lt" => result.push("<"), "gt" => result.push(">"),
+            _ => std.text.push_scalar(mut result, xml_scalar(code)?),
+        }
+        at = end + 1
+    }
+    result.push(input[at..input.len()])
+    move result
+}
+
+priv fn xml_space(byte: u8) -> bool { byte == 32 || byte == 9 || byte == 13 || byte == 10 }
+
+priv fn skip_space(raw: str, mut at: u64) {
+    while at < raw.len() && xml_space(raw.byte(at)) { at += 1 }
+}
+
+priv fn xml_key(raw: str, mut at: u64) -> str fails { std.Malformed } {
+    let start = at
+    while at < raw.len() {
+        let c = raw.byte(at)
+        if c >= 128 || c == 95 || c == 58 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            (at != start && (c == 45 || c == 46 || (c >= 48 && c <= 57))) { at += 1 }
+        else { break }
+    }
+    if at == start { fail std.Malformed { at } }
+    raw[start..at].clone()
+}
+
+priv fn xml_open(raw: str, mut at: u64) -> Element fails { std.Malformed } {
+    let key = xml_key(raw, mut at)?
+    let node = Element { tag: key.clone(), local: local_tag(key) }
+    while at < raw.len() {
+        if raw.byte(at) == 47 || raw.byte(at) == 62 { break }
+        if !xml_space(raw.byte(at)) { fail std.Malformed { at } }
+        skip_space(raw, mut at)
+        if at == raw.len() || raw.byte(at) == 47 || raw.byte(at) == 62 { break }
+        let attr = xml_key(raw, mut at)?
+        skip_space(raw, mut at)
+        if at == raw.len() || raw.byte(at) != 61 { fail std.Malformed { at } }
+        at += 1
+        skip_space(raw, mut at)
+        if at == raw.len() || (raw.byte(at) != 34 && raw.byte(at) != 39) { fail std.Malformed { at } }
+        let quote = raw.byte(at)
+        at += 1
+        let end = std.text.find_byte_in(raw, at, raw.len(), quote)
+        if end == raw.len() || raw[at..end].contains("<") { fail std.Malformed { at } }
+        if !attr.starts_with("xmlns:") && attr != "xmlns" {
+            node.attributes.push((local_tag(attr), unescape_xml(raw[at..end])?))
+        }
+        at = end + 1
+    }
+    move node
+}
+
+priv fn xml_end(raw: str, start: u64, token: str) -> u64 fails { std.Malformed } {
+    let i = std.text.find_from(raw, token, start) ?? { fail std.Malformed { at: start } }
+    i + token.len()
+}
+
+priv fn xml_elements(raw: str) -> Vec<Element> fails { std.Malformed } {
+    let stack = Vec.new<Element>()
+    let nodes = Vec.new<Element>()
+    let at: u64 = if raw.starts_with("\u{feff}") { 3 } else { 0 }
+    let closed = false
+    while at < raw.len() {
+        if raw.byte(at) != 60 {
+            let end = std.text.find_byte_in(raw, at, raw.len(), 60)
+            let text = unescape_xml(raw[at..end])?
+            if stack.is_empty() {
+                if !std.text.trim(text).is_empty() { fail std.Malformed { at } }
+            } else { stack[stack.len() - 1].text.push(text) }
+            at = end
+            continue
+        }
+        if raw[at..raw.len()].starts_with("<!--") { at = xml_end(raw, at + 4, "-->")?; continue }
+        if raw[at..raw.len()].starts_with("<?") { at = xml_end(raw, at + 2, "?>")?; continue }
+        if raw[at..raw.len()].starts_with("<![CDATA[") && !stack.is_empty() {
+            let end = xml_end(raw, at + 9, "]]>")?
+            stack[stack.len() - 1].text.push(raw[at + 9..end - 3])
+            at = end
+            continue
+        }
+        at += 1
+        if at == raw.len() || closed { fail std.Malformed { at } }
+        if raw.byte(at) == 47 {
+            at += 1
+            let key = xml_key(raw, mut at)?
+            skip_space(raw, mut at)
+            if stack.is_empty() || stack[stack.len() - 1].tag != key { fail std.Malformed { at } }
+        } else {
+            if stack.len() >= 256 { fail std.Malformed { at } }
+            let node = xml_open(raw, mut at)?
+            stack.push(move node)
+            if at == raw.len() { fail std.Malformed { at } }
+            if raw.byte(at) == 62 { at += 1; continue }
+            at += 1
+        }
+        if at == raw.len() || raw.byte(at) != 62 { fail std.Malformed { at } }
+        at += 1
+        let node = stack.pop() ?? { fail std.Malformed { at } }
+        if stack.is_empty() { closed = true }
+        else if !node.text.is_empty() { stack[stack.len() - 1].fields.push((node.local.clone(), std.text.trim(node.text))) }
+        match node.local {
+            "VirtualSystem" | "OperatingSystemSection" | "Disk" | "File" |
+            "Item" | "StorageItem" | "EthernetPortItem" => nodes.push(move node),
+            _ => {},
+        }
+    }
+    if !closed { fail std.Malformed { at } }
+    move nodes
+}
+
+priv fn xml_get(pairs: Vec<(str, str)>, key: str, fallback: str = "") -> str {
+    for (k, value) in pairs { if k == key { return value.clone() } }
+    fallback.clone()
+}
+
+priv fn read_ovf(path: str, text: str, entries: Vec<OvaEntry>) -> Appliance fails { std.Malformed } {
+    if text.contains("\x00") { fail std.Malformed { at: 0 } }
+    let nodes = xml_elements(text)?
+    let files = Map.new<str, str>()
+    let refs = Map.new<str, str>()
+    let name = snap_stem(path)
+    let system = false
+    let guest_name = ""
+    let os = ""
+    for node in nodes {
+        match node.local {
+            "File" => {
+                let key = xml_get(node.attributes, "id")
+                let value = xml_get(node.attributes, "href")
+                if !key.is_empty() && !value.is_empty() { files.insert(move key, move value) }
+            },
+            "Disk" => {
+                let key = xml_get(node.attributes, "diskId")
+                let value = xml_get(node.attributes, "fileRef")
+                if !key.is_empty() && !value.is_empty() { refs.insert(move key, move value) }
+            },
+            "VirtualSystem" => {
+                if !system {
+                    guest_name = xml_get(node.fields, "Name")
+                    name = xml_get(node.fields, "Name", name)
+                    system = true
+                }
+            },
+            "OperatingSystemSection" => {
+                if os.is_empty() {
+                    let kind = xml_get(node.attributes, "osType")
+                    let description = xml_get(node.fields, "Description")
+                    os = "$kind $description"
+                }
+            },
+            _ => {},
+        }
+    }
+    if !system { fail std.Malformed { at: 0 } }
+    let profile = matched_profile(if std.text.trim(os).is_empty() { guest_name } else { os })
+    let fields = profile.split("|")
+    let efi = fields[3] == "Aarch64" || text.contains("\"efi\"") || text.contains("firmware=\"EFI\"")
+    let spec = Appliance { name: name.clone(), profile: profile.clone(), firmware: if efi { "uefi" } else { "bios" },
+        packaged: true, archive: if entries.is_empty() { "" } else { path.clone() } }
+    let controllers = Map.new<str, str>()
+    let drives = Vec.new<(str, str)>()
+    for kind in ["Item", "StorageItem", "EthernetPortItem"] {
+        for node in nodes {
+            if node.local != kind { continue }
+            let resource = std.text.parse_u64(xml_get(node.fields, "ResourceType")) ?? 0
+            let quantity = xml_get(node.fields, "VirtualQuantity")
+            match resource {
+                3 => {
+                    let count = std.text.parse_u64(quantity) ?? 1
+                    spec.cores = if count == 0 { 1 } else if count > 256 { 256 } else { count }
+                },
+                4 => {
+                    let units = lower_ascii(xml_get(node.fields, "AllocationUnits"), false)
+                    let size = std.text.parse_u64(quantity) ?? 1024
+                    spec.memory = if units.contains("2^30") || units.contains("gigabyte") { size << 10 }
+                        else if units.contains("2^10") || units.contains("kilobyte") { size >> 10 } else { size }
+                },
+                5 | 6 | 20 => {
+                    let subtype = lower_ascii(xml_get(node.fields, "ResourceSubType"), false)
+                    let bus = match resource { 5 => "ide", 6 => "scsi", _ => if subtype.contains("nvme") { "nvme" } else { "sata" } }
+                    controllers.insert(xml_get(node.fields, "InstanceID"), move bus)
+                },
+                10 => spec.networks.push("nat"),
+                17 => drives.push((xml_get(node.fields, "Parent"), xml_get(node.fields, "HostResource"))),
+                _ => {},
+            }
+        }
+    }
+    let folder = parent_dir(path)
+    let default_bus = lower_ascii(fields[9], false)
+    for (parent, resource) in drives {
+        let parts = resource.split("/")
+        let id = parts[parts.len() - 1]
+        let file = files.get(id) ?? ""
+        if (try refs.get(id)) is .Ok(key) && (try files.get(key)) is .Ok(href) { file = href.clone() }
+        if !snap_local(file) { fail std.Malformed { at: 0 } }
+        let bus = controllers.get(parent) ?? default_bus.clone()
+        if entries.is_empty() {
+            add_drive(mut spec, IncomingDisk { file: "$folder/$file", bus: move bus })
+        } else {
+            for entry in entries {
+                if entry.name != file { continue }
+                add_drive(mut spec, IncomingDisk { file: file.clone(), bus: bus.clone(), offset: entry.offset, size: entry.size })
+                break
+            } else { fail std.Malformed { at: 0 } }
+        }
+    }
+    move spec
+}
+
+test "OVF rejects malformed markup, DTDs and external paths" {
+    for text in ["<VirtualSystem></Other>", "<!DOCTYPE root><VirtualSystem/>", "<VirtualSystem>&bad;</VirtualSystem>",
+        "<VirtualSystem><File id='foo' href='../file'/><Item><ResourceType>17</ResourceType><HostResource>foo</HostResource></Item></VirtualSystem>"] {
+        let spec: Option<Appliance> = try read_ovf("Test.ovf", text, [])
+        assert spec.is_none()
+    }
+    let source = read_ovf("Test.ovf", "<VirtualSystem><Name>  A &#38; &#x1F600; <![CDATA[<test>]]></Name></VirtualSystem>", [])?
+    assert source.name == "A & 😀 <test>"
+}

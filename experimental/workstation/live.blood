@@ -1,0 +1,791 @@
+namespace workstation
+
+linear struct Live {
+    index: u64,
+    vm: emupilot.Vm,
+    display: emupilot.Display,
+    keyboard: InputQueue = InputQueue {},
+    cadence: Cadence = Cadence {},
+    screen: emupilot.Screen = emupilot.Screen {},
+    fit_width: f32 = 0.0,
+    fit_power: Power = .Off,
+    fit_controls: f32 = 0.0,
+    display_size: Option<(u64, u64)> = .None,
+    tools_size: Option<(u64, u64)> = .None,
+    display_lost: Option<u64> = .None,
+    pending: Vec<emupilot.Agent>,
+    tools: Vec<emupilot.GuestLink>,
+    clipboard: ClipboardQueue,
+    syncing: Vec<emupilot.Agent>,
+    file_link: Vec<emupilot.GuestLink>,
+    file_route: FileRoute = .None,
+    listed_on_agent: bool = false,
+    queries: Vec<emupilot.Agent>,
+    next_addresses: u64 = 0,
+    agent_generation: u64 = 0,
+    next_probe: u64 = 0,
+    generation: u64 = 0,
+}
+
+fn Live.close(move live: Live) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let Live { vm, display, pending, tools, syncing, file_link, clipboard, queries, .. } = move live
+    queries.drain_with { move agent => agent.close() }
+    clipboard.close()
+    syncing.drain_with { move agent => agent.close() }
+    file_link.drain_with { move link => link.close() }
+    tools.drain_with { move link => link.close() }
+    pending.drain_with { move agent => agent.close() }
+    display.close()
+    vm.close()
+}
+
+fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    if state.machines[index].power.is_live() { return }
+    let path = state.machines[index].path
+    let id = state.machines[index].id
+    let result = emupilot.start_vm(path, id, .Native, mut state.audio, state.networks, emupilot.Qemu { directory: state.qemu_dir.clone() }, workstation_version())
+    match move result {
+        .Err(reason) => state.status = move reason,
+        .Ok(vm) => {
+            let connection: Option<emupilot.Display> = try emupilot.connect_display(vm.socket())
+            let .Some(display) = move connection else {
+                vm.close()
+                state.status = "Could not connect to the guest display."
+                return
+            }
+            let running: Option<str> = try vm.begin_execution()
+            if running.is_none() {
+                display.close()
+                vm.close()
+                state.status = "QEMU could not start the guest."
+                return
+            }
+            state.machines[index].devices = vm.devices() ?? []
+            state.machines[index].settings = stored_settings(std.json.Cursor.new(vm.config)) ?? StoredSettings {}
+            state.machines[index].disks = emupilot.export_choices(vm.config) ?? []
+            state.machines[index].hardware = emupilot.hardware(vm.config) ?? state.machines[index].hardware
+            state.machines[index].options = emupilot.machine_options(vm.config) ?? state.machines[index].options
+            sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>(), tools: Vec.new<emupilot.GuestLink>(),
+                queries: Vec.new<emupilot.Agent>(), clipboard: ClipboardQueue { images: Vec.new<ImageCopy>() }, syncing: Vec.new<emupilot.Agent>(), file_link: Vec.new<emupilot.GuestLink>() })
+            state.machines[index].power = .Running
+        },
+    }
+}
+
+struct InputQueue {
+    pending: Vec<GuestInput> = [],
+    head: u64 = 0,
+    next_key: u64 = 0,
+    paste_deadline: u64 = 0,
+}
+
+@derive(Copy, Eq)
+enum PasteState { Sending, Sent, Cancel }
+
+priv fn resolve_paste(mut events: Vec<GuestInput>, start: u64, action: GuestInput) {
+    for i in start..events.len() {
+        if events[i] == .Paste {
+            events[i] = action
+            if action == .Skip && i + 1 < events.len() { events[i + 1] = .Skip }
+        }
+    }
+}
+
+// Tools and RFB are separate streams. Never release V before the clipboard
+// frame leaves the Tools queue. The protocol has no guest acknowledgement.
+priv fn InputQueue.finish_paste(mut q: InputQueue, now: u64, state: PasteState) -> bool {
+    if state == .Sending && now < q.paste_deadline { return true }
+    let sent = state == .Sent
+    resolve_paste(mut q.pending, q.head, if sent { .Key { symbol: 'v', down: true } } else { .Skip })
+    q.paste_deadline = 0
+    sent
+}
+
+fn InputQueue.enqueue(mut q: InputQueue, events: Vec<GuestInput>) {
+    for event in events {
+        let n = q.pending.len()
+        if n > q.head && event is .Pointer { buttons, .. } &&
+            q.pending[n - 1] is .Pointer { buttons: old, .. } && buttons == old {
+            q.pending[n - 1] = event
+        } else { q.pending.push(event) }
+    }
+}
+
+// Preserve input order and the Rust keyboard's ten millisecond spacing
+// without sleeping the workstation or holding up other machines.
+fn InputQueue.ready(mut q: InputQueue, now: u64) -> Option<GuestInput> {
+    if q.head == q.pending.len() { return .None }
+    let event = q.pending[q.head]
+    if event == .Paste { return .None }
+    if event is .Key { .. } || event is .Symbol { .. } {
+        if now < q.next_key { return .None }
+        q.next_key = now + 10000000
+    }
+    q.head += 1
+    if q.head == q.pending.len() {
+        q.pending.clear()
+        q.head = 0
+    } else if q.head >= 256 && q.head * 2 >= q.pending.len() {
+        let left = q.pending.len() - q.head
+        q.pending.copy_within(0, q.head, left)
+        q.pending.truncate(left)
+        q.head = 0
+    }
+    .Some(event)
+}
+
+priv fn send_input(mut display: emupilot.Display, mut keyboard: InputQueue, now: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while display.input_ready()? {
+        let .Some(input) = keyboard.ready(now) else { return }
+        match input {
+            .Paste | .Skip => {},
+            .ResetMotion => display.previous = .None,
+            .Key { symbol, down } => display.key(symbol, down)?,
+            .Symbol { symbol, down } => display.symbol(symbol, down)?,
+            .Pointer { x, y, buttons } => display.pointer(x, y, buttons)?,
+        }
+    }
+}
+
+priv fn Live.drain_input(mut live: Live) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    send_input(mut live.display, mut live.keyboard, std.sys.Clock.now())?
+}
+
+priv fn operate(mut live: Live, op: Operation) -> Power fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    match op {
+        .Pause => { let _ = live.vm.command("stop")? },
+        .Resume => { let _ = live.vm.command("cont")? },
+        _ => {},
+    }
+    if live.vm.command("query-status")? == "paused" { .Paused } else { .Running }
+}
+
+priv fn fallback(mut live: Live, reboot: bool) -> str {
+    if reboot { return "Restarting the guest needs EmuPilot Tools or the QEMU guest agent. Use Reset instead." }
+    let result: Option<str> = try live.vm.command("system_powerdown")
+    if result.is_none() { return "QEMU did not complete the requested operation." }
+    ""
+}
+
+priv fn request_power(mut live: Live, reboot: bool) -> str
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random } {
+    if !live.pending.is_empty() || live.file_route == .Agent { return "Waiting for the guest agent." }
+    let (tools, agent) = live.vm.guest_ports() ?? (false, false)
+    let prefix = live.vm.socket()
+    if tools && !live.tools.is_empty() && live.tools[0].power(reboot) {
+        return ""
+    }
+    if tools && live.tools.is_empty() && (try emupilot.tools_power("$prefix.ftt", reboot)).is_ok() {
+        return ""
+    }
+    if agent {
+        cancel_query(mut live)
+        let connection: Option<emupilot.Agent> = try emupilot.agent_start("$prefix.qga", reboot)
+        if move connection is .Some(pending) {
+            live.pending.push(move pending)
+            return ""
+        }
+    }
+    fallback(mut live, reboot)
+}
+
+priv fn poll_agent(mut live: Live) -> str needs { std.sys.Net, std.sys.Clock } {
+    if live.pending.is_empty() { return "" }
+    let result: Option<bool> = try live.pending[0].ready()
+    if result == .Some(false) { return "" }
+    let .Ok(agent) = try live.pending.pop() else { return "" }
+    let reboot = agent.reboot
+    defer agent.close()
+    if result == .Some(true) && (try agent.power()).is_ok() {
+        return ""
+    }
+    fallback(mut live, reboot)
+}
+
+priv fn cancel_query(mut live: Live) needs { std.sys.Net } {
+    if (try live.queries.pop()) is .Ok(client) { client.close() }
+}
+
+// QEMU accepts only one agent connection. Power and file requests take
+// priority, and every replacement starts with a fresh sync delimiter.
+priv fn poll_addresses(mut live: Live, mut m: Machine, lost: bool)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    if lost {
+        cancel_query(mut live)
+        live.next_addresses = now + 1000000000
+        return
+    }
+    if !files_idle(m) || live.file_route == .Agent || !live.pending.is_empty() {
+        cancel_query(mut live)
+        return
+    }
+    if live.queries.is_empty() {
+        if now < live.next_addresses { return }
+        live.next_addresses = now + 15000000000
+        let prefix = live.vm.socket()
+        let client = emupilot.agent_start("$prefix.qga", false) ?? { return }
+        client.network = true
+        live.queries.push(move client)
+    }
+    let result: Option<bool> = try live.queries[0].ready()
+    if result == .Some(false) { return }
+    let .Ok(client) = try live.queries.pop() else { return }
+    defer client.close()
+    if result == .Some(true) && m.identity.addresses != client.addresses {
+        m.identity.addresses = client.addresses.clone()
+        m.identity.revision += 1
+        if !live.tools.is_empty() { live.tools[0].identity = m.identity.clone() }
+    }
+}
+
+priv fn poll_tools(mut live: Live, foreground: bool, identity: emupilot.GuestIdentity) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if live.vm.ports.generation != live.generation {
+        if (try live.tools.pop()) is .Ok(link) { link.close() }
+        live.generation = live.vm.ports.generation
+        live.next_probe = 0
+    }
+    if live.vm.ports.tools && live.tools.is_empty() && now >= live.next_probe {
+        live.next_probe = now + 2000000000
+        let prefix = live.vm.socket()
+        let result = try emupilot.open_tools("$prefix.ftt", workstation_version())
+        if move result is .Ok(link) {
+            link.identity = identity.clone()
+            live.tools.push(move link)
+        }
+    }
+    if live.tools.is_empty() { return false }
+    let allowed = live.vm.ports.tools && (live.vm.clipboard_allowed() ?? false)
+    let mode: emupilot.ClipboardMode = if !allowed || !foreground { .Discard }
+        else if !live.clipboard.images.is_empty() { .Converting } else { .Receive }
+    if (try live.tools[0].poll_clipboard(mode)).is_err() {
+        if (try live.tools.pop()) is .Ok(link) { link.close() }
+        return false
+    }
+    live.tools[0].ready && allowed
+}
+
+priv fn accepts_clipboard(s: State, index: u64, focused: bool) -> bool {
+    focused && s.console.grab && can_capture(s) && s.displayed == .Some(index) &&
+        active(s) == .Some(index) && s.machines[index].options.clipboard
+}
+
+fn queue_storage(mut s: State, index: u64) {
+    if index >= s.machines.len() || s.machines[index].power != .Off { return }
+    for disk in s.machines[index].disks {
+        if disk.packed {
+            let item = (s.machines[index].path.clone(), s.machines[index].id.clone())
+            if !s.pending_storage.contains(item) { s.pending_storage.push(move item) }
+            return
+        }
+    }
+}
+
+fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut sessions: Vec<Live>)
+    needs { ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let requested_device = state.device_action
+    state.device_action = .None
+    if requested_device is .Some((index, action)) && index < state.machines.len() &&
+        !state.machines[index].power.is_live() {
+        requested_device = .None
+        if state.viewing == .Some(index) && (state.page == .Machine || state.page == .MachineSettings) {
+            state.status = offline_device(mut state.machines[index], action)
+            runner.invalidate(MAIN)
+        }
+    }
+    let operation = state.operation
+    state.operation = .None
+    if operation is .Some((index, .Start)) {
+        start(mut sessions, mut state, index)
+        if !state.fullscreen && state.viewing == .Some(index) && state.machines[index].power.is_live() &&
+            state.machines[index].options.fullscreen {
+            let _ = runner.send(mut state, MAIN, .Fullscreen, on)
+        }
+        runner.invalidate(MAIN)
+    }
+    let visible = active(state)
+    if visible != state.displayed || state.decision.is_some() { ungrab(mut state.console) }
+    let paste = state.console.inputs.contains(.Paste) && state.console.grab && can_capture(state)
+    if state.displayed is .Some(index) && !state.console.inputs.is_empty() {
+        for i in 0..sessions.len() {
+            if sessions[i].index == index {
+                if state.console.inputs.contains(.Paste) {
+                    let action = if paste { GuestInput.Key { symbol: 'v', down: true } } else { GuestInput.Skip }
+                    if paste && visible == .Some(index) && state.machines[index].options.clipboard &&
+                        sessions[i].generation == sessions[i].vm.ports.generation && sessions[i].vm.ports.tools &&
+                        !sessions[i].tools.is_empty() && sessions[i].tools[0].ready && (sessions[i].vm.clipboard_allowed() ?? false) {
+                        if sessions[i].keyboard.paste_deadline != 0 { action = .Skip }
+                        else {
+                            let _ = runner.with_window(MAIN) { mut window =>
+                                if window.clipboard_read() is .Some(text) {
+                                    action = if sessions[i].tools[0].paste_text(text) { .Paste } else { .Skip }
+                                }
+                            }
+                        }
+                        if action == .Paste { sessions[i].keyboard.paste_deadline = std.sys.Clock.now() + 5000000000 }
+                        if action == .Skip { state.status = "Clipboard busy. Paste canceled." }
+                    }
+                    resolve_paste(mut state.console.inputs, 0, action)
+                }
+                sessions[i].keyboard.enqueue(state.console.inputs)
+                break
+            }
+        }
+        state.console.inputs.clear()
+    }
+    state.display_pending = false
+    state.input_pending = false
+    for j in 0..sessions.len() {
+        if !sessions[j].keyboard.pending.is_empty() || !sessions[j].display.tx.is_empty() {
+            if (try sessions[j].drain_input()).is_err() { state.status = "Guest input disconnected." }
+            if !sessions[j].keyboard.pending.is_empty() { state.input_pending = true }
+        }
+    }
+    let changed = visible != state.displayed
+    if changed {
+        clear_frame(mut runner, mut state.console)
+        state.displayed = visible
+    }
+    let i: u64 = 0
+    while i < sessions.len() {
+        let index = sessions[i].index
+        let stop = state.stop_all
+        if operation is .Some((target, op)) && target == index {
+            if op == .Off || op == .Suspend { stop = true }
+            else if op == .Shutdown || op == .Restart {
+                if state.machines[index].power == .Paused {
+                    let resumed: Option<Power> = try operate(mut sessions[i], .Resume)
+                    if resumed == .Some(.Running) { state.machines[index].power = .Running }
+                }
+                if state.machines[index].power == .Running {
+                    state.status = request_power(mut sessions[i], op == .Restart)
+                } else { state.status = "Could not resume the guest." }
+                runner.invalidate(MAIN)
+            }
+            else if op != .Start {
+                let power: Option<Power> = try operate(mut sessions[i], op)
+                if power is .Some(value) {
+                    state.machines[index].power = value
+                }
+                else { state.status = "QEMU did not complete the requested operation." }
+                runner.invalidate(MAIN)
+            }
+        }
+        let _ = sessions[i].vm.poll_events() ?? false
+        let exited = sessions[i].vm.exited() ?? {
+            state.status = "Could not determine whether QEMU exited."
+            false
+        }
+        if stop || exited {
+            let .Ok(session) = try sessions.swap_remove(i) else { break }
+            if session.display_lost.is_some() && state.status == "The guest display disconnected." {
+                state.status = ""
+            }
+            let suspended = operation == .Some((index, .Suspend))
+            let restoring = state.snapshots.pending is .Some((target, .Restore, _)) && target == index
+            let requested = (stop || session.vm.ports.guest_shutdown) && !suspended && !restoring && !session.vm.switch_pending
+            let options = state.machines[index].options
+            if requested && options.after != .Nothing {
+                state.machines[index].stopped = session.vm.config.clone()
+            }
+            session.close()
+            state.machines[index].tools_ready = false
+            state.machines[index].agent_ready = false
+            state.machines[index].emulated = false
+            state.machines[index].identity = emupilot.GuestIdentity {}
+            state.machines[index].unity = false
+            if state.mirrors.owner == .Some(index) { state.mirrors = Mirrors {} }
+            if state.fullscreen && state.viewing == .Some(index) {
+                let _ = runner.send(mut state, MAIN, .Fullscreen, on)
+            }
+            if requested && options.close_tab && state.close_after_stop != .Some(.Tab(index)) &&
+                (state.close_after_stop != .Some(.Exit) || options.after == .Nothing) { close_tab(mut state, index) }
+            if state.popup is .Some((owner, _, _)) && owner == index { state.popup = .None }
+            state.machines[index].inspection_cpu = "0"
+            state.machines[index].inspection = ""
+            state.machines[index].files = emupilot.Files {}
+            state.machines[index].picker = .None
+            if state.page == .Files && state.viewing == .Some(index) { state.page = .Machine }
+            state.machines[index].send_image = false
+            if state.fit is .Some((target, _)) && target == index { state.fit = .None }
+            state.machines[index].power = if suspended { .Suspended } else { .Off }
+            if !restoring && state.machines[index].stopped.is_empty() { queue_storage(mut state, index) }
+            if visible == .Some(index) {
+                clear_frame(mut runner, mut state.console)
+                state.displayed = .None
+            }
+            if state.decision == .Some(.Force(index)) || state.decision == .Some(.Tab(index)) { state.decision = .None }
+            runner.invalidate(MAIN)
+            continue
+        }
+        if operation == .Some((index, .Resume)) && !sessions[i].tools.is_empty() {
+            sessions[i].tools[0].sync_time()
+        }
+        let generation = sessions[i].generation
+        let foreground = runner.window(MAIN) is .Some(info) && accepts_clipboard(state, index, info.focused)
+        let enabled = poll_tools(mut sessions[i], foreground, state.machines[index].identity)
+        state.machines[sessions[i].index].tools_ready = !sessions[i].tools.is_empty() && sessions[i].tools[0].ready
+        state.machines[index].emulated = sessions[i].vm.accelerator == "tcg"
+        state.machines[index].agent_ready = sessions[i].vm.ports.agent
+        if state.machines[index].tools_ready {
+            let identity = sessions[i].tools[0].identity
+            if generation != sessions[i].generation || state.machines[index].identity.revision != identity.revision {
+                state.machines[index].identity = identity.clone()
+            }
+        }
+        update_mirrors(mut runner, mut state, mut sessions[i])
+        let lost_tools = generation != sessions[i].generation || sessions[i].tools.is_empty()
+        if lost_tools { sessions[i].tools_size = .None }
+        // Consume even when ignored. A later focus change must never replay
+        // data received from a background or disconnected machine.
+        let clipboard = enabled && !lost_tools && foreground
+        let incoming = if sessions[i].tools.is_empty() { Option<emupilot.GuestClipboard>.None }
+            else { sessions[i].tools[0].incoming.take() }
+        let copy = route_clipboard(mut sessions[i].clipboard, clipboard, move incoming, mut state.status)
+        if !sessions[i].clipboard.images.is_empty() { state.input_pending = true }
+        if copy is .Some(value) {
+            let _ = runner.with_window(MAIN) { mut window =>
+                if !window.clipboard_write(value) { state.status = "Could not copy guest text to the clipboard." }
+            }
+        }
+        if sessions[i].keyboard.paste_deadline != 0 {
+            let allowed = enabled && !lost_tools && state.machines[index].options.clipboard &&
+                visible == .Some(index) && state.console.grab
+            let drained = allowed && sessions[i].tools[0].tx.is_empty()
+            if !sessions[i].keyboard.finish_paste(std.sys.Clock.now(), if !allowed { .Cancel }
+                else if drained { .Sent } else { .Sending }) {
+                state.status = "Clipboard transfer interrupted. Paste canceled."
+                runner.invalidate(MAIN)
+            }
+        }
+        let ports = sessions[i].vm.ports
+        let lost_agent = sessions[i].agent_generation != ports.agent_generation || !ports.agent
+        sessions[i].agent_generation = ports.agent_generation
+        poll_addresses(mut sessions[i], mut state.machines[index], lost_agent)
+        let stale = if sessions[i].listed_on_agent { lost_agent } else { lost_tools }
+        if !files_idle(state.machines[index]) || sessions[i].file_route != .None ||
+            (!state.machines[index].files.folder.is_empty() && stale) {
+            poll_files(mut sessions[i], mut state.machines[index], FileDisconnect { tools: lost_tools, agent: lost_agent })
+            if files_idle(state.machines[index]) {
+                let problem = state.machines[index].files.problem
+                if !problem.is_empty() { state.status = "${state.machines[index].name}: $problem" }
+                runner.invalidate(MAIN)
+            }
+        }
+        if enabled != state.machines[index].send_image {
+            state.machines[index].send_image = enabled
+            runner.invalidate(MAIN)
+        }
+        if requested_device is .Some((target, action)) && target == index {
+            if action == .Image {
+                state.status = if enabled { send_image(mut sessions[i].tools[0]) } else { "Requires EmuPilot Tools and clipboard sharing" }
+            } else { state.status = device_action(mut sessions[i].vm, mut state.devices, action) }
+            if !state.status.is_empty() { state.popup = .None }
+            else if (try sessions[i].vm.devices()) is .Ok(items) { state.machines[index].devices = move items }
+            runner.invalidate(MAIN)
+        }
+        let message = poll_agent(mut sessions[i])
+        if !message.is_empty() {
+            state.status = move message
+            runner.invalidate(MAIN)
+        }
+        if visible == .Some(index) && state.mirrors.owner.is_none() { fit_guest(mut runner, mut state, mut sessions[i]) }
+        let refresh: Option<bool> = try poll_screen(mut sessions[i], visible == .Some(index), std.sys.Clock.now())
+        if visible == .Some(index) {
+            if state.console.absolute != sessions[i].display.absolute {
+                state.console.absolute = sessions[i].display.absolute
+                if state.console.hovering { ungrab(mut state.console) }
+                runner.invalidate(MAIN)
+            }
+            // QEMU closes RFB just before it exits. Give the process a chance
+            // to finish before treating EOF as a lost display.
+            if refresh.is_none() && !sessions[i].vm.ports.shutting_down {
+                let now = std.sys.Clock.now()
+                if sessions[i].display_lost is .Some(since) {
+                    if now - since >= 500000000 && state.status != "The guest display disconnected." {
+                        state.status = "The guest display disconnected."
+                        runner.invalidate(MAIN)
+                    }
+                } else { sessions[i].display_lost = .Some(now) }
+            } else { sessions[i].display_lost = .None }
+            if runner.window(MAIN) is .Some(info) {
+                let (w, h) = available(state, info.w, info.h, sessions[i].fit_controls)
+                let crop = guest_crop(state.stretch, sessions[i].screen.width, sessions[i].screen.height, w, h, state.console.scale)
+                let viewport: Option<(f32, f32, f32, Stretch)> = .Some((w, h, state.console.scale, state.stretch))
+                if state.console.crop != crop || state.console.viewport != viewport {
+                    sessions[i].display.previous = .None
+                    state.console.viewport = viewport
+                }
+                // Drain a moving frame promptly without uploading the entire
+                // texture on every chunk. An idle socket returns to normal ticks.
+                state.display_pending = refresh == .Some(true) && sessions[i].display.rows > 0
+                let paint = sessions[i].cadence.paint_due(std.sys.Clock.now(), state.display_pending,
+                    refresh == .Some(true) || changed || state.console.crop != crop)
+                if state.mirrors.owner == .Some(index) {
+                    paint_mirrors(mut runner, mut state.mirrors, sessions[i].screen, paint)
+                }
+                if !sessions[i].screen.pixels.is_empty() && paint {
+                    upload_frame(mut runner, mut state.console, sessions[i].screen, crop)
+                    runner.invalidate(MAIN)
+                }
+            }
+        }
+        i += 1
+    }
+    if sessions.is_empty() && state.decision == .Some(.Exit) { state.decision = .None }
+    state.stop_all = false
+}
+
+priv fn poll_screen(mut live: Live, visible: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    paced_refresh(mut live.display, mut live.screen, mut live.cadence, visible, now)?
+}
+
+@derive(Copy)
+struct Cadence {
+    hidden_until: u64 = 0,
+    fast_until: u64 = 0,
+    next_scan: u64 = 0,
+    next_paint: u64 = 0,
+    dirty: bool = false,
+}
+
+priv fn Cadence.paint_due(mut c: Cadence, now: u64, partial: bool, changed: bool) -> bool {
+    c.dirty = c.dirty || changed
+    if !c.dirty || (partial && now < c.next_paint) { return false }
+    c.dirty = false
+    c.next_paint = now + 33000000
+    true
+}
+
+test "Guest display coalesces partial uploads and always paints the final chunk" {
+    let c = Cadence {}
+    assert c.paint_due(0, true, true)
+    assert !c.paint_due(1000000, true, true)
+    assert c.paint_due(33000000, true, true)
+    assert !c.paint_due(34000000, true, true)
+    assert c.paint_due(35000000, false, false)
+    assert !c.paint_due(36000000, false, false)
+    assert c.paint_due(37000000, false, true)
+}
+
+priv fn paced_refresh(mut display: emupilot.Display, mut screen: emupilot.Screen, mut cadence: Cadence,
+    visible: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    // Only postpone the next request. A large reply can take many ticks.
+    if !visible && display.waiting && now < cadence.hidden_until { return false }
+    display.defer_requests = !visible
+    let changed = display.refresh(mut screen)?
+    if display.waiting && !visible { cadence.hidden_until = now + 2000000000 }
+    if !visible {
+        cadence.next_scan = 0
+        cadence.fast_until = 0
+        return changed
+    }
+    // QEMU lengthens the interval between scans on a static screen. Like
+    // Rust, send empty ClientCutText while visible to keep the server awake.
+    if changed { cadence.fast_until = now + 180000000 }
+    let interval = if now < cadence.fast_until { 30000000u64 } else { 500000000u64 }
+    if cadence.next_scan != 0 && now >= cadence.next_scan {
+        display.nudge()?
+        cadence.next_scan = now + interval
+    } else if cadence.next_scan == 0 || cadence.next_scan > now + interval {
+        cadence.next_scan = now + interval
+    }
+    changed
+}
+
+test "Guest display scans respect idle, animation and hidden view intervals" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let display = emupilot.Display.from_socket(move fd)
+        defer display.close()
+        display.width = 1
+        display.height = 1
+        let screen = emupilot.Screen {}
+        let timer = Cadence {}
+        let sent = std.bytes.Bytes.new()
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 0)?
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 499999999)?
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 500000000)?
+        assert std.sys.Net.recv_upto(peer, mut sent, 32)? == 8
+        let empty: Vec<u8> = [6,0,0,0,0,0,0,0]
+        assert sent.view_of() == empty
+        let frame: Vec<u8> = [0,0,0,1,0,0,0,0,0,1,0,1,0,0,0,0,1,2,3,0]
+        display.rx.push_bytes(frame)
+        assert paced_refresh(mut display, mut screen, mut timer, true, 510000000)?
+        assert timer.next_scan == 540000000
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 540000000)?
+        assert std.sys.Net.recv_upto(peer, mut sent, 32)? == 18
+        assert sent.byte(18) == 6
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 690000000)?
+        assert timer.next_scan == 1190000000
+        display.rx.push_bytes(frame)
+        assert paced_refresh(mut display, mut screen, mut timer, false, 700000000)?
+        assert display.waiting && timer.hidden_until == 2700000000
+        assert !paced_refresh(mut display, mut screen, mut timer, false, 2699999999)?
+        assert !paced_refresh(mut display, mut screen, mut timer, false, 2700000000)?
+        assert !display.waiting && std.sys.Net.recv_upto(peer, mut sent, 32)? == 18
+        display.rx.push_bytes(frame)
+        assert paced_refresh(mut display, mut screen, mut timer, false, 2720000000)?
+        assert display.waiting
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 2720000001)?
+        assert !display.waiting && std.sys.Net.recv_upto(peer, mut sent, 32)? == 10
+    }
+}
+
+test "Guest delivery spaces key events and preserves pointer button transitions" {
+    let q = InputQueue {}
+    q.enqueue([GuestInput.Key { symbol: 97, down: true }, .Key { symbol: 97, down: false },
+        .Pointer { x: 1, y: 2, buttons: 0 }, .Pointer { x: 2, y: 3, buttons: 0 },
+        .Pointer { x: 2, y: 3, buttons: 1 }, .Pointer { x: 2, y: 3, buttons: 0 }, .ResetMotion])
+    assert q.ready(1) == .Some(GuestInput.Key { symbol: 97, down: true })
+    assert q.ready(10000000).is_none()
+    assert q.ready(10000001) == .Some(GuestInput.Key { symbol: 97, down: false })
+    for b in [0u8,1,0] { assert q.ready(10000001) == .Some(GuestInput.Pointer { x: 2, y: 3, buttons: b }) }
+    assert q.ready(10000001) == .Some(.ResetMotion) && q.pending.is_empty()
+    for i in 0..600 { q.enqueue([GuestInput.Key { symbol: i.to_u32(), down: false }]) }
+    for i in 0..600 {
+        assert q.ready(20000001 + i * 10000000) == .Some(GuestInput.Key { symbol: i.to_u32(), down: false })
+    }
+    assert q.pending.is_empty() && q.head == 0
+}
+
+test "Guest keyboard retains a release when the RFB socket and transmit buffer are full" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let display = emupilot.Display.from_socket(move fd)
+        display.extended_keys = true
+        defer display.close()
+        let q = InputQueue {}
+        q.enqueue([GuestInput.Key { symbol: 97, down: false }])
+        let payload = std.Vec.zeroed_u8(65536)
+        let total: u64 = 0
+        for _ in 0..1024 {
+            if display.tx.is_empty() { display.tx.push_bytes(payload); total += payload.len() }
+            if !display.input_ready()? { break }
+            if !display.tx.is_empty() {
+                let n = 65536 - display.tx.len()
+                for _ in 0..n { display.tx.push_byte(0) }
+                total += n
+            }
+        }
+        assert display.tx.len() > 65524
+        send_input(mut display, mut q, 0)?
+        assert q.pending.len() == 1 && q.next_key == 0
+        let sent = std.bytes.Bytes.new()
+        for _ in 0..1024 {
+            if (try std.sys.Net.recv_upto(peer, mut sent, 65536)) is .Err(e) { assert e.kind is .WouldBlock }
+            send_input(mut display, mut q, 1)?
+            if sent.len() == total + 12 { break }
+        }
+        assert q.pending.is_empty() && sent.len() == total + 12
+        assert sent.byte(total) == 255 && sent.byte(total + 3) == 0 && sent.byte(total + 11) == 30
+    }
+}
+
+test "Guest hidden display drains a large update before waiting and resumes on visibility" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let display = emupilot.Display.from_socket(move fd)
+        defer display.close()
+        display.width = 1024
+        display.height = 1025
+        let screen = emupilot.Screen {}
+        let timer = Cadence {}
+        let header: Vec<u8> = [0,0,0,1,0,0,0,0,4,0,4,1,0,0,0,0]
+        let block = std.Vec.zeroed_u8(4194304)
+        let row = std.Vec.zeroed_u8(4096)
+        row[0] = 42
+        for i in 0..2 {
+            display.rx.push_bytes(header)
+            display.rx.push_bytes(block)
+            let now = i * 3000000000
+            assert paced_refresh(mut display, mut screen, mut timer, false, now)?
+            assert display.rows == 1 && !display.waiting
+            display.rx.push_bytes(row)
+            assert paced_refresh(mut display, mut screen, mut timer, i == 1, now + 33000000)?
+            assert display.rows == 0 && display.waiting == (i == 0)
+            assert screen.pixels[4194304] == 42
+            if i == 0 {
+                assert !paced_refresh(mut display, mut screen, mut timer, false, now + 2033000000)?
+            }
+        }
+    }
+}
+
+test "Guest paste waits for Tools under pressure with Ctrl already held and cancels on loss" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let link = emupilot.GuestLink.from_socket(move fd)
+        link.ready = true
+        defer link.close()
+        let text = ""
+        for _ in 0..65536 { text.push("0123456789ABCDEF") }
+        assert link.paste_text(text)
+        let q = InputQueue { paste_deadline: 5000000000 }
+        let paste: Vec<GuestInput> = [.Paste, .Key { symbol: 'v', down: false }]
+        q.enqueue(paste)
+        link.poll()?
+        assert !link.tx.is_empty() && q.finish_paste(1, .Sending) && q.ready(1).is_none()
+        let received = std.bytes.Bytes.new()
+        for _ in 0..1024 {
+            if link.tx.is_empty() { break }
+            assert std.sys.Net.recv_upto(peer, mut received, 131072)? > 0
+            link.poll()?
+            assert q.ready(2).is_none()
+        }
+        assert link.tx.is_empty() && q.finish_paste(3, .Sent)
+        assert q.ready(3) == .Some(GuestInput.Key { symbol: 'v', down: true })
+        assert q.ready(10000003) == .Some(GuestInput.Key { symbol: 'v', down: false })
+        for state in [PasteState.Cancel, PasteState.Sending] {
+            q.enqueue(paste)
+            q.paste_deadline = 20000000
+            assert !q.finish_paste(20000000, state)
+            assert q.ready(20000000) == .Some(.Skip) && q.ready(20000000) == .Some(.Skip)
+            assert q.pending.is_empty() && q.paste_deadline == 0
+        }
+    }
+}
+
+test "Guest text requires a focused, captured and visible machine with sharing enabled" {
+    let s = State { page: .Machine, viewing: .Some(0), displayed: .Some(0) }
+    s.machines.push(Machine { name: "Guest", path: "sample", status: "", power: .Running })
+    s.console.grab = true
+    s.console.image = ui.ImageId { raw: 1 }
+    assert accepts_clipboard(s, 0, true)
+    assert !accepts_clipboard(s, 0, false) && !accepts_clipboard(s, 1, true)
+    s.machines[0].options.clipboard = false
+    assert !accepts_clipboard(s, 0, true)
+    s.machines[0].options.clipboard = true
+    s.console.grab = false
+    assert !accepts_clipboard(s, 0, true)
+    s.console.grab = true
+    s.page = .Home
+    assert !accepts_clipboard(s, 0, true)
+}
+
+test "Storage queues a stopped compressed machine once and ignores running or suspended disks" {
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", id: "chosen", status: "",
+        disks: [emupilot.DiskChoice { id: "disk0", file: "boot.qcow2", packed: false }] }] }
+    queue_storage(mut s, 0)
+    assert s.pending_storage.is_empty()
+    s.machines[0].disks[0].packed = true
+    for power in [Power.Paused, Power.Running, Power.Suspended] {
+        s.machines[0].power = power
+        queue_storage(mut s, 0)
+        assert s.pending_storage.is_empty()
+    }
+    s.machines[0].power = .Off
+    queue_storage(mut s, 0)
+    queue_storage(mut s, 0)
+    assert s.pending_storage.len() == 1 && s.pending_storage[0] == ("Test.ftvm", "chosen")
+}
+
+fn workstation_version() -> str { "workspace-development" }

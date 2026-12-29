@@ -1,0 +1,50 @@
+namespace emupilot
+
+pub struct DiskInfo {
+    format: str,
+    size: u64,
+    backing: str,
+}
+
+fn image_info(file: str) -> DiskInfo needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let json = image_command(["info", "-U", "--output=json", "-f", "qcow2", file.clone()])?
+    let info = std.json.Cursor.new(json)
+    let backing = ""
+    if (try info.field("backing-filename")) is .Ok(value) { backing = value.as_str()? }
+    DiskInfo { format: info.field("format")?.as_str()?, size: info.field("virtual-size")?.as_u64()?,
+               backing: backing }
+}
+
+fn disk_summary(info: DiskInfo) -> str {
+    "${info.format}|${info.size}|${info.backing}\n"
+}
+
+fn write_pattern(file: str, operation: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("qemu-io")
+    cmd.args = ["-f", "qcow2", "-c", operation.clone(), file.clone()]
+    cmd.timeout_ns = 10000000000
+    let _ = std.sys.Process.run(cmd)?
+}
+
+pub fn disk_cycle() -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+    // The benchmark runner supplies a fresh private working directory.
+    let listing = std.sys.Fs.list_lossless(".")?
+    if !listing.entries.is_empty() || !listing.invalid.is_empty() { fail std.Malformed { at: 0 } }
+    let _ = image_command(["create", "-q", "-f", "qcow2", "-o", "preallocation=off", "base.qcow2", "4194304"])?
+    write_pattern("base.qcow2", "write -P 0x57 0 4096")?
+    let report = disk_summary(image_info("base.qcow2")?)
+    let _ = image_command(["resize", "-q", "-f", "qcow2", "base.qcow2", "8388608"])?
+    let base = image_info("base.qcow2")?
+    report.push(disk_summary(base))
+    let _ = image_command(["create", "-q", "-u", "-f", "qcow2", "-b", "base.qcow2",
+                           "-F", base.format.clone(), "layer.qcow2", "${base.size}"])?
+    report.push(disk_summary(image_info("layer.qcow2")?))
+    write_pattern("layer.qcow2", "write -P 0xa3 65536 4096")?
+    let _ = image_command(["convert", "-p", "-O", "qcow2", "-f", "qcow2", "layer.qcow2", "flat.qcow2"])?
+    report.push(disk_summary(image_info("flat.qcow2")?))
+    let _ = image_command(["rebase", "-p", "-b", "", "layer.qcow2"])?
+    report.push(disk_summary(image_info("layer.qcow2")?))
+    report
+}

@@ -1,0 +1,93 @@
+namespace emupilot
+
+priv fn vmx_fields(text: str) -> Map<str, str> fails { std.Malformed } {
+    if text.contains("\x00") { fail std.Malformed { at: 0 } }
+    let fields = Map.new<str, str>()
+    for line in text.lines() {
+        let at = line.find("=") ?? { continue }
+        let value = line[at + 1..line.len()].trim()
+        let start = 0u64
+        let end = value.len()
+        while start < end && value.byte(start) == 34 { start += 1 }
+        while end > start && value.byte(end - 1) == 34 { end -= 1 }
+        fields.insert(lower_ascii(line[0..at].trim(), false), value[start..end].clone())
+    }
+    if !fields.contains("config.version") && !fields.contains("displayname") {
+        fail std.Malformed { at: 0 }
+    }
+    move fields
+}
+
+priv fn vmx_true(fields: Map<str, str>, key: str) -> bool {
+    std.text.lower(fields.get(key) ?? "") == "true"
+}
+
+priv fn vmx_cpu(fields: Map<str, str>, key: str) -> u64 {
+    let count = std.text.parse_u64(fields.get(key) ?? "") ?? 1
+    if count == 0 || count > 4294967295 { 1 } else { count }
+}
+
+fn read_vmx(path: str, text: str) -> Appliance needs { std.sys.Fs } fails { std.Malformed } {
+    let fields = vmx_fields(text)?
+    let profile = matched_profile(fields.get("guestos") ?? "")
+    let firmware = "bios"
+    if profile.split("|")[3] == "Aarch64" {
+        firmware = "uefi"
+    } else if (fields.get("firmware") ?? "") == "efi" {
+        firmware = if vmx_true(fields, "uefi.secureboot.enabled") { "uefi-secure" } else { "uefi" }
+    }
+    let parent = parent_dir(path)
+    let folder = if parent == "/" { "" } else { move parent }
+    let stem = snap_stem(path)
+    let cpus = vmx_cpu(fields, "numvcpus")
+    let cores = std.num.min(cpus, vmx_cpu(fields, "cpuid.corespersocket"))
+    let spec = Appliance {
+        name: fields.get("displayname") ?? stem.clone(), profile: move profile, firmware: move firmware,
+        sockets: cpus / cores, cores: cores, memory: std.text.parse_u64(fields.get("memsize") ?? "") ?? 1024,
+    }
+    let encrypted = vmx_true(fields, "vtpm.present")
+    let keys: Vec<str> = []
+    for key in fields.keys_view() {
+        if key.starts_with("encryption.") { encrypted = true }
+        if key.ends_with(".filename") { keys.push(key.clone()) }
+    }
+    keys.sort()
+    for bus in ["nvme", "sata", "scsi", "ide"] {
+        for key in keys {
+            if !key.starts_with(bus) { continue }
+            let slot = key[0..key.len() - 9]
+            let file = fields.get(key) ?? ""
+            if !vmx_true(fields, "$slot.present") || !std.text.lower(file).ends_with(".vmdk") { continue }
+            if std.text.lower(fields.get("$slot.devicetype") ?? "").contains("cdrom") { continue }
+            let source = if file.starts_with("/") { file.clone() } else { "$folder/$file" }
+            add_drive(mut spec, IncomingDisk { file: move source, bus: bus.clone() })
+        }
+    }
+    for i in 0..10 {
+        if !vmx_true(fields, "ethernet$i.present") { continue }
+        match fields.get("ethernet$i.connectiontype") ?? "" {
+            "hostonly" => spec.networks.push("host-only"),
+            "nat" => spec.networks.push("nat"),
+            _ => {
+                spec.networks.push("nat")
+                append_note(mut spec, "Network adapter ${i + 1} now uses NAT.")
+            },
+        }
+    }
+    if (try std.sys.Fs.stat("$folder/$stem.vmsd")) is .Ok(meta) && meta.len > 0 {
+        append_note(mut spec, "Only the current state was imported. Snapshots stay with the original.")
+    }
+    if encrypted {
+        append_note(mut spec, "The original has a virtual TPM or encryption. Suspend BitLocker in the guest before importing.")
+    }
+    move spec
+}
+
+test "VMX keys ignore case and retain the final assignment" {
+    let fields = vmx_fields("displayName = old\r\nDISPLAYNAME = \"a=b\"\nnumvcpus=4294967296\nscsi0:0.present=TrUe")?
+    assert fields.get("displayname")? == "a=b"
+    assert vmx_cpu(fields, "numvcpus") == 1
+    assert vmx_true(fields, "scsi0:0.present")
+    let invalid: Option<Map<str, str>> = try vmx_fields("guestOS=windows9-64")
+    assert invalid is .None
+}

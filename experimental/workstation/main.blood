@@ -1,0 +1,1385 @@
+namespace workstation
+
+pub enum Msg {
+    Seamless { index: u64 }, Applications, Mirror { epoch: u64, action: MirrorAction }, MirrorEvent { epoch: u64, id: u64, event: ConsoleEvent },
+    SearchFocus { focused: bool }, CaptureGuest, CaptureOptions { value: Capture },
+    ClosePolicy { choice: OnClose }, Networks, NetworkField { index: u64, value: str }, ApplyNetworks, CloseNetworks,
+    Import, ImportCompression { value: bool }, ImportName { value: str }, Location { value: str }, BrowseImport,
+    ImportGuest { profile: str }, Firmware { value: str }, Convert,
+    CloneName { value: str }, Linked { value: bool }, CloneMachine { index: u64 },
+    DeleteMachine { index: u64 },
+    ConvertDisk { index: u64, id: str },
+    Export { index: u64, disk: Option<str> },
+    Dropdown { index: u64, rect: ui.Rect },
+    Hardware { index: u64, edit: emupilot.HardwareEdit },
+    Fullscreen, StretchGuest { mode: Stretch }, FitGuest, FitWindow,
+    MachineSettings { index: u64 }, Options { index: u64, value: emupilot.MachineOptions },
+    Schedule { index: u64, value: Schedule },
+    InspectorCpu { index: u64, value: str }, ReadCpu { index: u64 },
+    Inspector { index: u64 }, Inspect { index: u64, view: emupilot.Inspection },
+    Snapshots { index: u64 }, SnapshotName { value: str },
+    Snapshot { index: u64, action: emupilot.SnapAction, id: str },
+    Files { index: u64 }, Folder { index: u64, path: str }, Browse { index: u64, path: str },
+    PickFiles { index: u64, choice: FileChoice },
+    Console { event: ConsoleEvent }, Tick, Ask { decision: Decision }, Confirm, Background,
+    Devices { index: u64, x: f32, y: f32 }, DeviceAction { index: u64, action: DeviceAction },
+    Power { index: u64, op: Operation },
+    PollCreation, Ready, User { value: str }, Password { value: str }, PasswordEdit { action: PasswordAction, extend: bool }, PasswordFocus { active: bool },
+    StepNumber { control: u64, up: bool }, Number { control: u64, value: str }, EndNumber { control: u64, clear: bool },
+    DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
+    Install, Media { path: str, suggestion: Option<u64> }, Submit, Failed { reason: str },
+    ChooseQemu, QemuFolder { path: str, status: str },
+    ChooseMachineFolder, MachineFolder { path: str },
+    Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
+    AnswerAgent { ticket: u64, allow: bool }, CopyAgent, AgentEnabled { value: bool }, AgentRule { index: u64, value: emupilot.Permission },
+    Home, Create, Agents, Settings, Open { index: u64 }, Close { index: u64 },
+    Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
+    Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
+}
+@derive(Copy, Eq) pub enum Page { Networks, MachineSettings, Home, Create, Machine, Snapshots, Inspector, Files, Agents, Settings }
+pub struct State {
+    agent_config: str = "",
+    permissions_epoch: u64 = 0,
+    question: Option<AgentRequest> = .None,
+    response: Option<(u64, bool)> = .None,
+    copy_agent: bool = false,
+    listening: bool = false,
+    agents: emupilot.Agents = emupilot.Agents {},
+    networks: emupilot.Networks = emupilot.Networks {},
+    network_fields: Vec<str> = [],
+    apply_networks: bool = false,
+    review: Option<Review> = .None,
+    importing: Option<ImportJob> = .None,
+    clone_name: str = "",
+    linked: bool = false,
+    cloning: Option<emupilot.CloneRequest> = .None,
+    preview_delete: Option<u64> = .None,
+    deletion: Option<emupilot.Deletion> = .None,
+    deleting: Option<u64> = .None,
+    converting: Option<(u64, emupilot.DiskChoice)> = .None,
+    exporting: Option<ExportRequest> = .None,
+    fullscreen: bool = false,
+    menu_anchor: Option<ui.Rect> = .None,
+    host_arm: bool = false,
+    hardware_edit: Option<(u64, emupilot.HardwareEdit)> = .None,
+    option_edit: Option<(u64, emupilot.MachineOptions)> = .None,
+    schedule: Schedule = Schedule {},
+    schedule_loaded: Option<u64> = .None,
+    schedule_edit: Option<(u64, Schedule)> = .None,
+    suspending: Option<u64> = .None,
+    inspecting: Option<(u64, emupilot.Inspection)> = .None,
+    snapshots: Snapshots = Snapshots {},
+    devices: Vec<emupilot.Device> = [],
+    popup: Option<(u64, f32, f32)> = .None,
+    device_action: Option<(u64, DeviceAction)> = .None,
+    console: Console = Console {},
+    mirrors: Mirrors = Mirrors {},
+    next_mirror: u64 = 1,
+    input_pending: bool = false,
+    display_pending: bool = false,
+    capture: Capture = Capture {},
+    stretch: Stretch = .KeepAspect,
+    fit: Option<(u64, Fit)> = .None,
+    displayed: Option<u64> = .None,
+    operation: Option<(u64, Operation)> = .None,
+    decision: Option<Decision> = .None,
+    stop_all: bool = false,
+    close_after_stop: Option<Decision> = .None,
+    hide: bool = false,
+    audio: emupilot.AudioDrivers = emupilot.AudioDrivers {},
+    number: Option<NumberEdit> = .None,
+    draft: emupilot.Draft = emupilot.Draft {},
+    cpus: u64 = 1,
+    max_memory: u64 = 512,
+    ready: bool = false,
+    account: emupilot.Account = emupilot.Account {},
+    password_focus: bool = false,
+    password_pending: Vec<PasswordInput> = [],
+    password_edit: PasswordEditState = PasswordEditState {},
+    busy: bool = false,
+    pending_storage: Vec<(str, str)> = [],
+    storing: bool = false,
+    picking: bool = false,
+    submitting: bool = false,
+    machine_folder: str = "",
+    suggestion: Option<u64> = .None,
+    refreshing: bool = false,
+    closing: bool = false,
+    reopen: bool = true,
+    on_close: OnClose = .Ask,
+    save_preferences: bool = false,
+    chooser: Option<Chooser> = .None,
+    page: Page = .Home,
+    selected: u64 = 0,
+    machines: Vec<Machine> = [],
+    viewing: Option<u64> = .None,
+    tabs: Vec<u64> = [],
+    panel: f32 = 230.0,
+    sidebar: bool = true,
+    show_tabs: bool = true,
+    show_status: bool = true,
+    search: str = "",
+    search_focused: bool = false,
+    menu: Option<u64> = .None,
+    status: str = "",
+    host: str = "",
+    qemu: str = "",
+    qemu_dir: str = "",
+    configured_qemu: str = "",
+}
+
+const PANEL: u32 = 0x32151f
+const BG: u32 = 0x170f14
+const TEXT: u32 = 0xfff5f7
+const DIM: u32 = 0xd2b8c1
+const RED: u32 = 0xff617d
+const ACTIVE: u32 = 0x85203a
+
+fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+fn drop_mark(mut c: ui.canvas.Ctx, _time: ui.Time) {
+    let red = ink(0xff3653)
+    c.tri(ui.canvas.Pt.new(14.0, 2.0), ui.canvas.Pt.new(5.0, 16.0), ui.canvas.Pt.new(23.0, 16.0),
+          ink(0xff96a6), red, red, 0)
+    c.arc(ui.canvas.Pt.new(14.0, 16.0), 4.5, 0.0, 3.141593, ui.canvas.StrokeStyle { width: 9.0, ink: red })
+    let white = ui.canvas.StrokeStyle { width: 1.8, ink: ink(0xffffff) }
+    c.line(ui.canvas.Pt.new(8.0, 16.0), ui.canvas.Pt.new(12.0, 16.0), white)
+    c.line(ui.canvas.Pt.new(12.0, 16.0), ui.canvas.Pt.new(14.0, 12.0), white)
+    c.line(ui.canvas.Pt.new(14.0, 12.0), ui.canvas.Pt.new(16.0, 18.0), white)
+    c.line(ui.canvas.Pt.new(16.0, 18.0), ui.canvas.Pt.new(19.0, 16.0), white)
+}
+
+fn text(mut v: ui.View<Msg>, value: str, size: f32, color: u32, face: u8) {
+    v.label_styled(value, v.style(ui.Style { color: .Some(ink(color)), font: ui.Font.sized(size, face) }))
+}
+
+fn fill(mut v: ui.View<Msg>, color: u32) -> ui.StyleId { v.style(ui.Style { bg: .Some(ink(color)) }) }
+
+fn button(mut v: ui.View<Msg>, label: str, selected: bool, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ink(if selected { ACTIVE } else { PANEL })),
+        color: .Some(ink(TEXT)), hover_bg: .Some(ink(0x6e2035)), radius: 3.0,
+        pad: ui.Insets.xy(5.0, 1.0), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+    v.button_box(label, label, .Hug, .Fixed(28.0), style, move msg)
+}
+
+// The Linux symbol font substitutes bullets for several workstation actions.
+// Draw those actions in their existing boxes, without depending on emoji fonts.
+priv fn glyph_path(mut c: ui.canvas.Ctx, stroke: ui.canvas.StrokeStyle, points: Vec<(f32, f32)>) {
+    for i in 1..points.len() {
+        let (x, y) = points[i - 1]
+        let (u, w) = points[i]
+        c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(u, w), stroke)
+    }
+}
+
+fn symbol(mut v: ui.View<Msg>, name: str, size: f32, color: u32) {
+    if std.os.linux() && (name == "person.crop.circle" || name == "sidebar.right" ||
+        name == "rectangle.bottomthird.inset.filled" || name == "magnifyingglass" ||
+        name == "desktopcomputer" || name == "folder.fill" || name == "square.and.arrow.down") {
+        v.canvas_static(name, ui.Size { w: size, h: size }) { mut c =>
+            let pen = ui.canvas.StrokeStyle { width: 1.7, ink: ink(color) }
+            match name {
+                "person.crop.circle" => {
+                    c.arc(ui.canvas.Pt.new(12.0, 12.0), 9.0, 0.0, 6.283185, pen)
+                    c.arc(ui.canvas.Pt.new(12.0, 9.0), 2.8, 0.0, 6.283185, pen)
+                    c.arc(ui.canvas.Pt.new(12.0, 20.0), 5.9, 3.4, 6.02, pen)
+                },
+                "magnifyingglass" => {
+                    c.arc(ui.canvas.Pt.new(7.0, 7.0), 5.0, 0.0, 6.283185, pen)
+                    glyph_path(mut c, pen, [(10.5,10.5), (16.0,16.0)])
+                },
+                "folder.fill" => glyph_path(mut c, pen, [(2.0,5.0), (9.0,5.0), (11.0,7.0), (22.0,7.0),
+                    (22.0,19.0), (2.0,19.0), (2.0,5.0)]),
+                "square.and.arrow.down" => {
+                    glyph_path(mut c, pen, [(3.0,12.0), (3.0,20.0), (21.0,20.0), (21.0,12.0)])
+                    glyph_path(mut c, pen, [(12.0,3.0), (12.0,15.0)])
+                    glyph_path(mut c, pen, [(7.0,10.0), (12.0,15.0), (17.0,10.0)])
+                },
+                "desktopcomputer" => {
+                    glyph_path(mut c, pen, [(2.0,4.0), (22.0,4.0), (22.0,16.0), (2.0,16.0), (2.0,4.0)])
+                    glyph_path(mut c, pen, [(12.0,16.0), (12.0,20.0)])
+                    glyph_path(mut c, pen, [(7.0,20.0), (17.0,20.0)])
+                },
+                _ => {
+                    glyph_path(mut c, pen, [(3.0,5.0), (21.0,5.0), (21.0,19.0), (3.0,19.0), (3.0,5.0)])
+                    if name == "sidebar.right" { glyph_path(mut c, pen, [(15.0,5.0), (15.0,19.0)]) }
+                    else { glyph_path(mut c, pen, [(3.0,14.0), (21.0,14.0)]) }
+                },
+            }
+        }
+        return
+    }
+    v.system_symbol(name, name, size, size - 4.0, 1, .Color { color: ink(color) })
+}
+
+priv fn tool(mut v: ui.View<Msg>, name: str, selected: bool, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ink(if selected { ACTIVE } else { PANEL })),
+        hover_bg: .Some(ink(0x6e2035)), radius: 3.0 })
+    v.row(name, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style, pad: ui.Insets.all(2.0) }) { mut v =>
+        symbol(mut v, name, 24.0, TEXT)
+    }
+    v.on_click(move msg)
+}
+
+priv fn toolbar(mut v: ui.View<Msg>, s: State) {
+    v.row("bar", ui.Box { style: fill(mut v, PANEL), h: .Fixed(34.0), pad: ui.Insets.all(3.0), gap: 8.0, align: .Center }) { mut v =>
+        v.canvas("home", ui.Size { w: 28.0, h: 28.0 }, drop_mark)
+        v.on_click(.Home)
+        let menus: Vec<str> = ["File", "Edit", "View", "VM", "Tabs", "Help"]
+        let widths: Vec<f32> = [28.3, 30.9, 36.7, 26.2, 35.5, 34.8]
+        for i in 0..menus.len() {
+            let style = v.style(ui.Style { bg: .Some(ink(if s.menu == .Some(i) { ACTIVE } else { PANEL })),
+                color: .Some(ink(TEXT)), hover_bg: .Some(ink(0x6e2035)), pad: ui.Insets.zero(),
+                font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+            v.button_box(menus[i], menus[i], .Fixed(widths[i]), .Fixed(28.0), style, .Menu { index: i })
+        }
+        v.rect("divider", ui.Box { w: .Fixed(6.0), h: .Fixed(20.0), style: fill(mut v, 0x673741) })
+        tool(mut v, "person.crop.circle", s.page == .Agents, .Agents)
+        tool(mut v, "sidebar.right", s.sidebar, .Sidebar)
+        tool(mut v, "rectangle.bottomthird.inset.filled", false, .Tabs)
+        tool(mut v, "gearshape", s.page == .Settings, .Settings)
+    }
+}
+
+priv fn machines(mut v: ui.View<Msg>, s: State) {
+    let width = v.width()
+    v.col("resize", ui.Box { w: .Fixed(4.0), h: .Fill }) { mut v =>
+        v.spacer("header", .Fill, .Fixed(80.0))
+        v.rect("list-edge", ui.Box { h: .Fill, style: fill(mut v, 0x000000) })
+    }
+    v.on_drag({ ev => .Some(Msg.Resize { width: width - ev.rect.x - ev.dx }) })
+    v.col("machines", ui.Box { w: .Fixed(s.panel - 4.0), h: .Fill, style: fill(mut v, BG), gap: 6.0 }) { mut v =>
+        v.row("heading", ui.Box { pad: ui.Insets { left: 4.0, right: 8.0, top: 2.0 }, align: .Center }) { mut v =>
+            text(mut v, "MACHINES", 15.0, TEXT, ui.FACE_BOLD)
+            v.space()
+            button(mut v, "×", false, .Sidebar)
+        }
+        v.row("filter", ui.Box { pad: ui.Insets { left: 4.0, right: 8.0 }, gap: 6.0, align: .Center }) { mut v =>
+            symbol(mut v, "magnifyingglass", 18.0, DIM)
+            v.field("search", "Type here to search", s.search, ui.FieldSpec { h: .Fixed(38.0) }) { move value => Msg.Search { value: move value } }
+            v.on_input_masked(ui.InputMask.focus_change(), { move e =>
+                .Send(Msg.SearchFocus { focused: e.kind is .Focus })
+            })
+        }
+        v.scroll("list", ui.Box { style: fill(mut v, 0x000000), h: .Fill, pad: ui.Insets.xy(8.0, 1.0), gap: 6.0 }) { mut v =>
+            let query = std.text.lower(s.search)
+            for i in 0..s.machines.len() {
+                let m = s.machines[i]
+                if !std.text.lower(m.name).contains(query) { continue }
+                let bg = if s.viewing == .Some(i) { ACTIVE } else { 0u32 }
+                let style = v.style(ui.Style { bg: .Some(ink(bg)), hover_bg: .Some(ink(0x6e2035)), radius: 3.0 })
+                v.col(m.path, ui.Box { style, pad: ui.Insets.xy(5.0, 2.0) }) { mut v =>
+                    text(mut v, m.name, 15.0, TEXT, ui.FACE_REGULAR)
+                    text(mut v, if m.guest.is_empty() { m.status } else { power_label(m.power) }, 15.0, DIM, ui.FACE_REGULAR)
+                }
+                v.on_click(.Open { index: i })
+            }
+        }
+    }
+}
+
+priv fn tabs(mut v: ui.View<Msg>, s: State) {
+    v.row("tabs", ui.Box { h: .Fixed(32.0), pad: ui.Insets.all(2.0), gap: 8.0, style: fill(mut v, 0x10090e) }) { mut v =>
+        v.col("home-tab", ui.Box { w: .Fixed(72.5) }) { mut v =>
+            v.row("home", ui.Box { h: .Fixed(27.0), gap: 4.0, align: .Center }) { mut v =>
+                symbol(mut v, "house", 20.0, RED)
+                text(mut v, "Home", 15.0, TEXT, ui.FACE_REGULAR)
+            }
+            if s.page == .Home { v.rect("active", ui.Box { h: .Fixed(2.0), style: fill(mut v, RED) }) }
+        }
+        v.on_click(.Home)
+        for i in s.tabs {
+            v.row("tab$i", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                button(mut v, s.machines[i].name, s.viewing == .Some(i), .Open { index: i })
+                button(mut v, "×", false, .Close { index: i })
+            }
+        }
+    }
+}
+
+fn State.chrome(s: State) -> bool { !s.fullscreen || s.page != .Machine }
+
+fn State.status_visible(s: State) -> bool { s.show_status || !s.status.is_empty() }
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    if !s.console.grab {
+        v.key(.F { n: 9 }, ui.Mods {}, .Sidebar)
+        v.key(.Escape, ui.Mods {}, if s.fullscreen && s.review.is_none() && s.menu.is_none() && s.decision.is_none() && s.popup.is_none() { .Fullscreen } else { .Dismiss })
+        for mods in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] {
+            v.key(.Char { ch: 110 }, mods, .Create)
+            v.key(.Char { ch: 111 }, mods, .Choose { folder: false })
+            v.key(.Char { ch: 112 }, mods, .Settings)
+            v.key(.Tab, mods, .Cycle { reverse: false })
+            let shifted = ui.Mods { shift: true, ..mods }
+            v.key(.Tab, shifted, .Cycle { reverse: true })
+            if s.viewing is .Some(index) {
+                v.key(.Char { ch: 119 }, mods, .Close { index })
+                v.key(.Char { ch: 100 }, mods, .MachineSettings { index })
+                v.key(.Char { ch: 105 }, mods, .Inspector { index })
+                v.key(.Char { ch: 109 }, mods, .Snapshots { index })
+                let power = s.machines[index].power
+                if !power.is_live() { v.key(.Char { ch: 98 }, mods, .Power { index, op: .Start }) }
+                else {
+                    if s.page == .Machine { v.key(.Char { ch: 103 }, mods, .CaptureGuest) }
+                    v.key(.Char { ch: 112 }, shifted, .Power { index, op: if power == .Paused { .Resume } else { .Pause } })
+                }
+            }
+        }
+    }
+    let release = ui.Mods { ctrl: true, opt: true }
+    v.key(.Enter, release, .Fullscreen)
+    v.key(.Left, release, .Cycle { reverse: true })
+    v.key(.Right, release, .Cycle { reverse: false })
+    if s.viewing is .Some(index) && s.machines[index].power.is_live() {
+        v.key(.Insert, release, .DeviceAction { index, action: .Keys })
+    }
+    v.stack("desktop", ui.Box { h: .Fill, style: fill(mut v, BG) }) { mut v =>
+        v.col("chrome", ui.Box { h: .Fill }) { mut v =>
+            if s.chrome() { toolbar(mut v, s) }
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                v.col("work", ui.Box { h: .Fill }) { mut v =>
+                    if active(s) is .Some(i) {
+                        v.col("live", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
+                            let height = controls(mut v, s, i, false)
+                            if s.mirrors.owner == .Some(i) { mirror_list(mut v, s) }
+                            else { console_view(mut v, s, height) }
+                        }
+                    } else {
+                        v.scroll("surface", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
+                            match s.page {
+                                .Home => workspace(mut v, s),
+                                .Inspector => { if s.viewing is .Some(i) { inspector_view(mut v, s, i) } },
+                                .Snapshots => { if s.viewing is .Some(i) { snapshots_view(mut v, s, i) } },
+                                .Files => { if s.viewing is .Some(i) { files_view(mut v, s, i) } },
+                                .Machine | .MachineSettings => { if s.viewing is .Some(i) { machine_details(mut v, s, i) } },
+                                .Create => create_page(mut v, s),
+                                .Agents => agents_page(mut v, s),
+                                .Networks => network_editor(mut v, s),
+                                .Settings => preferences(mut v, s),
+                            }
+                        }
+                    }
+                    if s.chrome() && s.show_tabs { tabs(mut v, s) }
+                }
+                if s.chrome() && s.sidebar { machines(mut v, s) }
+            }
+            if s.chrome() && s.status_visible() {
+                v.row("status", ui.Box { style: fill(mut v, PANEL), h: .Fixed(34.0), pad: ui.Insets.all(3.0), gap: 8.0, align: .Center }) { mut v =>
+                    if s.viewing is .Some(i) { text(mut v, power_label(s.machines[i].power), 15.0, RED, ui.FACE_REGULAR) }
+                    text(mut v, s.status, 15.0, TEXT, ui.FACE_REGULAR)
+                    v.space()
+                    text(mut v, "BLOOD  /  EXPERIMENTAL", 12.0, 0xff8ca1, ui.FACE_BOLD)
+                }
+            }
+        }
+        if s.menu is .Some(index) { menu(mut v, s, index) }
+        if s.popup is .Some((index, x, y)) { device_popup(mut v, s, index, x, y) }
+        if s.review is .Some(r) { review_view(mut v, r) }
+        if s.decision is .Some(decision) { confirmation(mut v, s, decision) }
+        if can_ask(s) && s.question is .Some(q) { agent_dialog(mut v, q) }
+    }
+}
+
+fn select(mut s: State, next: Option<u64>) {
+    // Mirror Rust: selecting a machine (or Home) leaves Seamless and releases console input.
+    ungrab(mut s.console)
+    s.mirrors = Mirrors {}
+    if next is .Some(i) {
+        if i >= s.machines.len() { return }
+        if !s.tabs.contains(i) { s.tabs.push(i) }
+        s.page = .Machine
+    } else { s.page = .Home }
+    s.viewing = next
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .AnswerAgent { ticket, allow } {
+        if can_ask(s) && s.question is .Some(q) && q.ticket == ticket && s.response.is_none() {
+            s.response = .Some((ticket, allow))
+        }
+        return
+    }
+    if can_ask(s) && s.question.is_some() && !(msg is .Quit) { return }
+    if msg is .EndNumber { control, clear } {
+        if s.number is .Some(n) && n.control == control { s.number = .None }
+        if clear { cmds.focus(ui.Id.none()) }
+        return
+    }
+    if msg is .SearchFocus { focused } {
+        s.search_focused = focused
+        if focused { ungrab(mut s.console) } else { s.console.arm_key = true }
+        return
+    }
+    if msg is .Tick {
+        // Arm the first key after opening a display or leaving host controls.
+        if s.console.arm_key && !s.search_focused && s.capture.key && active(s).is_some() && can_capture(s) {
+            s.console.arm_key = false
+            if !s.console.grab { cmds.focus(guest_focus()) }
+        }
+        return
+    }
+    if msg is .Console { event } {
+        route_console(mut s, event.clone(), mut cmds)
+        return
+    }
+    if msg is .Menu { .. } || msg is .Dismiss || msg is .Devices { .. } {
+        ungrab(mut s.console)
+        s.console.arm_key = true
+    }
+    if msg is .Cycle { .. } || msg is .Fullscreen || msg is .DeviceAction { action: .Keys, .. } {
+        ungrab(mut s.console)
+    }
+    if s.review.is_some() {
+        if msg is .Quit {
+            if !s.busy { s.review = .None; s.importing = .None }
+        } else {
+            if !s.busy { edit_review(mut s, move msg) }
+            return
+        }
+    }
+    if msg is .Fullscreen {
+        s.menu = .None
+        s.fullscreen = !s.fullscreen
+        cmds.fullscreen()
+        return
+    }
+    if s.decision is .Some(decision) {
+        if msg is .Dismiss { s.decision = .None; s.deletion = .None }
+        if msg is .Confirm { decide(mut s, decision, false) }
+        if msg is .Background { decide(mut s, decision, true) }
+        return
+    }
+    if s.busy || s.close_after_stop.is_some() || s.hide || s.closing {
+        if msg is .Quit { s.status = "Finish the current operation before closing." }
+        if msg is .PollCreation { cmds.after(std.time.millis(80), .PollCreation) }
+        return
+    }
+    if msg is .PollCreation { return }
+    s.popup = .None
+    s.menu_anchor = .None
+    let old = s.menu
+    s.menu = .None
+    s.status = ""
+    match move msg {
+        .Inspector { index } => {
+            if index < s.machines.len() {
+                select(mut s, .Some(index))
+                s.page = .Inspector
+            }
+        },
+        .InspectorCpu { index, value } => {
+            if can_inspect(s, index) { s.machines[index].inspection_cpu = move value }
+        },
+        .ReadCpu { index } => {
+            if can_inspect(s, index) {
+                let m = s.machines[index]
+                let cpu = std.text.parse_u64(std.text.trim(m.inspection_cpu)) ?? 18446744073709551615u64
+                if cpu >= m.hardware.cores * m.hardware.sockets {
+                    s.status = "Processor index out of range."
+                } else {
+                    s.inspecting = .Some((index, .CpuRegisters(cpu)))
+                    s.busy = true
+                }
+            }
+        },
+        .Inspect { index, view } => {
+            if can_inspect(s, index) {
+                s.inspecting = .Some((index, view))
+                s.busy = true
+            }
+        },
+        .Snapshots { index } => {
+            if index < s.machines.len() {
+                select(mut s, .Some(index))
+                s.page = .Snapshots
+                s.snapshots = Snapshots { reload: true }
+            }
+        },
+        .MachineSettings { index } => {
+            if index < s.machines.len() {
+                select(mut s, .Some(index))
+                s.page = .MachineSettings
+            }
+        },
+        .Import => s.importing = .Some(.Pick),
+        .ImportCompression { .. } | .ImportName { .. } | .Location { .. } | .BrowseImport | .ImportGuest { .. } | .Firmware { .. } | .Convert => {},
+        .CloneName { value } => s.clone_name = move value,
+        .Linked { value } => s.linked = value,
+        .CloneMachine { index } => request_clone(mut s, index),
+        .DeleteMachine { index } => s.preview_delete = .Some(index),
+        .ConvertDisk { index, id } => request_conversion(mut s, index, id),
+        .Export { index, disk } => request_export(mut s, index, disk),
+        .Hardware { index, edit } => {
+            if s.viewing == .Some(index) && (s.page == .MachineSettings || s.page == .Machine) &&
+                index < s.machines.len() && s.machines[index].power == .Off {
+                s.hardware_edit = .Some((index, move edit))
+            }
+        },
+        .Options { index, value } => {
+            if s.viewing == .Some(index) && (s.page == .MachineSettings || s.page == .Machine || old == .Some(2)) {
+                s.option_edit = .Some((index, value))
+            }
+        },
+        .Schedule { index, value } => {
+            if s.viewing == .Some(index) && index < s.machines.len() && s.page == .Snapshots {
+                s.schedule_edit = .Some((index, value))
+            }
+        },
+        .SnapshotName { value } => s.snapshots.name = move value,
+        .Snapshot { index, action, id } => request_snapshot(mut s, index, action, id),
+        .Refresh => s.refreshing = true,
+        .Refreshed { items } => {
+            accept(mut s, true, items)
+            s.status = ""
+        },
+        .Quit => {
+            request_close(mut s, .Exit)
+        },
+        .Fullscreen | .Tick | .Confirm | .Background => {},
+        .Console { .. } | .SearchFocus { .. } => {},
+        .Seamless { index } => {
+            ungrab(mut s.console)
+            if s.mirrors.owner.is_some() { s.mirrors = Mirrors {} }
+            else if index < s.machines.len() && s.machines[index].unity && s.machines[index].power.is_live() {
+                select(mut s, .Some(index))
+                s.mirrors = Mirrors { owner: .Some(index), epoch: s.next_mirror }
+                s.next_mirror += 1
+            }
+        },
+        .Applications => s.mirrors.expanded = !s.mirrors.expanded,
+        .Mirror { epoch, action } => {
+            if epoch == s.mirrors.epoch && s.mirrors.owner.is_some() && s.mirrors.owner == active(s) {
+                s.mirrors.expanded = false
+                s.mirrors.pending.push(move action)
+            }
+        },
+        .MirrorEvent { epoch, id, event } => {
+            if epoch == s.mirrors.epoch { mirror_input(mut s, id, move event, mut cmds) }
+        },
+        .CaptureGuest => {
+            if active(s).is_some() && can_capture(s) {
+                s.console.grab = true
+                s.console.hovering = false
+                cmds.focus(guest_focus())
+            }
+        },
+        .StretchGuest { mode } => { s.stretch = mode; s.save_preferences = true },
+        .FitGuest => { if s.viewing is .Some(i) { s.fit = .Some((i, .Guest)) } },
+        .FitWindow => { if s.viewing is .Some(i) { s.fit = .Some((i, .Window)) } },
+        .CaptureOptions { value } => { s.capture = value; s.save_preferences = true },
+        .Files { index } => {
+            if index < s.machines.len() && s.machines[index].power.is_live() {
+                select(mut s, .Some(index))
+                s.page = .Files
+                let folder = s.machines[index].files.folder.clone()
+                browse(mut s.machines[index], folder)
+            }
+        },
+        .Folder { index, path } => {
+            if s.viewing == .Some(index) && s.page == .Files && files_idle(s.machines[index]) {
+                s.machines[index].files.folder = move path
+                s.machines[index].files.entries.clear()
+                s.machines[index].files.problem = ""
+            }
+        },
+        .Browse { index, path } => {
+            if s.viewing == .Some(index) && s.page == .Files { browse(mut s.machines[index], path) }
+        },
+        .PickFiles { index, choice } => {
+            if !s.picking && index < s.machines.len() && s.machines[index].power.is_live() && files_idle(s.machines[index]) {
+                ungrab(mut s.console)
+                s.machines[index].picker = .Some(move choice)
+            }
+        },
+        .Devices { index, x, y } => {
+            ungrab(mut s.console)
+            s.popup = .Some((index, x, y))
+            s.device_action = .Some((index, .List))
+        },
+        .DeviceAction { index, action } => s.device_action = .Some((index, action)),
+        .Ask { decision } => s.decision = .Some(decision),
+        .Power { index, op } => {
+            if index < s.machines.len() {
+                let power = s.machines[index].power
+                if op == .Suspend && power.is_live() {
+                    s.suspending = .Some(index)
+                    s.busy = true
+                    s.status = "Suspending…"
+                } else if op == .Start || (op == .Resume && power == .Suspended) {
+                    s.operation = .Some((index, .Start))
+                    select(mut s, .Some(index))
+                } else if power.is_live() { s.operation = .Some((index, op)) }
+            }
+        },
+        .SaveFailed => s.status = "Could not save workspace. Check folder permissions and available space.",
+        .AnswerAgent { .. } => {},
+        .CopyAgent => { s.copy_agent = true },
+        .AgentEnabled { value } => { s.permissions_epoch += 1; s.agents.enabled = value; s.save_preferences = true },
+        .AgentRule { index, value } => {
+            s.permissions_epoch += 1
+            match index {
+                0 => { s.agents.operate = value }, 1 => { s.agents.hardware = value },
+                2 => { s.agents.create = value }, _ => { s.agents.delete = value },
+            }
+            s.save_preferences = true
+        },
+        .Reopen { value } => { s.reopen = value; s.save_preferences = true },
+        .ClosePolicy { choice } => { s.on_close = choice; s.save_preferences = true },
+        .PickerFailed => s.status = "Could not open the selection dialog. Check permissions and try again.",
+        .Choose { folder } => s.chooser = .Some(if folder { Chooser.Scan } else { Chooser.Open }),
+        .ChooseQemu => { if s.page == .Settings { s.chooser = .Some(.Qemu) } },
+        .QemuFolder { path, status } => {
+            if s.page == .Settings && !status.is_empty() {
+                s.configured_qemu = path.clone()
+                s.qemu_dir = move path
+                s.qemu = move status
+                s.save_preferences = true
+            }
+        },
+        .ChooseMachineFolder => { if s.page == .Settings { s.chooser = .Some(.Location) } },
+        .MachineFolder { path } => {
+            if s.page == .Settings && path.starts_with("/") && !path.contains(std.text.from_scalar(0)) {
+                s.machine_folder = move path
+                s.save_preferences = true
+            }
+        },
+        .Chosen { folder, items } => accept(mut s, folder, items),
+        .Home => select(mut s, .None),
+        .Open { index } => select(mut s, .Some(index)),
+        .Create => {
+            if s.draft.profile.is_empty() { change_guest(mut s, s.selected) }
+            s.page = .Create
+        },
+        .DraftName { value } => s.draft.name = move value,
+        .Number { control, value } => type_number(mut s, control, move value),
+        .StepNumber { control, up } => step_number(mut s, control, up),
+        .EndNumber { .. } => {},
+        .Change { control, value } => {
+            if control <= 2 { s.number = .None }
+            edit(mut s, control, value)
+        },
+        .Compressed { value } => s.draft.compressed = value,
+        .Ready => {
+            s.ready = !s.ready
+            focus_password(mut s, false)
+        },
+        .User { value } => s.account.user = move value,
+        .Password { value } => password_input(mut s, .Text { value: move value }),
+        .PasswordFocus { active } => focus_password(mut s, active),
+        .PasswordEdit { action, extend } => password_input(mut s, .Edit { action, extend }),
+        .Install => s.chooser = .Some(.Iso),
+        .Media { path, suggestion } => {
+            s.draft.iso = move path
+            s.suggestion = suggestion
+        },
+        .PollCreation => {},
+        .Submit => {
+            s.status = emupilot.name_problem(s.draft.name)
+            if s.status.is_empty() && s.ready { s.status = emupilot.account_problem(s.account) }
+            s.submitting = s.status.is_empty()
+            if s.submitting {
+                s.busy = true
+                s.status = "Working…"
+                cmds.after(std.time.millis(80), .PollCreation)
+            }
+        },
+        .Failed { reason } => s.status = move reason,
+        .Networks => {
+            if s.network_fields.is_empty() { s.network_fields = s.networks.fields() }
+            s.page = .Networks
+        },
+        .NetworkField { index, value } => {
+            if index < s.network_fields.len() { s.network_fields[index] = move value }
+        },
+        .ApplyNetworks => s.apply_networks = true,
+        .CloseNetworks => { s.network_fields = []; s.page = .Home },
+        .Settings => s.page = .Settings,
+        .Agents => s.page = .Agents,
+        .Select { index } => change_guest(mut s, index),
+        .Resize { width } => s.panel = if width < 150.0 { 150.0 } else if width > 350.0 { 350.0 } else { width },
+        .Sidebar => s.sidebar = !s.sidebar,
+        .Status => s.show_status = !s.show_status,
+        .Tabs => s.show_tabs = !s.show_tabs,
+        .Search { value } => s.search = move value,
+        .Dismiss => {},
+        .Dropdown { index, rect } => {
+            s.menu = .Some(index)
+            s.menu_anchor = .Some(rect)
+        },
+        .Menu { index } => { if old != .Some(index) { s.menu = .Some(index) } },
+        .Pending { name } => s.status = "$name is unavailable in this experimental build.",
+        .Close { index } => {
+            request_close(mut s, .Tab(index))
+        },
+        .Cycle { reverse } => {
+            let current: u64 = 0
+            for i in 0..s.tabs.len() { if s.viewing == .Some(s.tabs[i]) { current = i + 1 } }
+            let n = s.tabs.len() + 1
+            let next = (current + (if reverse { n - 1 } else { 1 })) % n
+            let target: Option<u64> = if next == 0 { .None } else { .Some(s.tabs[next - 1]) }
+            select(mut s, target)
+        },
+    }
+}
+
+priv fn host_memory() -> u64 needs { std.sys.Process } {
+    if std.os.linux() {
+        let pages = std.text.parse_u64(emupilot.probe_output("/usr/bin/getconf", ["_PHYS_PAGES"])) ?? 0
+        let size = std.text.parse_u64(emupilot.probe_output("/usr/bin/getconf", ["PAGESIZE"])) ?? 0
+        if size == 0 || pages > 18446744073709551615u64 / size { return 0 }
+        return pages * size
+    }
+    std.text.parse_u64(emupilot.probe_output("/usr/sbin/sysctl", ["-n", "hw.memsize"])) ?? 0
+}
+
+fn next_frame(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, small: bool) -> bool
+    needs { ui.WindowHost } {
+    runner.next(mut state, { s, mut shell =>
+        if s.display_pending { shell.every("frame", std.time.millis(1), .Tick) }
+        else if s.input_pending { shell.every("keyboard", std.time.millis(10), .Tick) }
+        else if running(s) || s.picking || s.busy || s.storing || !s.pending_storage.is_empty() { shell.every("console", std.time.millis(33), .Tick) }
+        else if s.listening { shell.every("agents", std.time.millis(80), .Tick) }
+        let minimum = ui.Size { w: 680.0, h: 460.0 }
+        let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
+        shell.window_with(MAIN, "EmuPilot Workstation • BLOOD EXPERIMENTAL",
+            ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(minimum), close: .Ask } })
+        shell.on_close(.Quit)
+        shell.on_quit(.Quit)
+        mirror_windows(s, mut shell)
+    }, draw_surface, on)
+}
+
+pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    if std.sys.Env.arg(0) is .Some(mode) && mode == "--disk-merge" {
+        let .Some(path) = std.sys.Env.arg(1) else { return 1u8 }
+        provide { emupilot.Decoder, std.tasks.PoolTasks } {
+            emupilot.merge_helper(path) ?? { return 1u8 }
+        }
+        return 0u8
+    }
+    if std.sys.Env.arg(0) is .Some(mode) && mode == "--disk-server" {
+        let .Some(path) = std.sys.Env.arg(1) else { return 1u8 }
+        provide { emupilot.Decoder } {
+            emupilot.disk_helper(path) ?? { return 1u8 }
+        }
+        return 0u8
+    }
+    if std.sys.Env.arg(0) is .Some(mode) && (mode == "--start-lan" || mode == "--lan-switch") {
+        let .Some(key) = std.sys.Env.arg(1) else { return 1u8 }
+        return if emupilot.lan_helper(mode, key) { 0u8 } else { 1u8 }
+    }
+    let state = State {}
+    let folder = session_root()
+    if std.sys.Env.arg(0) is .Some(mode) && mode == "mcp" {
+        if (agent_relay(agent_socket(folder)) ?? false) { return 0u8 }
+        std.sys.Stdio.eprintln("Keep EmuPilot Blood open while your client connects.")
+        return 1u8
+    }
+    if std.sys.Env.arg(0) is .Some(mode) && mode == "--devicetree" {
+        let .Some(path) = std.sys.Env.arg(1) else { return 1u8 }
+        let filter = std.sys.Env.arg(2) ?? ""
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) ?? { return 1u8 }
+        let .Some(text) = listing(raw.view_of(), filter) else { return 1u8 }
+        if (try std.sys.Stdio.write_out("$text\n")).is_err() { return 1u8 }
+        return 0u8
+    }
+    if std.sys.Env.arg(0) is .Some(mode) && mode == "--mcp-http-check" {
+        let .Some(path) = std.sys.Env.arg(1) else { return 1u8 }
+        let token = std.sys.Env.arg(2) ?? ""
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) ?? { return 1u8 }
+        let text = std.text.from_utf8_slice(raw.view_of()) ?? { return 1u8 }
+        let split = try { std.text.find(text, "\r\n\r\n")? } catch { std.NotFound { .. } => { return 1u8 } }
+        let head_text = text[0..split + 4].clone()
+        let body_bytes = raw.view_of()[split + 4..raw.len()]
+        let .Ok(.Some(head)) = read_head(head_text) else { return 1u8 }
+        if head.path != PATH { return 1u8 }
+        if head_get(head, "origin") is .Some(origin) && !is_from_here(origin) { return 1u8 }
+        if !token.is_empty() && !same(head_get(head, "authorization") ?? "", token) { return 1u8 }
+        let .Some(body) = read_body(head, body_bytes) else { return 1u8 }
+        let body_text = std.text.from_utf8_slice(body.view_of()) ?? { return 1u8 }
+        let answer = (check_headers(head, std.json.Cursor.new(body_text)) ?? .None) ?? ""
+        if !answer.is_empty() {
+            if (try std.sys.Stdio.write_out("${status(answer, true)}\n$answer\n")).is_err() { return 1u8 }
+            return 1u8
+        }
+        if (try std.sys.Stdio.write_out("200 OK\n")).is_err() { return 1u8 }
+        return 0u8
+    }
+    if (try restore(mut state, folder)) is .Err(_) {
+        state.status = "Could not read the Blood workspace. Changes will not be saved."
+        folder = ""
+    }
+    if std.sys.Env.arg(0) is .Some(path) && !path.starts_with("-") {
+        let item: Option<Machine> = try read_machine(path)
+        let .Some(machine) = move item else { return 1u8 }
+        accept(mut state, false, [move machine])
+        if state.viewing.is_none() { return 1u8 }
+    }
+    let profiles = emupilot.catalog()
+    for i in 0..profiles.len() { if profiles[i].starts_with("alpine-arm64|") { state.selected = i } }
+    let cpus = std.os.cpu_count()
+    let bytes = host_memory()
+    state.cpus = cpus
+    let mib = bytes >> 20
+    state.max_memory = if mib > 8192 { mib - 4096 } else if mib < 1024 { 512 } else { mib / 2 }
+    change_guest(mut state, state.selected)
+    if std.sys.Env.var("EMUPILOT_BLOOD_CREATE") == .Some("1") { state.page = .Create }
+    if std.sys.Env.var("EMUPILOT_BLOOD_PAGE") is .Some(page_name) {
+        if page_name == "create" { state.page = .Create }
+        else if page_name == "agents" { state.page = .Agents }
+        else if page_name == "settings" { state.page = .Settings }
+        else if page_name == "snapshots" && state.viewing is .Some(i) {
+            state.page = .Snapshots
+            state.schedule = read_schedule(state.machines[i].path)
+            state.schedule_loaded = .Some(i)
+        }
+    }
+    let gb = if bytes == 0 { 0 } else { ((bytes - 1) >> 30) + 1 }
+    state.host = if gb == 0 { "$cpus CPUs" } else { "$cpus CPUs    /    $gb GB RAM" }
+    let machine = emupilot.probe_output("/usr/bin/uname", ["-m"])
+    state.host_arm = machine == "arm64" || machine == "aarch64"
+    let linux = std.os.linux()
+    state.audio.host = if linux { .Linux } else { .Mac }
+    if std.sys.Env.var("EMUPILOT_QEMU_BIN") is .Some(bin) {
+        state.configured_qemu = qemu_directory(bin)
+    }
+    state.qemu_dir = if state.configured_qemu.is_empty() { find_qemu() } else { state.configured_qemu.clone() }
+    let host = emupilot.host_accelerator()
+    state.qemu = qemu_status(state.qemu_dir, state.host_arm, host)
+    if state.qemu.is_empty() {
+        state.qemu = "QEMU was not found. Install the matching host build from qemu.org, or choose its folder in Edit > Preferences."
+    }
+    let small = std.sys.Env.var("EMUPILOT_BLOOD_MINIMUM") == .Some("1")
+    // A headless client can signal normal shutdown after completing its requests.
+    let stop_file: Option<str> = if std.sys.Env.arg(0) == .Some("--headless-render") {
+        std.sys.Env.var("EMUPILOT_BLOOD_STOP_FILE")
+    } else { .None }
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open<Surface, Msg>()
+        defer runner.close()
+        let bridges = Vec.new<Bridge>()
+        defer bridges.drain_with { move bridge => bridge.close() }
+        let socket = agent_socket(folder)
+        let opened = listen_agents(socket) ?? .None
+        if move opened is .Some(bridge) {
+            bridges.push(move bridge)
+            state.listening = true
+            if (try std.sys.Process.self_path()) is .Ok(program) {
+                state.agent_config = agent_configuration(program)
+            }
+        }
+        let sessions = Vec.new<Live>()
+        defer sessions.drain_with { move session => session.close() }
+        let last_check = std.sys.Clock.now()
+        let saved = false
+        provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+            let frames = std.sync.Channel.new<str>(1)
+            defer frames.release()
+            let screen = ScreenJob {}
+            let usage = UsageJob {}
+            let requests = std.sync.Channel.new<emupilot.UsageRequest>(1)
+            defer requests.release()
+            let storage = std.sync.Channel.new<(str, str, str)>(1)
+            defer storage.release()
+            let stop_storage = std.sync.Atomic.new(false)
+            scope {
+                let probes = Vec.new<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+                let captures = Vec.new<std.tasks.Task<str, std.tasks.NoError>>()
+                let jobs = Vec.new<std.tasks.Task<str, std.tasks.NoError>>()
+                while next_frame(mut runner, mut state, small) {
+                    if !jobs.is_empty() && (state.operation.is_some() || state.closing) { stop_storage.store(true, .Release) }
+                    if !jobs.is_empty() && (jobs[0].is_finished() || stop_storage.load(.Acquire)) {
+                        if (try jobs.pop()) is .Ok(job) {
+                            let issue = job.join_ok()
+                            if !issue.is_empty() { state.status = move issue; runner.invalidate(MAIN) }
+                        }
+                        state.storing = false
+                    }
+                    step_machines(mut runner, mut state, mut sessions)
+                    if !captures.is_empty() && captures[0].is_finished() && (try captures.pop()) is .Ok(task) {
+                        screen.result = task.join_ok()
+                        screen.encoding = false
+                        screen.done = true
+                    }
+                    if !probes.is_empty() && probes[0].is_finished() && (try probes.pop()) is .Ok(probe) {
+                        usage.results = probe.join_ok()
+                        usage.done = true
+                    }
+                    if !bridges.is_empty() && bridges[0].step(mut state, mut sessions, mut screen, mut usage) { runner.invalidate(MAIN) }
+                    if usage.request.take() is .Some(request) {
+                        let _ = requests.try_send(move request)
+                        let task = fork {
+                            if requests.try_recv() is .Ok(work) { work.measure() } else { Vec.new<str>() }
+                        }
+                        probes.push(move task)
+                    }
+                    if screen.encode {
+                        screen.encode = false
+                        screen.encoding = true
+                        let _ = frames.try_send("${screen.directory}/mcp-screen.ppm")
+                        let task = fork {
+                            if frames.try_recv() is .Ok(path) { encode_capture(path) } else { "" }
+                        }
+                        captures.push(move task)
+                    }
+                    if state.copy_agent {
+                        state.copy_agent = false
+                        let _ = runner.with_window(MAIN) { mut window =>
+                            if !window.clipboard_write(state.agent_config) { state.status = "Could not copy the configuration." }
+                        }
+                    }
+                    if !state.busy && jobs.is_empty() && (try state.pending_storage.pop()) is .Ok(item) {
+                        let (path, expected) = move item
+                        stop_storage.store(false, .Release)
+                        let request = (move path, move expected, state.qemu_dir.clone())
+                        let _ = storage.try_send(move request)
+                        let job = fork {
+                            if storage.try_recv() is .Ok(work) {
+                                let (file, key, directory) = move work
+                                emupilot.store_changes(file, key, emupilot.Qemu { directory: move directory }, stop_storage)
+                            } else { "Could not schedule disk compression." }
+                        }
+                        jobs.push(move job)
+                        state.storing = true
+                    }
+                    let now = std.sys.Clock.now()
+                    if !state.busy && state.operation.is_none() && now - last_check >= 60000000000 {
+                        last_check = now
+                        provide { std.tasks.PoolTasks } {
+                            scheduled_captures(mut runner, mut state, mut sessions, small)
+                        }
+                    }
+                    if !state.password_pending.is_empty() {
+                        if password_active(state) && runner.window(MAIN) is .Some(info) && info.focused {
+                            let clipboard: Option<str> = .None
+                            let _ = runner.with_window(MAIN) { mut window =>
+                                clipboard = window.clipboard_read()
+                            }
+                            finish_password_input(mut state, clipboard)
+                            runner.invalidate(MAIN)
+                        } else { focus_password(mut state, false) }
+                    }
+                    if state.preview_delete.is_some() || state.deleting.is_some() {
+                        provide { std.tasks.PoolTasks } {
+                            step_deletion(mut runner, mut state, mut sessions, small)
+                        }
+                        runner.invalidate(MAIN)
+                    }
+                    if state.save_preferences || state.hide {
+                        state.save_preferences = false
+                        if folder.is_empty() || !save(state, folder) {
+                            state.hide = false
+                            state.status = "Could not save preferences."
+                        } else if state.hide {
+                            let _ = runner.with_window(MAIN) { mut window =>
+                                if !window.hide_to_app(0) { state.status = "Guests are running. Minimize this window to continue in the background." }
+                            }
+                            state.hide = false
+                        }
+                        runner.invalidate(MAIN)
+                    }
+                    if state.apply_networks {
+                        apply_networks(mut state, folder)
+                        runner.invalidate(MAIN)
+                    }
+                    if check_destination(mut state) { runner.invalidate(MAIN) }
+                    if state.importing.take() is .Some(action) {
+                        provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+                            run_import(mut runner, mut state, mut sessions, small, action, folder)
+                        }
+                        runner.invalidate(MAIN)
+                    }
+                    if state.cloning.take() is .Some(request) {
+                        provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+                            run_clone(mut runner, mut state, mut sessions, small, request)
+                        }
+                        runner.invalidate(MAIN)
+                    }
+                    if state.converting.take() is .Some((index, disk)) {
+                        provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+                            run_conversion(mut runner, mut state, mut sessions, small, index, disk)
+                        }
+                        runner.invalidate(MAIN)
+                    }
+                    if state.exporting.take() is .Some(request) {
+                        provide { std.tasks.PoolTasks } {
+                            run_export(mut runner, mut state, mut sessions, small, request)
+                        }
+                        runner.invalidate(MAIN)
+                    }
+                    if state.hardware_edit.take() is .Some((index, edit)) {
+                        if index < state.machines.len() && state.machines[index].power == .Off && state.machines[index].stopped.is_empty() {
+                            let m = state.machines[index]
+                            state.status = emupilot.edit_hardware(m.path, m.id, m.hardware, edit, state.host_arm)
+                            if state.status.is_empty() {
+                                let refreshed: Option<Machine> = try read_machine(m.path)
+                                if move refreshed is .Some(machine) && machine.id == m.id {
+                                    state.machines[index] = move machine
+                                } else { state.status = "Hardware saved. Reopen the machine to refresh its settings." }
+                            }
+                            runner.invalidate(MAIN)
+                        }
+                    }
+                    if state.option_edit is .Some((index, value)) {
+                        state.option_edit = .None
+                        state.status = apply_options(mut state.machines[index], index, value, mut sessions)
+                        runner.invalidate(MAIN)
+                    }
+                    if state.schedule_edit is .Some((index, value)) {
+                        state.schedule_edit = .None
+                        state.status = apply_schedule(state.machines[index], index, value, mut sessions)
+                        if state.status.is_empty() { state.schedule = value }
+                        runner.invalidate(MAIN)
+                    }
+                    if state.page == .Snapshots && state.viewing is .Some(i) && state.schedule_loaded != .Some(i) {
+                        state.schedule = read_schedule(state.machines[i].path)
+                        state.schedule_loaded = .Some(i)
+                        runner.invalidate(MAIN)
+                    }
+                    if state.inspecting is .Some((index, view)) {
+                        state.inspecting = .None
+                        provide { std.tasks.PoolTasks } {
+                            live_job(mut runner, mut state, mut sessions, small, index, .Inspect(view))
+                        }
+                        state.busy = false
+                        runner.invalidate(MAIN)
+                    }
+                    if state.suspending is .Some(index) {
+                        provide { std.tasks.PoolTasks } {
+                            live_job(mut runner, mut state, mut sessions, small, index, .Suspend)
+                        }
+                        if state.status.is_empty() {
+                            state.operation = .Some((index, .Suspend))
+                            step_machines(mut runner, mut state, mut sessions)
+                        }
+                        state.suspending = .None
+                        state.busy = false
+                        runner.invalidate(MAIN)
+                    }
+                    if state.snapshots.reload || state.snapshots.pending.is_some() {
+                        provide { std.tasks.PoolTasks } {
+                            step_snapshots(mut runner, mut state, mut sessions, small)
+                        }
+                        runner.invalidate(MAIN)
+                    }
+                    if has_stops(state) {
+                        provide { std.tasks.PoolTasks } {
+                            process_stops(mut runner, mut state, mut sessions, small)
+                        }
+                        runner.invalidate(MAIN)
+                    }
+                    if state.close_after_stop.is_some() {
+                        finish_close(mut state)
+                        runner.invalidate(MAIN)
+                    }
+                    for index in 0..state.machines.len() {
+                        let .Some(choice) = state.machines[index].picker.clone() else { continue }
+                        let name = if choice is .Save(value) { value.clone() } else { "" }
+                        state.picking = true
+                        let result = provide { std.tasks.PoolTasks } {
+                            scope {
+                                let job = fork { pick_files(name) }
+                                while !job.is_finished() {
+                                    if !next_frame(mut runner, mut state, small) { break }
+                                    step_machines(mut runner, mut state, mut sessions)
+                                }
+                                job.join_ok()
+                            }
+                        }
+                        state.picking = false
+                        finish_picker(mut state.machines[index], result)
+                        if result.is_none() { state.status = state.machines[index].files.problem.clone() }
+                        runner.invalidate(MAIN)
+                        break
+                    }
+                    if stop_file is .Some(path) && (std.sys.Fs.exists(path) ?? false) {
+                        let _ = runner.send(mut state, MAIN, .Quit, on)
+                    }
+                    if state.closing {
+                        state.closing = false
+                        if save(state, folder) { saved = true; break }
+                        let _ = runner.send(mut state, MAIN, .SaveFailed, on)
+                    }
+                    if state.submitting {
+                        state.submitting = false
+                        let account: Option<emupilot.Account> = if state.ready { .Some(state.account.clone()) } else { .None }
+                        if state.ready {
+                            state.account = emupilot.Account {}
+                            focus_password(mut state, false)
+                            state.password_edit = PasswordEditState {}
+                        }
+                        let draft = state.draft.clone()
+                        let destination = state.machine_folder.clone()
+                        let qemu_dir = state.qemu_dir.clone()
+                        let result = provide { std.tasks.PoolTasks, emupilot.Encoder, emupilot.Decoder } {
+                            scope {
+                                let job = fork { submit(destination, draft, account, qemu_dir) }
+                                while !job.is_finished() {
+                                    if !next_frame(mut runner, mut state, small) { break }
+                                }
+                                job.join_ok()
+                            }
+                        }
+                        state.busy = false
+                        let _ = runner.send(mut state, MAIN, move result, on)
+                    }
+                    if state.chooser.take() is .Some(choice) {
+                        let arm = state.host_arm
+                        let start = if choice == .Location { state.machine_folder.clone() } else { folder.clone() }
+                        state.busy = true
+                        let result = provide { std.tasks.PoolTasks } {
+                            scope {
+                                let job = fork { choose(choice, start, arm, host) }
+                                while !job.is_finished() {
+                                    if !next_frame(mut runner, mut state, small) { break }
+                                    step_machines(mut runner, mut state, mut sessions)
+                                }
+                                job.join_ok()
+                            }
+                        }
+                        state.busy = false
+                        let _ = runner.send(mut state, MAIN, move result, on)
+                    }
+                    if state.refreshing {
+                        state.refreshing = false
+                        let items = discover(folder)
+                        let _ = runner.send(mut state, MAIN, .Refreshed { items: move items }, on)
+                    }
+                }
+                stop_storage.store(true, .Release)
+                probes.drain_with { move task => let _ = task.join_ok() }
+                captures.drain_with { move task => let _ = task.join_ok() }
+                jobs.drain_with { move job => let _ = job.join_ok() }
+            }
+        }
+        if saved || save(state, folder) { 0u8 } else { 1u8 }
+    }
+}
+
+test "Home and open tabs cycle in desktop order" {
+    let state = State { machines: [Machine { name: "Bench", path: "Bench.ftvm", status: "Read only" }] }
+    let commands = ui.Cmds.new<Msg>()
+    on(mut state, .Open { index: 0 }, mut commands)
+    on(mut state, .Open { index: 0 }, mut commands)
+    assert state.tabs.len() == 1
+    on(mut state, .Cycle { reverse: false }, mut commands)
+    assert state.page == .Home
+    on(mut state, .Cycle { reverse: true }, mut commands)
+    assert state.viewing == .Some(0)
+    on(mut state, .Close { index: 0 }, mut commands)
+    assert state.tabs.is_empty() && state.viewing == .None
+    assert state.machines.len() == 1
+    assert emupilot.workspace().starts_with("EMUPILOT")
+}
+
+test "Workstation controls preserve pane sizes and selection" {
+    let state = State { machines: [Machine { name: "Test", path: "Test.ftvm", status: "Read only" }] }
+    let commands = ui.Cmds.new<Msg>()
+    assert state.sidebar && state.show_tabs && state.status_visible() && state.panel == 230.0
+    on(mut state, .Resize { width: 115.0 }, mut commands)
+    assert state.panel == 150.0
+    on(mut state, .Resize { width: 400.0 }, mut commands)
+    assert state.panel == 350.0
+    on(mut state, .Open { index: 0 }, mut commands)
+    on(mut state, .Sidebar, mut commands)
+    on(mut state, .Tabs, mut commands)
+    on(mut state, .Status, mut commands)
+    assert !state.sidebar && !state.show_tabs && !state.status_visible()
+    on(mut state, .Create, mut commands)
+    on(mut state, .Select { index: 1 }, mut commands)
+    assert state.page == .Create && state.selected == 1
+    on(mut state, .Agents, mut commands)
+    assert state.page == .Agents
+    on(mut state, .Settings, mut commands)
+    assert state.page == .Settings && state.viewing == .Some(0)
+    on(mut state, .Home, mut commands)
+    assert state.page == .Home && state.viewing == .None && state.tabs.len() == 1
+    on(mut state, .Sidebar, mut commands)
+    assert state.sidebar && state.panel == 350.0
+}
+
+test "Desktop pointer and keyboard input reach the rendered workstation controls" {
+    let scene = ui.Scene.open<Msg>(512, 1180.0, 780.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let state = State { machines: [
+        Machine { name: "Alpine", path: "Alpine.ftvm", status: "Read only" },
+        Machine { name: "Windows", path: "Windows.ftvm", status: "Read only" },
+    ] }
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 370.0, y: 210.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 370.0, y: 210.0 }, draw, dispatch)
+    assert state.page == .Create
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 17.0, y: 17.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 17.0, y: 17.0 }, draw, dispatch)
+    assert state.page == .Home
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 370.0, y: 450.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 370.0, y: 450.0 }, draw, dispatch)
+    assert state.page == .Agents
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 952.0, y: 240.0 }, draw, dispatch)
+    scene.input_with(mut state, .Move { x: 900.0, y: 240.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 900.0, y: 240.0 }, draw, dispatch)
+    assert state.panel == 282.0
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 985.0, y: 88.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 985.0, y: 88.0 }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'w' } }, draw, dispatch)
+    assert state.search == "w"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 985.0, y: 130.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 985.0, y: 130.0 }, draw, dispatch)
+    assert state.viewing == .Some(1)
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Key { key: .Tab, mods: ui.Mods { ctrl: true } }, draw, dispatch)
+    assert state.page == .Home
+}
+
+priv fn dispatch(mut state: State, move msg: Msg, move commands: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut state, move msg, mut commands)
+    move commands
+}
+
+test "Busy creation keeps the workstation open and rejects duplicate requests" {
+    let state = State { busy: true }
+    let commands = ui.Cmds.new<Msg>()
+    on(mut state, .Quit, mut commands)
+    assert !state.closing && state.status == "Finish the current operation before closing."
+    on(mut state, .Submit, mut commands)
+    assert !state.submitting
+    state.busy = false
+    on(mut state, .Quit, mut commands)
+    assert state.closing
+}
+
+test "Snapshot toolbar opens the page and its name field accepts typing" {
+    let scene = ui.Scene.open<Msg>(512, 1180.0, 780.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", guest: "alpine-arm64", status: "" }] }
+    select(mut s, .Some(0))
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 197.0, y: 83.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 197.0, y: 83.0 }, draw, dispatch)
+    assert s.page == .Snapshots
+    s.snapshots.reload = false
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 60.0, y: 150.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 60.0, y: 150.0 }, draw, dispatch)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'a' } }, draw, dispatch)
+    assert s.snapshots.name == "a"
+}
+
+test "Guest focus, host escape shortcuts and capture preferences in the desktop scene" {
+    let scene = ui.Scene.open<Msg>(768, 1180.0, 780.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let s = State { machines: [Machine { name: "VM", path: "test.ftvm", status: "", power: .Running }],
+        page: .Machine, viewing: .Some(0), tabs: [0], displayed: .Some(0),
+        console: Console { image: ui.ImageId { raw: 1 }, width: 640, height: 480 } }
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw, dispatch)
+    assert s.console.hovering && s.console.grab
+    let _ = scene.step_with(s, mut window, font, draw)
+    assert scene.focused() == guest_focus()
+    scene.input_with(mut s, .Key { key: .Enter }, draw, dispatch)
+    assert s.console.held.contains(0xff0d)
+    scene.input_with(mut s, .Move { x: 1000.0, y: 110.0 }, draw, dispatch)
+    assert !s.console.grab && s.console.held.is_empty()
+    s.capture.click = false
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw, dispatch)
+    scene.input_with(mut s, .Down { x: 400.0, y: 300.0 }, draw, dispatch)
+    scene.input_with(mut s, .Move { x: 1000.0, y: 110.0 }, draw, dispatch)
+    assert s.console.grab && s.console.buttons == 1
+    scene.input_with(mut s, .Up { x: 1000.0, y: 110.0 }, draw, dispatch)
+    assert !s.console.grab && s.console.buttons == 0
+    s.console.absolute = false
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw, dispatch)
+    assert !s.console.grab
+    scene.input_with(mut s, .Key { key: .Enter }, draw, dispatch)
+    assert s.console.grab && s.console.held.contains(0xff0d)
+    provide { ui.WindowHost } {
+        // The window ABI uses bits 4 and 8 for Option and Control.
+        let chord = ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: 12, a: 0, b: 0, t_ns: 2000 }
+        assert window.route_event_with(chord, mut scene, mut s, draw, dispatch)
+    }
+    assert !s.console.grab && s.console.held.is_empty()
+    let count = s.console.inputs.len()
+    assert s.console.inputs[count-2] == GuestInput.Key { symbol: 0xff0d, down: false }
+    assert s.console.inputs[count-1] == .ResetMotion
+    s.capture = Capture { motion: false, click: false, key: false }
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 400.0, y: 300.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 400.0, y: 300.0 }, draw, dispatch)
+    scene.input_with(mut s, .Key { key: .Enter }, draw, dispatch)
+    assert !s.console.grab
+    scene.input_with(mut s, .Key { key: .Char { ch: 'g' }, mods: ui.Mods { ctrl: true } }, draw, dispatch)
+    assert s.console.grab
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Key { key: .Insert, mods: ui.Mods { ctrl: true, opt: true } }, draw, dispatch)
+    assert s.device_action == .Some((0, .Keys)) && !s.console.grab
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'm' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
+    assert s.page == .Snapshots
+    s.page = .Machine
+    s.capture = Capture {}
+    s.console.absolute = true
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 985.0, y: 88.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 985.0, y: 88.0 }, draw, dispatch)
+    assert s.search_focused
+    scene.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw, dispatch)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'w' } }, draw, dispatch)
+    assert s.search == "w" && !s.console.grab
+}
+
+test "Guest View menu selects fit and saves stretch separately from Autofit" {
+    let s = State { machines: [Machine { name: "VM", path: "test.ftvm", status: "", power: .Running }],
+        page: .Machine, viewing: .Some(0), tabs: [0], displayed: .Some(0) }
+    let commands = ui.Cmds.new<Msg>()
+    on(mut s, .Menu { index: 2 }, mut commands)
+    on(mut s, .FitGuest, mut commands)
+    assert s.fit == .Some((0, .Guest)) && s.menu.is_none() && s.option_edit.is_none()
+    on(mut s, .FitWindow, mut commands)
+    assert s.fit == .Some((0, .Window))
+    on(mut s, .StretchGuest { mode: .None }, mut commands)
+    assert s.save_preferences && s.stretch == .None && s.option_edit.is_none()
+    let scene = ui.Scene.open<Msg>(768, 1180.0, 780.0)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    on(mut s, .Menu { index: 2 }, mut commands)
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 158.0, y: 266.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 158.0, y: 266.0 }, draw, dispatch)
+    assert s.menu == .Some(14)
+}
+
+test "Inspector fits the minimum workstation and routes its first monitor button" {
+    let scene = ui.Scene.open<Msg>(4096, 680.0, 460.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", guest: "alpine-arm64", status: "" }] }
+    s.machines[0].power = .Paused
+    select(mut s, .Some(0))
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 105.0, y: 90.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 105.0, y: 90.0 }, draw, dispatch)
+    assert s.page == .Inspector
+    s.machines[0].inspection = "0000000000000000-ffffffffffffffff (prio 0, i/o): system memory and device regions"
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 40.0, y: 185.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: 185.0 }, draw, dispatch)
+    assert s.inspecting == .Some((0, .Registers))
+}

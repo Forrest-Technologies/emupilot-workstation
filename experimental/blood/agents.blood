@@ -1,0 +1,195 @@
+namespace emupilot
+
+@derive(Copy, Eq)
+pub enum Permission { Allow, Ask, Deny }
+
+@derive(Copy, Eq)
+pub enum AgentAction { Operate, Hardware, Delete, Create }
+
+pub struct MachineGrant {
+    id: str,
+    operate: Option<Permission> = .None,
+    hardware: Option<Permission> = .None,
+    delete: Option<Permission> = .None,
+}
+
+pub struct FolderGrant {
+    path: str,
+    write: bool,
+}
+
+pub struct Agents {
+    enabled: bool = true,
+    operate: Permission = .Ask,
+    hardware: Permission = .Ask,
+    create: Permission = .Ask,
+    delete: Permission = .Ask,
+    machines: Vec<MachineGrant> = [],
+    folders: Vec<FolderGrant> = [],
+    http: str = "{}",
+}
+
+pub fn machine_key(id: str) -> str {
+    if !valid_uuid(id) { return "" }
+    std.text.lower(id).replace("urn:uuid:", "").replace("-", "").replace("{", "").replace("}", "")
+}
+
+pub fn Agents.decide(a: Agents, action: AgentAction, id: str) -> Permission {
+    if !a.enabled { return .Deny }
+    if action == .Create { return a.create }
+    let key = machine_key(id)
+    if key.is_empty() { return .Deny }
+    let operate = a.operate
+    let hardware = a.hardware
+    let delete = a.delete
+    for g in a.machines {
+        if g.id == key {
+            operate = g.operate ?? a.operate
+            hardware = g.hardware ?? a.hardware
+            delete = g.delete ?? a.delete
+            break
+        }
+    }
+    if operate == .Deny { return .Deny }
+    match action {
+        .Operate => operate,
+        .Hardware => hardware,
+        .Delete => delete,
+        .Create => a.create,
+    }
+}
+
+pub fn Agents.remember(mut a: Agents, action: AgentAction, id: str, choice: Permission) {
+    if action == .Create { a.create = choice; return }
+    let key = machine_key(id)
+    if key.is_empty() { return }
+    let index = a.machines.len()
+    for i in 0..index {
+        if a.machines[i].id == key { index = i; break }
+    }
+    if index == a.machines.len() { a.machines.push(MachineGrant { id: move key }) }
+    if action == .Operate { a.machines[index].operate = .Some(choice) }
+    if action == .Delete { a.machines[index].delete = .Some(choice) }
+    if action == .Hardware {
+        a.machines[index].hardware = .Some(choice)
+        if choice == .Allow { a.machines[index].operate = .Some(choice) }
+    }
+}
+
+pub fn Agents.adopt(mut a: Agents, id: str) {
+    let key = machine_key(id)
+    if key.is_empty() { return }
+    let own = MachineGrant { id: key.clone(), operate: .Some(.Allow), delete: .Some(.Allow) }
+    for i in 0..a.machines.len() {
+        if a.machines[i].id == key { a.machines[i] = move own; return }
+    }
+    a.machines.push(move own)
+}
+
+// On the supported Unix hosts PATH_MAX is at most 4096 bytes including NUL.
+// Keep the caller-owned output alive and reject undecodable filesystem bytes.
+pub shareable extern service HostPaths {
+    fn canonical(@ptr input: [u8], @ptr mut output: [u8]) -> u64 = "realpath"
+}
+
+pub fn agent_path(path: str) -> Option<str> needs { std.sys.Fs, HostPaths } {
+    if !path.starts_with("/") || path.contains(std.text.from_scalar(0)) { return .None }
+    let prefix = ""
+    let tail = ""
+    for part in path.split("/") {
+        if part == ".." { return .None }
+        if part.is_empty() || part == "." { continue }
+        if !tail.is_empty() { tail.push("/$part"); continue }
+        let next = "$prefix/$part"
+        match try std.sys.Fs.lstat(next) {
+            .Ok(_) => { prefix = move next },
+            .Err(err) => {
+                if !(err.kind is .NotFound) { return .None }
+                tail.push("/$part")
+            },
+        }
+    }
+    if prefix.is_empty() { return .Some(if tail.is_empty() { "/" } else { move tail }) }
+    let input = Vec.new<u8>()
+    for i in 0..prefix.len() { input.push(prefix.byte(i)) }
+    if tail.is_empty() && path.len() > 1 && (path.ends_with("/") || path.ends_with("/.")) {
+        input.push(47)
+    }
+    input.push(0)
+    let buf = std.bytes.Bytes.new()
+    buf.resize(4096, 0)
+    let output = buf.into_vec()
+    let ok = HostPaths.canonical(input.view_of(), mut output)
+    if ok == 0 { return .None }
+    let n: u64 = 0
+    while n < output.len() && output[n] != 0 { n += 1 }
+    if n == 0 || n == output.len() { return .None }
+    let real = std.text.from_utf8_slice(output[0..n]) ?? { return .None }
+    if real == "/" && !tail.is_empty() { return .Some(move tail) }
+    .Some("$real$tail")
+}
+
+priv fn within(folder: str, path: str) -> bool {
+    folder == "/" || path == folder || path.starts_with("$folder/")
+}
+
+pub fn Agents.files(a: Agents, path: str, write: bool) -> Permission needs { std.sys.Fs, HostPaths } {
+    if !a.enabled { return .Deny }
+    let .Some(real) = agent_path(path) else { return .Deny }
+    for f in a.folders {
+        if (f.write || !write) && within(f.path, real) { return .Allow }
+    }
+    .Ask
+}
+
+pub fn Agents.grant_folder(mut a: Agents, path: str, write: bool) -> bool needs { std.sys.Fs, HostPaths } {
+    let .Some(real) = agent_path(path) else { return false }
+    let keep = Vec.new<FolderGrant>()
+    for f in a.folders {
+        if !within(real, f.path) || (f.write && !write) {
+            keep.push(FolderGrant { path: f.path.clone(), write: f.write })
+        }
+    }
+    keep.push(FolderGrant { path: move real, write })
+    a.folders = move keep
+    true
+}
+
+test "Machine overrides, denied operation and adoption" {
+    let a = Agents {}
+    let id = "abcdef01-2345-6789-abcd-ef0123456789"
+    let other = "abcdef01-2345-6789-abcd-ef0123456780"
+    assert a.decide(.Operate, id) == .Ask
+    a.remember(.Hardware, id, .Allow)
+    assert a.decide(.Operate, "ABCDEF0123456789ABCDEF0123456789") == .Allow
+    assert a.decide(.Hardware, other) == .Ask
+    a.remember(.Operate, id, .Deny)
+    assert a.decide(.Hardware, id) == .Deny
+    assert a.decide(.Delete, id) == .Deny
+    a.adopt(id)
+    assert a.decide(.Delete, id) == .Allow
+    assert a.decide(.Hardware, id) == .Ask
+    a.remember(.Create, "", .Allow)
+    assert a.decide(.Create, "") == .Allow
+    a.enabled = false
+    assert a.decide(.Delete, id) == .Deny
+    assert a.decide(.Create, "") == .Deny
+}
+
+pub fn Permission.label(p: Permission) -> str {
+    match p { .Allow => "Allow", .Ask => "Ask me", .Deny => "Do not allow" }
+}
+
+test "Read and write grants respect Unix path components" {
+    provide { std.sys.SystemFs, HostPaths } {
+        let a = Agents {}
+        assert a.grant_folder("/Work", false)
+        assert a.files("/Work/new/file", false) == .Allow
+        assert a.files("/Workshop", false) == .Ask
+        assert a.files("/Work/new", true) == .Ask
+        assert a.files("/Work/../out", false) == .Deny
+        assert a.grant_folder("/Work", true)
+        assert a.folders.len() == 1
+        assert a.files("/Work/new", true) == .Allow
+    }
+}

@@ -1,0 +1,319 @@
+namespace workstation
+
+@derive(Copy, Eq)
+pub enum PasswordAction {
+    Left, Right, Home, End, SelectAll, Backspace, Delete, Paste, Cut,
+    WordBefore, WordAfter, ClearBefore, ClearAfter,
+    Place { index: u64 }, Drag { index: u64 }, Release,
+}
+
+@derive(Copy)
+pub struct PasswordEditState {
+    caret: u64 = 0,
+    anchor: u64 = 0,
+    dragging: bool = false,
+}
+
+pub enum PasswordInput { Edit { action: PasswordAction, extend: bool }, Text { value: str } }
+
+fn focus_password(mut s: State, active: bool) {
+    s.password_focus = active
+    if !active {
+        s.password_pending = []
+        s.password_edit.dragging = false
+    }
+}
+
+// A frame may deliver several events before the window is available.
+// Replay edits after the first paste in order using that frame's clipboard.
+fn password_input(mut s: State, move input: PasswordInput) {
+    if input is .Edit { action: .Place { .. }, .. } { focus_password(mut s, true) }
+    if !password_active(s) { return }
+    if !s.password_pending.is_empty() || input is .Edit { action: .Paste, .. } {
+        s.password_pending.push(move input)
+    } else { apply_password(mut s, input, .None) }
+}
+
+fn finish_password_input(mut s: State, clipboard: Option<str>) {
+    let pending = std.mem.take(mut s.password_pending)
+    pending.drain_with { move input => apply_password(mut s, input, clipboard) }
+}
+
+priv fn apply_password(mut s: State, input: PasswordInput, clipboard: Option<str>) {
+    match input {
+        .Text { value } => insert_password(mut s, value),
+        .Edit { action: .Paste, .. } => {
+            if clipboard is .Some(value) && !value.is_empty() { insert_password(mut s, value) }
+        },
+        .Edit { action, extend } => edit_password(mut s, action, extend),
+    }
+}
+
+fn password_active(s: State) -> bool {
+    s.page == .Create && s.ready && s.password_focus && !s.busy && !s.picking && !s.closing &&
+        s.menu.is_none() && s.popup.is_none() && s.review.is_none() && s.decision.is_none()
+}
+
+// The selection uses byte positions at UTF-8 boundaries. Only bullets go
+// through text layout and accessibility. Copy and Cut never export a secret.
+fn insert_password(mut s: State, value: str) {
+    if !password_active(s) { return }
+    let start = std.num.min(s.password_edit.caret, s.password_edit.anchor)
+    let end = std.num.max(s.password_edit.caret, s.password_edit.anchor)
+    let old = s.account.password
+    let updated = old[0..start].clone()
+    updated.push(value)
+    updated.push(old[end..old.len()])
+    s.account.password = move updated
+    s.password_edit = PasswordEditState { caret: start + value.len(), anchor: start + value.len() }
+}
+
+// egui moves over a masked galley, but deletes words in the underlying
+// buffer. Its boundary includes one scalar then the run starting at the next.
+priv fn password_boundary(value: str, pos: u64, backwards: bool) -> u64 {
+    let cursor = pos
+    let count: u64 = 0
+    let word = false
+    while if backwards { cursor > 0 } else { cursor < value.len() } {
+        let at = if backwards { std.text.floor_char_boundary(value, cursor - 1) } else { cursor }
+        let c = value.byte(at)
+        let current = c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95
+        if count >= 2 && current != word { break }
+        word = current
+        count += 1
+        cursor = if backwards { at } else { at + std.text.scalar_len(c) }
+    }
+    cursor
+}
+
+fn edit_password(mut s: State, action: PasswordAction, extend: bool) {
+    if action == .Release { s.password_edit.dragging = false; return }
+    if !password_active(s) { return }
+    let value = s.account.password
+    let pos = s.password_edit.caret
+    let anchor = s.password_edit.anchor
+    let next = pos
+    match action {
+        .SelectAll => { s.password_edit = PasswordEditState { caret: value.len() }; return },
+        .Paste => return,
+        .Cut => {
+            if pos != anchor { insert_password(mut s, "") }
+            return
+        },
+        .ClearBefore | .ClearAfter => {
+            let before = action == .ClearBefore
+            s.password_edit.caret = if before { std.num.max(pos, anchor) } else { std.num.min(pos, anchor) }
+            s.password_edit.anchor = if before { 0u64 } else { value.len() }
+            insert_password(mut s, "")
+            return
+        },
+        .WordBefore | .WordAfter => {
+            if pos == anchor { s.password_edit.anchor = password_boundary(value, pos, action == .WordBefore) }
+            insert_password(mut s, "")
+            return
+        },
+        .Home => next = 0,
+        .End => next = value.len(),
+        .Release => return,
+        .Place { index } | .Drag { index } => {
+            s.password_edit.dragging = true
+            next = 0
+            for _ in 0..index {
+                if next >= value.len() { break }
+                next += std.text.scalar_len(value.byte(next))
+            }
+        },
+        .Left | .Backspace => {
+            if !extend && pos != anchor { next = std.num.min(pos, anchor) }
+            else if pos > 0 { next = std.text.floor_char_boundary(value, pos - 1) }
+        },
+        .Right | .Delete => {
+            if !extend && pos != anchor { next = std.num.max(pos, anchor) }
+            else if pos < value.len() { next += std.text.scalar_len(value.byte(pos)) }
+        },
+    }
+    if action == .Delete || action == .Backspace {
+        if pos == anchor { s.password_edit.anchor = next }
+        insert_password(mut s, "")
+    } else {
+        s.password_edit.caret = next
+        if !extend { s.password_edit.anchor = next }
+    }
+}
+
+priv fn password_key(key: ui.KeyIn, mods: ui.Mods) -> Option<PasswordAction> {
+    let command = mods.ctrl || mods.cmd
+    let word = mods.opt || mods.ctrl
+    match key {
+        .Char { ch } if command && (ch == 'a' || ch == 'A') => .Some(.SelectAll),
+        .Char { ch } if command && (ch == 'v' || ch == 'V') => .Some(.Paste),
+        .Char { ch } if command && (ch == 'x' || ch == 'X') => .Some(.Cut),
+        .Left => .Some(if word || mods.cmd { .Home } else { .Left }),
+        .Right => .Some(if word || mods.cmd { .End } else { .Right }),
+        .Home => .Some(.Home), .End => .Some(.End),
+        .Delete => .Some(if mods.cmd { .ClearAfter } else if word { .WordAfter } else { .Delete }),
+        .Backspace => .Some(if mods.cmd { .ClearBefore } else if word { .WordBefore } else { .Backspace }),
+        _ => .None,
+    }
+}
+
+fn account_form(mut v: ui.View<Msg>, s: State) {
+    v.row("user", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        text(mut v, "User", 15.0, TEXT, ui.FACE_REGULAR)
+        v.field("input", "User", s.account.user, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value =>
+            Msg.User { value: move value }
+        }
+    }
+    v.row("password", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        text(mut v, "Password", 15.0, TEXT, ui.FACE_REGULAR)
+        let count = std.text.char_count(s.account.password)
+        let caret = std.text.char_count(s.account.password[0..s.password_edit.caret])
+        let anchor = std.text.char_count(s.account.password[0..s.password_edit.anchor])
+        let font = ui.Font.sized(15.0, ui.FACE_REGULAR)
+        let unit = v.measure_text("•", font)
+        let marked = v.measure_text("◉", font)
+        let bar = if s.password_focus { v.measure_text("│", font) } else { 0.0 }
+        let width = std.num.max(unit, marked)
+        let limit = if width > 0.0 { std.num.min(28, ((280.0 - bar) / width).to_u64()) } else { 28u64 }
+        let first = if caret > limit { caret - limit } else { 0u64 }
+        let last = std.num.min(count, first + limit)
+        let dots = ""
+        let stops: Vec<f32> = []
+        let x = 4.0
+        for i in first..last {
+            if s.password_focus && i == caret { dots.push("│"); x += bar }
+            let selected = s.password_focus && i >= std.num.min(anchor, caret) && i < std.num.max(anchor, caret)
+            let advance = if selected { marked } else { unit }
+            stops.push(x + advance * 0.5)
+            x += advance
+            dots.push(if selected { "◉" } else { "•" })
+        }
+        if s.password_focus && caret == last { dots.push("│") }
+        v.row("masked", ui.Box { w: .Fixed(288.0), h: .Fixed(21.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0),
+                style: fill(mut v, 0x100e11) }) { mut v =>
+            text(mut v, dots, 15.0, TEXT, ui.FACE_REGULAR)
+        }
+        v.on_click(.PasswordFocus { active: true })
+        v.on_input { move e =>
+            match e.kind {
+                .Down { button: .Left, clicks } => {
+                    let index = first
+                    for stop in stops { if e.x < stop { break }; index += 1 }
+                    let action: PasswordAction = if clicks >= 2 { .SelectAll } else { .Place { index } }
+                    .Send(.PasswordEdit { action, extend: e.mods.shift })
+                },
+                .Move if s.password_edit.dragging => {
+                    let index = first
+                    for stop in stops { if e.x < stop { break }; index += 1 }
+                    .Send(.PasswordEdit { action: .Drag { index }, extend: true })
+                },
+                .Up { .. } | .Cancel => .Send(.PasswordEdit { action: .Release, extend: false }),
+                .Focus => .Send(.PasswordFocus { active: true }),
+                .Blur => .Send(.PasswordFocus { active: false }),
+                .Text { text } => .Send(.Password { value: text.clone() }),
+                .Key { key: .Space, .. } => .Send(.Password { value: " " }),
+                .Key { key, repeat } => {
+                    if password_key(key, e.mods) is .Some(action) && !(repeat && action == .Paste) {
+                        .Send(.PasswordEdit { action, extend: e.mods.shift })
+                    } else { .Pass }
+                },
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+test "Installed guest fields receive text, erase Unicode and never enter workspace preferences" {
+    let scene = ui.Scene.open<Msg>(512, 1180.0, 780.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let state = State { page: .Create, cpus: 8, max_memory: 8192 }
+    let profiles = emupilot.catalog()
+    for i in 0..profiles.len() {
+        if profiles[i].starts_with("alpine-arm64|") { change_guest(mut state, i); break }
+    }
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 15.0, y: 409.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 15.0, y: 409.0 }, draw, dispatch)
+    assert state.ready
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 110.0, y: 443.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 110.0, y: 443.0 }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'a' } }, draw, dispatch)
+    assert state.account.user == "a"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 110.0, y: 477.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 110.0, y: 477.0 }, draw, dispatch)
+    assert state.password_focus
+    scene.input_with(mut state, .Commit { text: "fixture雪" }, draw, dispatch)
+    assert state.account.password == "fixture雪"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Key { key: .Backspace }, draw, dispatch)
+    assert state.account.password == "fixture"
+    scene.input_with(mut state, .Key { key: .Left, mods: ui.Mods { shift: true } }, draw, dispatch)
+    scene.input_with(mut state, .Commit { text: "雪🎈" }, draw, dispatch)
+    assert state.account.password == "fixtur雪🎈"
+    scene.input_with(mut state, .Key { key: .Left }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Delete }, draw, dispatch)
+    assert state.account.password == "fixtur雪"
+    scene.input_with(mut state, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { ctrl: true } }, draw, dispatch)
+    assert !state.password_pending.is_empty()
+    finish_password_input(mut state, .Some("fixture"))
+    assert state.account.password == "fixture"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 300.0, y: 477.0 }, draw, dispatch)
+    scene.input_with(mut state, .Move { x: 75.0, y: 477.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 75.0, y: 477.0 }, draw, dispatch)
+    assert !state.password_edit.dragging
+    assert state.password_edit.caret == 0 && state.password_edit.anchor == 7
+    scene.input_with(mut state, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
+    assert !state.password_pending.is_empty()
+    scene.input_with(mut state, .Down { x: 110.0, y: 443.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 110.0, y: 443.0 }, draw, dispatch)
+    assert state.password_pending.is_empty() && !state.password_focus
+    insert_password(mut state, "ignored")
+    assert state.account.password == "fixture"
+    assert !encode_session(state).contains("fixture")
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 30.0, y: 511.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 30.0, y: 511.0 }, draw, dispatch)
+    assert state.busy && state.submitting
+}
+
+test "Installed guest password replays same-frame input in order" {
+    let state = State { page: .Create, ready: true, password_focus: true }
+    password_input(mut state, .Edit { action: .Paste, extend: false })
+    password_input(mut state, .Text { value: "xy" })
+    password_input(mut state, .Edit { action: .Left, extend: false })
+    password_input(mut state, .Edit { action: .Paste, extend: false })
+    finish_password_input(mut state, .Some("雪"))
+    assert state.account.password == "雪x雪y"
+    assert state.password_pending.is_empty()
+    password_input(mut state, .Edit { action: .Paste, extend: false })
+    password_input(mut state, .Text { value: "!" })
+    finish_password_input(mut state, .None)
+    assert state.account.password == "雪x雪!y"
+}
+
+test "Installed guest masked shortcuts move to edges and delete words without copying" {
+    let state = State { page: .Create, ready: true, password_focus: true }
+    insert_password(mut state, "one_2 雪xx")
+    let option = ui.Mods { opt: true }
+    let ctrl = ui.Mods { ctrl: true }
+    assert password_key(.Left, option) == .Some(.Home)
+    assert password_key(.Right, ctrl) == .Some(.End)
+    assert password_key(.Backspace, option) == .Some(.WordBefore)
+    edit_password(mut state, .WordBefore, false)
+    assert state.account.password == "one_2 雪"
+    edit_password(mut state, .Home, false)
+    edit_password(mut state, .WordAfter, false)
+    assert state.account.password == " 雪"
+    edit_password(mut state, .Right, true)
+    edit_password(mut state, .Cut, false)
+    assert state.account.password == "雪"
+    edit_password(mut state, .End, false)
+    edit_password(mut state, .ClearBefore, false)
+    assert state.account.password.is_empty()
+}

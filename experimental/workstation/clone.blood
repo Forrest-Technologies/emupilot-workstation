@@ -1,0 +1,105 @@
+namespace workstation
+
+fn clone_view(mut v: ui.View<Msg>, s: State, index: u64, width: f32) {
+    let wrap = width < 430.0
+    if wrap { clone_input(mut v, s, if width < 288.0 { width } else { 288.0 }) }
+    v.row("clone", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+        if !wrap { clone_input(mut v, s, 288.0) }
+        checkbox(mut v, "Linked", s.linked, .Linked { value: !s.linked })
+        if s.clone_name.trim().is_empty() { text(mut v, "Clone", 15.0, DIM, ui.FACE_REGULAR) }
+        else { button(mut v, "Clone", false, .CloneMachine { index }) }
+    }
+}
+
+priv fn clone_input(mut v: ui.View<Msg>, s: State, width: f32) {
+    v.field("clone-name", "Clone name", s.clone_name, ui.FieldSpec { w: .Fixed(width), h: .Fixed(21.0) }) { move value =>
+        Msg.CloneName { value: move value }
+    }
+}
+
+fn request_clone(mut s: State, index: u64) {
+    if s.viewing != .Some(index) || index >= s.machines.len() || s.cloning.is_some() ||
+        (s.page != .MachineSettings && s.page != .Machine) || s.clone_name.trim().is_empty() { return }
+    s.status = emupilot.name_problem(s.clone_name)
+    if !s.status.is_empty() { return }
+    let machine = s.machines[index]
+    if s.linked || machine.power != .Off || !machine.stopped.is_empty() {
+        s.status = "Choose a snapshot to clone, or power off the virtual machine first."
+        return
+    }
+    s.cloning = .Some(emupilot.CloneRequest { path: machine.path.clone(), expected: machine.id.clone(),
+        parent: s.machine_folder.clone(), name: s.clone_name.clone(), linked: s.linked,
+        qemu: emupilot.Qemu { directory: s.qemu_dir.clone() } })
+}
+
+fn run_clone(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut sessions: Vec<Live>, small: bool,
+             request: emupilot.CloneRequest)
+    needs { emupilot.Encoder, emupilot.Decoder, std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    state.busy = true
+    defer { state.busy = false }
+    state.status = "Cloning…"
+    runner.invalidate(MAIN)
+    let result = scope {
+        let job = fork { emupilot.clone_machine(request) }
+        while !job.is_finished() {
+            if !next_frame(mut runner, mut state, small) { break }
+            step_machines(mut runner, mut state, mut sessions)
+        }
+        job.join_ok()
+    }
+    match move result {
+        .Err(message) => state.status = move message,
+        .Ok(path) => {
+            let machine = read_machine(path) ?? { state.status = "Could not open $path."; return }
+            state.status = ""
+            accept(mut state, false, [move machine])
+            state.save_preferences = true
+        },
+    }
+}
+
+test "Clone uses the selected destination and checks selection and power state" {
+    let s = State { machines: [Machine { name: "Example", path: "/vm/original.ftvm", id: "chosen", status: "" }],
+        viewing: .Some(0), page: .MachineSettings, machine_folder: "/Copies", qemu_dir: "/Tools" }
+    request_clone(mut s, 0)
+    assert s.cloning.is_none()
+    s.clone_name = "New VM"
+    request_clone(mut s, 1)
+    assert s.cloning.is_none()
+    s.linked = true
+    request_clone(mut s, 0)
+    assert s.cloning.is_none() && s.status.starts_with("Choose a snapshot")
+    s.linked = false
+    for power in [Power.Running, Power.Paused, Power.Suspended] {
+        s.machines[0].power = power
+        request_clone(mut s, 0)
+        assert s.cloning.is_none()
+    }
+    s.machines[0].power = .Off
+    request_clone(mut s, 0)
+    let .Some(job) = s.cloning.take() else { assert false; return }
+    assert job.parent == "/Copies" && job.expected == "chosen" && job.name == "New VM"
+    assert job.qemu.directory == "/Tools" && !job.linked
+}
+
+test "Wrapped clone controls accept a name and queue an independent copy after scrolling" {
+    let scene = ui.Scene.open<Msg>(1024, 680.0, 460.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let s = State { panel: 380.0, machines: [Machine { name: "Test", path: "Test.ftvm", guest: "windows-xp", status: "" }] }
+    select(mut s, .Some(0))
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Wheel { x: 60.0, y: 210.0, dy: 1000.0 }, draw, dispatch)
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 50.0, y: 341.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 50.0, y: 341.0 }, draw, dispatch)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'A' } }, draw, dispatch)
+    assert s.clone_name == "A"
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 104.0, y: 372.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 104.0, y: 372.0 }, draw, dispatch)
+    let .Some(job) = s.cloning.take() else { assert false; return }
+    assert job.name == "A" && !job.linked && job.path == "Test.ftvm"
+}

@@ -1,0 +1,210 @@
+namespace workstation
+
+@derive(Copy, Eq)
+pub enum ImportJob { Pick, Browse, Convert }
+
+pub struct Review {
+    source: emupilot.Appliance,
+    folder: str,
+    anchor: Option<ui.Rect> = .None,
+    check_folder: bool = true,
+    invalid_folder: bool = false,
+}
+
+priv fn destination(folder: str) -> str {
+    let value = std.text.trim(folder)
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        return value[1..value.len() - 1].clone()
+    }
+    value.clone()
+}
+
+priv fn review_issue(review: Review) -> str {
+    let issue = emupilot.name_problem(std.text.trim(review.source.name))
+    if !issue.is_empty() { return move issue }
+    if review.invalid_folder { return "The destination must be a folder." }
+    if !destination(review.folder).starts_with("/") { return "Choose an absolute destination folder." }
+    ""
+}
+
+fn edit_review(mut state: State, move msg: Msg) {
+    let .Some(r) = state.review.take() else { return }
+    match move msg {
+        .Dismiss => {
+            if r.anchor.is_none() { state.importing = .None; return }
+            r.anchor = .None
+        },
+        .ImportCompression { value } => r.source.compress = value,
+        .ImportName { value } => r.source.name = move value,
+        .Location { value } => { r.folder = move value; r.check_folder = true; r.invalid_folder = false },
+        .BrowseImport => state.importing = .Some(.Browse),
+        .Dropdown { index, rect } => if index == 13 { r.anchor = .Some(rect) },
+        .ImportGuest { profile } => {
+            r.source.profile = move profile
+            if r.source.profile.split("|")[3] == "Aarch64" { r.source.firmware = "uefi" }
+            r.anchor = .None
+        },
+        .Firmware { value } => r.source.firmware = move value,
+        .Convert => if review_issue(r).is_empty() { state.importing = .Some(.Convert) },
+        _ => {},
+    }
+    state.review = .Some(move r)
+}
+
+fn review_view(mut v: ui.View<Msg>, r: Review) {
+    let spec = r.source
+    let issue = review_issue(r)
+    let height = std.num.min(v.height() - 150.0, 253.0 + spec.notes.len().to_f32() * 24.0)
+    v.rect("shield", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x10090e, 0.65)) }) })
+    v.on_click(.Tick)
+    v.col("import-center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("review", ui.Box { w: .Fixed(530.0), gap: 8.0, pad: ui.Insets.all(10.0), style: fill(mut v, PANEL) }) { mut v =>
+            text(mut v, "Import Virtual Machine", 18.0, TEXT, ui.FACE_BOLD)
+            v.scroll("fields", ui.Box { h: .Fixed(height), gap: 6.0 }) { mut v =>
+                text(mut v, "Name", 15.0, TEXT, ui.FACE_REGULAR)
+                v.field("name", "Name", spec.name, ui.FieldSpec { w: .Fill, h: .Fixed(21.0) }) { move value => Msg.ImportName { value: move value } }
+                text(mut v, "Location", 15.0, TEXT, ui.FACE_REGULAR)
+                v.row("where", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.field("folder", "Location", r.folder, ui.FieldSpec { w: .Fixed(420.0), h: .Fixed(21.0) }) { move value => Msg.Location { value: move value } }
+                    button(mut v, "Browse…", false, .BrowseImport)
+                }
+                v.row("guest", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    selector(mut v, guest_name(spec.profile), 13)
+                    text(mut v, "Guest operating system", 15.0, TEXT, ui.FACE_REGULAR)
+                }
+                v.row("firmware", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    text(mut v, "Firmware", 15.0, TEXT, ui.FACE_REGULAR)
+                    let arm = spec.profile.split("|")[3] == "Aarch64"
+                    for choice in ["bios|BIOS", "uefi|UEFI", "uefi-secure|Secure Boot"] {
+                        let fields = choice.split("|")
+                        if arm && fields[0] != "uefi" { continue }
+                        button(mut v, fields[1], spec.firmware == fields[0], .Firmware { value: fields[0].clone() })
+                    }
+                }
+                v.rect("divider", ui.Box { h: .Fixed(1.0), style: fill(mut v, 0x59313b) })
+                let total = spec.cores * spec.sockets
+                text(mut v, "$total processors, ${spec.memory} MiB memory, ${spec.disks.len()} disk(s), ${spec.networks.len()} network adapter(s)", 14.0, TEXT, ui.FACE_REGULAR)
+                text(mut v, "The original files are not changed.", 15.0, TEXT, ui.FACE_REGULAR)
+                for note in spec.notes { text(mut v, note, 14.0, DIM, ui.FACE_REGULAR) }
+                checkbox(mut v, "Keep the disks compressed to save space", spec.compress, .ImportCompression { value: !spec.compress })
+            }
+            if !issue.is_empty() { text(mut v, issue, 15.0, RED, ui.FACE_REGULAR) }
+            v.row("confirm", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if issue.is_empty() { button(mut v, "Import", true, .Convert) }
+                else { text(mut v, "Import", 15.0, DIM, ui.FACE_REGULAR) }
+                button(mut v, "Cancel", false, .Dismiss)
+            }
+        }
+    }
+    if r.anchor is .Some(rect) {
+        v.rect("popup-shield", ui.Box { h: .Fill })
+        v.on_click(.Dismiss)
+        let top = rect.y + rect.h
+        let height = std.num.min(320.0, v.height() - top)
+        v.col("guest-position", ui.Box { pad: ui.Insets { left: rect.x, top } }) { mut v =>
+            v.scroll("guest-list", ui.Box { w: .Fixed(310.0), h: .Fixed(height), style: fill(mut v, PANEL) }) { mut v =>
+                for profile in emupilot.catalog() {
+                    button(mut v, guest_name(profile), profile == spec.profile, .ImportGuest { profile: profile.clone() })
+                }
+            }
+        }
+    }
+}
+
+fn check_destination(mut s: State) -> bool needs { std.sys.Fs } {
+    let .Some(r) = s.review.take() else { return false }
+    if !r.check_folder { s.review = .Some(move r); return false }
+    r.check_folder = false
+    let path = destination(r.folder)
+    if path.starts_with("/") && (try std.sys.Fs.stat(path)) is .Ok(meta) && meta.kind != .Dir {
+        r.invalid_folder = true
+        if s.importing == .Some(.Convert) { s.importing = .None }
+    }
+    s.review = .Some(move r)
+    true
+}
+
+priv fn perform_import(job: ImportJob, review: Option<Review>, root: str, destination_root: str, arm: bool, qemu_dir: str) -> (Option<Review>, Option<Machine>, str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, emupilot.Encoder, emupilot.Decoder } {
+    if job == .Pick {
+        let .Some(path) = picker(.Import, root)
+            else { return (.None, .None, "Could not open the file chooser.") }
+        if path.is_empty() { return (.None, .None, "") }
+        let spec: Option<emupilot.Appliance> = try emupilot.read_appliance(path, arm)
+        let .Some(source) = move spec else { return (.None, .None, "Could not read the machine or disk.") }
+        return (.Some(Review { source: move source, folder: destination_root.clone() }), .None, "")
+    }
+    let .Some(r) = review else { return (.None, .None, "") }
+    let next = r.clone()
+    if job == .Browse {
+        let .Some(path) = picker(.Folder, r.folder) else { return (.Some(move next), .None, "Could not choose folder.") }
+        if !path.is_empty() { next.folder = path.clone(); next.check_folder = true; next.invalid_folder = false }
+        return (.Some(move next), .None, "")
+    }
+    let path: Option<str> = try emupilot.import_appliance(r.source, destination(r.folder), emupilot.Qemu { directory: qemu_dir.clone() })
+    let .Some(file) = move path else { return (.Some(move next), .None, "Import failed. Check the destination and source disks.") }
+    let machine: Option<Machine> = try read_machine(file)
+    if machine.is_none() { return (.None, .None, "Imported, but could not open $file.") }
+    (.None, move machine, "")
+}
+
+fn run_import(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut sessions: Vec<Live>, small: bool,
+              action: ImportJob, folder: str)
+    needs { emupilot.Encoder, emupilot.Decoder, std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    state.busy = true
+    defer { state.busy = false }
+    let review = state.review.clone()
+    let destination_root = state.machine_folder.clone()
+    let qemu_dir = state.qemu_dir.clone()
+    let arm = state.host_arm
+    if action == .Convert { state.review = .None; state.status = "Importing…" }
+    runner.invalidate(MAIN)
+    let (next, item, message) = scope {
+        let job = fork { perform_import(action, review, folder, destination_root, arm, qemu_dir) }
+        while !job.is_finished() {
+            if !next_frame(mut runner, mut state, small) { break }
+            step_machines(mut runner, mut state, mut sessions)
+        }
+        job.join_ok()
+    }
+    state.review = move next
+    state.status = move message
+    if move item is .Some(machine) { accept(mut state, false, [move machine]) }
+}
+
+test "Import review blocks navigation and invalid destinations and cancels before conversion" {
+    let state = State {}
+    let commands = ui.Cmds.new<Msg>()
+    on(mut state, .Import, mut commands)
+    assert state.importing.take() == .Some(.Pick)
+    state.review = .Some(Review { source: emupilot.Appliance { name: "Test", firmware: "bios", profile: emupilot.catalog()[0].clone() }, folder: "relative" })
+    on(mut state, .ImportCompression { value: true }, mut commands)
+    assert state.review is .Some(review) && review.source.compress
+    assert !state.draft.compressed
+    on(mut state, .Create, mut commands)
+    assert state.page == .Home
+    on(mut state, .Convert, mut commands)
+    assert state.importing.is_none()
+    on(mut state, .Location { value: "\"/tmp\"" }, mut commands)
+    on(mut state, .Dropdown { index: 13, rect: ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }, mut commands)
+    on(mut state, .Dismiss, mut commands)
+    assert state.review.is_some()
+    on(mut state, .Convert, mut commands)
+    assert state.importing == .Some(.Convert)
+    on(mut state, .Dismiss, mut commands)
+    assert state.review.is_none() && state.importing.is_none()
+}
+
+test "Closing an import review respects running machines" {
+    let review = Review { source: emupilot.Appliance { name: "Test", firmware: "bios", profile: emupilot.catalog()[0].clone() }, folder: "/tmp" }
+    let s = State { review: .Some(review.clone()), machines: [Machine { name: "Live", path: "VM.ftvm", status: "", power: .Running }] }
+    let commands = ui.Cmds.new<Msg>()
+    on(mut s, .Quit, mut commands)
+    assert s.review.is_none() && s.decision == .Some(.Exit) && !s.closing
+    on(mut s, .Dismiss, mut commands)
+    s.review = .Some(review.clone())
+    s.machines[0].power = .Off
+    on(mut s, .Quit, mut commands)
+    assert s.review.is_none() && s.closing
+}

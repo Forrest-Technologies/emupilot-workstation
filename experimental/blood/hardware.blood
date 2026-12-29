@@ -1,0 +1,148 @@
+namespace emupilot
+
+pub struct MachineHardware {
+    arm: bool = false,
+    sockets: u64 = 1,
+    cores: u64 = 1,
+    memory: u64 = 64,
+    sound: bool = false,
+    ide: bool = false,
+    old_pc: bool = false,
+    accel: str = "auto",
+    adapter: str = "auto",
+    firmware: str = "uefi",
+    width: u64 = 1280,
+    height: u64 = 800,
+}
+
+pub enum HardwareEdit {
+    Core { add: bool }, Memory { add: bool }, Sound, Board,
+    Engine { value: str }, Adapter { value: str }, Firmware { value: str },
+}
+
+pub fn hardware(raw: [u8]) -> MachineHardware fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let cpu = root.field("cpu")?
+    let h = MachineHardware {
+        arm: root.field("arch")?.as_str()? == "aarch64",
+        cores: cpu.field("cores")?.as_u64()?, sockets: cpu.field("sockets")?.as_u64()?,
+        memory: root.field("memory_mib")?.as_u64()?, firmware: root.field("firmware")?.as_str()?,
+        accel: root.str_or("accel", "auto")?, sound: root.bool_or("sound", false)?,
+    }
+    if root.opt_field("display")? is .Some(screen) {
+        h.adapter = screen.str_or("adapter", "auto")?
+        h.width = screen.u64_or("width", 1280)?
+        h.height = screen.u64_or("height", 800)?
+    }
+    if root.opt_field("options")? is .Some(opts) {
+        if opts.opt_field("board")? is .Some(board) { h.old_pc = board.bool_or("old_pc", false)? }
+    }
+    if root.opt_field("disks")? is .Some(disks) {
+        let cursor = disks
+        while cursor.next_elem()? is .Some(disk) {
+            if disk.field("bus")?.as_str()? == "ide" { h.ide = true }
+        }
+    }
+    move h
+}
+
+pub fn MachineHardware.adapters(h: MachineHardware) -> Vec<str> {
+    if h.arm { ["auto", "virtio", "ramfb"] } else { ["auto", "virtio", "vga", "vmware-svga", "cirrus"] }
+}
+
+pub fn MachineHardware.firmwares(h: MachineHardware) -> Vec<str> {
+    if h.arm { ["uefi"] } else { ["bios", "uefi", "uefi-secure"] }
+}
+
+priv fn step_size(current: u64, add: bool, step: u64, low: u64, high: u64) -> u64 {
+    if add {
+        if current > high - step { return high }
+        return current + step
+    }
+    if current < low + step { low } else { current - step }
+}
+
+priv fn with_hardware(config: str, old: MachineHardware, edit: HardwareEdit, host_arm: bool) -> str
+    fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(config)
+    if root.opt_field("saved_state")?.is_some() { fail std.Malformed { at: 0 } }
+    let h = hardware(config)?
+    if h.arm != old.arm || h.cores != old.cores || h.sockets != old.sockets || h.memory != old.memory ||
+        h.sound != old.sound || h.old_pc != old.old_pc || h.ide != old.ide || h.accel != old.accel ||
+        h.adapter != old.adapter || h.firmware != old.firmware || h.width != old.width || h.height != old.height {
+        fail std.Malformed { at: 0 }
+    }
+    match edit {
+        .Core { add } => {
+            let count = step_size(h.cores, add, 1, 1, 0xffffffff)
+            let cpu = snap_set(snap_field(config, "cpu", "{}")?, "cores", std.json.encode(count))?
+            snap_set(config, "cpu", cpu)?
+        },
+        .Memory { add } => snap_set(config, "memory_mib", std.json.encode(step_size(h.memory, add, 256, 64, 0xffffffffffffffff)))?,
+        .Sound => snap_set(config, "sound", std.json.encode(!h.sound))?,
+        .Board => {
+            if h.arm || h.ide { fail std.Malformed { at: 0 } }
+            let opts = snap_field(config, "options", "{}")?
+            let board = snap_set(snap_field(opts, "board", "{}")?, "old_pc", std.json.encode(!h.old_pc))?
+            snap_set(config, "options", snap_set(opts, "board", board)?)?
+        },
+        .Engine { value } => {
+            if value != "auto" && value != "emulated" && !(value == "hardware" && (h.arm == host_arm || h.accel == value)) {
+                fail std.Malformed { at: 0 }
+            }
+            snap_set(config, "accel", std.json.encode(value))?
+        },
+        .Adapter { value } => {
+            if !h.adapters().contains(value) { fail std.Malformed { at: 0 } }
+            let display = snap_field(config, "display", "{\"width\":1280,\"height\":800}")?
+            snap_set(config, "display", snap_set(display, "adapter", std.json.encode(value))?)?
+        },
+        .Firmware { value } => {
+            if !h.firmwares().contains(value) { fail std.Malformed { at: 0 } }
+            snap_set(config, "firmware", std.json.encode(value))?
+        },
+    }
+}
+
+pub fn edit_hardware(path: str, expected: str, old: MachineHardware, edit: HardwareEdit, host_arm: bool) -> str needs { std.sys.Fs } {
+    let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
+    let .Some(lock) = move guard else { return "The virtual machine is already powered on." }
+    defer lock.release()
+    let config = snap_read(path) ?? { return "Cannot read the machine file." }
+    let problem = check_identity(config, expected)
+    if !problem.is_empty() { return problem }
+    let next = with_hardware(config, old, edit, host_arm) ?? { return "Hardware changed or the edit is unavailable. Reopen the machine." }
+    let issues = problems(next) ?? { return "Cannot validate machine settings." }
+    if !issues.is_empty() { return issues }
+    snap_save(path, config, next)
+}
+
+test "Hardware changes respect architecture, saved RAM and IDE, preserving device details" {
+    let src = "{\"cpu\":{\"sockets\":2,\"cores\":1,\"future\":42},\"arch\":\"x86_64\",\"memory_mib\":128,\"firmware\":\"bios\"}"
+    let old = hardware(src)?
+    let next = with_hardware(src, old, .Core { add: true }, true)?
+    assert hardware(next)?.cores == 2 && next.contains("\"future\":42")
+    let stale: Option<str> = try with_hardware(next, old, .Sound, true)
+    assert stale.is_none()
+    let low = with_hardware(src, old, .Memory { add: false }, true)?
+    assert hardware(low)?.memory == 64
+    assert step_size(0xffffffff, true, 1, 1, 0xffffffff) == 0xffffffff
+    assert step_size(0xffffffffffffffff, true, 256, 64, 0xffffffffffffffff) == 0xffffffffffffffff
+    let ide = snap_set(src, "disks", "[{\"bus\":\"ide\"}]")?
+    let blocked: Option<str> = try with_hardware(ide, hardware(ide)?, .Board, true)
+    assert blocked.is_none()
+    let sleeping = snap_set(src, "saved_state", "{}")?
+    let suspended: Option<str> = try with_hardware(sleeping, old, .Sound, true)
+    assert suspended.is_none()
+    let foreign: Option<str> = try with_hardware(src, old, .Engine { value: "hardware" }, true)
+    assert foreign.is_none()
+    let arm = src.replace("x86_64", "aarch64").replace("bios", "uefi")
+    let bad: Option<str> = try with_hardware(arm, hardware(arm)?, .Adapter { value: "vga" }, true)
+    assert bad.is_none()
+    let secure: Option<str> = try with_hardware(arm, hardware(arm)?, .Firmware { value: "uefi-secure" }, true)
+    assert secure.is_none()
+    let screen = hardware(with_hardware(arm, hardware(arm)?, .Adapter { value: "ramfb" }, true)?)?
+    assert screen.width == 1280 && screen.height == 800 && screen.adapter == "ramfb"
+    assert hardware(with_hardware(src, old, .Board, true)?)?.old_pc
+    assert hardware(with_hardware(src, old, .Firmware { value: "uefi-secure" }, true)?)?.firmware == "uefi-secure"
+}

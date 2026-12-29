@@ -1,0 +1,7 @@
+namespace emupilot
+
+fn put_le(mut data: Vec<u8>, offset: u64, value: u64, size: u64) {
+    for i in 0..size {
+        data[offset + i] = ((value >> (8 * i)) & 255).to_u8()
+    }
+}

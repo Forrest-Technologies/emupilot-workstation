@@ -1,0 +1,93 @@
+namespace emupilot
+
+pub enum NewDisk {
+    None,
+    Create { gib: u64, preallocate: bool },
+    Existing { path: str },
+    Copy { from: str, min_gib: u64 },
+}
+
+// Match Unix relative_to without resolving symlinks to a different parent.
+fn attached_name(folder: str, file: str) -> str {
+    let .Ok(index) = try std.text.rfind(file, "/") else { return file.clone() }
+    // Path::absolute folds repeated separators and "." but preserves "..".
+    let parent = if file.starts_with("/") { "" } else { folder.clone() }
+    let prefix = file[0..index].clone()
+    for part in prefix.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if parent != "/" { parent.push("/") }
+        parent.push(part)
+    }
+    if parent.is_empty() { parent = "/" }
+    if parent == folder { return file[index + 1..file.len()].clone() }
+    file.clone()
+}
+
+pub fn create_recommended(profile: str, name: str, host_cpus: u64, disk: NewDisk, setup: Option<Vec<u8>>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.json.Bad } {
+    if !name_problem(name).is_empty() { fail std.Malformed { at: 0 } }
+    let path = "$name.ftvm"
+    let image = "$name.qcow2"
+    let volume = "$name-setup.img"
+    if std.sys.Fs.exists(path)? { return "occupied" }
+    let file = image.clone()
+    let owned = false
+    match disk {
+        .None => file = "",
+        .Existing { path: source } => {
+            let .Ok(target) = try std.sys.Fs.resolve(source) else { return "missing" }
+            let .Ok(meta) = try std.sys.Fs.lstat(target) else { return "missing" }
+            if meta.kind != .File { return "missing" }
+            file = attached_name(std.sys.Fs.resolve(".")?, source)
+        },
+        _ => owned = true,
+    }
+    let draft = recommended(profile, host_cpus)
+    draft.name = name.clone()
+    let config = machine_config(draft, file, setup.is_some())?
+    if !problems(config)?.is_empty() { fail std.Malformed { at: 0 } }
+    if owned && std.sys.Fs.exists(image)? { return "occupied" }
+    if setup.is_some() && std.sys.Fs.exists(volume)? { return "occupied" }
+    errdefer { if owned { cleanup(image) } }
+    match disk {
+        .Create { gib, preallocate } => {
+            if !create_image("./$image", gib, preallocate)? {
+                cleanup(image)
+                return "unsupported-preallocation"
+            }
+        },
+        .Copy { from, min_gib } => {
+            let source = if from.starts_with("/") { from.clone() } else { "./$from" }
+            if !import_image(source, "./$image", min_gib)? { return "dependent" }
+        },
+        _ => {},
+    }
+    if setup is .Some(data) { std.sys.Fs.write_atomic(volume, data)? }
+    errdefer { if setup.is_some() { cleanup(volume) } }
+    std.sys.Fs.write_atomic(path, config)?
+    ""
+}
+
+pub fn create_profiles(disk: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.Overflow, std.json.Bad } {
+    let listing = std.sys.Fs.list_lossless(".")?
+    if !listing.entries.is_empty() || !listing.invalid.is_empty() { fail std.Malformed { at: 0 } }
+    let profiles = catalog()
+    for i in 0..profiles.len() {
+        let name = profiles[i].split("|")[1].clone()
+        let setup: Option<Vec<u8>> = if disk { .Some([0, 255, i.to_u8(), 13, 10]) } else { .None }
+        let gib = std.text.parse_u64(profiles[i].split("|")[6])?
+        let choice: NewDisk = if disk { .Create { gib, preallocate: false } } else { .None }
+        if !create_recommended(profiles[i], name, i % 5, choice, setup)?.is_empty() { fail std.Malformed { at: i } }
+    }
+}
+
+
+test "local attachment paths remain portable" {
+    assert attached_name("/vm", "././disk.img") == "disk.img"
+    assert attached_name("/vm", "/vm//./disk.img") == "disk.img"
+    assert attached_name("/vm", "/vm/sub/../disk.img") == "/vm/sub/../disk.img"
+    assert attached_name("/vm", "/other/disk.img") == "/other/disk.img"
+    assert attached_name("/", "/disk.img") == "disk.img"
+}

@@ -1,0 +1,47 @@
+namespace emupilot
+
+fn image_command(args: Vec<str>, qemu: Qemu = Qemu {}) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(qemu.program("qemu-img"))
+    cmd.args = args.clone()
+    if args[0] != "convert" { cmd.timeout_ns = 20000000000 }
+    let result = std.sys.Process.run(cmd)?
+    result.stdout
+}
+
+// Imports are standalone. Inspect the header before invoking QEMU so it never
+// opens an external data file or follows a backing chain during conversion.
+priv fn source_format(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let target = std.sys.Fs.resolve(file)?
+    if std.sys.Fs.lstat(target)?.kind != .File { fail std.Malformed { at: 0 } }
+    let fd = std.sys.Fs.open(target, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    let count = std.sys.Fs.read_at(fd, 0, 104, mut bytes)?
+    let data = bytes.view_of()
+    if count >= 4 && data[0] == 81 && data[1] == 70 && data[2] == 73 && data[3] == 251 {
+        if count < 72 || data[4] != 0 || data[5] != 0 || data[6] != 0 ||
+           (data[7] != 2 && data[7] != 3) { fail std.Malformed { at: 4 } }
+        for i in 8..20 { if data[i] != 0 { return "dependent" } }
+        if data[7] == 3 && (count < 104 || data[79] & 4 != 0) { fail std.Malformed { at: 72 } }
+        return "qcow2"
+    }
+    let path = lower_ascii(file, false)
+    if path.ends_with(".raw") || path.ends_with(".img") { return "raw" }
+    fail std.Malformed { at: 0 }
+}
+
+fn import_image(source: str, destination: str, min_gib: u64, qemu: Qemu = Qemu {}) -> bool needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
+    let format = source_format(source)?
+    if format == "dependent" { return false }
+    let info = image_command(["info", "-U", "--output=json", "-f", format.clone(), source.clone()], qemu)?
+    let root = std.json.Cursor.new(info)
+    if root.get_field("backing-filename")?.is_some() { return false }
+    let original = root.field("virtual-size")?.as_u64()?
+    let size = min_gib << 30
+    let _ = image_command(["convert", "-p", "-O", "qcow2", "-f", format.clone(), source.clone(), destination.clone()], qemu)?
+    if original < size {
+        let _ = image_command(["resize", "-q", "-f", "qcow2", destination.clone(), "$size"], qemu)?
+    }
+    true
+}

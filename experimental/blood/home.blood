@@ -1,0 +1,40 @@
+namespace emupilot
+
+const PAGE: u64 = 0x101824
+const BAR: u64 = 0x192334
+const TEXT: u64 = 0xE7EEF8
+const MUTED: u64 = 0xAABBD0
+const HEADING: u64 = 0xF2F7FF
+const ACCENT: u64 = 0x57E5C1
+const BRAND: str = "EMUPILOT   /   WORKSTATION"
+const TITLE: str = "Workspace"
+const WIDTH: u64 = 600
+
+pub struct Action {
+    title: str,
+    detail: str,
+    shortcut: str,
+    background: u64,
+    foreground: u64,
+}
+
+pub fn home() -> Vec<Action> {
+    [
+        Action { title: "Create a machine", detail: "Choose a guest OS, memory, disk and network",
+            shortcut: "Ctrl + N", background: 0x153638, foreground: ACCENT },
+        Action { title: "Open a machine", detail: "Load a saved configuration",
+            shortcut: "Ctrl + O", background: BAR, foreground: HEADING },
+        Action { title: "Import a machine", detail: "Use a VMX, OVF, OVA or virtual disk",
+            shortcut: "", background: BAR, foreground: HEADING },
+        Action { title: "Connect an AI agent", detail: "Get the MCP configuration for your client",
+            shortcut: "", background: 0x242943, foreground: 0xC2C9FF },
+    ]
+}
+
+pub fn workspace() -> str {
+    let result = "$BRAND|$TITLE|$WIDTH|$PAGE|$BAR|$TEXT|$MUTED|$HEADING|$ACCENT\n"
+    for a in home() {
+        result.push("${a.title}|${a.detail}|${a.shortcut}|${a.background}|${a.foreground}\n")
+    }
+    result
+}

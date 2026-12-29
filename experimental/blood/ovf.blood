@@ -1,0 +1,117 @@
+namespace emupilot
+
+pub struct ExportDisk {
+    file: str,
+    size: u64,
+    capacity: u64,
+}
+
+priv fn xml_text(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn os_type(profile: Vec<str>, arm: bool) -> str {
+    let id = profile[0]
+    if arm {
+        if id.starts_with("windows") { return "arm-windows11-64Guest" }
+        return if profile[2] == "Linux" { "arm-other6xLinux64Guest" } else { "arm-other-64Guest" }
+    }
+    match id {
+        "windows11-x64" => "windows11_64Guest",
+        "windows8-x64" => "windows8_64Guest",
+        "windows7-x64" => "windows7_64Guest",
+        "windows7-x86" => "windows7Guest",
+        "windows-xp" => "winXPProGuest",
+        "windows-2000" => "win2000ProGuest",
+        "windows-98" => "win98Guest",
+        "dos" => "dosGuest",
+        _ => match profile[2] {
+            "Windows" => "windows9_64Guest",
+            "Linux" => "other6xLinux64Guest",
+            _ => if profile[13] == "true" { "otherGuest" } else { "otherGuest64" },
+        },
+    }
+}
+
+priv fn ovf_network(model: str) -> str {
+    match model {
+        "e1000" | "e1000-82545em" => "E1000",
+        "vmxnet3" => "VmxNet3",
+        "pcnet" | "rtl8139" | "i82559er" | "tulip" | "ne2k-pci" | "ne2k-isa" => "PCNet32",
+        _ => "E1000e",
+    }
+}
+
+// OVF requires the RASD child elements in schema order.
+priv fn ovf_item(mut out: str, fields: Vec<(str, str)>) {
+    out.push("      <Item>\n")
+    for (key, value) in fields { out.push("        <rasd:$key>$value</rasd:$key>\n") }
+    out.push("      </Item>\n")
+}
+
+pub fn ovf_document(raw: [u8], disks: Vec<ExportDisk>) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let h = hardware(raw)?
+    let name = xml_text(root.field("name")?.as_str()?)
+    let profile = guest_fields(root.field("guest")?.as_str()?, h.arm)
+    let os = os_type(profile, h.arm)
+    let description = xml_text(profile[1])
+    let ide = !h.arm && (h.ide || h.old_pc)
+    let cpu = h.cores * h.sockets
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<Envelope xmlns=\"http://schemas.dmtf.org/ovf/envelope/1\" xmlns:ovf=\"http://schemas.dmtf.org/ovf/envelope/1\" ")
+    out.push("xmlns:rasd=\"http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData\" ")
+    out.push("xmlns:vssd=\"http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_VirtualSystemSettingData\" ")
+    out.push("xmlns:vmw=\"http://www.vmware.com/schema/ovf\">\n  <References>\n")
+    for i in 0..disks.len() {
+        let file = xml_text(disks[i].file)
+        out.push("    <File ovf:id=\"file$i\" ovf:href=\"$file\" ovf:size=\"${disks[i].size}\"/>\n")
+    }
+    out.push("  </References>\n  <DiskSection>\n    <Info>Virtual disks</Info>\n")
+    for i in 0..disks.len() {
+        out.push("    <Disk ovf:diskId=\"disk$i\" ovf:fileRef=\"file$i\" ovf:capacity=\"${disks[i].capacity}\" ")
+        out.push("ovf:format=\"http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized\"/>\n")
+    }
+    out.push("  </DiskSection>\n  <NetworkSection>\n    <Info>Networks</Info>\n    <Network ovf:name=\"nat\">\n")
+    out.push("      <Description>NAT network</Description>\n    </Network>\n  </NetworkSection>\n")
+    out.push("  <VirtualSystem ovf:id=\"vm\">\n    <Info>A virtual machine</Info>\n    <Name>$name</Name>\n")
+    out.push("    <OperatingSystemSection ovf:id=\"1\" vmw:osType=\"$os\">\n      <Info>Guest operating system</Info>\n")
+    out.push("      <Description>$description</Description>\n    </OperatingSystemSection>\n    <VirtualHardwareSection>\n")
+    out.push("      <Info>Virtual hardware</Info>\n      <System>\n        <vssd:ElementName>Virtual Hardware Family</vssd:ElementName>\n")
+    out.push("        <vssd:InstanceID>0</vssd:InstanceID>\n        <vssd:VirtualSystemIdentifier>$name</vssd:VirtualSystemIdentifier>\n")
+    out.push("        <vssd:VirtualSystemType>vmx-20</vssd:VirtualSystemType>\n      </System>\n")
+    ovf_item(mut out, [("AllocationUnits", "hertz * 10^6"), ("ElementName", "$cpu virtual CPU(s)"),
+        ("InstanceID", "1"), ("ResourceType", "3"), ("VirtualQuantity", "$cpu")])
+    ovf_item(mut out, [("AllocationUnits", "byte * 2^20"), ("ElementName", "${h.memory} MB of memory"),
+        ("InstanceID", "2"), ("ResourceType", "4"), ("VirtualQuantity", "${h.memory}")])
+    if ide {
+        for channel in 0..2 {
+            ovf_item(mut out, [("Address", "$channel"), ("ElementName", "IDE $channel"),
+                ("InstanceID", "${3 + channel}"), ("ResourceType", "5")])
+        }
+    } else {
+        ovf_item(mut out, [("Address", "0"), ("ElementName", "SATA Controller"), ("InstanceID", "3"),
+            ("ResourceSubType", "vmware.sata.ahci"), ("ResourceType", "20")])
+    }
+    for i in 0..disks.len() {
+        let parent = if ide { 3 + i / 2 } else { 3 }
+        let slot = if ide { i % 2 } else { i }
+        ovf_item(mut out, [("AddressOnParent", "$slot"), ("ElementName", "Hard Disk ${i + 1}"),
+            ("HostResource", "ovf:/disk/disk$i"), ("InstanceID", "${10 + i}"), ("Parent", "$parent"), ("ResourceType", "17")])
+    }
+    if root.opt_field("nics")? is .Some(nics) {
+        let cursor = nics
+        let i: u64 = 0
+        let adapter = ""
+        while cursor.next_elem()? is .Some(nic) {
+            if i == 0 { adapter = ovf_network(nic.field("model")?.as_str()?) }
+            ovf_item(mut out, [("AddressOnParent", "$i"), ("AutomaticAllocation", "true"), ("Connection", "nat"),
+                ("ElementName", "Network Adapter ${i + 1}"), ("InstanceID", "${40 + i}"),
+                ("ResourceSubType", adapter.clone()), ("ResourceType", "10")])
+            i += 1
+        }
+    }
+    if h.firmware != "bios" { out.push("      <vmw:Config ovf:required=\"false\" vmw:key=\"firmware\" vmw:value=\"efi\"/>\n") }
+    out.push("    </VirtualHardwareSection>\n  </VirtualSystem>\n</Envelope>\n")
+    move out
+}

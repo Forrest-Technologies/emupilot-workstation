@@ -1,0 +1,250 @@
+namespace workstation
+
+priv fn adapter_name(model: str) -> str {
+    match model {
+        "virtio" => "VirtIO (fastest, needs driver on Windows)",
+        "e1000e" => "Intel e1000e",
+        "usb-net" => "USB Ethernet",
+        "vmxnet3" => "vmxnet3",
+        "e1000" => "Intel e1000 (Windows Vista and 7)",
+        "rtl8139" => "Realtek RTL8139 (Windows 2000 and XP)",
+        "pcnet" => "AMD PCnet (DOS, Windows 98 and TempleOS)",
+        "igb" => "Intel 82576 (igb, as in servers)",
+        "e1000-82545em" => "Intel e1000 82545EM (macOS and Darwin)",
+        "i82559er" => "Intel PRO/100 (i82559)",
+        "tulip" => "DEC 21143 Tulip (systems of the nineties)",
+        "ne2k-pci" => "NE2000 on PCI (small and self-made systems)",
+        "ne2k-isa" => "NE2000 on ISA, port 0x300 and IRQ 10 (DOS)",
+        _ => model.clone(),
+    }
+}
+
+priv fn device_settings(devices: Vec<emupilot.Device>) -> str fails { std.json.Bad } {
+    let nics = Vec.new<str>()
+    let drives = Vec.new<str>()
+    for item in devices {
+        let d = std.json.Cursor.new(item.original)
+        let id = std.json.encode(item.id)
+        if item.network.is_empty() {
+            let kind = if item.floppy { "Floppy" } else { "CD/DVD" }
+            let media = mcp_child(d, "media")
+            let source = media.str_or("kind", "none")?
+            let file = if source == "image" || source == "host-drive" { ",\"path\":${std.json.encode(media.field("path")?.as_str()?)}" } else { "" }
+            drives.push("{\"id\":$id,\"kind\":\"$kind\",\"media\":{\"kind\":${std.json.encode(source)}$file}}")
+        } else {
+            let model = d.field("model")?.as_str()?
+            let mac = std.json.encode(d.field("mac")?.as_str()?)
+            let ports = Vec.new<str>()
+            if d.opt_field("forwards")? is .Some(values) {
+                let list = values
+                while list.next_elem()? is .Some(p) {
+                    let kind = if p.bool_or("udp", false)? { "udp" } else { "tcp" }
+                    let host = p.field("host_port")?.as_u64()?
+                    let guest = p.field("guest_port")?.as_u64()?
+                    ports.push("$kind 127.0.0.1:$host to port $guest of the guest")
+                }
+            }
+            let network = std.json.encode(item.network)
+            let adapter = std.json.encode(model)
+            let label = std.json.encode(adapter_name(model))
+            nics.push("{\"id\":$id,\"network\":$network,\"adapter\":$adapter,\"adapter_name\":$label,\"mac\":$mac,\"connected\":${item.connected},\"forwarded_ports\":${std.json.encode(ports)}}")
+        }
+    }
+    let media = std.text.join(drives, ",")
+    let adapters = std.text.join(nics, ",")
+    "\"drives\":[$media],\"network_adapters\":[$adapters]"
+}
+
+struct StoredSettings {
+    storage: str = "",
+    disks: Vec<str> = [],
+    snapshots: Vec<(str, str)> = [],
+}
+
+fn StoredSettings.render(settings: StoredSettings, offset: i64, usage: Vec<str> = []) -> str {
+    let items_with_sizes = Vec.new<str>()
+    for i in 0..settings.disks.len() {
+        let row = settings.disks[i]
+        let metrics = if i < usage.len() { usage[i].clone() } else { "" }
+        items_with_sizes.push("${row[0..row.len()-1]}$metrics}")
+    }
+    let disks = std.text.join(items_with_sizes, ",")
+    let history = Vec.new<str>()
+    for (row, stamp) in settings.snapshots {
+        let created = if (try std.time.parse_rfc3339(stamp)) is .Ok(time) {
+            std.time.format_civil(std.time.at_offset(time, offset), "%F %H:%M")
+        } else { "" }
+        history.push("$row,\"created\":${std.json.encode(created)}}")
+    }
+    let items = std.text.join(history, ",")
+    "\"disks\":[$disks],${settings.storage},\"snapshots\":[$items]"
+}
+
+// Only project fields that the Rust read-only tool exposes. In particular,
+// never forward a saved snapshot config or an unknown extension verbatim.
+fn stored_settings(root: std.json.Cursor) -> StoredSettings fails { std.json.Bad } {
+    let disks = Vec.new<str>()
+    if root.opt_field("disks")? is .Some(array) {
+        let list = array
+        while list.next_elem()? is .Some(d) {
+            let id = std.json.encode(d.field("id")?.as_str()?)
+            let file = std.json.encode(d.field("file")?.as_str()?)
+            let bus = match d.field("bus")?.as_str()? {
+                "nvme" => "NVMe", "sata" => "SATA", "scsi" => "SCSI",
+                "virtio" => "VirtIO", "usb" => "USB", "ide" => "IDE", _ => "",
+            }
+            disks.push("{\"id\":$id,\"file\":$file,\"bus\":\"$bus\"}")
+        }
+    }
+    let shares = Vec.new<str>()
+    let shared = mcp_child(mcp_child(root, "options"), "shared_folders")
+    if shared.bool_or("enabled", false)? && shared.opt_field("folders")? is .Some(folders) {
+        let list = folders
+        while list.next_elem()? is .Some(f) {
+            if !f.bool_or("enabled", true)? { continue }
+            let name = std.json.encode(f.field("name")?.as_str()?)
+            let path = std.json.encode(f.field("path")?.as_str()?)
+            let ro = f.bool_or("read_only", false)?
+            shares.push("{\"name\":$name,\"path\":$path,\"read_only\":$ro,\"enabled\":true}")
+        }
+    }
+    let snapshots = Vec.new<(str, str)>()
+    let tree = mcp_child(root, "snapshots")
+    let current = tree.opt_str("current")? ?? ""
+    if tree.opt_field("items")? is .Some(items) {
+        let list = items
+        let names = Map.new<str, str>()
+        while list.next_elem()? is .Some(item) {
+            names.insert(item.field("id")?.as_str()?, item.field("name")?.as_str()?)
+        }
+        list = items
+        while list.next_elem()? is .Some(item) {
+            let uid = item.field("id")?.as_str()?
+            let name = std.json.encode(item.field("name")?.as_str()?)
+            let stamp = item.field("created")?.as_str()?
+            let row = "{\"id\":${std.json.encode(uid)},\"name\":$name"
+            let description = item.str_or("description", "")?
+            if !description.is_empty() { row.push(",\"description\":${std.json.encode(description)}") }
+            if item.opt_str("parent")? is .Some(parent) && (try names.get(parent)) is .Ok(previous) {
+                row.push(",\"after\":${std.json.encode(previous)}")
+            }
+            if current == uid { row.push(",\"current\":true") }
+            if item.opt_field("memory")?.is_some() { row.push(",\"with_memory\":true") }
+            snapshots.push((move row, move stamp))
+        }
+    }
+    let folders = std.text.join(shares, ",")
+    StoredSettings { disks: move disks, storage: "\"shared_folders\":[$folders]", snapshots: move snapshots }
+}
+
+fn mcp_details(m: Machine, sessions: Vec<Live>, usage: Vec<str>) -> str needs { std.sys.Clock } fails { std.json.Bad } {
+    if m.settings.storage.is_empty() { return "" }
+    let offset = if m.settings.snapshots.is_empty() { 0i64 } else { std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0i64 }
+    let settings = m.settings.render(offset, usage)
+    let summary = mcp_summary(m, emupilot.catalog())
+    let result = summary[0..summary.len()-1].clone()
+    let h = m.hardware
+    let arch = if h.arm { "ARM64" } else { "x64" }
+    let folder = std.json.encode(emupilot.parent_dir(m.path))
+    let cpu = h.cores * h.sockets
+    let firmware = std.json.encode(h.firmware)
+    let acceleration = std.json.encode(h.accel)
+    result.push(",\"folder\":$folder,\"architecture\":\"$arch\",\"processors\":$cpu,\"memory_mb\":${h.memory}")
+    result.push(",\"firmware\":$firmware,\"acceleration\":$acceleration,$settings,${device_settings(m.devices)?}")
+    for live in sessions {
+        if live.vm.path == m.path {
+            result.push(",\"screen\":{\"width\":${live.display.width},\"height\":${live.display.height}}")
+            break
+        }
+    }
+    result.push("}")
+    result
+}
+
+fn tool_failure(id: str, message: str) -> str {
+    mcp_complete(id, "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}],\"isError\":true")
+}
+
+fn get_settings(s: State, mut client: Conversation, id: str, params: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    if !s.agents.enabled {
+        return tool_failure(id, "The user has turned off the use of virtual machines by agents, in the preferences of EmuPilot Workstation.")
+    }
+    let label = ""
+    let lines: u64 = 0
+    let prefix = "The input of get_vm is not right: "
+    if params.opt_field("arguments")? is .Some(args) {
+        let iter = args
+        let target: Option<std.json.Cursor> = .None
+        let count: Option<std.json.Cursor> = .None
+        let object = args.kind()? is .Object
+        let valid = true
+        if object {
+            while iter.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                if key == "vm" { target = .Some(f.value) }
+                else if key == "log_lines" { count = .Some(f.value) }
+                else { return tool_failure(id, "${prefix}unknown field `$key`, expected `vm` or `log_lines`.") }
+            }
+        } else if args.kind()? is .Array {
+            target = iter.next_elem()?
+            if target.is_some() { count = iter.next_elem()? }
+            if count.is_some() { valid = iter.next_elem()?.is_none() }
+        } else { valid = false }
+        if target is .Some(vm) && !(vm.kind()? is .Null) {
+            if (try vm.as_str()) is .Ok(name) { label = move name }
+            else if object { return tool_failure(id, "${prefix}`vm` has to be string, not ${input_brief(vm)?}.") }
+            else { valid = false }
+        }
+        if count is .Some(value) {
+            if (try value.as_u64()) is .Ok(n) { lines = n }
+            else if (try value.as_i64()) is .Ok(negative) && negative < 0 {
+                return tool_failure(id, "${prefix}invalid value: integer `$negative`, expected usize.")
+            } else if object { return tool_failure(id, "${prefix}`log_lines` has to be integer, not ${input_brief(value)?}.") }
+            else { valid = false }
+        }
+        if !valid { return tool_failure(id, "${prefix}it has to be {vm?: string, log_lines?: integer}, not ${input_brief(args)?}.") }
+    }
+    queue_read(s, mut client, id, ReadTarget { label: move label, part: "settings", lines })
+}
+
+test "Settings approval includes the requested log and expires on permission changes" {
+    let s = State {}
+    let id = "00000000000000000000000000000001"
+    s.machines.push(Machine { id: id.clone(), name: "Studio", path: "/one", status: "", guest: "other" })
+    let c = Conversation {}
+    let call = r#"{"id":"q","method":"tools/call","params":{"name":"get_vm","arguments":{"log_lines":9}}}"#
+    assert mcp_dispatch(s, mut c, call)?.is_empty()
+    let .Some(q) = c.question.take() else { assert false; return }
+    assert q.part == "settings" && q.lines == 9 && q.machine == id && c.approved.is_none()
+    assert answer_read(s, mut c, q, false).contains("Permission was not granted.")
+    assert c.approved.is_none()
+    s.permissions_epoch += 1
+    assert answer_read(s, mut c, q, true).contains("Permission was not granted.")
+    assert c.approved.is_none()
+    assert mcp_dispatch(s, mut c, call)?.is_empty()
+    let .Some(again) = c.question.take() else { assert false; return }
+    assert answer_read(s, mut c, again, true).is_empty()
+    assert c.approved.is_some() && c.notice.contains("Looking at its settings")
+}
+
+test "Settings expose only public snapshot fields and enabled folders" {
+    let config = r#"{"disks":[{"id":"d","file":"disk.qcow2","bus":"nvme"}],
+    "options":{"shared_folders":{"enabled":true,"folders":[{"name":"hidden","path":"secret","enabled":false}]}},
+    "snapshots":{"current":"b","items":[{"id":"a","name":"First","created":"2026-01-01T01:00:00Z"},
+    {"id":"b","name":"Next","parent":"a","description":"Ready","memory":"secret","created":"2026-01-01T01:01:00Z","config":{"password":"secret"}}]}}"#
+    let data = stored_settings(std.json.Cursor.new(config))?.render(-18000)
+    assert data.contains("2025-12-31 20:01")
+    assert !data.contains("secret") && data.contains("NVMe")
+    assert data.contains("\"after\":\"First\"") && data.contains("\"with_memory\":true") && data.contains("\"current\":true")
+}
+
+test "Disk sizes are attached only to their own row" {
+    let config = r#"{"disks":[{"id":"a","file":"missing.raw","bus":"ide"},{"id":"b","file":"data.qcow2","bus":"sata"}]}"#
+    let data = stored_settings(std.json.Cursor.new(config))?.render(0, ["", ",\"size_gb\":12"])
+    let doc = "{$data}"
+    let rows = std.json.Cursor.new(doc).field("disks")?
+    let .Some(first) = rows.next_elem()? else { assert false; return }
+    assert first.get_field("size_gb")?.is_none()
+    let .Some(second) = rows.next_elem()? else { assert false; return }
+    assert second.field("size_gb")?.as_u64()? == 12
+}

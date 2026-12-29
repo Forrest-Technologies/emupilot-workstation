@@ -1,0 +1,435 @@
+namespace emupilot
+
+pub struct GuestFile {
+    name: str,
+    folder: bool,
+    size: u64,
+    modified: i64,
+}
+
+pub fn plain_name(name: str) -> bool {
+    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { return false }
+    let units: u64 = 0
+    let i: u64 = 0
+    let end: u64 = 0
+    let stem = true
+    while i < name.len() {
+        let cp = std.text.scalar_at(name, i)
+        if cp < 32 || (cp >= 127 && cp < 160) || "<>:\"/\\|?*".contains(std.text.from_scalar(cp)) { return false }
+        units += if cp > 65535 { 2 } else { 1 }
+        if units > 255 { return false }
+        if cp == 46 { stem = false }
+        i += std.text.scalar_len(name.byte(i))
+        if stem && !space(cp) { end = i }
+    }
+    let base = std.text.upper(name[0..end])
+    for reserved in ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"] { if base == reserved { return false } }
+    if (base.starts_with("COM") || base.starts_with("LPT")) && std.text.char_count(base) == 4 {
+        return !"0123456789¹²³".contains(base[3..base.len()])
+    }
+    true
+}
+
+pub fn guest_path(folder: str, name: str) -> str {
+    if folder.ends_with("/") || folder.ends_with("\\") { return "$folder$name" }
+    let sep = if folder.contains("\\") && !folder.contains("/") { "\\" } else { "/" }
+    "$folder$sep$name"
+}
+
+fn available_name(name: str, taken: Vec<str>) -> str {
+    let candidate = name.clone()
+    let dot = std.text.rfind(name, ".") ?? name.len()
+    let at = if dot == 0 { name.len() } else { dot }
+    let stem = name[0..at]
+    let ext = name[at..name.len()]
+    let number: u64 = 2
+    while taken.contains(std.text.lower(candidate)) {
+        candidate = "$stem ($number)$ext"
+        number += 1
+    }
+    candidate
+}
+
+priv fn guest_entry(item: std.json.Cursor) -> GuestFile fails { std.json.Bad } {
+    let _ = item.field("created")?.as_i64()?
+    let _ = item.field("read_only")?.as_bool()?
+    let _ = item.field("hidden")?.as_bool()?
+    GuestFile { name: item.field("name")?.as_str()?, folder: item.field("folder")?.as_bool()?,
+        size: item.field("size")?.as_u64()?, modified: item.field("modified")?.as_i64()? }
+}
+
+fn guest_list(payload: [u8]) -> Vec<GuestFile> fails { std.json.Bad, std.Malformed } {
+    let entries = Vec.new<GuestFile>()
+    let cursor = std.json.Cursor.new(payload)
+    while cursor.next_elem()? is .Some(item) {
+        let file = guest_entry(item)?
+        if plain_name(file.name) { entries.push(move file) }
+    }
+    if !cursor.at_end() { fail std.Malformed { at: cursor.offset() } }
+    entries
+}
+
+// Each live machine serializes its own file requests. A late or unrelated
+// answer must never advance a newer transfer.
+pub struct GuestCall {
+    waiting: bool = false,
+    received: bool = false,
+    request: u64 = 0,
+    deadline: u64 = 0,
+    answer: str = "",
+    payload: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+fn GuestCall.accept(mut call: GuestCall, header: [u8], payload: [u8]) fails { std.json.Bad } {
+    let msg = std.json.Cursor.new(header)
+    if msg.field("type")?.as_str()? != "answer" || msg.field("request")?.as_u64()? != call.request { return }
+    let check = msg
+    check.skip_value()?
+    if !check.at_end() { return }
+    let _ = msg.field("result")?
+    call.answer = std.text.from_utf8_slice(header) ?? { return }
+    call.payload.push_bytes(payload)
+    call.received = true
+}
+
+fn GuestLink.ask(mut link: GuestLink, what: str, bytes: [u8], desktop: bool) -> bool
+    needs { std.sys.Clock, std.sys.Random } {
+    if !link.ready || link.call.waiting || link.tx.len() > 67112960 || bytes.len() > 262144 { return false }
+    let random = std.sys.Random.bytes(8) ?? { return false }
+    let request = std.bytes.load_u64_le(random, 0)
+    let header = "{\"type\":\"ask\",\"request\":$request,\"system\":false,\"what\":$what}"
+    if header.len() > 1048576 { return false }
+    let deadline = std.sys.Clock.now() + (if desktop { 30000000000u64 } else { 60000000000u64 })
+    link.call = GuestCall { request, waiting: true, deadline }
+    append_frame(mut link.tx, header, bytes)
+    true
+}
+
+@derive(Copy, Eq)
+pub enum FileStep { Idle, Desktop, Resolve, List, Inspect, Create, MakeFolder, RetryCreate, Write, Stamp, Remove, Look, Read }
+
+pub struct Files {
+    folder: str = "",
+    entries: Vec<GuestFile> = [],
+    step: FileStep = .Idle,
+    problem: str = "",
+    paths: Vec<str> = [],
+    taken: Vec<str> = [],
+    index: u64 = 0,
+    unique: bool = false,
+    remote: str = "",
+    target: str = "",
+    offset: u64 = 0,
+    size: u64 = 0,
+    modified: i64 = 0,
+    fresh: bool = false,
+    creating: bool = false,
+}
+
+pub fn Files.browse(mut files: Files, path: str) {
+    if files.step != .Idle { return }
+    files.paths.clear()
+    files.folder = path.clone()
+    files.step = if path.is_empty() { .Desktop } else { .List }
+    files.problem = ""
+    files.entries.clear()
+}
+
+pub fn Files.send(mut files: Files, paths: Vec<str>, desktop: bool) {
+    if files.step != .Idle || paths.is_empty() { return }
+    if !desktop && files.folder.is_empty() { files.problem = "Choose a guest folder."; return }
+    for path in paths {
+        let parts = path.split("/")
+        if path.is_empty() || !plain_name(parts[parts.len() - 1]) { files.problem = "Invalid guest file name"; return }
+    }
+    files.paths = paths.clone()
+    files.unique = desktop
+    files.index = 0
+    files.problem = ""
+    files.taken.clear()
+    files.step = if desktop { .Desktop } else { .Inspect }
+}
+
+pub fn Files.save(mut files: Files, name: str, target: str) {
+    if files.step != .Idle || files.folder.is_empty() || !plain_name(name) || target.is_empty() { return }
+    files.remote = guest_path(files.folder, name)
+    files.target = target.clone()
+    files.problem = ""
+    files.offset = 0
+    files.step = .Look
+}
+
+priv fn file_error(kind: str, path: str) -> str {
+    match kind {
+        "not_found" => "'$path' does not exist in the guest.",
+        "denied" => "The guest denies access to '$path'. Try again with system rights.",
+        "exists" => "'$path' already exists in the guest.",
+        "in_use" => "'$path' is in use in the guest.",
+        "full" => "There is not enough space in the guest.",
+        _ => "The guest could not do this with '$path'.",
+    }
+}
+
+fn GuestLink.close_file(mut link: GuestLink) needs { std.sys.Fs } {
+    if (try link.files.pop()) is .Ok(file) { std.sys.Fs.close_quiet(move file) }
+    if !link.temporary.is_empty() {
+        std.sys.Fs.remove(link.temporary) ?? { return }
+        link.temporary = ""
+    }
+}
+
+priv fn Files.open_source(mut files: Files, mut link: GuestLink) -> str needs { std.sys.Fs } {
+    if files.index >= files.paths.len() { return "No files selected." }
+    let path = files.paths[files.index]
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if files.unique {
+        name = available_name(name, files.taken)
+        files.taken.push(std.text.lower(name))
+    }
+    if !plain_name(name) { return "Invalid guest file name" }
+    let file = std.sys.Fs.open(path, .ReadNonBlock) ?? { return "Cannot open '$path'." }
+    let meta = std.sys.Fs.stat_fd(file) ?? { std.sys.Fs.close_quiet(move file); return "Cannot read '$path'." }
+    if meta.kind != .File { std.sys.Fs.close_quiet(move file); return "Choose a regular file." }
+    link.files.push(move file)
+    files.offset = 0
+    files.size = meta.len
+    files.modified = meta.modified.ns / 1000000000
+    files.remote = guest_path(files.folder, name)
+    files.fresh = false
+    files.creating = false
+    ""
+}
+
+priv fn Files.open_target(mut files: Files, mut link: GuestLink) -> str needs { std.sys.Fs, std.sys.Random } {
+    if std.sys.Fs.exists(files.target) ?? true { return "Choose a new local file." }
+    let id = new_uuid() ?? { return "Could not allocate a temporary file." }
+    let folder = parent_dir(files.target)
+    let part = "$folder/.$id.part"
+    let fd = std.sys.Fs.open(part, .CreateNew) ?? { return "Could not create the temporary file." }
+    link.temporary = move part
+    link.files.push(move fd)
+    ""
+}
+
+priv fn Files.publish(files: Files, mut link: GuestLink) -> str needs { std.sys.Fs } {
+    if files.offset != files.size { return "The guest file changed during transfer." }
+    if files.modified >= -9223372036 && files.modified <= 9223372036 {
+        let time = std.time.Timestamp { ns: files.modified * 1000000000 }
+        let _stamp = try std.sys.Fs.set_times_fd(link.files[0], .Omit, .At { value: time })
+    }
+    let file = std.sys.Fs.stat_fd(link.files[0]) ?? { return "Could not check the temporary file." }
+    let saved = std.sys.Fs.lstat(link.temporary) ?? { return "The temporary file is missing." }
+    if file.file_id() != saved.file_id() { return "The temporary file changed." }
+    let src = std.path.OsPath.from_str(link.temporary)
+    let dst = std.path.OsPath.from_str(files.target)
+    std.sys.Fs.link_os(src, dst) ?? { return "Choose a new local file." }
+    ""
+}
+
+priv fn Files.issue(mut files: Files, mut link: GuestLink) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if files.step == .Inspect {
+        let problem = files.open_source(mut link)
+        if !problem.is_empty() { return move problem }
+    }
+    let bytes = std.bytes.Bytes.new()
+    if files.step == .Write {
+        let left = files.size - files.offset
+        let count = if left > 262144 { 262144u64 } else { left }
+        if count == 0 { files.step = .Stamp }
+        else {
+            let n = std.sys.Fs.read_at(link.files[0], files.offset, count, mut bytes) ?? { return "Could not read the selected file." }
+            if n != count { return "The selected file changed during transfer." }
+        }
+    }
+    if link.agent {
+        if !link.agent_issue(files, bytes.view_of()) { return "The QEMU guest agent is not responding." }
+    } else {
+        let path = std.json.encode(files.remote)
+        let folder = std.json.encode(files.folder)
+        let offset = files.offset
+        let modified = files.modified
+        let call = match files.step {
+            .Desktop | .Idle => "",
+            .Resolve => "{\"op\":\"look\",\"path\":\"~/Desktop\"}",
+            .List => "{\"op\":\"list\",\"path\":$folder}",
+            .Inspect | .Look => "{\"op\":\"look\",\"path\":$path}",
+            .MakeFolder => "{\"op\":\"make_folder\",\"path\":$folder}",
+            .Create | .RetryCreate => "{\"op\":\"create\",\"path\":$path}",
+            .Write => "{\"op\":\"write\",\"path\":$path,\"offset\":$offset}",
+            .Read => "{\"op\":\"read\",\"path\":$path,\"offset\":$offset,\"length\":262144}",
+            .Stamp => "{\"op\":\"set_times\",\"path\":$path,\"created\":null,\"modified\":$modified}",
+            .Remove => "{\"op\":\"remove\",\"path\":$path}",
+        }
+        let desktop = files.step == .Desktop
+        let what = if desktop { "{\"ask\":\"desktop\"}" } else { "{\"ask\":\"file\",\"call\":$call}" }
+        if !link.ask(what, bytes.view_of(), desktop) { return "EmuPilot Tools is not responding." }
+    }
+    files.creating = files.step == .Create || files.step == .RetryCreate
+    if files.step == .Write { files.offset += bytes.len() }
+    ""
+}
+
+priv fn Files.reply(mut files: Files, mut link: GuestLink, call: GuestCall) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { std.json.Bad, std.Malformed } {
+    if link.agent {
+        if !call.answer.is_empty() { return files.failure(call.answer) }
+        if files.step == .Read { return files.consume(mut link, "data", .None, call.payload.view_of()) }
+        let output = std.text.from_utf8_slice(call.payload.view_of())?
+        if files.step == .Desktop {
+            if !output.starts_with("/") { return "The guest has no folder for the files." }
+            let end = output.len()
+            while end > 0 && output.byte(end - 1) == 10 { end -= 1 }
+            files.folder = output[0..end].clone()
+            files.step = .List
+            return ""
+        }
+        if files.step == .List {
+            files.entries = agent_entries(output)
+            return files.consume(mut link, "entries", .None, "")
+        }
+        if files.step == .Inspect || files.step == .Look {
+            let item = stat_entry(output.split("\n")[0])
+            return files.consume(mut link, "entry", item, "")
+        }
+        return files.consume(mut link, "done", .None, "")
+    }
+    let result = std.json.Cursor.new(call.answer).field("result")?
+    if result.opt_field("Err")? is .Some(error) {
+        let message = error.as_str()?
+        if message.is_empty() { return "The guest rejected the file request." }
+        return move message
+    }
+    let answer = result.field("Ok")?
+    let kind = answer.field("answer")?.as_str()?
+    if files.step == .Desktop && kind == "folder" {
+        let path = answer.field("path")?.as_str()?
+        if path.is_empty() { return "Missing guest desktop." }
+        files.folder = move path
+        files.step = .List
+        return ""
+    }
+    if kind != "file" { return "Unexpected guest answer." }
+    let inner = answer.field("result")?
+    if inner.opt_field("Err")? is .Some(error) {
+        let reason = error.as_str()?
+        return files.failure(reason)
+    }
+    let ok = inner.field("Ok")?
+    let tag = ok.field("reply")?.as_str()?
+    if tag == "entries" && files.step == .List { files.entries = guest_list(call.payload.view_of())? }
+    let item: Option<GuestFile> = if tag == "entry" { .Some(guest_entry(ok.field("entry")?)?) } else { .None }
+    files.consume(mut link, tag, item, call.payload.view_of())
+}
+
+priv fn Files.failure(mut files: Files, reason: str) -> str {
+    // An explicit conflict can mean another writer now owns this path.
+    if reason == "exists" || reason == "denied" || reason == "in_use" || reason == "not_found" {
+        files.creating = false
+    }
+    if files.step == .Create && reason == "not_found" {
+        files.step = .MakeFolder
+        return ""
+    }
+    if files.step == .Inspect && reason == "not_found" {
+        files.fresh = true
+        files.step = .Create
+        return ""
+    }
+    let path = if files.step == .List { files.folder.clone() } else if files.step == .Resolve { "~/Desktop" } else { files.remote.clone() }
+    return file_error(reason, path)
+}
+
+priv fn Files.consume(mut files: Files, mut link: GuestLink, tag: str, info: Option<GuestFile>, payload: [u8]) -> str
+    needs { std.sys.Fs, std.sys.Random } {
+    if tag == "entries" && files.step == .List {
+        if files.paths.is_empty() { files.step = .Idle }
+        else {
+            for item in files.entries { files.taken.push(std.text.lower(item.name)) }
+            files.step = .Inspect
+        }
+        return ""
+    }
+    if tag == "entry" && info is .Some(item) {
+        if files.step == .Resolve && !item.name.is_empty() {
+            files.folder = item.name.clone()
+            files.step = .List
+            return ""
+        }
+        if item.folder { return "Choose a regular file." }
+        if files.step == .Inspect {
+            // Another writer may have claimed the desktop name since List.
+            if files.unique { return file_error("exists", files.remote) }
+            files.step = .Create
+            return ""
+        }
+        if files.step == .Look {
+            files.size = item.size
+            files.modified = item.modified
+            let problem = files.open_target(mut link)
+            if problem.is_empty() { files.step = .Read }
+            return move problem
+        }
+    }
+    if tag == "done" && files.step == .MakeFolder { files.step = .RetryCreate; return "" }
+    if tag == "done" && (files.step == .Create || files.step == .RetryCreate || files.step == .Write) {
+        files.step = .Write
+        return ""
+    }
+    if tag == "data" && files.step == .Read {
+        let n = payload.len()
+        if n == 0 {
+            let problem = files.publish(mut link)
+            files.step = .Idle
+            return move problem
+        }
+        if n > 262144 || n > files.size - files.offset { return "The guest file changed during transfer." }
+        std.sys.Fs.write_all(link.files[0], payload) ?? { return "Could not write the temporary file." }
+        files.offset += n
+        return ""
+    }
+    "Unexpected guest file reply."
+}
+
+pub fn Files.advance(mut files: Files, mut link: GuestLink) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if files.step == .Idle { return }
+    let problem = ""
+    if link.call.waiting {
+        // Only poll_files expires QGA requests. The deadline can pass between
+        // polling and this call. Leave the handle for cancel_rpc on disconnect.
+        if !link.call.received && (link.agent || std.sys.Clock.now() < link.call.deadline) { return }
+        let call = link.call.clone()
+        link.call = GuestCall {}
+        if files.step == .Remove { files.step = .Idle }
+        else if files.step == .Stamp {
+            // Timestamps are best effort, including on older Tools.
+            link.close_file()
+            files.index += 1
+            if files.index < files.paths.len() { files.step = .Inspect }
+            else {
+                files.paths.clear()
+                files.step = if files.unique { .Idle } else { .List }
+            }
+        } else {
+            problem = if call.received { files.reply(mut link, call) ?? "Invalid guest file reply." }
+                else { "EmuPilot Tools is not responding." }
+            if !link.agent && files.step == .Desktop && !problem.is_empty() { files.step = .Resolve; problem = "" }
+        }
+    }
+    if problem.is_empty() && files.step != .Idle { problem = files.issue(mut link) }
+    if !problem.is_empty() {
+        if files.step != .Remove { files.problem = move problem }
+        if (files.step == .Write || files.creating) && files.fresh {
+            files.step = .Remove
+            if files.issue(mut link).is_empty() { return }
+        }
+        files.step = .Idle
+    }
+    if files.step == .Idle {
+        files.creating = false
+        files.fresh = false
+        link.close_file()
+        files.paths.clear()
+        files.taken.clear()
+    }
+}

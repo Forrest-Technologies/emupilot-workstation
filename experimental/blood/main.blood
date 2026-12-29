@@ -1,0 +1,668 @@
+namespace emupilot
+
+fn codes(values: Option<Vec<u64>>) -> str {
+    let .Some(items) = values else { return "invalid" }
+    let result = ""
+    for item in items { result.push("$item ") }
+    result
+}
+
+pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random } fails { std.os.Errno, std.Overflow, std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "--disk-merge" {
+        provide { Decoder, std.tasks.PoolTasks } { merge_helper(args[1])? }
+        return
+    }
+    if args.len() == 2 && args[0] == "--disk-server" {
+        provide { Decoder } { disk_helper(args[1])? }
+        return
+    }
+    if args.len() == 2 && (args[0] == "--start-lan" || args[0] == "--lan-switch") {
+        if !lan_helper(args[0], args[1]) { fail std.Malformed { at: 0 } }
+        return
+    }
+    if args.is_empty() {
+        std.sys.Stdio.write_out("  /\\     EmuPilot BLOOD  /  EXPERIMENTAL\n ( ~ )    Benchmark tools\n  \\/     Run python3 compare.py for the comparison suite.\n")?
+        return
+    }
+    let mode = if args.len() == 1 { args[0].clone() } else { "" }
+    if mode == "vm-arm64" || mode == "vm-x64" {
+        std.sys.Stdio.write_out(lifecycle(mode == "vm-arm64")?)?
+        return
+    }
+    if mode == "create" || mode == "create-disks" { create_profiles(mode == "create-disks")?; return }
+    if mode == "packed-block" {
+        let data = provide { Decoder } { packed_sample("Custom VM.brimg") ?? "invalid" }
+        std.sys.Stdio.write_out(data)?
+        return
+    }
+    if mode == "packed-info" {
+        let disk = packed_image("Custom VM.brimg") ?? { std.sys.Stdio.write_out("invalid")?; return }
+        std.sys.Stdio.write_out("${disk.key} ${disk.size} ${disk.live}")?
+        return
+    }
+    if mode == "disk" {
+        std.sys.Stdio.write_out(disk_cycle()?)?
+        return
+    }
+    if mode == "mac-audio" || mode == "linux-audio" {
+        let audio = AudioDrivers { host: if mode == "mac-audio" { .Mac } else { .Linux } }
+        for arch in ["aarch64", "x86_64", "aarch64", "x86_64"] {
+            let .Some(binary) = std.sys.which("qemu-system-$arch", .BinaryOnly) else { fail std.Malformed { at: 0 } }
+            let name = audio.detect(binary)
+            std.sys.Stdio.write_out("$name\n")?
+        }
+        return
+    }
+    if mode == "workspace" {
+        std.sys.Stdio.write_out(workspace())?
+        return
+    }
+    if mode == "cloud" {
+        for image in cloud_images() { std.sys.Stdio.write_out("$image\n")? }
+        return
+    }
+    if mode == "draft" || mode == "packed" {
+        let draft = recommended(catalog()[1], 4)
+        draft.name = "Custom VM"
+        draft.firmware = "uefi-secure"
+        draft.bus = "scsi"
+        draft.cores = 3
+        draft.memory = 3072
+        draft.gib = 2
+        draft.compressed = mode == "packed"
+        draft.network = if draft.compressed { "none" } else { "lan-segment" }
+        draft.segment = "Lab \"A\""
+        draft.nic = "usb-net"
+        draft.iso = "/Volumes/Guest 雪.iso"
+        let problem = provide { Encoder, Decoder } { create_machine(".", draft, .None)? }
+        if !problem.is_empty() { std.sys.Stdio.write_out(problem)? }
+        return
+    }
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "agent-addresses" {
+        let agent = agent_start("guest.sock", false)?
+        defer agent.close()
+        agent.network = true
+        while !agent.ready()? { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Stdio.write_out(std.json.encode(agent.addresses))?
+        return
+    }
+    if mode == "guest-addresses" {
+        let info = GuestIdentity {}
+        guest_addresses(mut info, input.view_of())?
+        std.sys.Stdio.write_out(std.json.encode(info.addresses))?
+        return
+    }
+    if mode == "agent-policy" {
+        let a = Agents {}
+        let id = "abcdef01-2345-6789-abcd-ef0123456789"
+        let other = "abcdef01-2345-6789-abcd-ef0123456780"
+        for step in 0..7 {
+            if step == 1 { a.remember(.Hardware, id, .Allow) }
+            if step == 2 { a.remember(.Operate, id, .Deny) }
+            if step == 3 { a.adopt(id) }
+            if step == 4 { a.remember(.Create, "", .Deny) }
+            if step == 5 { a.remember(.Delete, other, .Allow) }
+            if step == 6 { a.enabled = false }
+            for vm in [id.clone(), other.clone()] {
+                for action in [AgentAction.Operate, AgentAction.Hardware, AgentAction.Delete, AgentAction.Create] {
+                    std.sys.Stdio.write_out(a.decide(action, vm).label())?
+                }
+            }
+        }
+        a.enabled = true
+        let lines = input.to_str()?.split("\n")
+        provide { HostPaths } {
+            if !a.grant_folder(lines[0], false) { fail std.Malformed { at: 0 } }
+            for pass in 0..2 {
+                if pass == 1 && !a.grant_folder(lines[0], true) { fail std.Malformed { at: 0 } }
+                std.sys.Stdio.write_out("${a.folders.len()}")?
+                for path in lines {
+                    std.sys.Stdio.write_out(a.files(path, false).label())?
+                    std.sys.Stdio.write_out(a.files(path, true).label())?
+                }
+            }
+        }
+        return
+    }
+    if mode == "inspect-processor" {
+        std.sys.Stdio.write_out(processor_line(0, input.to_str()?))?
+        return
+    }
+    if mode == "inspect-pci" || mode == "inspect-map" || mode == "inspect-property" {
+        let raw = input.to_str()?
+        let result = if mode == "inspect-pci" { pci_report(raw)? }
+            else if mode == "inspect-map" { memory_map_report(raw) }
+            else {
+                let item = std.json.Cursor.new(raw)
+                let value = std.text.from_utf8_slice(item.field("value")?.raw()?)?
+                property_line(item.field("name")?.as_str()?, item.field("type")?.as_str()?, value)?
+            }
+        std.sys.Stdio.write_out(result)?
+        return
+    }
+    if mode == "power-options" {
+        std.sys.Stdio.write_out(options_cycle(input.to_str()?)?)?
+        return
+    }
+    if mode == "live-clone" || mode == "live-delete" || mode == "auto-protect" {
+        provide { Encoder, Decoder } { std.sys.Stdio.write_out(live_snapshot_cycle(input.to_str()?.split("\x00"), mode)?)? }
+        return
+    }
+    if mode == "ovf" {
+        let disks: Vec<ExportDisk> = [ExportDisk { file: "a&<b>\".vmdk", size: 123456, capacity: 1u64 << 36 }]
+        std.sys.Stdio.write_out(ovf_document(input.view_of(), disks)?)?
+        return
+    }
+    if mode == "import-review" || mode == "import-machine" || mode == "import-packed" {
+        let cmd = std.sys.command("uname")
+        cmd.args = ["-m"]
+        let arch = std.text.trim(std.sys.Process.run(cmd)?.stdout)
+        let spec = read_appliance(input.to_str()?, arch == "arm64" || arch == "aarch64")?
+        if mode != "import-review" {
+            spec.compress = mode == "import-packed"
+            let path = provide { Encoder, Decoder } { import_appliance(spec, std.sys.Fs.resolve(".")?)? }
+            std.sys.Stdio.write_out(path)?
+        } else {
+            let buses = Vec.new<str>()
+            for disk in spec.disks { buses.push(std.json.encode(disk.bus)) }
+            let networks = Vec.new<str>()
+            for kind in spec.networks {
+                let value = std.json.encode(kind)
+                networks.push("{\"kind\":$value}")
+            }
+            let notes = Vec.new<str>()
+            for note in spec.notes { notes.push(std.json.encode(note)) }
+            std.sys.Stdio.write_out(snap_array([std.json.encode(spec.name), std.json.encode(spec.profile.split("|")[0]),
+                std.json.encode(spec.firmware), "${spec.sockets}", "${spec.cores}", "${spec.memory}",
+                snap_array(buses), snap_array(networks), snap_array(notes)]))?
+        }
+        return
+    }
+    if mode == "delete-fixture" || mode == "stale-delete-fixture" {
+        let expected = input.to_str()?
+        let folder = std.sys.Fs.resolve(".")?
+        if std.sys.Fs.read_text("$folder/.deletion-fixture")? != expected { fail std.Malformed { at: 0 } }
+        if std.sys.Fs.lstat("$folder/disposable")?.kind != .Dir { fail std.Malformed { at: 0 } }
+        let result = plan_deletion("$folder/disposable/saved.ftvm", expected)
+        match move result {
+            .Err(message) => std.sys.Stdio.write_out(message)?,
+            .Ok(plan) => {
+                if mode == "stale-delete-fixture" { plan.original.push(" ") }
+                std.sys.Stdio.write_out(delete_machine(plan))?
+            },
+        }
+        return
+    }
+    if mode == "clone" {
+        let fields = input.to_str()?.split("\x00")
+        if fields.len() != 3 && fields.len() != 4 { fail std.Malformed { at: 0 } }
+        let request = CloneRequest { path: std.sys.Fs.resolve("saved.ftvm")?, expected: fields[0].clone(),
+            name: fields[1].clone(), parent: std.sys.Fs.resolve(".")?, linked: fields[2] == "linked",
+            snapshot: if fields.len() == 4 { fields[3].clone() } else { "" }, qemu: Qemu {} }
+        let result = provide { Encoder, Decoder } { clone_machine(request) }
+        match result {
+            .Ok(_) => std.sys.Stdio.write_out("ok")?,
+            .Err(reason) => std.sys.Stdio.write_out(reason)?,
+        }
+        return
+    }
+    if mode == "export" {
+        let fields = input.to_str()?.split("\x00")
+        if fields.len() != 3 { fail std.Malformed { at: 0 } }
+        let disk: Option<str> = if fields[1].is_empty() { .None } else { .Some(fields[1].clone()) }
+        std.sys.Stdio.write_out(export_machine(std.sys.Fs.resolve("saved.ftvm")?, fields[0], disk, fields[2]))?
+        return
+    }
+    if mode == "snapshot" {
+        let fields = input.to_str()?.split("\x00")
+        if fields.len() != 4 { fail std.Malformed { at: 0 } }
+        if fields[1] == "power-off" {
+            let config = std.sys.Fs.read_text("saved.ftvm")?
+            let problem = check_identity(config, fields[0])
+            if !problem.is_empty() { std.sys.Stdio.write_out(problem)?; return }
+            std.sys.Stdio.write_out(after_power_off("saved.ftvm", config))?
+            return
+        }
+        if fields[1] == "list" {
+            for snap in snapshot_list(std.sys.Fs.read_text("saved.ftvm")?)? {
+                std.sys.Stdio.write_out("${snap.id}|${snap.name}|${snap.date}|${snap.current}\n")?
+            }
+            return
+        }
+        let action: SnapAction = match fields[1] {
+            "take" => .Take, "rename" => .Rename, "restore" => .Restore, "delete" => .Delete,
+            _ => { fail std.Malformed { at: 0 } },
+        }
+        std.sys.Stdio.write_out(snapshot_edit("saved.ftvm", fields[0], action, fields[2], fields[3]))?
+        return
+    }
+    if mode == "file-routes" {
+        for row in catalog() {
+            let id = row.split("|")[0]
+            let allowed = agent_files_allowed(id)
+            std.sys.Stdio.write_out("$id|$allowed\n")?
+        }
+        return
+    }
+    if mode == "file-names" {
+        let fields = input.to_str()?.split("\x00")
+        let name = fields[1]
+        let taken = Vec.new<str>()
+        for i in 2..fields.len() { taken.push(std.text.lower(fields[i])) }
+        let valid = plain_name(name)
+        let path = guest_path(fields[0], name)
+        let free = available_name(name, taken)
+        std.sys.Stdio.write_out("$valid|$path|$free")?
+        return
+    }
+    if mode == "agent-files" {
+        let client = agent_start("guest.sock", false)?
+        let link = synchronized_files(move client)?
+        defer link.close()
+        let files = Files {}
+        let action = input.to_str()?
+        if action == "download" { files.folder = "/data"; files.save("source", "saved") }
+        else if action == "folder" { files.folder = "/data"; files.send(["source.bin"], false) }
+        else { files.browse("") }
+        while files.step != .Idle {
+            link.poll_files() ?? {
+                std.sys.Stdio.write_out("The QEMU guest agent is not responding.")?
+                return
+            }
+            files.advance(mut link)
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        if !files.problem.is_empty() { std.sys.Stdio.write_out(files.problem)?; return }
+        for item in files.entries { std.sys.Stdio.write_out(item.name)? }
+        return
+    }
+    if mode == "tools-files" {
+        let link = open_tools("guest.sock", "test")?
+        defer link.close()
+        let files = Files {}
+        let action = input.to_str()?
+        if action == "download" { files.folder = "/data"; files.save("source", "saved") }
+        else if action == "folder" { files.folder = "/data"; files.send(["source.bin", "empty"], false) }
+        else if action == "send" { files.send(["source.bin"], true) }
+        else { files.browse("") }
+        let started = std.sys.Clock.now()
+        while std.sys.Clock.now() - started < 10000000000 {
+            link.poll()?
+            if link.ready { files.advance(mut link) }
+            if files.step == .Idle {
+                if !files.problem.is_empty() { std.sys.Stdio.write_out(files.problem)?; return }
+                for item in files.entries { std.sys.Stdio.write_out(item.name)? }
+                return
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        fail std.Malformed { at: 0 }
+    }
+    if mode == "seamless-session" {
+        let link = open_tools("guest.sock", "test")?
+        defer link.close()
+        let started = std.sys.Clock.now()
+        let sent = false
+        while std.sys.Clock.now() - started < 8000000000 {
+            link.poll()?
+            if !sent && link.seamless.available && !link.seamless.enabled {
+                if !link.unity(true, 1280, 720, 200) { fail std.Malformed { at: 0 } }
+            }
+            if !sent && !link.seamless.windows.is_empty() && !link.seamless.apps.is_empty() {
+                let window = link.seamless.windows[0]
+                let app = link.seamless.apps[0]
+                let id = window.id
+                let path = app.path.clone()
+                std.sys.Stdio.write_out("${link.seamless.active} ${window.title} ${window.rect.x} ${app.name} ${app.folder}\n")?
+                if window.minimized && !link.window_action(id, .Restore) { fail std.Malformed { at: 1 } }
+                if !link.window_action(id, .Activate) || !link.window_action(id, .Close) ||
+                    !link.launch_app(path) || !link.unity(false, 0, 0, 100) { fail std.Malformed { at: 2 } }
+                sent = true
+            }
+            if sent && link.tx.is_empty() { return }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        fail std.Malformed { at: 0 }
+    }
+    if mode == "tools-session" {
+        let link = open_tools("guest.sock", "test")?
+        defer link.close()
+        let started = std.sys.Clock.now()
+        let queued = false
+        while std.sys.Clock.now() - started < 8000000000 {
+            link.poll()?
+            if link.ready && !queued && link.incoming.take() is .Some(.Text { value: text }) {
+                std.sys.Stdio.write_out(text)?
+                if !link.resolution(1280, 720) || !link.paste_text("Étage 🩸\n第二行") ||
+                    !link.image(input.view_of()) || !link.power(true) { fail std.Malformed { at: 0 } }
+                queued = true
+            }
+            if queued && link.tx.is_empty() { return }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        fail std.Malformed { at: 0 }
+    }
+    if mode == "agent" || mode == "tools" {
+        let reboot = input.to_str()? == "reboot"
+        let sent = if mode == "tools" { (try tools_power("guest.sock", reboot)).is_ok() }
+            else { agent_cycle(reboot) ?? false }
+        std.sys.Stdio.write_out(if sent { "sent" } else { "unavailable" })?
+        return
+    }
+    if mode == "subnet" {
+        let fields = input.to_str()?.split("\x00")
+        if fields.len() != 2 { fail std.Malformed { at: 0 } }
+        let result = subnet(fields[0], fields[1])
+        match move result {
+            .Ok(net) => std.sys.Stdio.write_out(net.arguments())?,
+            .Err(error) => std.sys.Stdio.write_out(error)?,
+        }
+        return
+    }
+    let modes: Vec<str> = ["plan", "subnet-plan", "hvf-plan", "kvm-plan", "whpx-plan"]
+    if modes.contains(mode) {
+        let networks = Networks {}
+        if mode == "subnet-plan" {
+            let fields = networks.fields()
+            fields[0] = "172.31.3.0"
+            fields[1] = "239"
+            fields[2] = "10.0.1.0"
+            fields[3] = "4"
+            let .Ok(custom) = network_settings(fields) else { fail std.Malformed { at: 0 } }
+            networks = move custom
+        }
+        let root = std.json.Cursor.new(input.view_of())
+        let arch = root.field("arch")?.as_str()?
+        let firmware = root.field("firmware")?.as_str()?
+        let id = root.field("id")?.as_str()?.replace("-", "")
+        if id.len() != 32 || !std.text.is_ascii(id) { fail std.Malformed { at: 0 } }
+        let key = id[0..12]
+        let suffix = if firmware == "uefi-secure" { "-secure" } else { "" }
+        let code = if firmware == "bios" { "" } else { "/fixture/bin/../share/qemu/edk2-$arch$suffix-code.fd" }
+        let nvram = if firmware == "bios" { "" } else { "machine.nvram" }
+        let (args, issue) = launch_plan(input.view_of(), LaunchOptions {
+            accel: match mode { "hvf-plan" => "hvf", "kvm-plan" => "kvm", "whpx-plan" => "whpx", _ => "tcg" },
+            audio: match mode { "hvf-plan" => "coreaudio", "kvm-plan" => "pa", "whpx-plan" => "dsound", _ => "none" },
+            networks: move networks, code, nvram, display: "/run/$key.vnc", channels: "/run/$key"
+        })?
+        if !issue.is_empty() { fail std.Malformed { at: 0 } }
+        for arg in args { std.sys.Stdio.write_out("$arg\0")? }
+        return
+    }
+    if mode == "recover-conversion" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let .Some(lock) = std.sys.Fs.try_lock_path(path)? else { fail std.Malformed { at: 0 } }
+        defer lock.release()
+        std.sys.Stdio.write_out(reconcile_conversion(path, input.to_str()?)?)?
+        return
+    }
+    if mode == "cancel-storage" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let key = input.to_str()?
+        let stop = std.sync.Atomic.new(false)
+        provide { Encoder, Decoder, std.tasks.PoolTasks } {
+            scope {
+                let job = fork { store_changes(path, key, Qemu {}, stop) }
+                let started = std.sys.Clock.now()
+                while !job.is_finished() && std.sys.Clock.now() - started < 10000000000 &&
+                    !(std.sys.Fs.exists("copy-running") ?? false) {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                stop.store(true, .Release)
+                let issue = job.join_ok()
+                std.sys.Stdio.write_out(issue)?
+            }
+        }
+        return
+    }
+    if mode == "disk-usage" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let disks = export_choices(std.sys.Fs.read_text(path)?)?
+        let request = UsageRequest { folder: parent_dir(path), disks: move disks, qemu: Qemu {} }
+        let results = request.measure()
+        if results.len() != 1 || results[0].is_empty() { fail std.Malformed { at: 0 } }
+        let fields = results[0]
+        std.sys.Stdio.write_out("{${fields[1..fields.len()]}}")?
+        return
+    }
+    if mode == "store-changes" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        provide { Encoder, Decoder } { std.sys.Stdio.write_out(store_changes(path, input.to_str()?))? }
+        return
+    }
+    if mode == "compress-disk" || mode == "decompress-disk" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let disks = export_choices(std.sys.Fs.read_text(path)?)?
+        if disks.is_empty() || disks[0].packed != (mode == "decompress-disk") { fail std.Malformed { at: 0 } }
+        provide { Encoder, Decoder } { std.sys.Stdio.write_out(convert_disk(path, input.to_str()?, disks[0]))? }
+        return
+    }
+    if mode == "offline-devices" {
+        let key = input.to_str()?
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let config = std.sys.Fs.read_text(path)?
+        let old = device_list(config)?
+        let items = device_list(config)?
+        let file = std.sys.Fs.resolve("café, test.iso")?
+        if update_device(path, "", mut items, 0, file).is_empty() { fail std.Malformed { at: 0 } }
+        if !update_device(path, key, mut items, 0, file).is_empty() { fail std.Malformed { at: 1 } }
+        if update_device(path, key, mut old, 0, "").is_empty() { fail std.Malformed { at: 2 } }
+        let inserted = device_list(std.sys.Fs.read_text(path)?)?
+        if inserted[0].image != file || inserted[0] != items[0] { fail std.Malformed { at: 3 } }
+        if !update_device(path, key, mut items, 0, "").is_empty() { fail std.Malformed { at: 4 } }
+        if !update_device(path, key, mut items, 1, "").is_empty() { fail std.Malformed { at: 5 } }
+        let guard = std.sys.Fs.try_lock_path(path)?
+        let .Some(lock) = move guard else { fail std.Malformed { at: 6 } }
+        defer lock.release()
+        if update_device(path, key, mut items, 1, "").is_empty() { fail std.Malformed { at: 7 } }
+        return
+    }
+    if mode == "devices" {
+        std.sys.Stdio.write_out(device_cycle(input.to_str()?)?)?
+        return
+    }
+    if mode == "capture-memory" || mode == "resume-memory" || mode == "suspend" || mode == "suspend-paused" {
+        std.sys.Stdio.write_out(memory_cycle(input.to_str()?, mode)?)?
+        return
+    }
+    if mode == "saved" {
+        std.sys.Stdio.write_out(saved_cycle(input.to_str()?)?)?
+        return
+    }
+    if mode == "cloud-cache" || mode == "cloud-install" || mode == "cloud-packed" {
+        let guest = input.to_str()?
+        if mode == "cloud-cache" {
+            let (path, _) = cloud_disk(".images", guest)?
+            let parts = path.split("/")
+            std.sys.Stdio.write_out(if path.is_empty() { "failed" } else { parts[parts.len() - 1] })?
+            return
+        }
+        for row in catalog() {
+            if row.split("|")[0] != guest { continue }
+            let draft = recommended(row, 4)
+            draft.name = "Cloud test"
+            draft.gib = 2
+            let account = Account { user: "fixture", password: "fixture \"雪\"" }
+            draft.compressed = mode == "cloud-packed"
+            let problem = provide { Encoder, Decoder } { create_machine(".", draft, .Some(move account))? }
+            if !problem.is_empty() { std.sys.Stdio.write_out("failed")? }
+            return
+        }
+        std.sys.Stdio.write_out("failed")?
+        return
+    }
+    if mode == "catalog" || mode == "media" || mode == "hardware" {
+        std.sys.Stdio.write_out(query_catalog(mode, input.to_str()?))?
+        return
+    }
+    match mode {
+        "attach" | "import" | "import-grow" | "preallocate" => {
+            let source = input.to_str()?
+            let disk: NewDisk = match mode {
+                "attach" => .Existing { path: source.clone() },
+                "preallocate" => .Create { gib: 1, preallocate: true },
+                _ => .Copy { from: source.clone(), min_gib: if mode == "import-grow" { 1 } else { 0 } },
+            }
+            let result = create_recommended(catalog()[1], "Storage test", 4, disk, .None)?
+            if !result.is_empty() { std.sys.Stdio.write_out("$result\n")? }
+        },
+        "library" => {
+            let paths = Vec.new<str>()
+            for raw in configurations("machines", input.len()) { paths.push(std.text.to_hex(raw)) }
+            paths.sort()
+            for path in paths { std.sys.Stdio.write_out("$path\n")? }
+        },
+        "problems" => std.sys.Stdio.write_out(problems(input) ?? "invalid")?,
+        "model" => {
+            let name = input.to_str()?
+            let problem = name_problem(name)
+            let mac = valid_mac(name)
+            let own = own_file(name, false)
+            let ascii = ascii_only(name)
+            std.sys.Stdio.write_out("$problem\n$mac\n$own\n$ascii")?
+        },
+        "iso" => {
+            let path = input.to_str()?
+            let image = std.sys.Fs.open("media.iso", .Read)?
+            let listing = iso_files(image, path) ?? "invalid"
+            std.sys.Fs.close(move image)?
+            std.sys.Stdio.write_out(listing)?
+        },
+        "settings" => {
+            let spec = input.to_str()?
+            let data = template(spec.contains("bios"), spec.contains("arm"), spec.contains("old"),
+                                spec.contains("new"), spec.contains("pc"))
+            std.sys.Stdio.write_out(data)?
+        },
+        "encode" => std.sys.Stdio.write_out(encode(input))?,
+        "decode" => {
+            if decode(input) is .Some(data) {
+                std.sys.Stdio.write_out(data)?
+            } else {
+                std.sys.Stdio.eprintln("invalid base64")
+            }
+        },
+        "keys" => {
+            let text = input.to_str()?
+            let result = ""
+            for line in text.split("\n") {
+                result.push("${find(line)}|${codes(chord(line))}\n")
+            }
+            std.sys.Stdio.write_out(result)?
+        },
+        "type" => std.sys.Stdio.write_out(codes(us_layout(input.to_str()?)))?,
+        "copied" => {
+            let text = input.to_str()?
+            if CopiedFiles.parse(input.view_of()) is .Some(list) {
+                let top = list.top()
+                std.sys.Stdio.write_out("${list.encode()}|${top.len()}\n")?
+            } else {
+                let gathered = copied_gather([std.text.trim(text)])?
+                std.sys.Stdio.write_out("${gathered.len()}\n")?
+            }
+        },
+        "disk-proto" => {
+            let text = std.text.trim(input.to_str()?)
+            if FileCall.parse_json(input.view_of()) is .Some(call) {
+                let encoded = call.encode_json()
+                let root = std.sys.Env.arg(1) ?? "."
+                let reply = disk_answer(call, [], { p => std.path.join(root, p) })
+                match reply {
+                    .Ok((rep, data)) => {
+                        let _ = FileReply.parse_json(std.bytes.of_str(rep.encode_json()))
+                        let _ = match try disk_entries_decode(data.view_of()) { .Ok(v) => v.len(), .Err(_) => 0 }
+                        std.sys.Stdio.write_out("$encoded|${rep.encode_json()}\n")?
+                    },
+                    .Err(err) => {
+                        let ejson = err.encode_json()
+                        let _ = FileError.parse_json(std.bytes.of_str(ejson))
+                        std.sys.Stdio.write_out("$encoded|$ejson\n")?
+                    },
+                }
+            } else {
+                std.sys.Stdio.write_out("invalid:$text\n")?
+            }
+        },
+        "clipboard-proto" => {
+            let msg = clipboard_message(Word.Text(input.to_str()?))
+            let decoded: Option<Word> = if msg.len() >= 8 { clipboard_read(msg.view_of()[8..]) } else { .None }
+            std.sys.Stdio.write_out("${msg.len()}|${decoded.is_some()}\n")?
+        },
+        "net-host" => {
+            let sock = std.text.trim(input.to_str()?)
+            if sock.is_empty() {
+                let (a, b) = NetStream.pair()?
+                defer b.close()
+                defer a.close()
+                a.write_all(std.bytes.of_str("ok"))?
+                let got = b.read_exact(2)?
+                a.finish()
+                b.set_read_timeout(.Some(std.time.millis(50)))?
+                std.sys.Stdio.write_out(got)?
+            } else {
+                let listener = NetListener.bind(sock)?
+                defer listener.close()
+                let client = NetStream.connect(sock)?
+                defer client.close()
+                let peer = listener.accept(std.time.seconds(1))?
+                defer peer.close()
+                std.sys.Stdio.write_out("connected\n")?
+            }
+        },
+        "forward" => {
+            let port = match free_port(.None, false) { .Ok(p) => p, .Err(_) => 0u16 }
+            let fwd = Forward { host_port: port, guest_port: 22u16 }
+            let rule = forward_rule(fwd)
+            let taken = taken_forward([], port, false)
+            let existing = existing_forward([], 22u16, false, .None)
+            std.sys.Stdio.write_out("$rule|$taken|${existing.is_some()}\n")?
+        },
+        "host-env" => {
+            let cpus = host_cpus()
+            let host_mib = host_memory_mib()
+            let mem = max_guest_memory_mib(if host_mib > 0 { host_mib } else { 16384 })
+            let ok = suits(2048, 512, mem, false)
+            let accel = match resolve_accel(.Auto, true, .ArmHvf) { .Ok(_) => "ok", .Err(e) => e }
+            std.sys.Stdio.write_out("$cpus|$mem|$ok|$accel\n")?
+        },
+        "hw-gdb" => {
+            let line = std.text.trim(input.to_str()?)
+            let framed = frame(line)
+            let _ = unframe(std.bytes.of_str(framed), 0)
+            let _ = match try halt(line) { .Ok(h) => h.cpu, .Err(_) => 0 }
+            let _ = refused(line, "step")
+            let _ = register_value(line)
+            let _ = register_digits([0x12, 0x34])
+            let _ = system_registers(line)
+            let _ = document_part(line)
+            let _ = match try describe(input.view_of(), "", 4) { .Ok(v) => v.len(), .Err(_) => 0 }
+            let words = Trap.Run.words(0x1000, 4)
+            std.sys.Stdio.write_out("$framed|$words\n")?
+        },
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|copied|disk-proto|clipboard-proto|net-host|forward|host-env|hw-gdb|workspace|settings|catalog|cloud|cloud-cache|cloud-install|cloud-packed|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
+    }
+}
+
+priv fn agent_cycle(reboot: bool) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let agent = agent_start("guest.sock", reboot)?
+    defer agent.close()
+    while !agent.ready()? { std.sys.Clock.sleep(std.time.millis(1)) }
+    (try agent.power()).is_ok()
+}
+
+priv fn synchronized_files(move client: Agent) -> GuestLink needs { std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    errdefer client.close()
+    while !client.ready()? { std.sys.Clock.sleep(std.time.millis(1)) }
+    client.file_link()
+}
+
+fn packed_sample(path: str) -> str needs { std.sys.Fs, Decoder } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let image = read_packed_image(fd)?
+    std.text.to_hex(packed_block(fd, image, 0)?)
+}

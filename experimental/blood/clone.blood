@@ -1,0 +1,214 @@
+namespace emupilot
+
+pub struct CloneRequest {
+    path: str,
+    expected: str,
+    parent: str,
+    name: str,
+    linked: bool,
+    snapshot: str = "",
+    qemu: Qemu,
+}
+
+// A copy starts powered off with its own identity and no references to the
+// source's temporary setup media, snapshots or suspended memory.
+priv fn clone_config(config: str, name: str) -> str needs { std.sys.Random }
+    fails { std.json.Bad, std.Malformed, std.os.Errno } {
+    let result = "{"
+    let root = std.json.Cursor.new(config)
+    while root.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if key == "id" || key == "name" || key == "snapshots" || key == "saved_state" ||
+           key == "setup_volume" || key == "disks" || key == "nics" { continue }
+        result.push(std.json.encode(key))
+        result.push(":")
+        result.push(std.text.from_utf8_slice(field.value.raw()?)?)
+        result.push(",")
+    }
+    let adapters = Vec.new<str>()
+    for nic in snap_items(config, "nics")? {
+        adapters.push(snap_set(nic, "mac", std.json.encode(new_mac()?))?)
+    }
+    let disks = Vec.new<str>()
+    for disk in snap_items(config, "disks")? {
+        let id = snap_id(disk)?
+        let file = if disks.is_empty() { "$name.qcow2" } else { "$name-$id.qcow2" }
+        if !own_file(file, false) || file.contains("\x00") { fail std.Malformed { at: 0 } }
+        let changed = snap_set(disk, "file", std.json.encode(file))?
+        if std.json.Cursor.new(disk).opt_field("compressed")?.is_some() {
+            disks.push(snap_set(changed, "compressed", std.json.encode("${snap_stem(file)}.brimg"))?)
+        } else {
+            disks.push(move changed)
+        }
+    }
+    result.push("\"id\":${std.json.encode(new_uuid()?)},\"name\":${std.json.encode(name)},")
+    result.push("\"nics\":${snap_array(adapters)},\"disks\":${snap_array(disks)}}")
+    move result
+}
+
+priv fn board_files(config: str) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+    let options = snap_field(config, "options", "{}")?
+    let board = snap_field(options, "board", "{}")?
+    let files = Vec.new<str>()
+    let bios = snap_text(board, "firmware")?
+    if !bios.is_empty() { files.push(move bios) }
+    for table in snap_items(board, "acpi_tables")? {
+        files.push(std.json.Cursor.new(table).as_str()?)
+    }
+    let settings = std.json.Cursor.new(snap_field(board, "config_files", "{}")?)
+    while settings.next_field()? is .Some(entry) { files.push(entry.value.as_str()?) }
+    files
+}
+
+priv struct CloneSource {
+    config: str,
+    frozen: str = "{}",
+    nvram: str = "",
+    update: str = "",
+}
+
+priv fn clone_source(request: CloneRequest, original: str, target: str, mut source: CloneSource) -> str
+    fails { std.json.Bad, std.Malformed } {
+    let tree = snap_field(original, "snapshots", "{}")?
+    let items = snap_items(tree, "items")?
+    let index = snapshot_index(items, request.snapshot)?
+    if index == items.len() { return "The snapshot no longer exists." }
+    let item = items[index].clone()
+    source.config = snap_field(item, "config", "{}")?
+    source.frozen = snap_field(item, "disks", "{}")?
+    source.nvram = snap_text(item, "nvram")?
+    if request.linked {
+        let clones = snap_items(item, "clones")?
+        clones.push(std.json.encode("$target/${request.name}.ftvm"))
+        items[index] = snap_set(item, "clones", snap_array(clones))?
+        source.update = snapshot_tree(original, items, snap_text(tree, "current")?)?
+    }
+    ""
+}
+
+priv fn clone_files(request: CloneRequest, original: str, selected: CloneSource, target: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.Clock, Encoder, Decoder }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, std.sys.Nonzero, std.os.Errno } {
+    let source = std.sys.Fs.resolve(parent_dir(request.path))?
+    let config = selected.config
+    let copy = clone_config(config, request.name)?
+    let from = export_choices(config)?
+    let to = export_choices(copy)?
+    let files = board_files(config)?
+    let nvram = selected.nvram.clone()
+    if request.snapshot.is_empty() {
+        let stem = snap_stem(request.path)
+        nvram = "$stem.nvram"
+        if !std.sys.Fs.exists("$source/$nvram")? { nvram = "${ascii_only(stem)}.nvram" }
+    }
+    if !nvram.is_empty() && !name_problem(nvram).is_empty() { fail std.Malformed { at: 0 } }
+    let has_vars = !nvram.is_empty() && std.sys.Fs.exists("$source/$nvram")?
+    if has_vars { files.push(nvram.clone()) }
+    std.sys.Fs.create_dir_mode(target, 448)?
+    let outputs = Vec.new<str>()
+    errdefer discard_export(target, outputs)
+    let disks = snap_items(config, "disks")?
+    for i in 0..from.len() {
+        let path = "$target/${to[i].file}"
+        let temp = "$target/.${new_uuid()?}.qcow2"
+        defer cleanup(temp)
+        let frozen = std.json.Cursor.new(selected.frozen).opt_str(from[i].id)? ?? from[i].file.clone()
+        if request.linked && !std.json.Cursor.new(disks[i]).bool_or("independent", false)? {
+            let _ = export_source(source, frozen)?
+            let (format, size, _) = snap_info(source, frozen, request.qemu)?
+            let _ = snap_image(source, ["create", "-q", "-u", "-f", "qcow2", "-b", "$source/$frozen",
+                "-F", format.clone(), temp.clone(), "$size"], request.qemu)?
+        } else if from[i].packed {
+            let raw = "$target/.${new_uuid()?}.raw"
+            defer cleanup(raw)
+            let base = "$target/${to[i].base}"
+            let partial = "$target/.${new_uuid()?}.partial"
+            let disk = DiskChoice { file: frozen.clone(), id: from[i].id.clone(), packed: true, base: from[i].base.clone() }
+            let size = export_disk(source, disk, raw, false, request.qemu, true)?
+            defer cleanup(partial)
+            cover_raw(raw, size, partial, temp, 0, request.qemu)?
+            std.os.link(partial, base)?
+            outputs.push(move base)
+        } else {
+            let _ = copy_image(source, frozen, temp, false, request.qemu)?
+        }
+        std.os.link(temp, path)?
+        outputs.push(move path)
+    }
+    let board_ids = Vec.new<std.sys.FileId>()
+    for i in 0..files.len() {
+        let file = files[i]
+        if !name_problem(file).is_empty() { fail std.Malformed { at: 0 } }
+        let input = "$source/$file"
+        let vars = has_vars && i + 1 == files.len()
+        if !vars && !regular_file(input) { continue }
+        let output = if vars { "$target/${request.name}.nvram" } else { "$target/$file" }
+        // A board file wins over NVRAM. When two board names alias on
+        // the destination filesystem, the last board file wins as in Rust.
+        let resolved = std.sys.Fs.resolve(input)?
+        let size = std.sys.Fs.lstat(resolved)?.len
+        if std.sys.Fs.exists(output)? {
+            let existing = std.sys.Fs.lstat(output)?
+            let .Some(id) = existing.file_id() else { fail std.Malformed { at: 0 } }
+            if existing.kind != .File || !board_ids.contains(id) { fail std.Malformed { at: 0 } }
+            if vars { continue }
+            let temp = "$target/.${new_uuid()?}.board"
+            copy_file_range(resolved, 0, size, temp)?
+            errdefer cleanup(temp)
+            std.sys.Fs.rename(temp, output)?
+        } else {
+            copy_file_range(resolved, 0, size, output)?
+            outputs.push(output.clone())
+        }
+        if !vars && std.sys.Fs.lstat(output)?.file_id() is .Some(id) { board_ids.push(id) }
+    }
+    let path = "$target/${request.name}.ftvm"
+    let temp = "$target/.${new_uuid()?}.tmp"
+    std.sys.Fs.write_atomic(temp, copy)?
+    defer cleanup(temp)
+    std.os.link(temp, path)?
+    // Register only after every output exists. A stale source rolls back the copy.
+    outputs.push(path.clone())
+    if !selected.update.is_empty() && !snap_save(request.path, original, selected.update).is_empty() {
+        fail std.Malformed { at: 0 }
+    }
+    move path
+}
+
+pub fn clone_machine(request: CloneRequest) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, Encoder, Decoder } {
+    let problem = name_problem(request.name)
+    if !problem.is_empty() { return .Err(move problem) }
+    let guard = std.sys.Fs.try_lock_path(request.path) ?? { return .Err("Could not lock the machine.") }
+    let .Some(lock) = move guard else { return .Err("Choose a snapshot to clone, or power off the virtual machine first.") }
+    defer lock.release()
+    let config = snap_read(request.path) ?? { return .Err("Could not read the machine.") }
+    clone_locked(request, mut config)
+}
+
+priv fn clone_locked(request: CloneRequest, mut config: str) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, Encoder, Decoder } {
+    let issue = check_identity(config, request.expected)
+    if !issue.is_empty() { return .Err(move issue) }
+    if request.snapshot.is_empty() {
+        let saved = std.json.Cursor.new(config).opt_field("saved_state") ?? { return .Err("Could not read the machine.") }
+        if request.linked || saved.is_some() { return .Err("Choose a snapshot to clone, or power off the virtual machine first.") }
+    }
+    if !request.qemu.ready() { return .Err("Could not verify qemu-img in the selected folder.") }
+    ensure_location(request.parent) ?? { return .Err("Could not create the destination.") }
+    let folder = std.sys.Fs.resolve(request.parent) ?? { return .Err("Could not open the destination.") }
+    let target = "$folder/${request.name}"
+    if std.sys.Fs.exists(target) ?? true { return .Err("The folder '$target' already exists. Choose another name.") }
+    let selected = CloneSource { config: config.clone() }
+    if !request.snapshot.is_empty() {
+        let reason = clone_source(request, config, target, mut selected) ?? { return .Err("Could not read the snapshot.") }
+        if !reason.is_empty() { return .Err(move reason) }
+    }
+    let disks = export_choices(selected.config) ?? { return .Err("Could not read the disks.") }
+    for disk in disks {
+        if disk.packed && request.linked { return .Err("Linked clones of compressed disks are unavailable.") }
+    }
+    let path = clone_files(request, config, selected, target) ?? { return .Err("Cloning failed. Check the source files, disk space and permissions.") }
+    if !selected.update.is_empty() { config = move selected.update }
+    .Ok(move path)
+}

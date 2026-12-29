@@ -1,0 +1,66 @@
+namespace space
+
+// Virtual UID/GID identity transitions inside a space.
+// Mirrors crates/space/src/users.rs.
+
+pub const SAME: u32 = 4294967295u32
+
+@derive(Copy, Eq)
+pub struct Ids {
+    real: u32 = 0,
+    effective: u32 = 0,
+    saved: u32 = 0,
+    files: u32 = 0,
+}
+
+pub fn Ids.all(id: u32) -> Ids {
+    Ids { real: id, effective: id, saved: id, files: id }
+}
+
+priv fn Ids.has(ids: Ids, id: u32) -> bool {
+    ids.real == id || ids.effective == id || ids.saved == id
+}
+
+pub fn Ids.set(mut ids: Ids, id: u32, root: bool) -> bool {
+    if root {
+        ids = Ids.all(id)
+        return true
+    }
+    if ids.has(id) {
+        ids.effective = id
+        ids.files = id
+        return true
+    }
+    false
+}
+
+pub fn Ids.set_two(mut ids: Ids, real: u32, effective: u32, root: bool) -> bool {
+    let before = ids
+    if !root && ((real != SAME && real != ids.real && real != ids.effective) || (effective != SAME && !ids.has(effective))) {
+        return false
+    }
+    if real != SAME { ids.real = real }
+    if effective != SAME { ids.effective = effective }
+    if real != SAME || (effective != SAME && effective != before.real) {
+        ids.saved = ids.effective
+    }
+    ids.files = ids.effective
+    true
+}
+
+pub fn Ids.set_files(mut ids: Ids, id: u32, root: bool) -> u32 {
+    let before = ids.files
+    if id != SAME && (root || ids.has(id) || id == ids.files) {
+        ids.files = id
+    }
+    before
+}
+
+test "user id transitions follow Linux root and non-root rules" {
+    let ids = Ids.all(0)
+    assert ids.set(1000, true)
+    assert ids == Ids.all(1000)
+    assert !ids.set(0, false)
+    assert ids.set_two(SAME, 1000, false)
+    assert ids.set_files(1000, false) == 1000
+}

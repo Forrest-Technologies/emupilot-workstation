@@ -1,0 +1,222 @@
+namespace workstation
+
+priv fn log_tail(bytes: [u8], lines: u64 = 500) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    let end = text.len()
+    if end > 0 && text.byte(end-1) == 10 { end -= 1 }
+    let start = end
+    let count: u64 = 1
+    while start > 0 {
+        if text.byte(start-1) == 10 {
+            if count == lines { break }
+            count += 1
+        }
+        start -= 1
+    }
+    let result = ""
+    let pos = start
+    for i in start..end {
+        if text.byte(i) == 13 && i+1 < text.len() && text.byte(i+1) == 10 {
+            result.push(text[pos..i])
+            pos = i+1
+        }
+    }
+    result.push(text[pos..end])
+    result
+}
+
+// On desktop the log name is shared by every configuration in a folder.
+// Check the folder again at disclosure, including configurations not in the UI.
+priv fn owns_log(q: AgentRequest) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let folder = emupilot.parent_dir(q.path)
+    let configs = emupilot.configurations(folder, 0)
+    if configs.len() != 1 || std.text.from_utf8_lossy(configs[0]) != q.path { return false }
+    let current = read_machine(q.path) ?? { return false }
+    current.path == q.path && current.name == q.name && current.id == q.machine
+}
+
+// Read the requested lines without loading the entire log. One extra
+// newline accounts for a trailing terminator. Cap the reply, not the file.
+priv fn read_tail(path: str, header: str, lines: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    let meta = std.sys.Fs.stat_fd(file)?
+    if meta.kind != .File { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    let start = meta.len
+    let count: u64 = 0
+    let block = std.bytes.Bytes.new()
+    while start > 0 && count <= lines {
+        let n = std.num.min(65536, start)
+        start -= n
+        block.clear()
+        if std.sys.Fs.read_at(file, start, n, mut block)? != n { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+        // A final line without a terminator already counts as one line.
+        if start + n == meta.len && block.view_of()[n-1] != 10 { count += 1 }
+        for b in block.view_of() { if b == 10 { count += 1 } }
+        if meta.len - start > 8454144 { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    }
+    let bytes = std.bytes.Bytes.new()
+    if start == 0 { bytes.push_bytes(header) }
+    let size = meta.len-start
+    if size > 0 && std.sys.Fs.read_at(file, start, size, mut bytes)? != size {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    log_tail(bytes.view_of(), lines)
+}
+
+struct UsageJob {
+    directory: str = "",
+    request: Option<emupilot.UsageRequest> = .None,
+    working: bool = false,
+    done: bool = false,
+    deadline: u64 = 0,
+    results: Vec<str> = [],
+    disks: Vec<emupilot.DiskChoice> = [],
+}
+
+fn answer_resource(s: State, mut client: Conversation, reply: str, mut sessions: Vec<Live>, mut screen: ScreenJob, mut usage: UsageJob, now: u64, measured: bool = false) -> str needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let .Some(q) = client.approved.take() else { return reply.clone() }
+    let uri = std.json.encode(q.uri)
+    let fields = ""
+    let settings = q.part == "settings"
+    let content = ""
+    if settings {
+        for m in s.machines {
+            if m.id == q.machine && m.path == q.path && m.name == q.name {
+                if !measured && !m.disks.is_empty() && s.qemu_dir.starts_with("/") {
+                    if usage.working { return tool_failure(q.rpc_id, "Disk inspection is busy.") }
+                    usage.working = true
+                    usage.directory = s.qemu_dir.clone()
+                    usage.deadline = now + 10000000000
+                    usage.disks = m.disks.clone()
+                    usage.request = .Some(emupilot.UsageRequest { folder: emupilot.parent_dir(m.path),
+                        disks: m.disks.clone(), qemu: emupilot.Qemu { directory: s.qemu_dir.clone() } })
+                    client.measuring = .Some(move q)
+                    return ""
+                }
+                let metrics = if measured { usage.results.clone() } else { [] }
+                if measured && (usage.disks != m.disks || usage.directory != s.qemu_dir) { return tool_failure(q.rpc_id, "The disks have changed.") }
+                if measured && metrics.len() != usage.disks.len() { return tool_failure(q.rpc_id, "Disk inspection timed out.") }
+                let details = mcp_details(m, sessions, metrics) ?? ""
+                if !details.is_empty() { content = "{\"type\":\"text\",\"text\":${std.json.encode(details)}}" }
+                break
+            }
+        }
+        if content.is_empty() { return tool_failure(q.rpc_id, "Cannot read machine settings.") }
+        if q.lines == 0 { return mcp_complete(q.rpc_id, "\"content\":[$content],\"isError\":false") }
+    }
+    if q.part == "log" || settings {
+        let path = "${emupilot.parent_dir(q.path)}/emupilot-workstation.log"
+        let header = ""
+        for session in sessions {
+            if session.vm.path == q.path {
+                header = session.vm.log_header.clone()
+                path = "${session.vm.directory}/errors"
+                break
+            }
+        }
+        if header.is_empty() && !owns_log(q) {
+            if settings { return tool_failure(q.rpc_id, "Cannot identify a unique machine for this log.") }
+            return read_error(q.rpc_id, q.uri, "Cannot identify a unique machine for this log.")
+        }
+        let contents = match try read_tail(path, header, if settings { q.lines } else { 500 }) {
+            .Ok(data) => data,
+            .Err(err) => {
+                if !(err.kind is .NotFound) {
+                    if settings { return tool_failure(q.rpc_id, "The log is too large or unreadable.") }
+                    return read_error(q.rpc_id, q.uri, "The log is too large or unreadable.")
+                }
+                ""
+            },
+        }
+        if settings {
+            let tail = if contents.is_empty() { "The log is empty." } else { contents.clone() }
+            return mcp_complete(q.rpc_id, "\"content\":[$content,{\"type\":\"text\",\"text\":${std.json.encode(tail)}}],\"isError\":false")
+        }
+        fields = "\"mimeType\":\"text/plain\",\"text\":${std.json.encode(contents)}"
+    } else {
+        for i in 0..sessions.len() {
+            if sessions[i].vm.path != q.path { continue }
+            if !screen.directory.is_empty() { return read_error(q.rpc_id, q.uri, "The screen is busy.") }
+            let directory = sessions[i].vm.directory.clone()
+            let path = "$directory/mcp-screen.ppm"
+            if (try std.sys.Fs.lstat(path)) is .Ok(_) { return read_error(q.rpc_id, q.uri, "The screen is not ready.") }
+            sessions[i].vm.screenshot(path, true) ?? { return read_error(q.rpc_id, q.uri, "The screen is not ready.") }
+            screen.directory = move directory
+            screen.deadline = now + 10000000000
+            client.screen = .Some(move q)
+            return ""
+        }
+        return read_error(q.rpc_id, q.uri, "The virtual machine is not powered on. Start it with set_power.")
+    }
+    mcp_complete(q.rpc_id, "\"contents\":[{\"uri\":$uri,$fields}],\"ttlMs\":0,\"cacheScope\":\"private\"")
+}
+
+test "Agent log follows Rust line boundaries and retains the requested lines" {
+    assert log_tail("a\r\n雪\n\n") == "a\n雪\n"
+    assert log_tail("x\r") == "x\r"
+    let big = "skip\n"
+    for i in 0..500 { big.push("$i\n") }
+    let tail = log_tail(big)
+    assert tail.starts_with("0\n") && tail.ends_with("499")
+}
+
+// Keep the slot until QEMU or the worker finishes even if the client leaves.
+struct ScreenJob {
+    directory: str = "",
+    deadline: u64 = 0,
+    encode: bool = false,
+    encoding: bool = false,
+    done: bool = false,
+    result: str = "",
+}
+
+fn ScreenJob.poll(mut job: ScreenJob, mut sessions: Vec<Live>, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    if job.directory.is_empty() || job.encoding || job.done { return }
+    for i in 0..sessions.len() {
+        if sessions[i].vm.directory != job.directory { continue }
+        if !sessions[i].vm.ports.captured { return }
+        sessions[i].vm.ports.capture = 0
+        if sessions[i].vm.ports.failed || now >= job.deadline {
+            emupilot.cleanup("${job.directory}/mcp-screen.ppm")
+            job.done = true
+        } else { job.encode = true }
+        return
+    }
+    job.done = true
+}
+
+fn screen_response(s: State, q: AgentRequest, sessions: Vec<Live>, job: ScreenJob) -> str {
+    if s.permissions_epoch != q.generation || !s.agents.enabled || s.agents.decide(.Operate, q.machine) == .Deny {
+        return read_error(q.rpc_id, q.uri, "Permission was not granted.")
+    }
+    for m in s.machines {
+        if m.id != q.machine || m.path != q.path || m.name != q.name { continue }
+        for session in sessions {
+            if session.vm.directory == job.directory && session.vm.path == q.path && !job.result.is_empty() {
+                let uri = std.json.encode(q.uri)
+                let fields = "\"mimeType\":\"image/png\",\"blob\":\"${job.result}\""
+                return mcp_complete(q.rpc_id, "\"contents\":[{\"uri\":$uri,$fields}],\"ttlMs\":0,\"cacheScope\":\"private\"")
+            }
+        }
+    }
+    read_error(q.rpc_id, q.uri, "The screen is not ready.")
+}
+
+test "A disk deadline between two images cannot return partial settings" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = State { qemu_dir: "/tools" }
+        let disks: Vec<emupilot.DiskChoice> = [emupilot.DiskChoice { id: "a", file: "first.raw", packed: false },
+            emupilot.DiskChoice { id: "b", file: "second.raw", packed: false }]
+        s.machines.push(Machine { id: "1", path: "/one", name: "Studio", status: "", disks: disks.clone() })
+        let usage = UsageJob { directory: "/tools", disks: move disks, working: true, done: true, results: [",\"size_gb\":1"] }
+        let c = Conversation {}
+        c.approved = .Some(AgentRequest { ticket: 1, generation: s.permissions_epoch, caller: "Test", machine: "1",
+            name: "Studio", path: "/one", uri: "", rpc_id: "8", until: 0, part: "settings" })
+        let sessions = Vec.new<Live>()
+        defer sessions.drain_with { move live => live.close() }
+        let screen = ScreenJob {}
+        let result = answer_resource(s, mut c, "", mut sessions, mut screen, mut usage, 1, true)
+        assert result.contains("Disk inspection timed out.") && !result.contains("size_gb")
+    }
+}

@@ -1,0 +1,561 @@
+namespace emupilot
+
+// One-shot calls own their buffers and use no shared scratch space or codec state.
+pub shareable extern service Encoder {
+    @target(os: "macos")
+    fn apple(mut output: [u8], input: [u8], @ptr scratch: Option<[u8]>, algorithm: u32) -> u64 = "compression_encode_buffer"
+    @target(os: "linux")
+    fn encode(quality: i32, window: i32, mode: i32, size: u64, @ptr input: [u8], mut count: u64, @ptr mut output: [u8]) -> i32 = "BrotliEncoderCompress"
+}
+
+// Store a block verbatim if compression costs space or fails verification.
+priv fn pack_bytes(raw: [u8], mut output: Vec<u8>, mut check: Vec<u8>) -> u64 needs { Encoder, Decoder } {
+    let n = output.len()
+    if std.os.linux() {
+        if Encoder.encode(5, 18, 0, raw.len(), raw, mut n, mut output) != 1 { return 0 }
+    } else {
+        n = Encoder.apple(mut output, raw, .None, 0xb02)
+        // A standalone 128 KiB block fits an 18-bit window. For the four-bit
+        // WBITS encoding, narrowing a larger window preserves the bit alignment
+        // and every available backward distance. Verify the entire decode below.
+        if n > 0 && output[0] & 1 != 0 && output[0] & 15 > 3 {
+            output[0] = (output[0] & 240) | 3
+        }
+    }
+    if n == 0 || n >= raw.len() || !packed_window(output[0]) { return 0 }
+    if !decode_packed(output[0..n], mut check) { return 0 }
+    for i in 0..raw.len() { if raw[i] != check[i] { return 0 } }
+    n
+}
+
+priv fn pack_raw(input: str, target: str, size: u64, ranges: str, previous: Vec<u8> = [], generation: u64 = 1, stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> str
+    needs { std.sys.Fs, std.sys.Random, Decoder, Encoder }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, std.json.Bad } {
+    if size == 0 || size > 35184372088832 { fail std.Malformed { at: size } }
+    let source = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let file = std.sys.Fs.open(target, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    let index = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    scratch.resize(131072, 0)
+    let output = scratch.into_vec()
+    let verify = std.bytes.Bytes.new()
+    verify.resize(131073, 0)
+    let check = verify.into_vec()
+    let offset: u64 = 8192
+    let next: u64 = 0
+    let cursor = std.json.Cursor.new(ranges)
+    let covered: u64 = 0
+    while cursor.next_elem()? is .Some(range) {
+        let start = range.field("start")?.as_u64()?
+        let length = range.field("length")?.as_u64()?
+        if start != covered || length == 0 || length > size - start { fail std.Malformed { at: start } }
+        covered += length
+        if range.field("zero")?.as_bool()? { continue }
+        next = std.num.max(next, start / 131072)
+        while next * 131072 < covered {
+            if stop.load(.Acquire) { fail std.Malformed { at: next } }
+            let block = next
+            next += 1
+            let data = std.bytes.Bytes.new()
+            let count = std.num.min(size - block * 131072, 131072)
+            if std.sys.Fs.read_at(source, block * 131072, count, mut data)? != count { fail std.Malformed { at: block } }
+            data.resize(131072, 0)
+            let zero = for byte in data.view_of() { if byte != 0 { break false } } else { true }
+            if zero { continue }
+            let n = pack_bytes(data.view_of(), mut output, mut check)
+            let stored = if n == 0 { data.view_of() } else { output[0..n] }
+            if std.sys.Fs.write_at(file, offset, stored)? != stored.len() { fail std.Malformed { at: offset } }
+            index.push_u64_le(block)
+            index.push_u64_le(offset)
+            index.push_u32_le(stored.len().to_u32())
+            index.push_u32_le(std.hash.crc32(stored))
+            offset += stored.len()
+        }
+    }
+    if covered != size { fail std.Malformed { at: covered } }
+    if index.len() > 0 && std.sys.Fs.write_at(file, offset, index.view_of())? != index.len() { fail std.Malformed { at: offset } }
+    let id = std.sys.Random.bytes(16)?
+    id[6] = (id[6] & 15) | 64
+    id[8] = (id[8] & 63) | 128
+    if !previous.is_empty() {
+        if previous.len() != 16 { fail std.Malformed { at: 16 } }
+        for i in 0..16 { id[i] = previous[i] }
+    }
+    let header = std.bytes.Bytes.new()
+    header.push_u64_le(0x4b53494452425045)
+    header.push_u32_le(1)
+    header.push_u32_le(131072)
+    for i in 0..16 { header.push_byte(id[i]) }
+    header.push_u64_le(generation)
+    header.push_u64_le(size)
+    header.push_u64_le(offset)
+    header.push_u64_le(index.len())
+    header.push_u32_le(std.hash.crc32(index.view_of()))
+    header.resize(76, 0)
+    let crc = std.hash.crc32(header.view_of())
+    header.push_u32_le(crc)
+    header.resize(8192, 0)
+    if std.sys.Fs.write_at(file, 0, header.view_of())? != 8192 { fail std.Malformed { at: 0 } }
+    std.sys.Fs.sync(file, .Stable)?
+    std.text.to_hex(id)
+}
+
+test "Brotli writer verifies a complete block and falls back when storage is too small" {
+    provide { Encoder, Decoder } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.resize(131072, 37)
+        let raw = bytes.into_vec()
+        let scratch = std.bytes.Bytes.new()
+        scratch.resize(131072, 0)
+        let output = scratch.into_vec()
+        let verify = std.bytes.Bytes.new()
+        verify.resize(131073, 0)
+        let check = verify.into_vec()
+        let n = pack_bytes(raw, mut output, mut check)
+        assert n > 0 && n < 131072 && packed_window(output[0])
+        for i in 0..131072 { assert check[i] == 37 }
+        let small: Vec<u8> = [0]
+        assert pack_bytes(raw, mut small, mut check) == 0
+    }
+}
+
+// The overlay may grow beyond the imported base. Encode only the source
+// capacity, so unused space in a new machine does not inflate its base.
+priv fn pack_import(source: str, target: str, disk: str, minimum: u64, qemu: Qemu)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Encoder, Decoder }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.os.Errno } {
+    let format = source_format(source)?
+    if format == "dependent" { fail std.Malformed { at: 0 } }
+    let info = image_command(["info", "--output=json", "-f", format.clone(), source.clone()], qemu)?
+    let root = std.json.Cursor.new(info)
+    if root.get_field("backing-filename")?.is_some() { fail std.Malformed { at: 0 } }
+    let size = root.field("virtual-size")?.as_u64()?
+    let raw = "${parent_dir(target)}/.${new_uuid()?}.raw"
+    defer cleanup(raw)
+    let _ = image_command(["convert", "-O", "raw", "-f", format.clone(), source.clone(), raw.clone()], qemu)?
+    cover_raw(raw, size, target, disk, minimum, qemu)?
+}
+
+priv fn cover_raw(raw: str, size: u64, target: str, disk: str, minimum: u64, qemu: Qemu, previous: Vec<u8> = [], generation: u64 = 1, stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, Encoder, Decoder }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.os.Errno } {
+    let ranges = image_command(["map", "--output=json", "-f", "raw", raw.clone()], qemu)?
+    let key = pack_raw(raw, target, size, ranges, previous, generation, stop)?
+    let base = packed_image(target)?
+    if base.size != size || base.key != key { fail std.Malformed { at: 0 } }
+    let backing = "nbd+unix:///$key?socket=emupilot.sock"
+    let capacity = std.num.max(minimum, size)
+    let _ = image_command(["create", "-q", "-u", "-f", "qcow2", "-b", backing, "-F", "raw", disk.clone(), "$capacity"], qemu)?
+}
+
+// Replace a standalone QCOW2 overlay only after conversion and sync succeed.
+// The old inode remains reachable until the machine file is durable.
+priv fn conversion_private(folder: str, machine: str, file: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let listing = std.sys.Fs.list_lossless(folder)?
+    if !listing.invalid.is_empty() { return false }
+    for entry in listing.entries {
+        let path = "$folder/${entry.name}"
+        if path == machine || entry.name == file { continue }
+        let meta = std.sys.Fs.lstat(path)?
+        if meta.kind == .Symlink { return false }
+        if meta.kind != .File { continue }
+        if vm_filename(entry.name) && config_uses_base(path, file)? { return false }
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let header = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd, 0, 20, mut header)?
+        if n < 4 || le32(header.view_of(), 0) != 0xfb494651 { continue }
+        if n < 20 { return false }
+        let offset = std.bytes.load_u64_be(header.view_of(), 8)
+        let size = std.bytes.load_u32_be(header.view_of(), 16).to_u64()
+        if offset == 0 && size == 0 { continue }
+        if offset < 72 || offset > 2097152 || size == 0 || size > 1023 { return false }
+        header.clear()
+        if std.sys.Fs.read_at(fd, offset, size, mut header)? != size { return false }
+        let name = std.text.from_utf8_slice(header.view_of())?
+        if name.starts_with("nbd+unix:///") { continue }
+        if !snap_local(name) || std.text.lower(name) == std.text.lower(file) { return false }
+    }
+    true
+}
+
+priv fn conversion_config(config: str, disk: DiskChoice, base: str, replacement: Option<str> = .None) -> str fails { std.Malformed, std.json.Bad } {
+    let changed = Vec.new<str>()
+    for item in snap_items(config, "disks")? {
+        if snap_id(item)? != disk.id {
+            if std.text.lower(snap_text(item, "file")?) == std.text.lower(disk.file) { fail std.Malformed { at: 0 } }
+            changed.push(item.clone())
+            continue
+        }
+        let cursor = std.json.Cursor.new(item)
+        let fields = Vec.new<str>()
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if key == "compressed" { continue }
+            if key == "file" && replacement is .Some(file) {
+                fields.push("\"file\":${std.json.encode(file)}")
+                continue
+            }
+            let raw = std.text.from_utf8_slice(field.value.raw()?)?
+            fields.push("${std.json.encode(key)}:$raw")
+        }
+        if !base.is_empty() { fields.push("\"compressed\":${std.json.encode(base)}") }
+        changed.push("{${std.text.join(fields, ",")}}")
+    }
+    snap_set(config, "disks", snap_array(changed))?
+}
+
+// Unlike sync_dir, a stable descriptor flush reports unsupported
+// filesystems. Never discard the previous guest data without a barrier.
+priv fn sync_conversion_dir(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Fs.open(folder, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move dir)
+    std.sys.Fs.sync(dir, .Stable)?
+}
+
+priv fn remove_conversion_base(folder: str, base: str, key: str, identity: Option<std.sys.FileId>)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let id = identity ?? { return }
+    if !(unused_base(folder, base, key) ?? false) { return }
+    let dir = std.os.DirFd.open_dir_nofollow(folder) ?? { return }
+    defer dir.close_quiet()
+    let meta = dir.fstatat(base, std.os.AT_SYMLINK_NOFOLLOW) ?? { return }
+    if std.sys.stat_dev(meta) == id.dev && std.sys.stat_ino(meta) == id.low {
+        if (try dir.unlink_at(base, 0)).is_err() { std.sys.Stdio.eprintln("Could not remove $folder/$base") }
+    }
+}
+
+priv fn free_disk_name(folder: str, stem: str, extension: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let candidate = "$stem.$extension"
+    if !snap_local(candidate) { fail std.Malformed { at: 0 } }
+    let number: u64 = 2
+    while std.sys.Fs.exists("$folder/$candidate")? {
+        candidate = "$stem-$number.$extension"
+        number += 1
+    }
+    move candidate
+}
+
+// For external and non-QCOW2 disks publish two new files. The old
+// configuration and source remain usable until the atomic settings save.
+priv fn compress_copy(path: str, config: str, disk: DiskChoice, qemu: Qemu) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, Encoder, Decoder }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.json.Bad } {
+    let folder = parent_dir(path)
+    let local = snap_local(disk.file)
+    if !local && (!disk.file.starts_with("/") || disk.file.contains("\x00")) { return "Choose a local disk or an absolute path." }
+    let source = if local { "$folder/${disk.file}" } else { disk.file.clone() }
+    let source_dir = parent_dir(source)
+    let parts = source.split("/")
+    let name = parts[parts.len() - 1]
+    let before = std.sys.Fs.lstat(source)?
+    let depth: u64 = 0
+    let format = disk_format(name)
+    if before.kind != .File || inspect_chain(source_dir, name, "", mut depth)? != format || depth != 0 {
+        return "Choose a standalone disk."
+    }
+    let stem = snap_stem(name)
+    let file = free_disk_name(folder, stem, "qcow2")?
+    let base = free_disk_name(folder, stem, "brimg")?
+    let next = conversion_config(config, disk, base, .Some(file.clone()))?
+    if !problems(next)?.is_empty() || next.len() > 16777216 { return "Cannot save the converted disk settings." }
+    let dir = "$folder/.convert-${new_uuid()?}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let output = "$dir/new.qcow2"
+    let packed = "$dir/new.brimg"
+    let raw = "$dir/data.raw"
+    defer {
+        cleanup(raw)
+        cleanup(output)
+        cleanup(packed)
+        if (try std.os.rmdir(dir)).is_err() { std.sys.Stdio.eprintln("Could not remove $dir") }
+    }
+    let size = copy_image(source_dir, name, raw, false, qemu, true, true)?
+    cover_raw(raw, size, packed, output, 0, qemu)?
+    let fd = std.sys.Fs.open(output, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+    let current = std.sys.Fs.lstat(source)?
+    if current.kind != .File || before.file_id().is_none() || current.file_id() != before.file_id() ||
+        current.len != before.len || current.modified.ns != before.modified.ns || snap_read(path)? != config {
+        return "The disk or machine changed during conversion."
+    }
+    let identity = std.sys.Fs.lstat(packed)?.file_id()
+    let key = packed_image(packed)?.key
+    let output_id = std.sys.Fs.lstat(output)?.file_id()
+    std.os.link(packed, "$folder/$base")?
+    let saved = false
+    defer {
+        if !saved { remove_conversion_base(folder, base, key, identity) }
+    }
+    std.os.link(output, "$folder/$file")?
+    sync_conversion_dir(folder)?
+    let issue = snap_save(path, config, next)
+    if !issue.is_empty() {
+        let overlay = std.sys.Fs.lstat("$folder/$file")?
+        if output_id.is_some() && overlay.file_id() == output_id && (conversion_private(folder, path, file) ?? false) &&
+            !(config_uses_base(path, file) ?? true) { cleanup("$folder/$file") }
+        return issue
+    }
+    saved = true
+    sync_conversion_dir(folder)?
+    if local && (conversion_private(folder, path, name) ?? false) && !(config_uses_base(path, name) ?? true) {
+        let final_meta = std.sys.Fs.lstat(source) ?? { return "" }
+        if final_meta.file_id() == before.file_id() && final_meta.len == before.len &&
+            final_meta.modified.ns == before.modified.ns { cleanup(source) }
+    }
+    ""
+}
+
+priv fn replace_overlay(path: str, config: str, disk: DiskChoice, qemu: Qemu) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.json.Bad } {
+    let folder = parent_dir(path)
+    let file = disk.file
+    if !disk.packed && (!snap_local(file) || disk_format(file) != "qcow2") {
+        return compress_copy(path, config, disk, qemu)?
+    }
+    if !snap_local(file) || disk_format(file) != "qcow2" { return "Choose a local QCOW2 disk." }
+    let original = "$folder/$file"
+    let before = std.sys.Fs.lstat(original)?
+    if before.kind != .File || !conversion_private(folder, path, file)? { return "The disk may be shared with another machine." }
+    let dir = "$folder/.convert-${new_uuid()?}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let output = "$dir/new.qcow2"
+    let backup = "$dir/original.qcow2"
+    let packed = "$dir/new.brimg"
+    let preserve = false
+    defer {
+        if !preserve {
+            cleanup(output)
+            cleanup(backup)
+            cleanup(packed)
+            if (try std.os.rmdir(dir)).is_err() { std.sys.Stdio.eprintln("Could not remove $dir") }
+        }
+    }
+    let base = ""
+    let base_id: Option<std.sys.FileId> = .None
+    let base_key = ""
+    let published = false
+    defer {
+        if published && !preserve { remove_conversion_base(folder, base, base_key, base_id) }
+    }
+    if disk.packed {
+        let source = packed_source(folder, disk, "")?
+        if source.depth != 1 { return "The disk has additional backing layers." }
+        base_id = std.sys.Fs.lstat("$folder/${disk.base}")?.file_id()
+        base_key = source.key.clone()
+        let _ = export_disk(folder, disk, output, false, qemu)?
+    } else {
+        let depth: u64 = 0
+        if inspect_chain(folder, file, "", mut depth)? != "qcow2" || depth != 0 { return "The disk of a linked clone cannot be compressed." }
+        let stem = snap_stem(file)
+        base = free_disk_name(folder, stem, "brimg")?
+        pack_import(original, packed, output, 0, qemu)?
+        base_id = std.sys.Fs.lstat(packed)?.file_id()
+        base_key = packed_image(packed)?.key
+    }
+    let next = conversion_config(config, disk, base)?
+    if !problems(next)?.is_empty() || next.len() > 16777216 { return "Cannot save the converted disk settings." }
+    let fd = std.sys.Fs.open(output, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+    let current = std.sys.Fs.lstat(original)?
+    if current.kind != .File || before.file_id().is_none() ||
+        current.file_id() != before.file_id() || current.len != before.len || current.modified.ns != before.modified.ns ||
+        snap_read(path)? != config || !conversion_private(folder, path, file)? {
+        return "The disk or machine changed during conversion."
+    }
+    std.os.link(original, backup)?
+    if !disk.packed {
+        std.os.link(packed, "$folder/$base")?
+        published = true
+        sync_conversion_dir(folder)?
+    }
+    std.sys.Fs.rename(output, original)?
+    sync_conversion_dir(folder)?
+    let issue = snap_save(path, config, next)
+    if !issue.is_empty() {
+        if (try std.sys.Fs.rename(backup, original)).is_err() {
+            preserve = true
+            return "Could not restore the original disk. It is saved at $backup."
+        }
+        return issue
+    }
+    published = false
+    sync_conversion_dir(folder)?
+    if disk.packed { remove_conversion_base(folder, disk.base, base_key, base_id) }
+    ""
+}
+
+pub fn convert_disk(path: str, expected: str, requested: DiskChoice, qemu: Qemu = Qemu {}) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder } {
+    let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
+    let .Some(lock) = move guard else { return "The virtual machine is already powered on." }
+    defer lock.release()
+    let correction = reconcile_conversion(path, expected) ?? { return "Could not check the disk configuration." }
+    if !correction.is_empty() { return correction }
+    let config = snap_read(path) ?? { return "Cannot read the machine file." }
+    let problem = check_identity(config, expected)
+    if !problem.is_empty() { return problem }
+    if !(problems(config) ?? "invalid").is_empty() { return "Check the machine settings before converting a disk." }
+    let tree = snap_field(config, "snapshots", "{}") ?? { return "Cannot read snapshots." }
+    let items = snap_items(tree, "items") ?? { return "Cannot read snapshots." }
+    if !items.is_empty() || (snap_field(config, "saved_state", "null") ?? "") != "null" {
+        return "The virtual machine must be powered off and have no snapshots."
+    }
+    let disks = export_choices(config) ?? { return "Cannot read the machine disks." }
+    for disk in disks {
+        if disk.id == requested.id && disk.file == requested.file && disk.packed == requested.packed && disk.base == requested.base {
+            let resolved = std.sys.Fs.resolve(path) ?? { return "Cannot locate the machine file." }
+            return replace_overlay(resolved, config, disk, qemu) ?? "Could not convert the disk. Check the files and available space."
+        }
+    }
+    "The disk changed. Reopen the machine."
+}
+
+
+// A conversion may have replaced the overlay before its configuration
+// was saved. Infer only the two unambiguous, direct transitions.
+priv fn corrected_base(folder: str, disk: DiskChoice) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "$folder/${disk.file}"
+    if std.sys.Fs.lstat(path)?.kind != .File { return disk.base.clone() }
+    if disk.packed {
+        let depth: u64 = 0
+        if snap_local(disk.base) && std.text.lower(disk.base).ends_with(".brimg") &&
+            inspect_chain(folder, disk.file, "", mut depth)? == "qcow2" && depth == 0 { return "" }
+        return disk.base.clone()
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, 20, mut data)? != 20 || le32(data.view_of(), 0) != 0xfb494651 ||
+        std.bytes.load_u64_be(data.view_of(), 8) == 0 { return "" }
+    let listing = std.sys.Fs.list_lossless(folder)?
+    if !listing.invalid.is_empty() { return "" }
+    let found = ""
+    for item in listing.entries {
+        if !snap_local(item.name) || !std.text.lower(item.name).ends_with(".brimg") { continue }
+        let candidate = DiskChoice { id: disk.id.clone(), file: disk.file.clone(), packed: true, base: item.name.clone() }
+        let source = packed_source(folder, candidate, "") ?? { continue }
+        if source.depth != 1 || !found.is_empty() || !unused_base(folder, item.name, source.key, .Some(disk.file.clone()))? { return "" }
+        found = item.name.clone()
+    }
+    found
+}
+
+// Called with the machine lock. A missing base or a nonlocal chain is
+// never repaired by guessing. No disk is removed during reconciliation.
+fn reconcile_conversion(path: str, expected: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let original = snap_read(path)?
+    if !check_identity(original, expected).is_empty() || !problems(original)?.is_empty() ||
+        snap_field(original, "saved_state", "null")? != "null" ||
+        !snap_items(snap_field(original, "snapshots", "{}")?, "items")?.is_empty() { return "" }
+    let folder = parent_dir(path)
+    let config = original.clone()
+    for disk in export_choices(original)? {
+        if !snap_local(disk.file) || disk_format(disk.file) != "qcow2" { continue }
+        let base = corrected_base(folder, disk) ?? { continue }
+        if base != disk.base {
+            let next = conversion_config(config, disk, base)?
+            config = move next
+        }
+    }
+    if config == original { return "" }
+    if !problems(config)?.is_empty() { return "Cannot reconcile the converted disk." }
+    snap_save(path, original, config)
+}
+
+// Keep the same backing address so either overlay is valid after the
+// base is replaced. The new base already includes every guest write.
+priv fn fold_overlay(path: str, config: str, disk: DiskChoice, qemu: Qemu, stop: std.sync.Atomic<bool>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.json.Bad } {
+    let folder = parent_dir(path)
+    let source = packed_source(folder, disk, "")?
+    if source.depth != 1 || !conversion_private(folder, path, disk.file)? { return "" }
+    for other in export_choices(config)? {
+        if other.id != disk.id && (std.text.lower(other.file) == std.text.lower(disk.file) ||
+            std.text.lower(other.base) == std.text.lower(disk.base)) { return "Another disk uses the same compressed file." }
+    }
+    if !unused_base(folder, disk.base, source.key, .Some(disk.file.clone()), .Some(path.clone()))? {
+        return "Another disk may depend on the compressed base."
+    }
+    let original = "$folder/${disk.file}"
+    let before = std.sys.Fs.lstat(original)?
+    let base = std.sys.Fs.lstat(source.path)?
+    let image = packed_image(source.path)?
+    if image.generation == 18446744073709551615u64 { fail std.Malformed { at: 32 } }
+    let dir = "$folder/.fold-${new_uuid()?}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let output = "$dir/new.qcow2"
+    let packed = "$dir/new.brimg"
+    let raw = "$dir/data.raw"
+    defer {
+        cleanup(raw)
+        cleanup(output)
+        cleanup(packed)
+        if (try std.os.rmdir(dir)).is_err() { std.sys.Stdio.eprintln("Could not remove $dir") }
+    }
+    if stop.load(.Acquire) { return "" }
+    let size = export_disk(folder, disk, raw, false, qemu, true, stop)?
+    if stop.load(.Acquire) { return "" }
+    cover_raw(raw, size, packed, output, 0, qemu, image.id, image.generation + 1, stop)?
+    if packed_image(packed)?.key != source.key { fail std.Malformed { at: 16 } }
+    let fd = std.sys.Fs.open(output, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+    if snap_read(path)? != config || !conversion_private(folder, path, disk.file)? ||
+        !unused_base(folder, disk.base, source.key, .Some(disk.file.clone()), .Some(path.clone()))? {
+        return "The disk or machine changed while compressing guest writes."
+    }
+    let current = std.sys.Fs.lstat(original)?
+    let backing = std.sys.Fs.lstat(source.path)?
+    if before.file_id().is_none() || current.file_id() != before.file_id() || current.len != before.len ||
+        current.modified.ns != before.modified.ns || base.file_id().is_none() || base.file_id() != backing.file_id() ||
+        base.len != backing.len || base.modified.ns != backing.modified.ns {
+        return "The disk changed while compressing guest writes."
+    }
+    if stop.load(.Acquire) { return "" }
+    std.sys.Fs.rename(packed, source.path)?
+    sync_conversion_dir(folder)?
+    std.sys.Fs.rename(output, original)?
+    sync_conversion_dir(folder)?
+    ""
+}
+
+pub fn store_changes(path: str, expected: str, qemu: Qemu = Qemu {}, stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder } {
+    let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
+    let .Some(lock) = move guard else { return "" }
+    defer lock.release()
+    let correction = reconcile_conversion(path, expected) ?? { return "Could not check the disk configuration." }
+    if !correction.is_empty() { return correction }
+    let config = snap_read(path) ?? { return "Cannot read the machine file." }
+    let problem = check_identity(config, expected)
+    if !problem.is_empty() { return problem }
+    if !(problems(config) ?? "invalid").is_empty() { return "Check the machine settings before compressing changes." }
+    let tree = snap_field(config, "snapshots", "{}") ?? { return "Cannot read snapshots." }
+    let items = snap_items(tree, "items") ?? { return "Cannot read snapshots." }
+    if !items.is_empty() || (snap_field(config, "saved_state", "null") ?? "") != "null" { return "" }
+    let folder = parent_dir(path)
+    let disks = export_choices(config) ?? { return "Cannot read the machine disks." }
+    for disk in disks {
+        if !disk.packed || !snap_local(disk.file) || !snap_local(disk.base) { continue }
+        let meta = std.sys.Fs.lstat("$folder/${disk.file}") ?? { continue }
+        if meta.kind != .File || meta.len < 4194304 { continue }
+        if stop.load(.Acquire) { return "" }
+        let issue = fold_overlay(path, config, disk, qemu, stop) ?? {
+            if stop.load(.Acquire) { return "" }
+            return "Could not compress changes. Guest data remains on disk."
+        }
+        if !issue.is_empty() { return issue }
+    }
+    ""
+}

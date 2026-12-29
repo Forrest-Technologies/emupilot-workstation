@@ -1,0 +1,423 @@
+namespace emupilot
+
+// Hardware inspection codecs. The Rust hardware module reaches QEMU through sockets and asks it directly; here are
+// the pure parts that decide what goes over the wire and what comes back:
+//
+// - GDB's remote protocol (`gdb.rs`): framing, checksums, why the guest stopped, traps and register packets.
+// - One line for each packet of a recording (`packets.rs`): Ethernet, IP, TCP, UDP, ARP, DNS, TLS and HTTP.
+// - Instructions in words (`code.rs`): how wide code is, lines of a listing, and the system instructions of ARM.
+
+// ---- Numbers as protocols write them -------------------------------------------------------------------
+
+/// A hexadecimal number as `u64::from_str_radix(_, 16)` reads it: nothing else, and nothing too large.
+fn hex_u64(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit = if b >= 48 && b <= 57 { b.to_u64() - 48 }
+            else if b >= 97 && b <= 102 { b.to_u64() - 87 }
+            else if b >= 65 && b <= 70 { b.to_u64() - 55 }
+            else { return .None }
+        if value > 0xfffffffffffffff { return .None }
+        value = value * 16 + digit
+    }
+    .Some(value)
+}
+
+/// A number of up to eight big-endian bytes.
+fn be_number(bytes: [u8], at: u64, width: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..width {
+        if at + i < bytes.len() { value = value << 8 | bytes[at + i].to_u64() }
+    }
+    value
+}
+
+/// Text padded on the left with spaces, as Rust's `{:width$}` writes it.
+fn padded(text: str, width: u64) -> str {
+    let out = ""
+    let i = text.len()
+    while i < width { out.push(" "); i += 1 }
+    out.push(text)
+    out
+}
+
+// ---- GDB's remote protocol -------------------------------------------------------------------------------
+
+/// Why the processors stopped.
+@derive(Copy) pub struct Halt {
+    cpu: u64,
+    /// The address a watched access went to.
+    watched: Option<u64>,
+}
+
+/// What to stop at. `Run` is before the instruction there runs; the others are accesses of `length` bytes.
+@derive(Copy) pub enum Trap {
+    Run,
+    Write { length: u64 },
+    Read { length: u64 },
+    Access { length: u64 },
+}
+
+/// The words that set (`Z`) or remove (`z`) a trap. `instruction` is the length of the shortest instruction.
+fn Trap.words(trap: Trap, address: u64, instruction: u64) -> str {
+    let (kind, length): (u64, u64) = match trap {
+        .Run => (0, instruction),
+        .Write { length } => (2, length),
+        .Read { length } => (3, length),
+        .Access { length } => (4, length),
+    }
+    let kind_text = "$kind"
+    "$kind_text,${std.text.fmt_hex_u64(address, 0)},${std.text.fmt_hex_u64(length, 0)}"
+}
+
+/// The checksum of a packet: the sum of its bytes, as a byte that wraps around.
+fn checksum(words: str) -> u64 {
+    let sum: u64 = 0
+    for i in 0..words.len() { sum = (sum + words.byte(i).to_u64()) & 255 }
+    sum
+}
+
+/// A packet on the wire: `$words#sum`, with the sum as two hexadecimal digits.
+fn frame(words: str) -> str {
+    "$$$words#${std.text.fmt_hex_u64(checksum(words), 2)}"
+}
+
+/// The packet that begins at `data[at]`, without the acknowledgements around it, and where it ends. `None` when
+/// no whole packet is there.
+fn unframe(data: [u8], at: u64) -> Option<(str, u64)> {
+    let start = at
+    while start < data.len() && data[start] != 36 { start += 1 }
+    if start >= data.len() { return .None }
+    let end = start + 1
+    while end < data.len() && data[end] != 35 { end += 1 }
+    if end + 2 >= data.len() { return .None }
+    let sum = hex_u64(std.text.from_utf8_lossy(data[end + 1..end + 3])) ?? { return .None }
+    let words = std.text.from_utf8_lossy(data[start + 1..end])
+    if checksum(words) != sum { return .None }
+    .Some((words, end + 3))
+}
+
+/// The answer `QEMU could not …` when it did not say `OK`. `None` when it did.
+fn refused(answer: str, what: str) -> Option<str> {
+    if answer == "OK" { return .None }
+    if answer.is_empty() { return .Some("QEMU could not $what, it does not support that.") }
+    .Some("QEMU could not $what.")
+}
+
+/// `T05thread:p01.02;watch:ffff800080001000;`
+fn halt(reply: str) -> Halt fails { std.Malformed } {
+    if !reply.starts_with("T") { fail std.Malformed { at: 0 } }
+    let found = Halt { cpu: 0, watched: .None }
+    if reply.len() > 3 {
+        let rest = reply[3..reply.len()].clone()
+        for part in rest.split(";") {
+            let colon = try { std.text.find(part, ":")? } catch { std.NotFound { .. } => { continue } }
+            let name = part[0..colon].clone()
+            let value = part[colon + 1..part.len()].clone()
+            if name == "thread" {
+                let last = match (try std.text.rfind(value, ".")) {
+                    .Ok(dot) => value[dot + 1..value.len()].clone(),
+                    _ => value.clone(),
+                }
+                let number = hex_u64(last) ?? 1
+                found.cpu = if number > 0 { number - 1 } else { 0u64 }
+            } else if name == "watch" || name == "rwatch" || name == "awatch" {
+                found.watched = hex_u64(value)
+            }
+        }
+    }
+    found
+}
+
+/// The hexadecimal value of a register packet, which names a register as 16 digits. It is in the order of the
+/// processor, so the bytes come back the other way around.
+fn register_value(digits: str) -> Option<u64> {
+    if digits.len() != 16 { return .None }
+    let value = hex_u64(digits) ?? { return .None }
+    .Some(std.u64.swap_bytes(value))
+}
+
+/// The digits that set a register from its bytes.
+fn register_digits(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push("${std.text.fmt_hex_u64(b.to_u64(), 2)}") }
+    out
+}
+
+/// The numbers of the system registers in `target.xml`'s companion, by name.
+fn system_registers(document: str) -> Map<str, u64> {
+    let numbers = Map.new<str, u64>()
+    for part in document.split("<reg ") {
+        let name = attribute(part, "name") ?? { continue }
+        let number = attribute(part, "regnum") ?? { continue }
+        if name.is_empty() || number.is_empty() { continue }
+        let parsed = std.num.parse_u64(number) ?? { continue }
+        numbers.insert(name, parsed)
+    }
+    numbers
+}
+
+/// The value of `name="..."` in what follows a `<reg ` tag.
+fn attribute(part: str, name: str) -> Option<str> {
+    let found = std.text.find(part, "$name=\"") ?? { return .None }
+    let start = found + name.len() + 2
+    let end = std.text.find_from(part, "\"", start) ?? { return .None }
+    .Some(part[start..end].clone())
+}
+
+/// One part of a document that `qXfer:features:read:` hands out in pieces, and whether it is the last one.
+/// `None` when QEMU does not say which.
+fn document_part(part: str) -> Option<(str, bool)> {
+    if part.starts_with("l") { return .Some((part[1..part.len()].clone(), true)) }
+    if part.starts_with("m") { return .Some((part[1..part.len()].clone(), false)) }
+    .None
+}
+
+// ---- Packets of a recording --------------------------------------------------------------------------------
+
+/// Describes the packets in a recording as Wireshark uses them: up to `limit` of those whose line contains `filter`.
+fn describe(file: [u8], filter: str, limit: u64) -> Vec<str> fails { std.Malformed } {
+    if file.len() < 24 || std.bytes.load_u32_le(file, 0) != 0xa1b2c3d4 || std.bytes.load_u32_le(file, 20) != 1 {
+        fail std.Malformed { at: 0 }
+    }
+    let wanted = std.text.lower(filter)
+    let lines = Vec.new<str>()
+    let at: u64 = 24
+    let start: Option<f64> = .None
+    while at + 16 <= file.len() {
+        let seconds = std.bytes.load_u32_le(file, at).to_f64()
+        let micros = std.bytes.load_u32_le(file, at + 4).to_f64()
+        let length = std.bytes.load_u32_le(file, at + 8).to_u64()
+        if at + 16 + length > file.len() { break }
+        let time = seconds + micros / 1000000.0
+        let begun = start ?? time
+        let line = "${padded(std.text.fmt_f64_fixed(time - begun, 6), 10)}  ${frame_text(file[at + 16..at + 16 + length]) ?? "damaged packet"}"
+        if std.text.lower(line).contains(wanted) {
+            lines.push(line)
+            if lines.len() == limit { break }
+        }
+        at += 16 + length
+    }
+    lines
+}
+
+/// MAC addresses as `00:11:22:33:44:55`.
+fn mac(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..bytes.len() {
+        if i > 0 { out.push(":") }
+        out.push("${std.text.fmt_hex_u64(bytes[i].to_u64(), 2)}")
+    }
+    out
+}
+
+/// `10.0.2.15`.
+fn v4(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 4 { return .None }
+    let out = ""
+    for i in 0..4 {
+        if i > 0 { out.push(".") }
+        out.push("${bytes[i].to_u64()}")
+    }
+    .Some(out)
+}
+
+/// `[2001:db8::1]`, as Rust prints an IPv6 address: the longest run of zeros becomes `::`, and only an IPv4-mapped
+/// address is written as the IPv4 address it stands for.
+fn v6(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 16 { return .None }
+    let parts = Vec.new<u64>()
+    for i in 0..8 { parts.push(be_number(bytes, 2 * i, 2)) }
+    if be_number(bytes, 0, 10) == 0 && be_number(bytes, 10, 2) == 0xffff {
+        return .Some("::ffff:${v4(bytes[12..16]) ?? "0.0.0.0"}")
+    }
+    let longest: u64 = 0
+    let where_longest: u64 = 0
+    let run: u64 = 0
+    let run_start: u64 = 0
+    for i in 0..8 {
+        if parts[i] == 0 {
+            if run == 0 { run_start = i }
+            run += 1
+            if run > longest { longest = run; where_longest = run_start }
+        } else { run = 0 }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < 8 {
+        if longest > 1 && i == where_longest {
+            out.push("::")
+            i += longest
+            continue
+        }
+        out.push("${std.text.fmt_hex_u64(parts[i], 0)}")
+        if i < 7 && !(longest > 1 && i + 1 == where_longest) { out.push(":") }
+        i += 1
+    }
+    .Some("[$out]")
+}
+
+/// What a frame of Ethernet carries, in one line.
+fn frame_text(packet: [u8]) -> Option<str> {
+    if packet.len() < 14 { return .None }
+    let kind = be_number(packet, 12, 2)
+    let body = packet[14..packet.len()]
+    match kind {
+        0x800 => ipv4(body),
+        0x86dd => {
+            let from = v6(body[8..24]) ?? { return .None }
+            let to = v6(body[24..40]) ?? { return .None }
+            transport(body[6].to_u64(), from, to, body[40..body.len()])
+        },
+        0x806 => {
+            let sender = v4(body[14..18]) ?? { return .None }
+            let target = v4(body[24..28]) ?? { return .None }
+            match be_number(body, 6, 2) {
+                1 => .Some("ARP who has $target? Tell $sender"),
+                _ => .Some("ARP $sender is at ${mac(body[8..14])}"),
+            }
+        },
+        _ => .Some("${mac(packet[6..12])} > ${mac(packet[0..6])} type ${std.text.fmt_hex_u64(kind, 6)}, ${body.len()} bytes"),
+    }
+}
+
+/// The `IPv4` part of a frame. Later fragments have no header of their own.
+fn ipv4(body: [u8]) -> Option<str> {
+    if body.len() < 20 { return .None }
+    let header = (body[0].to_u64() & 15) * 4
+    let total = std.num.min(be_number(body, 2, 2), body.len())
+    let from = v4(body[12..16])?
+    let to = v4(body[16..20])?
+    if be_number(body, 6, 2) & 0x1fff != 0 { return .Some("$from > $to IP fragment, ${std.u64.saturating_sub(total, header)} bytes") }
+    if header > body.len() || total > body.len() { return .None }
+    transport(body[9].to_u64(), from, to, body[header..total])
+}
+
+fn transport(protocol: u64, from: str, to: str, body: [u8]) -> Option<str> {
+    match protocol {
+        6 => tcp(from, to, body),
+        17 => udp(from, to, body),
+        1 | 58 => {
+            let what = match (protocol, body[0].to_u64()) {
+                (1, 8) | (58, 128) => "echo request",
+                (1, 0) | (58, 129) => "echo reply",
+                (1, 3) | (58, 1) => "destination unreachable",
+                (58, 133) => "router solicitation",
+                (58, 134) => "router advertisement",
+                (58, 135) => "neighbor solicitation",
+                (58, 136) => "neighbor advertisement",
+                (_, other) => "type $other",
+            }
+            if body.is_empty() { return .None }
+            .Some("$from > $to ICMP $what")
+        },
+        _ => .Some("$from > $to protocol $protocol, ${body.len()} bytes"),
+    }
+}
+
+fn tcp(from: str, to: str, body: [u8]) -> Option<str> {
+    if body.len() < 14 { return .None }
+    let source = be_number(body, 0, 2)
+    let target = be_number(body, 2, 2)
+    let flags = body[13].to_u64()
+    let names: [(u64, str)] = [(2, "SYN"), (16, "ACK"), (8, "PSH"), (1, "FIN"), (4, "RST"), (32, "URG")]
+    let said = Vec.new<str>()
+    for (bit, name) in names { if flags & bit != 0 { said.push(name.clone()) } }
+    let offset = (body[12] >> 4).to_u64() * 4
+    if offset > body.len() { return .None }
+    let data = body[offset..body.len()]
+    let line = "$from:$source > $to:$target TCP ${std.text.join(said, "+")}, ${data.len()} bytes"
+    if server_name(data) is .Some(name) { return .Some("$line, TLS to $name") }
+    if http_request(data) is .Some(request) { return .Some("$line, $request") }
+    .Some(line)
+}
+
+fn udp(from: str, to: str, body: [u8]) -> Option<str> {
+    if body.len() < 8 { return .None }
+    let source = be_number(body, 0, 2)
+    let target = be_number(body, 2, 2)
+    let data = body[8..body.len()]
+    let line = "$from:$source > $to:$target UDP ${data.len()} bytes"
+    if (source == 53 || target == 53) && question(data) is .Some(name) {
+        return .Some("$line, DNS ${if source == 53 { "answer for" } else { "asks for" }} $name")
+    }
+    .Some(line)
+}
+
+/// The first name in a DNS message.
+fn question(message: [u8]) -> Option<str> {
+    let name = ""
+    let at: u64 = 12
+    loop {
+        if at >= message.len() { return .None }
+        let length = message[at].to_u64()
+        if length == 0 || length > 63 { return if name.is_empty() { .None } else { .Some(name) } }
+        if !name.is_empty() { name.push(".") }
+        name.push(std.text.from_utf8_lossy(message[at + 1..at + 1 + length]))
+        at += 1 + length
+    }
+}
+
+/// The request line of a message of HTTP.
+fn http_request(data: [u8]) -> Option<str> {
+    let end = std.text.find_byte_in(std.text.from_utf8_lossy(data), 0, data.len(), 13)
+    let line = std.text.from_utf8_lossy(data[0..std.num.min(end, 200)])
+    if line.contains(" HTTP/1.") || line.starts_with("HTTP/1.") { .Some(line) } else { .None }
+}
+
+/// Who a TLS connection is for, from the first message of the client.
+fn server_name(data: [u8]) -> Option<str> {
+    if data.len() < 6 || data[0] != 22 || data[5] != 1 { return .None }
+    let at: u64 = 5 + 4 + 2 + 32
+    if at >= data.len() { return .None }
+    at += 1 + data[at].to_u64()
+    at += 2 + be_number(data, at, 2)
+    if at >= data.len() { return .None }
+    at += 1 + data[at].to_u64()
+    at += 2
+    let guard: u64 = 0
+    while guard < 64 {
+        let kind = be_number(data, at, 2)
+        let length = be_number(data, at + 2, 2)
+        if kind == 0 {
+            if at + 9 + length > data.len() || length < 5 { return .None }
+            let name_length = be_number(data, at + 7, 2)
+            return .Some(std.text.from_utf8_lossy(data[at + 9..at + 9 + name_length]))
+        }
+        at += 4 + length
+        guard += 1
+    }
+    .None
+}
+
+test "GDB frames, checksums and halts" {
+    assert checksum("qSupported:multiprocess+;vContSupported+") == 0xfc
+    assert frame("vCont;c") == "$$vCont;c#a8"
+    assert unframe(std.text.from_hex("2b2476436f6e743b632361380a")?, 1) is .Some(("vCont;c", 12))
+    let halted = halt("T05thread:p01.03;")?
+    assert halted.cpu == 2 && halted.watched is .None
+    let watched = halt("T05thread:p01.01;watch:ffff800080001000;")?
+    assert watched.cpu == 0 && watched.watched == .Some(0xffff800080001000)
+    let bad: Option<Halt> = try halt("E22")
+    assert bad.is_none()
+    assert register_value("7856341278563412") == .Some(0x1234567812345678)
+    assert register_value("1234") == .None
+    assert register_digits([0x12, 0x34]) == "1234"
+    assert Trap.Run.words(0x1000, 4) == "0,1000,4"
+    assert Trap.Write(4).words(0x20, 1) == "2,20,4"
+    assert refused("OK", "stop the guest") is .None
+    assert refused("", "stop the guest") == .Some("QEMU could not stop the guest, it does not support that.")
+    assert refused("E22", "stop the guest") == .Some("QEMU could not stop the guest.")
+}
+
+test "Registers of a system document are named by number" {
+    let document = "<reg name=\"MAIR_EL1\" bits=\"64\" regnum=\"47\"/> <reg name=\"TTBR0_EL1\" regnum=\"33\"/>"
+    let numbers = system_registers(document)
+    assert numbers.get("MAIR_EL1")? == 47 && numbers.get("TTBR0_EL1")? == 33
+    assert document_part("l<target/>") == .Some(("<target/>", true))
+    assert document_part("m<target") == .Some(("<target", false))
+    let missing: Option<(str, bool)> = document_part("<target")
+    assert missing.is_none()
+}

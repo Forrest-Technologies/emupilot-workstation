@@ -1,0 +1,20 @@
+namespace emupilot
+
+// Guest identifier, distribution and approximate image size in MB.
+pub fn cloud_images() -> Vec<str> {
+    [
+        "debian-arm64|Debian 13|430",
+        "ubuntu-arm64|Ubuntu 26.04 LTS|930",
+        "fedora-arm64|Fedora|600",
+        "rhel-arm64|AlmaLinux 10 (RHEL compatible)|460",
+        "opensuse-arm64|openSUSE Tumbleweed|290",
+        "alpine-arm64|Alpine Linux|210",
+        "debian-x64|Debian 13|430",
+        "ubuntu-x64|Ubuntu 26.04 LTS|930",
+        "fedora-x64|Fedora|610",
+        "rhel-x64|AlmaLinux 10 (RHEL compatible)|520",
+        "opensuse-x64|openSUSE Tumbleweed|320",
+        "arch-x64|Arch Linux|570",
+        "alpine-x64|Alpine Linux|160",
+    ]
+}

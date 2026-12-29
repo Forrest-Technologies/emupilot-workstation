@@ -1,0 +1,311 @@
+namespace emupilot
+
+// Low byte is the scan code. Bit 8 means extended for keys, shifted for text.
+fn position(c: u8) -> u64 {
+    match c {
+        49 => 2,
+        50 => 3,
+        51 => 4,
+        52 => 5,
+        53 => 6,
+        54 => 7,
+        55 => 8,
+        56 => 9,
+        57 => 10,
+        48 => 11,
+        45 => 12,
+        61 => 13,
+        33 => 258,
+        64 => 259,
+        35 => 260,
+        36 => 261,
+        37 => 262,
+        94 => 263,
+        38 => 264,
+        42 => 265,
+        40 => 266,
+        41 => 267,
+        95 => 268,
+        43 => 269,
+        113 => 16,
+        119 => 17,
+        101 => 18,
+        114 => 19,
+        116 => 20,
+        121 => 21,
+        117 => 22,
+        105 => 23,
+        111 => 24,
+        112 => 25,
+        91 => 26,
+        93 => 27,
+        81 => 272,
+        87 => 273,
+        69 => 274,
+        82 => 275,
+        84 => 276,
+        89 => 277,
+        85 => 278,
+        73 => 279,
+        79 => 280,
+        80 => 281,
+        123 => 282,
+        125 => 283,
+        97 => 30,
+        115 => 31,
+        100 => 32,
+        102 => 33,
+        103 => 34,
+        104 => 35,
+        106 => 36,
+        107 => 37,
+        108 => 38,
+        59 => 39,
+        39 => 40,
+        96 => 41,
+        65 => 286,
+        83 => 287,
+        68 => 288,
+        70 => 289,
+        71 => 290,
+        72 => 291,
+        74 => 292,
+        75 => 293,
+        76 => 294,
+        58 => 295,
+        34 => 296,
+        126 => 297,
+        92 => 43,
+        122 => 44,
+        120 => 45,
+        99 => 46,
+        118 => 47,
+        98 => 48,
+        110 => 49,
+        109 => 50,
+        44 => 51,
+        46 => 52,
+        47 => 53,
+        124 => 299,
+        90 => 300,
+        88 => 301,
+        67 => 302,
+        86 => 303,
+        66 => 304,
+        78 => 305,
+        77 => 306,
+        60 => 307,
+        62 => 308,
+        63 => 309,
+        32 => 57,
+        _ => 0,
+    }
+}
+
+fn named(key: str) -> u64 {
+    match key {
+        "enter" => 28,
+        "return" => 28,
+        "esc" => 1,
+        "escape" => 1,
+        "tab" => 15,
+        "space" => 57,
+        "spacebar" => 57,
+        "backspace" => 14,
+        "delete" => 339,
+        "del" => 339,
+        "insert" => 338,
+        "ins" => 338,
+        "home" => 327,
+        "end" => 335,
+        "pageup" => 329,
+        "pgup" => 329,
+        "prior" => 329,
+        "pagedown" => 337,
+        "pgdn" => 337,
+        "pgdown" => 337,
+        "next" => 337,
+        "up" => 328,
+        "arrowup" => 328,
+        "uparrow" => 328,
+        "down" => 336,
+        "arrowdown" => 336,
+        "downarrow" => 336,
+        "left" => 331,
+        "arrowleft" => 331,
+        "leftarrow" => 331,
+        "right" => 333,
+        "arrowright" => 333,
+        "rightarrow" => 333,
+        "ctrl" => 29,
+        "control" => 29,
+        "controll" => 29,
+        "ctrll" => 29,
+        "leftctrl" => 29,
+        "controlr" => 285,
+        "ctrlr" => 285,
+        "rightctrl" => 285,
+        "shift" => 42,
+        "shiftl" => 42,
+        "leftshift" => 42,
+        "shiftr" => 54,
+        "rightshift" => 54,
+        "alt" => 56,
+        "altl" => 56,
+        "option" => 56,
+        "leftalt" => 56,
+        "altr" => 312,
+        "altgr" => 312,
+        "isolevel3shift" => 312,
+        "rightalt" => 312,
+        "win" => 347,
+        "windows" => 347,
+        "super" => 347,
+        "superl" => 347,
+        "meta" => 347,
+        "metal" => 347,
+        "cmd" => 347,
+        "command" => 347,
+        "superr" => 348,
+        "metar" => 348,
+        "menu" => 349,
+        "apps" => 349,
+        "contextmenu" => 349,
+        "capslock" => 58,
+        "numlock" => 69,
+        "scrolllock" => 70,
+        "printscreen" => 311,
+        "print" => 311,
+        "prtsc" => 311,
+        "sysrq" => 311,
+        "pause" => 326,
+        "break" => 326,
+        "kpenter" => 284,
+        "kpadd" => 78,
+        "kpplus" => 78,
+        "kpsubtract" => 74,
+        "kpminus" => 74,
+        "kpmultiply" => 55,
+        "kpdivide" => 309,
+        "kpdecimal" => 83,
+        "kpdelete" => 83,
+        "kp0" => 82,
+        "kp1" => 79,
+        "kp2" => 80,
+        "kp3" => 81,
+        "kp4" => 75,
+        "kp5" => 76,
+        "kp6" => 77,
+        "kp7" => 71,
+        "kp8" => 72,
+        "kp9" => 73,
+        "plus" => 13,
+        "minus" => 12,
+        "dash" => 12,
+        "comma" => 51,
+        "period" => 52,
+        "dot" => 52,
+        "slash" => 53,
+        "backslash" => 43,
+        "semicolon" => 39,
+        "grave" => 41,
+        "backtick" => 41,
+        _ => 0,
+    }
+}
+
+pub fn find(name: str) -> u64 {
+    if name.len() == 1 { return position(name.byte(0)) & 255 }
+    let text = std.bytes.Bytes.new()
+    // The Kelvin sign is the only non-ASCII scalar that lowercases to an ASCII key letter.
+    let normalized = name.replace("K", "k")
+    for i in 0..normalized.len() {
+        let c = normalized.byte(i)
+        if c > 127 { return 0 }
+        if c != 95 && c != 45 && c != 32 {
+            text.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+        }
+    }
+    let key = text.to_str() ?? ""
+    if key.starts_with("f") {
+        let n: u64 = 0
+        for i in 1..key.len() {
+            let c = key.byte(i)
+            if i == 1 && c == 43 { continue }
+            if c < 48 || c > 57 { return 0 }
+            n = n * 10 + c.to_u64() - 48
+            if n > 24 { return 0 }
+        }
+        if n == 0 { return 0 }
+        if n <= 10 { return 58 + n }
+        if n <= 12 { return 76 + n }
+        if n <= 23 { return 87 + n }
+        return 118
+    }
+    named(key)
+}
+
+pub fn chord(text: str) -> Option<Vec<u64>> {
+    let value = text.trim()
+    let plus = value.ends_with("+")
+    let keys = Vec.new<u64>()
+    for part in value.split("+") {
+        let name = part.trim()
+        if plus && name.is_empty() { continue }
+        let key = find(name)
+        if key == 0 { return .None }
+        if !keys.contains(key) { keys.push(key) }
+    }
+    if plus && !keys.contains(13) { keys.push(13) }
+    .Some(move keys)
+}
+
+pub fn us_layout(text: str) -> Option<Vec<u64>> {
+    let strokes = Vec.new<u64>()
+    let normalized = text.replace("\r\n", "\n")
+    for i in 0..normalized.len() {
+        let code = match normalized.byte(i) {
+            10 => 28,
+            9 => 15,
+            8 => 14,
+            c => position(c),
+        }
+        if code == 0 { return .None }
+        strokes.push(code)
+    }
+    .Some(move strokes)
+}
+
+test "key names, chords and shifted text" {
+    assert find("Page_Down") == 337
+    assert find("Kp0") == 82
+    assert find("f24") == 118
+    assert find("f25") == 0
+    assert chord("ctrl++") == .Some([29, 13])
+    assert chord("ctrl+nothing").is_none()
+    assert us_layout("aB \"\r\n") == .Some([30, 304, 57, 296, 28])
+    assert us_layout("ß").is_none()
+}
+
+// Translate a host key position to the set-1 code used by QEMU's extended
+// key event. The high bit of a text position is Shift, not an E0 prefix.
+pub fn scan_position(symbol: u32) -> u64 {
+    if symbol < 128 { return position(symbol.to_u8()) & 255 }
+    if symbol >= 0xffbe && symbol <= 0xffd5 { return find("f${symbol - 0xffbd}") }
+    match symbol {
+        0xff08 => named("backspace"), 0xff09 => named("tab"), 0xff0d => named("enter"),
+        0xff1b => named("escape"), 0xff50 => named("home"), 0xff51 => named("left"),
+        0xff52 => named("up"), 0xff53 => named("right"), 0xff54 => named("down"),
+        0xff55 => named("pageup"), 0xff56 => named("pagedown"), 0xff57 => named("end"),
+        0xff63 => named("insert"), 0xffff => named("delete"), 0xffe1 => named("shift"),
+        0xffe3 => named("ctrl"), 0xffe9 => named("alt"), 0xffeb => named("win"),
+        _ => 0,
+    }
+}
+
+test "Guest key positions distinguish shifted text from extended scan codes" {
+    assert scan_position('!') == scan_position('1') && scan_position('A') == 30
+    assert scan_position(0xff51) == 331 && scan_position(0xffeb) == 347
+    assert scan_position(0xffbe) == 59 && scan_position(0xffd5) == 118
+    assert scan_position(0x01001234) == 0
+}

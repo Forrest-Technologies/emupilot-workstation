@@ -1,0 +1,230 @@
+namespace emupilot
+
+// QEMU's stream backend prefixes each Ethernet frame with its length in network byte order.
+priv const LAN_LIMIT: u64 = 68 << 10
+
+priv linear struct LanPort {
+    id: u64,
+    fd: std.os.Fd,
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new(),
+    outgoing: std.bytes.Bytes = std.bytes.Bytes.new(),
+    ends: Vec<u64> = [],
+    written: u64 = 0,
+    watching_write: bool = false,
+}
+
+priv fn LanPort.close(move p: LanPort) needs { std.sys.Net } {
+    let LanPort { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn lan_number(frame: [u8], offset: u64, count: u64) -> u64 {
+    let value: u64 = 0
+    for i in offset..offset + count { value = (value << 8) | frame[i].to_u64() }
+    value
+}
+
+priv fn lan_route(mut learned: Map<u64, u64>, sender: u64, frame: [u8]) -> u64 {
+    if frame.len() < 10 { return sender }
+    if frame.len() >= 16 && frame[10] & 1 == 0 {
+        learned.insert(lan_number(frame, 10, 6), sender)
+    }
+    learned.get(lan_number(frame, 4, 6)) ?? 0
+}
+
+priv fn lan_forward(mut ports: Vec<LanPort>, mut learned: Map<u64, u64>, sender: u64, frame: [u8]) {
+    let target = lan_route(mut learned, sender, frame)
+    if target == sender { return }
+    for i in 0..ports.len() {
+        let id = ports[i].id
+        if id == sender || (target != 0 && id != target) || ports[i].ends.len() >= 512 { continue }
+        ports[i].outgoing.push_bytes(frame)
+        let end = ports[i].written + ports[i].outgoing.len()
+        ports[i].ends.push(end)
+    }
+}
+
+priv fn lan_read(mut p: LanPort) -> bool needs { std.sys.Net } {
+    let n = try { std.sys.Net.recv_upto(p.fd, mut p.incoming, 65536)? } catch {
+        err => { return err.kind is .WouldBlock },
+    }
+    n > 0
+}
+
+priv fn lan_receive(mut ports: Vec<LanPort>, mut learned: Map<u64, u64>, index: u64) -> bool needs { std.sys.Net } {
+    if !lan_read(mut ports[index]) { return false }
+    let sender = ports[index].id
+    let used: u64 = 0
+    while ports[index].incoming.len() - used >= 4 {
+        let size = lan_number(ports[index].incoming.view_of(), used, 4)
+        if size > LAN_LIMIT { return false }
+        let end = used + size + 4
+        if end > ports[index].incoming.len() { break }
+        let frame = std.bytes.Bytes.new()
+        frame.push_bytes(ports[index].incoming.view_of()[used..end])
+        lan_forward(mut ports, mut learned, sender, frame.view_of())
+        used = end
+    }
+    if used != 0 { ports[index].incoming.consume(used) }
+    true
+}
+
+priv fn lan_flush(mut p: LanPort, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if p.outgoing.len() != 0 {
+        match try std.sys.Net.send_from(p.fd, p.outgoing, 0) {
+            .Err(err) => if !(err.kind is .WouldBlock) { return false },
+            .Ok(n) => {
+                if n == 0 { return false }
+                p.outgoing.consume(n)
+                p.written += n
+                let written = p.written
+                p.ends.retain { end => end > written }
+            },
+        }
+    }
+    let pending = p.outgoing.len() != 0
+    if p.watching_write != pending {
+        let interest = std.sys.Interest.of(.Readable)
+        if pending { interest = interest.with(.Writable) }
+        if (try std.sys.Poll.modify_fd(mut poller, p.fd.borrow(), std.sys.Token { raw: p.id }, interest)).is_err() { return false }
+        p.watching_write = pending
+    }
+    true
+}
+
+priv fn lan_serve(path: str, idle: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let guard = std.sys.Fs.try_lock_path(path)?
+    let .Some(lock) = move guard else { return }
+    defer lock.release()
+    // Only a stale Unix socket in the private run directory may be reclaimed.
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
+        if meta.mode & 61440 != 49152 { fail std.sys.IoError { kind: .Exists, path: path.clone() } }
+        std.sys.Fs.remove(path)?
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 128, 384)?
+    defer cleanup(path)
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, read)?
+    let events = Vec.new<std.sys.PollEvent>()
+    let ports = Vec.new<LanPort>()
+    defer ports.drain_with { move p => p.close() }
+    let learned = Map.new<u64, u64>()
+    let next: u64 = 1
+    let used = std.sys.Clock.now()
+    loop {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(idle, 500000000)))?
+        if !ports.is_empty() { used = std.sys.Clock.now() }
+        for _ in 0..32 {
+            let fd = try { std.sys.Unix.accept(listener)? } catch {
+                err => { if err.kind is .WouldBlock { break }; fail err },
+            }
+            errdefer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.set_nonblocking(fd, true)?
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: next }, read)?
+            ports.push(LanPort { id: next, fd: move fd })
+            next += 1
+        }
+        // Receive from every port before flushing, including replies to earlier ports.
+        for pass in 0..2 {
+            let i: u64 = 0
+            while i < ports.len() {
+                let ok = if pass == 0 { lan_receive(mut ports, mut learned, i) } else { lan_flush(mut ports[i], mut poller) }
+                if ok { i += 1; continue }
+                let id = ports[i].id
+                std.sys.Poll.deregister_fd(mut poller, ports[i].fd.borrow())?
+                let .Ok(port) = try ports.swap_remove(i) else { break }
+                port.close()
+                learned.retain { _, owner => owner != id }
+            }
+        }
+        if ports.is_empty() && std.sys.Clock.now() - used >= idle { return }
+    }
+}
+
+fn lan_root() -> str {
+    let .Some(uid) = std.os.current_euid() else { return "" }
+    "/tmp/ep-blood-$uid"
+}
+
+priv fn private_lan_root(dir: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if dir.is_empty() { return false }
+    if (try std.sys.Fs.create_dir_mode(dir, 448)) is .Err(err) && !(err.kind is .Exists) { return false }
+    let stat = std.os.lstat(dir) ?? { return false }
+    std.sys.stat_mode(stat) & 61951 == 16832 && std.os.current_euid() == .Some(std.sys.stat_uid(stat))
+}
+
+priv fn switch_ready(path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let fd = std.sys.Unix.connect(path) ?? { return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+// A short-lived launcher lets the OS reap the detached switch even while
+// the workstation that first requested this segment stays open.
+priv fn launch_switch(key: str) -> bool needs { std.sys.Process } {
+    let program = std.sys.Process.self_path() ?? { return false }
+    let command = std.sys.command(program)
+    command.args = ["--lan-switch", key.clone()]
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let .Ok(child) = try std.sys.spawn_io(command, options) else { return false }
+    let result = child.detach()
+    match move result {
+        .Ok(_) => true,
+        .Err(error) => { let std.sys.IoDetachError { child: failed, .. } = move error; failed.abort(); false },
+    }
+}
+
+pub fn lan_helper(mode: str, key: str) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
+    if key.len() != 8 { return false }
+    for i in 0..8 { if !std.text.is_ascii_hexdigit(key.byte(i)) { return false } }
+    let dir = lan_root()
+    if !private_lan_root(dir) { return false }
+    if mode == "--start-lan" { return launch_switch(key) }
+    if mode != "--lan-switch" { return false }
+    (try lan_serve("$dir/lan-$key", 60000000000)).is_ok()
+}
+
+fn ensure_segments(config: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc }
+    fails { std.json.Bad } {
+    let root = std.json.Cursor.new(config)
+    let .Some(items) = root.get_field("nics")? else { return true }
+    let cursor = items
+    while cursor.next_elem()? is .Some(nic) {
+        let net = nic.field("network")?
+        if net.field("kind")?.as_str()? != "lan-segment" { continue }
+        let dir = lan_root()
+        if !private_lan_root(dir) { return false }
+        let key = segment_key(net.field("name")?.as_str()?)
+        let path = "$dir/lan-$key"
+        if switch_ready(path) { continue }
+        let program = std.sys.Process.self_path() ?? { return false }
+        let command = std.sys.command(program)
+        command.args = ["--start-lan", key.clone()]
+        command.timeout_ns = 5000000000
+        let _ = std.sys.Process.run(command) ?? { return false }
+        for _ in 0..250 {
+            if switch_ready(path) { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        } else { return false }
+    }
+    true
+}
+
+test "Learning is unicast only and a sender never receives its own traffic" {
+    let learned = Map.new<u64, u64>()
+    let frame: Vec<u8> = [0,0,0,12,255,255,255,255,255,255,2,2,2,2,2,2]
+    assert lan_route(mut learned, 1, frame) == 0
+    for i in 4..10 { frame[i] = 2 }
+    for i in 10..16 { frame[i] = 3 }
+    assert lan_route(mut learned, 2, frame) == 1 && learned.len() == 1
+    assert lan_route(mut learned, 1, frame) == 1
+}

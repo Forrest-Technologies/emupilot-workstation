@@ -1,0 +1,251 @@
+namespace workstation
+
+pub enum FileChoice { Desktop, Folder, Save(str) }
+
+fn files_idle(m: Machine) -> bool { m.files.step == .Idle && m.picker.is_none() }
+
+fn browse(mut m: Machine, path: str) {
+    if files_idle(m) { m.files.browse(path) }
+}
+
+fn selected_files(raw: [u8]) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+    let paths = Vec.new<str>()
+    let cursor = std.json.Cursor.new(raw)
+    while cursor.next_elem()? is .Some(item) {
+        let path = item.as_str()?
+        if !path.starts_with("/") { fail std.Malformed { at: cursor.offset() } }
+        paths.push(move path)
+    }
+    if !cursor.at_end() { fail std.Malformed { at: cursor.offset() } }
+    paths
+}
+
+// Keep guest names out of the script and preserve newlines in host paths.
+fn pick_files(name: str) -> Option<Vec<str>> needs { std.sys.Process } {
+    if std.os.linux() {
+        return linux_picker(LinuxPicker { action: if name.is_empty() { "many" } else { "save" }, name: name.clone() })
+    }
+    let cmd = std.sys.command("/usr/bin/osascript")
+    cmd.args = ["-l", "JavaScript", "-e", "ObjC.import('AppKit')",
+        "-e", "function run(argv) {",
+        "-e", "const save = !!argv[0], panel = save ? $.NSSavePanel.savePanel : $.NSOpenPanel.openPanel",
+        "-e", "if (save) panel.nameFieldStringValue = argv[0]; else panel.allowsMultipleSelection = true",
+        "-e", "$.NSApplication.sharedApplication.activateIgnoringOtherApps(true)",
+        "-e", "if (Number(panel.runModal) !== Number($.NSModalResponseOK)) return '[]'",
+        "-e", "if (save) return JSON.stringify([panel.URL.path.js])",
+        "-e", "return JSON.stringify(ObjC.unwrap(panel.URLs).map(function(url){ return url.path.js }))",
+        "-e", "}", "--", name.clone()]
+    let result = std.sys.run_bytes(cmd, 1048576) ?? { return .None }
+    if result.status != (.Code { code: 0 }) || result.truncated { return .None }
+    try selected_files(result.stdout)
+}
+
+fn finish_picker(mut m: Machine, result: Option<Vec<str>>) {
+    let .Some(choice) = m.picker.clone() else { return }
+    m.picker = .None
+    let .Some(paths) = result else {
+        m.files.problem = "Could not open the file dialog."
+        return
+    }
+    if paths.is_empty() { return }
+    match choice {
+        .Save(file) => m.files.save(file, paths[0]),
+        .Folder => m.files.send(paths, false),
+        .Desktop => {
+            m.files.entries.clear()
+            m.files.send(paths, true)
+        },
+    }
+}
+
+fn disconnect_files(mut m: Machine) {
+    let interrupted = !files_idle(m)
+    m.picker = .None
+    m.files = emupilot.Files {}
+    if interrupted { m.files.problem = "Requires a connection to EmuPilot Tools." }
+}
+
+@derive(Copy, Eq)
+enum FileRoute { None, Tools, Agent }
+
+priv fn file_route(tools: bool, agent: bool, guest: str) -> FileRoute {
+    if tools { return .Tools }
+    if agent && emupilot.agent_files_allowed(guest) { return .Agent }
+    .None
+}
+
+priv fn close_file_route(mut live: Live) needs { std.sys.Net, std.sys.Fs } {
+    if (try live.syncing.pop()) is .Ok(client) { client.close() }
+    if (try live.file_link.pop()) is .Ok(link) { link.close() }
+    live.file_route = .None
+}
+
+priv fn step_file_agent(mut live: Live, mut files: emupilot.Files) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if live.file_link.is_empty() {
+        if live.syncing.is_empty() {
+            let socket = live.vm.socket()
+            let client = emupilot.agent_start("$socket.qga", false) ?? { return false }
+            live.syncing.push(move client)
+        }
+        let ready = live.syncing[0].ready() ?? { return false }
+        if !ready { return true }
+        let .Ok(client) = try live.syncing.pop() else { return false }
+        live.file_link.push(client.file_link())
+    }
+    live.file_link[0].poll_files() ?? { return false }
+    files.advance(mut live.file_link[0])
+    true
+}
+
+// A native picker may outlive either service. Bind before showing the
+// dialog and discard its result if the original connection disappears.
+@derive(Copy) struct FileDisconnect { tools: bool, agent: bool }
+
+fn poll_files(mut live: Live, mut m: Machine, lost: FileDisconnect)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if files_idle(m) {
+        if live.file_route == .None { disconnect_files(mut m) }
+        close_file_route(mut live)
+        return
+    }
+    if live.file_route == .None {
+        live.file_route = file_route(!live.tools.is_empty() && live.tools[0].ready, live.vm.ports.agent, m.guest)
+        if live.file_route == .None {
+            disconnect_files(mut m)
+            m.files.problem = if emupilot.agent_files_allowed(m.guest) {
+                "Neither EmuPilot Tools nor the QEMU guest agent (qemu-guest-agent) runs in the guest."
+            } else { "EmuPilot Tools is not running in the guest." }
+            return
+        }
+        if live.file_route == .Agent && !live.pending.is_empty() {
+            disconnect_files(mut m)
+            m.files.problem = "Waiting for the guest agent."
+            live.file_route = .None
+            return
+        }
+    } else if (live.file_route == .Agent && lost.agent) || (live.file_route == .Tools && lost.tools) {
+        disconnect_files(mut m)
+        m.files.problem = "The guest file connection closed."
+        close_file_route(mut live)
+        return
+    }
+    if m.picker.is_some() { return }
+    live.listed_on_agent = live.file_route == .Agent
+    if live.file_route == .Tools {
+        m.files.advance(mut live.tools[0])
+    } else if !step_file_agent(mut live, mut m.files) {
+        disconnect_files(mut m)
+        m.files.problem = "The QEMU guest agent is not responding."
+    }
+    if files_idle(m) { close_file_route(mut live) }
+}
+
+test "File access prefers Tools and never uses the agent for Windows" {
+    assert file_route(true, true, "alpine-arm64") == .Tools
+    assert file_route(false, true, "alpine-arm64") == .Agent
+    assert file_route(false, true, "windows-xp") == .None
+    assert file_route(false, false, "alpine-arm64") == .None
+}
+
+fn files_view(mut v: ui.View<Msg>, s: State, index: u64) {
+    let m = s.machines[index]
+    text(mut v, m.name, 18.0, TEXT, ui.FACE_BOLD)
+    let _ = controls(mut v, s, index, false)
+    v.rect("machine-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
+    text(mut v, "Guest files", 18.0, TEXT, ui.FACE_BOLD)
+    text(mut v, "Requires EmuPilot Tools or a connected guest agent.", 15.0, DIM, ui.FACE_REGULAR)
+    let files = m.files
+    let width = v.width() - 16.0 - (if s.sidebar { s.panel } else { 0.0 })
+    let widths: Vec<f32> = [v.measure_text("Desktop", ui.Font.sized(15.0, ui.FACE_REGULAR)) + 10.0,
+        288.0, v.measure_text("Open folder", ui.Font.sized(15.0, ui.FACE_REGULAR)) + 10.0,
+        v.measure_text("Send files", ui.Font.sized(15.0, ui.FACE_REGULAR)) + 10.0]
+    let start: u64 = 0
+    while start < widths.len() {
+        let end = start
+        let used: f32 = 0.0
+        while end < widths.len() {
+            if end > start && used + widths[end] > width { break }
+            used += widths[end] + 8.0
+            end += 1
+        }
+        v.row("file-actions$start", ui.Box { gap: 8.0, h: .Fixed(28.0), align: .Center }) { mut v =>
+            for i in start..end {
+                if i == 1 {
+                    v.field("folder$index", "Guest folder", files.folder, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value =>
+                        Msg.Folder { index, path: move value }
+                    }
+                } else if i == 0 { button(mut v, "Desktop", false, .Browse { index, path: "" }) }
+                else if i == 2 { button(mut v, "Open folder", false, .Browse { index, path: files.folder.clone() }) }
+                else if !files.folder.is_empty() && files_idle(m) { button(mut v, "Send files", false, .PickFiles { index, choice: .Folder }) }
+                else { text(mut v, "Send files", 15.0, DIM, ui.FACE_REGULAR) }
+            }
+        }
+        start = end
+    }
+    v.rect("rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
+    if !files.problem.is_empty() { text(mut v, files.problem, 15.0, RED, ui.FACE_REGULAR) }
+    if !files_idle(m) {
+        text(mut v, "Working…", 15.0, DIM, ui.FACE_REGULAR)
+        return
+    }
+    for item in files.entries {
+        if !emupilot.plain_name(item.name) { continue }
+        if item.folder {
+            button(mut v, "${item.name}/", false, .Browse { index, path: emupilot.guest_path(files.folder, item.name) })
+        } else {
+            button(mut v, "${item.name}    ${item.size} bytes    Save as…", false,
+                .PickFiles { index, choice: .Save(item.name.clone()) })
+        }
+    }
+}
+
+test "File picker preserves spaces and newlines and rejects incomplete selections" {
+    let paths = selected_files("[\"/tmp/a b \",\"/tmp/c\\nd\"]\n") ?? Vec.new<str>()
+    assert paths.len() == 2 && paths[0] == "/tmp/a b " && paths[1] == "/tmp/c\nd"
+    let cancelled: Option<Vec<str>> = try selected_files("[]")
+    let truncated: Option<Vec<str>> = try selected_files("[\"/tmp/a\",")
+    let relative: Option<Vec<str>> = try selected_files("[\"relative\"]")
+    assert cancelled.is_some() && truncated.is_none() && relative.is_none()
+}
+
+test "Files keeps browsing and transfer requests on the selected machine" {
+    let s = State { machines: [
+        Machine { name: "A", path: "A.ftvm", status: "", power: .Running },
+        Machine { name: "B", path: "B.ftvm", status: "", power: .Running },
+    ] }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Files { index: 0 }, mut cmds)
+    assert s.page == .Files && active(s).is_none() && s.machines[0].files.step == .Desktop
+    on(mut s, .PickFiles { index: 0, choice: .Desktop }, mut cmds)
+    assert s.machines[0].picker.is_none()
+    s.machines[0].files = emupilot.Files { folder: "/home",
+        entries: [emupilot.GuestFile { name: "test", folder: false, size: 1, modified: 0 }] }
+    on(mut s, .Folder { index: 0, path: "/tmp" }, mut cmds)
+    assert s.machines[0].files.entries.is_empty()
+    on(mut s, .PickFiles { index: 0, choice: .Folder }, mut cmds)
+    on(mut s, .Files { index: 1 }, mut cmds)
+    assert s.machines[0].picker.is_some() && s.machines[0].files.folder == "/tmp"
+    assert s.machines[1].files.folder.is_empty() && s.machines[1].files.step == .Desktop
+    on(mut s, .Open { index: 1 }, mut cmds)
+    assert active(s) == .Some(1)
+}
+
+test "Files ignores picker results after the machine loses its Tools connection" {
+    let m = Machine { name: "A", path: "A.ftvm", status: "", power: .Running }
+    finish_picker(mut m, .Some(["/tmp/a"]))
+    assert files_idle(m) && m.files.paths.is_empty()
+    m.picker = .Some(.Desktop)
+    finish_picker(mut m, .Some(["/tmp/a", "/tmp/b"]))
+    assert m.files.step == .Desktop && m.files.paths.len() == 2 && m.picker.is_none()
+}
+
+test "An idle Tools disconnect invalidates the folder without a transfer failure" {
+    let m = Machine { name: "A", path: "A.ftvm", status: "", power: .Running }
+    m.files.folder = "/data"
+    disconnect_files(mut m)
+    assert m.files.problem.is_empty() && m.files.folder.is_empty()
+    m.files.browse("/data")
+    disconnect_files(mut m)
+    assert !m.files.problem.is_empty() && files_idle(m)
+}

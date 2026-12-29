@@ -1,0 +1,483 @@
+namespace emupilot
+
+// The guest service can restart mid-frame. Skip stale data and wait for
+// a complete, bounded frame before interpreting a new greeting.
+fn append_frame(mut bytes: std.bytes.Bytes, header: str, payload: [u8]) {
+    bytes.push_byte(241)
+    bytes.push_str("FTV")
+    bytes.push_u32_le(header.len().to_u32())
+    bytes.push_u32_le(payload.len().to_u32())
+    bytes.push_str(header)
+    bytes.push_bytes(payload)
+}
+
+pub struct GuestIdentity {
+    os: str = "",
+    addresses: Vec<str> = [],
+    revision: u64 = 0,
+}
+
+priv fn limited_os(name: str) -> str {
+    let os = ""
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < name.len() && count < 120 {
+        let code = std.text.scalar_at(name, pos)
+        pos += std.text.scalar_len(name.byte(pos))
+        if code < 32 || (code >= 127 && code <= 159) { continue }
+        std.text.push_scalar(mut os, code)
+        count += 1
+    }
+    os
+}
+
+// Match rank_addresses in the machine crate. IPv4 precedes IPv6, with
+// original order inside each group and consecutive duplicates removed.
+fn guest_addresses(mut info: GuestIdentity, header: [u8]) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(header)
+    if root.field("type")?.as_str()? != "addresses" { return }
+    let check = root
+    check.skip_value()?
+    if !check.at_end() { return }
+    let ips = root.field("ips")?
+    let values = Vec.new<str>()
+    while ips.next_elem()? is .Some(ip) { values.push(ip.as_str()?) }
+    ranked_addresses(mut info, values)
+}
+
+fn ranked_addresses(mut info: GuestIdentity, values: Vec<str>) {
+    let v4 = Vec.new<str>()
+    let v6 = Vec.new<str>()
+    for name in values {
+        let pieces = name.split("%")
+        if pieces.is_empty() { continue }
+        let .Ok(addr) = try std.sys.IpAddr.parse(pieces[0]) else { continue }
+        match addr {
+            .V4(a) => {
+                if a.addr == 0 || a.addr >> 24 == 127 || a.addr >> 16 == 0xa9fe { continue }
+                let s = addr.text()
+                if v4.is_empty() || v4[v4.len()-1] != s { v4.push(move s) }
+            },
+            .V6(a) => {
+                if (a.hi == 0 && a.lo < 2) || a.hi >> 54 == 0x3fa { continue }
+                let s = addr.text()
+                if v6.is_empty() || v6[v6.len()-1] != s { v6.push(move s) }
+            },
+        }
+    }
+    for text in v6 { v4.push(text.clone()) }
+    if v4 != info.addresses {
+        info.addresses = move v4
+        info.revision += 1
+    }
+}
+
+test "Guest identity normalizes IP literals in stable family order and filters controls" {
+    let info = GuestIdentity {}
+    guest_addresses(mut info, r#"{"type":"addresses","ips":["::1","127.1.2.3","169.254.1.4","fe80::1%en0","10.0.0.2","2001:db8:0:0::1%tap","10.0.0.2","bad","0.0.0.0","::","2001:db8::1","192.168.2.1","10.0.0.2"]}"#)?
+    let expected: Vec<str> = ["10.0.0.2","192.168.2.1","10.0.0.2","2001:db8::1"]
+    assert info.addresses == expected
+    assert limited_os("Guest\n雪\r") == "Guest雪"
+    assert (try guest_addresses(mut info, r#"{"type":"addresses","ips":["1.1.1.1",2]}"#)).is_err()
+    assert info.addresses == expected
+}
+
+priv fn greeting(header: [u8], mut seamless: Seamless, mut info: GuestIdentity) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(header)
+    let check = root
+    check.skip_value()?
+    if !check.at_end() || root.field("type")?.as_str()? != "hello" { return false }
+    if root.field("protocol")?.as_u64()? > 4294967295 { return false }
+    let _ = root.field("version")?.as_str()?
+    let _ = root.field("hostname")?.as_str()?
+    let os = root.field("os")?.as_str()?
+    let available = root.field("unity")?.as_bool()?
+    let _ = root.bool_or("gpu_driver", false)?
+    info.os = limited_os(os)
+    info.revision += 1
+    seamless.windows.clear()
+    seamless.apps.clear()
+    seamless.active = 0
+    seamless.available = available
+    seamless.announce = seamless.enabled
+    seamless.revision += 1
+    true
+}
+
+pub enum GuestClipboard {
+    Text { value: str },
+    Image { png: std.bytes.Bytes, previous: Option<str> },
+}
+
+// Reject oversized or damaged containers before asking the host to decode.
+// Keep pixel data and palette transparency, never forward ancillary metadata.
+priv fn guest_png(data: [u8]) -> Option<GuestClipboard> {
+    if data.len() < 57 || data.len() > 67108864 || std.bytes.load_u32_be(data, 0) != 0x89504e47 ||
+        std.bytes.load_u32_be(data, 4) != 0x0d0a1a0a { return .None }
+    let png = std.bytes.Bytes.new()
+    png.push_bytes(data[0..8])
+    let at: u64 = 8
+    let pixels = false
+    while at + 12 <= data.len() {
+        let size = std.bytes.load_u32_be(data, at).to_u64()
+        let kind = std.bytes.load_u32_be(data, at + 4)
+        let end = at + 8 + size
+        if end + 4 > data.len() { return .None }
+        if at == 8 {
+            if kind != 0x49484452 || size != 13 { return .None }
+            let w = std.bytes.load_u32_be(data, 16).to_u64()
+            let h = std.bytes.load_u32_be(data, 20).to_u64()
+            if w == 0 || h == 0 || w > 16384 || h > 16384 || w * h > 16777216 { return .None }
+        }
+        if std.hash.crc32(data[at + 4..end]) != std.bytes.load_u32_be(data, end) { return .None }
+        if kind == 0x49454e44 {
+            if size != 0 || !pixels { return .None }
+            png.push_bytes(data[at..end + 4])
+            return .Some(.Image { png: move png, previous: .None })
+        }
+        if kind == 0x49444154 && size != 0 { pixels = true }
+        if at == 8 || kind == 0x49444154 || kind == 0x504c5445 || kind == 0x74524e53 {
+            png.push_bytes(data[at..end + 4])
+        } else if (kind & 0x20000000) == 0 { return .None }
+        at = end + 4
+    }
+    .None
+}
+
+priv fn guest_clipboard(header: [u8], data: [u8]) -> Option<GuestClipboard> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(header)
+    if root.field("type")?.as_str()? != "clipboard" { return .None }
+    let check = root
+    check.skip_value()?
+    if !check.at_end() { return .None }
+    match root.field("kind")?.as_str()? {
+        "text" => .Some(.Text { value: std.text.from_utf8_lossy(data) }),
+        "image" => guest_png(data),
+        _ => .None,
+    }
+}
+
+priv fn read_frames(mut rx: std.bytes.Bytes, mut call: GuestCall, mut incoming: Option<GuestClipboard>, mut seamless: Seamless, mut info: GuestIdentity, ready: bool, accept: bool) -> bool {
+    let found = false
+    let at: u64 = 0
+    while at < rx.len() {
+        at = std.bytes.find_byte(rx, at, rx.len(), 241)
+        if rx.len() - at < 12 { break }
+        let data = rx.view_of()
+        if data[at + 1] != 70 || data[at + 2] != 84 || data[at + 3] != 86 { at += 1; continue }
+        let header = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let payload = std.bytes.load_u32_le(data, at + 8).to_u64()
+        if header > 1048576 || payload > 67108864 { at += 12; continue }
+        let end = at + 12 + header
+        if end + payload > data.len() { break }
+        let json = data[at + 12..end]
+        if greeting(json, mut seamless, mut info) ?? false { found = true }
+        else if ready || found {
+            guest_addresses(mut info, json) ?? { at = end + payload; continue }
+            if seamless.enabled {
+                receive_windows(mut seamless, json) ?? { at = end + payload; continue }
+            }
+        }
+        if accept && (ready || found) && (guest_clipboard(json, data[end..end + payload]) ?? .None) is .Some(content) {
+            // Leave later frames in the receive buffer until this image
+            // has decoded. A bad successor must not displace a valid PNG.
+            match move content {
+                .Image { png, .. } => {
+                    let previous: Option<str> = if incoming.take() is .Some(.Text { value }) { .Some(move value) } else { .None }
+                    incoming = .Some(.Image { png: move png, previous: move previous })
+                    at = end + payload
+                    break
+                },
+                .Text { value } => incoming = .Some(.Text { value: move value }),
+            }
+        } else if call.waiting && !call.received {
+            call.accept(json, data[end..end + payload]) ?? { at = end + payload; continue }
+        }
+        at = end + payload
+    }
+    if at > 0 { rx.consume(at) }
+    found
+}
+
+pub linear struct GuestLink {
+    fd: std.os.Fd,
+    agent: bool = false,
+    rpc: FileRpc = FileRpc {},
+    files: Vec<std.os.Fd>,
+    temporary: str = "",
+    ready: bool = false,
+    seamless: Seamless = Seamless {},
+    identity: GuestIdentity = GuestIdentity {},
+    incoming: Option<GuestClipboard> = .None,
+    call: GuestCall = GuestCall {},
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+}
+
+pub fn GuestLink.close(move link: GuestLink) needs { std.sys.Net, std.sys.Fs } {
+    link.cancel_rpc()
+    link.close_file()
+    let GuestLink { fd, files, .. } = move link
+    files.drain_with { move file => std.sys.Fs.close_quiet(move file) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn GuestLink.sync_time(mut link: GuestLink) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let secs = now / 1000000000
+    let nanos = now % 1000000000
+    if nanos < 0 { secs -= 1; nanos += 1000000000 }
+    if link.tx.len() < 67112960 {
+        append_frame(mut link.tx, "{\"type\":\"set_time\",\"secs\":$secs,\"nanos\":$nanos}", "")
+    }
+}
+
+pub fn GuestLink.from_socket(move fd: std.os.Fd) -> GuestLink {
+    GuestLink { fd: move fd, files: Vec.new<std.os.Fd>() }
+}
+
+pub fn open_tools(path: str, version: str) -> GuestLink needs { std.sys.Unix, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let link = GuestLink.from_socket(move fd)
+    let name = std.json.encode(version)
+    append_frame(mut link.tx, "{\"type\":\"hello\",\"protocol\":1,\"version\":$name}", "")
+    link.sync_time()
+    move link
+}
+
+pub fn GuestLink.power(mut link: GuestLink, reboot: bool) -> bool {
+    if link.tx.len() >= 67112960 { return false }
+    append_frame(mut link.tx, "{\"type\":\"shutdown\",\"reboot\":$reboot}", "")
+    true
+}
+
+pub fn GuestLink.resolution(mut link: GuestLink, width: u64, height: u64) -> bool {
+    if !link.ready || link.tx.len() > 4096 { return false }
+    append_frame(mut link.tx, "{\"type\":\"set_resolution\",\"width\":$width,\"height\":$height}", "")
+    true
+}
+
+pub fn GuestLink.paste_text(mut link: GuestLink, text: str) -> bool {
+    if !link.ready || link.agent || text.len() > 67108864 || link.tx.len() > 4096 { return false }
+    append_frame(mut link.tx, "{\"type\":\"clipboard\",\"kind\":\"text\"}", text)
+    true
+}
+
+pub fn GuestLink.image(mut link: GuestLink, png: [u8]) -> bool {
+    if !link.ready || png.len() > 67108864 || png.is_empty() || link.tx.len() > 4096 { return false }
+    append_frame(mut link.tx, "{\"type\":\"clipboard\",\"kind\":\"image\"}", png)
+    true
+}
+
+fn GuestLink.flush(mut link: GuestLink) needs { std.sys.Net } fails { std.sys.IoError } {
+    if link.sent < link.tx.len() {
+        let n = try { std.sys.Net.send_from(link.fd, link.tx, link.sent)? } catch {
+            err => { if err.kind is .WouldBlock { return }; fail err },
+        }
+        if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Tools" } }
+        link.sent += n
+        if link.sent == link.tx.len() { link.sent = 0; link.tx = std.bytes.Bytes.new() }
+    }
+}
+
+pub fn GuestLink.poll(mut link: GuestLink) needs { std.sys.Net } fails { std.sys.IoError } {
+    link.poll_clipboard(.Receive)?
+}
+
+@derive(Copy, Eq)
+pub enum ClipboardMode { Receive, Converting, Discard }
+
+pub fn GuestLink.poll_clipboard(mut link: GuestLink, mode: ClipboardMode)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    link.flush()?
+    let accept = mode != .Discard
+    if !accept { link.incoming = .None }
+    // Apply socket backpressure only while the active guest's image is
+    // decoding. Flush outgoing traffic and detect EOF with bounded read-ahead.
+    if mode == .Converting {
+        if link.rx.len() < 65536 {
+            let remaining = 65536 - link.rx.len()
+            let n = try { std.sys.Net.recv_upto(link.fd, mut link.rx, remaining)? } catch {
+                err => { if err.kind is .WouldBlock { return }; fail err },
+            }
+            if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Tools" } }
+        }
+        return
+    }
+    for pass in 0..9 {
+        if pass != 0 {
+            let n = try { std.sys.Net.recv_upto(link.fd, mut link.rx, 65536)? } catch {
+                err => { if err.kind is .WouldBlock { return }; fail err },
+            }
+            if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Tools" } }
+        }
+        if link.rx.is_empty() { continue }
+        if read_frames(mut link.rx, mut link.call, mut link.incoming, mut link.seamless, mut link.identity, link.ready, accept) { link.ready = true }
+        if link.call.received || link.incoming is .Some(.Image { .. }) { return }
+    }
+}
+
+pub fn Vm.clipboard_allowed(vm: Vm) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(vm.config)
+    if root.opt_field("options")? is .Some(opts) { return opts.bool_or("copy_paste", true)? }
+    true
+}
+
+test "Tools skips corrupt frames and preserves partial payloads" {
+    let rx = std.bytes.Bytes.new()
+    let call = GuestCall {}
+    let seamless = Seamless {}
+    let info = GuestIdentity {}
+    let incoming: Option<GuestClipboard> = .None
+    rx.push_str("discard")
+    rx.push_byte(241)
+    rx.push_str("FTV")
+    rx.push_u32_le(1048577)
+    rx.push_u32_le(0)
+    append_frame(mut rx, "{\"type\":\"hello\"}", "")
+    append_frame(mut rx, "broken", "data")
+    let message = std.bytes.Bytes.new()
+    append_frame(mut message, "{\"type\":\"hello\",\"protocol\":1,\"version\":\"v\",\"os\":\"Linux\",\"hostname\":\"guest\",\"unity\":false}", "test")
+    for i in 0..message.len() {
+        rx.push_byte(message.view_of()[i])
+        assert read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, false, true) == (i + 1 == message.len())
+    }
+    assert rx.is_empty() && info.os == "Linux"
+    append_frame(mut rx, r#"{"type":"addresses","ips":["::1","10.1.2.3"]}"#, "")
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, true, false)
+    assert info.addresses.len() == 1 && info.addresses[0] == "10.1.2.3"
+    rx.push_bytes(message.view_of())
+    assert read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, true, false)
+    assert info.addresses.len() == 1 && info.addresses[0] == "10.1.2.3"
+}
+
+test "Guest text paste requires a ready Tools connection with room in the queue" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let link = GuestLink { fd, files: Vec.new<std.os.Fd>() }
+        defer link.close()
+        assert !link.paste_text("not ready") && link.tx.is_empty()
+        link.ready = true
+        link.agent = true
+        assert !link.paste_text("wrong protocol") && link.tx.is_empty()
+        link.agent = false
+        assert link.paste_text("é")
+        assert std.bytes.load_u32_le(link.tx.view_of(), 8) == 2
+        link.tx.push_bytes(std.Vec.zeroed_u8(4097))
+        let before = link.tx.len()
+        assert !link.paste_text("busy") && link.tx.len() == before
+    }
+}
+
+test "Guest clipboard waits for greeting and full text frames and keeps only the latest value" {
+    let rx = std.bytes.Bytes.new()
+    let call = GuestCall { waiting: true }
+    let seamless = Seamless {}
+    let info = GuestIdentity {}
+    let incoming: Option<GuestClipboard> = .None
+    let text = "{\"type\":\"clipboard\",\"kind\":\"text\"}"
+    append_frame(mut rx, text, "before handshake")
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, false, true) && incoming.is_none()
+    append_frame(mut rx, "{\"type\":\"hello\",\"protocol\":1,\"version\":\"v\",\"os\":\"Linux\",\"hostname\":\"guest\",\"unity\":false}", "")
+    append_frame(mut rx, text, "old")
+    assert read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, false, true)
+    assert (incoming is .Some(.Text { value }) && value == "old")
+    let update = std.bytes.Bytes.new()
+    append_frame(mut update, text, "Étage 🩸")
+    for i in 0..update.len() {
+        rx.push_byte(update.byte(i))
+        assert !read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, true, true)
+        if i + 1 < update.len() { assert (incoming is .Some(.Text { value }) && value == "old") }
+    }
+    append_frame(mut rx, "{\"type\":\"clipboard\",\"kind\":\"files\"}", "files")
+    append_frame(mut rx, "{\"type\":\"clipboard\",\"kind\":\"text\"} trailing", "invalid")
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, true, true) && !call.received
+    assert (incoming.take() is .Some(.Text { value }) && value == "Étage 🩸")
+    append_frame(mut rx, text, "one")
+    append_frame(mut rx, text, "")
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, true, true) && (incoming is .Some(.Text { value }) && value == "")
+}
+
+test "Guest clipboard validates PNG bounds and integrity and strips metadata" {
+    // One RGBA pixel with a tEXt chunk between IHDR and IDAT.
+    let sample: Vec<u8> = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+        0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196,
+        137, 0, 0, 0, 8, 116, 69, 88, 116, 107, 101, 121, 0, 110, 111, 116,
+        101, 106, 209, 59, 130, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99,
+        16, 84, 50, 254, 15, 0, 2, 20, 1, 102, 4, 224, 222, 127, 0, 0,
+        0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
+    let rx = std.bytes.Bytes.new()
+    let call = GuestCall {}
+    let seamless = Seamless {}
+    let info = GuestIdentity {}
+    let incoming: Option<GuestClipboard> = .None
+    let header = "{\"type\":\"clipboard\",\"kind\":\"image\"}"
+    append_frame(mut rx, "{\"type\":\"clipboard\",\"kind\":\"text\"}", "previous")
+    append_frame(mut rx, header, sample)
+    // Valid envelope and chunk CRC, invalid DEFLATE stream.
+    let damaged = std.bytes.Bytes.new()
+    damaged.push_bytes(sample[0..61])
+    damaged.push_bytes(std.Vec.zeroed_u8(13))
+    let idat_crc = std.hash.crc32(damaged.view_of()[57..74])
+    damaged.push_u32_be(idat_crc)
+    damaged.push_bytes(sample[78..sample.len()])
+    for _ in 0..2 { append_frame(mut rx, header, damaged.view_of()) }
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, true, true)
+    let .Some(.Image { png, previous }) = incoming.take() else { assert false; return }
+    assert png.byte(41) == 120 && !rx.is_empty()
+    for _ in 0..2 {
+        assert !read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, true, true)
+        let .Some(.Image { png: bad, .. }) = incoming.take() else { assert false; return }
+        assert bad.byte(41) == 0
+    }
+    assert rx.is_empty()
+    append_frame(mut rx, header, sample)
+    assert !read_frames(mut rx, mut call, mut incoming, mut seamless, mut info, true, false)
+    assert rx.is_empty() && incoming.is_none()
+    assert previous == .Some("previous")
+    assert png.len() == sample.len() - 20
+    assert std.bytes.load_u32_be(png.view_of(), 37) == 0x49444154
+    assert guest_png(sample[0..sample.len() - 1]).is_none()
+    sample[61] = 255
+    assert guest_png(sample).is_none()
+    for dims in [(0u32, 1u32), (16385u32, 1u32), (4097u32, 4096u32)] {
+        let oversized = std.bytes.Bytes.new()
+        oversized.push_bytes(sample[0..16])
+        oversized.push_u32_be(dims.0)
+        oversized.push_u32_be(dims.1)
+        oversized.push_bytes(sample[24..29])
+        let crc = std.hash.crc32(oversized.view_of()[12..29])
+        oversized.push_u32_be(crc)
+        oversized.push_bytes(png.view_of()[33..png.len()])
+        assert guest_png(oversized.view_of()).is_none()
+    }
+}
+
+test "Guest clipboard conversion flushes outbound data and releases a buffered Tools answer on the next poll" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let link = GuestLink.from_socket(move fd)
+        defer link.close()
+        link.ready = true
+        link.call = GuestCall { waiting: true, request: 42 }
+        let frames = std.bytes.Bytes.new()
+        append_frame(mut frames, "{\"type\":\"answer\",\"request\":42,\"result\":{}}", "")
+        append_frame(mut frames, "{\"type\":\"clipboard\",\"kind\":\"text\"}", "discard on blur")
+        assert std.sys.Net.send_from(peer, frames, 0)? == frames.len()
+        assert link.paste_text("outbound")
+        link.poll_clipboard(.Converting)?
+        assert link.tx.is_empty() && !link.call.received && !link.rx.is_empty()
+        link.poll_clipboard(.Discard)?
+        assert link.call.received && link.rx.is_empty() && link.incoming.is_none()
+        link.poll_clipboard(.Receive)?
+        assert link.incoming.is_none()
+    }
+}

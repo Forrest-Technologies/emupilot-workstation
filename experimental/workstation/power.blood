@@ -1,0 +1,282 @@
+namespace workstation
+
+@derive(Copy, Eq)
+pub enum Power { Off, Running, Paused, Suspended }
+
+fn Power.is_live(power: Power) -> bool { power == .Running || power == .Paused }
+
+@derive(Copy, Eq)
+pub enum Operation { Suspend, Start, Pause, Resume, Shutdown, Restart, Off }
+
+@derive(Copy, Eq)
+pub enum Decision { Delete(u64), Snapshot(u64, u64, emupilot.SnapAction), Force(u64), Tab(u64), Exit }
+
+fn power_label(power: Power) -> str {
+    match power { .Suspended => "Suspended", .Off => "Powered off", .Running => "Powered on", .Paused => "Paused" }
+}
+
+fn active(s: State) -> Option<u64> {
+    if s.page == .Machine && s.viewing is .Some(i) && s.machines[i].power.is_live() { return .Some(i) }
+    .None
+}
+
+fn running(s: State) -> bool {
+    for machine in s.machines { if machine.power.is_live() { return true } }
+    false
+}
+
+fn actions(power: Power, unity: bool = false) -> Vec<str> {
+    let titles: Vec<str> = match power {
+        .Off => ["Power on"],
+        .Suspended => ["Resume"],
+        .Running => ["Pause", "Shut down", "Restart", "Suspend", "Power off"],
+        .Paused => ["Resume", "Suspend", "Power off"],
+    }
+    for name in ["Machine", "Snapshots", "Hardware Inspector", "Settings"] { titles.push(name.clone()) }
+    if power.is_live() { titles.push("Files"); if unity { titles.push("Seamless") }; titles.push("Devices") }
+    titles
+}
+
+priv fn action_message(title: str, index: u64) -> Msg {
+    match title {
+        "Power on" => .Power { index, op: .Start },
+        "Suspend" => .Power { index, op: .Suspend },
+        "Pause" => .Power { index, op: .Pause },
+        "Resume" => .Power { index, op: .Resume },
+        "Shut down" => .Power { index, op: .Shutdown },
+        "Power off" => .Ask { decision: .Force(index) },
+        "Hardware Inspector" => .Inspector { index },
+        "Snapshots" => .Snapshots { index },
+        "Seamless" => .Seamless { index },
+        "Files" => .Files { index },
+        "Settings" => .MachineSettings { index },
+        "Machine" => .Open { index },
+        "Restart" => .Power { index, op: .Restart },
+        _ => .Pending { name: title.clone() },
+    }
+}
+
+fn controls(mut v: ui.View<Msg>, s: State, index: u64, menu: bool) -> f32 {
+    let width = if menu { v.width() - 178.0 } else { v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 }) }
+    let labels = actions(s.machines[index].power, s.machines[index].unity)
+    let start: u64 = 0
+    let rows: u64 = 0
+    while start < labels.len() {
+        let end = start
+        let used: f32 = 0.0
+        while end < labels.len() {
+            let item = v.measure_text(labels[end], ui.Font.sized(15.0, ui.FACE_REGULAR)) + 10.0
+            if end > start && used + item > width { break }
+            used += item + 8.0
+            end += 1
+        }
+        let left = if menu { 165.0 } else { 8.0 }
+        let top = if menu { 40.0 } else if s.chrome() { 42.0 } else { 8.0 }
+        let x = left + used - 18.0 - v.measure_text("Devices", ui.Font.sized(15.0, ui.FACE_REGULAR))
+        let y = top + rows.to_f32() * 34.0 + 28.0
+        v.row("controls$rows", ui.Box { gap: 8.0, w: .Hug, h: .Fixed(28.0) }) { mut v =>
+            for i in start..end {
+                let label = labels[i]
+                if label == "Devices" { button(mut v, label, false, .Devices { index, x, y }) }
+                else { button(mut v, label, (label == "Seamless" && s.mirrors.owner == .Some(index)) || (label == "Hardware Inspector" && s.page == .Inspector) || (label == "Machine" && s.page == .Machine) || (label == "Snapshots" && s.page == .Snapshots) || (label == "Files" && s.page == .Files) || (label == "Settings" && s.page == .MachineSettings), action_message(label, index)) }
+            }
+        }
+        rows += 1
+        start = end
+    }
+    rows.to_f32() * 34.0
+}
+
+fn confirmation(mut v: ui.View<Msg>, s: State, decision: Decision) {
+    v.rect("shield", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x10090e, 0.65)) }) })
+    v.on_click(.Dismiss)
+    v.col("center-dialog", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("confirm", ui.Box { w: .Fixed(460.0), gap: 8.0, pad: ui.Insets.all(10.0), style: fill(mut v, PANEL) }) { mut v =>
+            if decision is .Snapshot(index, row, action) {
+                text(mut v, "Confirm", 18.0, TEXT, ui.FACE_BOLD)
+                let name = s.snapshots.items[row].name
+                if action == .Restore {
+                    if s.machines[index].power.is_live() {
+                        text(mut v, "Power off ${s.machines[index].name}? Unsaved work will be lost.", 15.0, TEXT, ui.FACE_REGULAR)
+                    }
+                    text(mut v, "Return to $name and discard later changes?", 15.0, TEXT, ui.FACE_REGULAR)
+                } else {
+                    text(mut v, "Permanently delete snapshot $name?", 15.0, TEXT, ui.FACE_REGULAR)
+                }
+            } else if decision is .Delete(i) {
+                text(mut v, "Confirm", 18.0, TEXT, ui.FACE_BOLD)
+                let m = s.machines[i]
+                text(mut v, "Permanently delete ${m.name} and its disks from ${emupilot.parent_dir(m.path)}?", 15.0, TEXT, ui.FACE_REGULAR)
+            } else if decision is .Force(i) {
+                text(mut v, "Confirm", 18.0, TEXT, ui.FACE_BOLD)
+                let name = s.machines[i].name
+                text(mut v, "Force $name off? Unsaved work will be lost.", 15.0, TEXT, ui.FACE_REGULAR)
+            } else {
+                text(mut v, "Virtual machines are still running", 18.0, TEXT, ui.FACE_BOLD)
+                for i in 0..s.machines.len() {
+                    if s.machines[i].power.is_live() && (decision == .Exit || decision == .Tab(i)) {
+                        text(mut v, s.machines[i].name, 15.0, TEXT, ui.FACE_REGULAR)
+                    }
+                }
+                text(mut v, "Powering off is like pulling the plug. Unsaved work will be lost.", 15.0, TEXT, ui.FACE_REGULAR)
+            }
+            v.row("choices", ui.Box { gap: 8.0 }) { mut v =>
+                if decision is .Delete(_) || decision is .Force(_) || decision is .Snapshot(_, _, _) {
+                    button(mut v, "Cancel", false, .Dismiss)
+                    button(mut v, "Continue", true, .Confirm)
+                } else {
+                    button(mut v, "Run in Background", false, .Background)
+                    button(mut v, "Power Off", true, .Confirm)
+                    button(mut v, "Cancel", false, .Dismiss)
+                }
+            }
+        }
+    }
+}
+
+fn close_tab(mut s: State, index: u64) {
+    let keep = Vec.new<u64>()
+    for i in s.tabs { if i != index { keep.push(i) } }
+    s.tabs = move keep
+    if s.viewing == .Some(index) { select(mut s, .None) }
+}
+
+fn decide(mut s: State, decision: Decision, background: bool) {
+    s.decision = .None
+    if !background && (decision == .Exit || decision is .Tab(_)) {
+        for i in 0..s.machines.len() {
+            if (decision == .Exit || decision == .Tab(i)) && s.machines[i].power.is_live() && !files_idle(s.machines[i]) {
+                s.status = "Wait for machine operations to finish before powering off."
+                return
+            }
+        }
+    }
+    if decision is .Snapshot(index, row, action) {
+        if !background && s.page == .Snapshots && s.viewing == .Some(index) {
+            let id = s.snapshots.items[row].id.clone()
+            queue_snapshot(mut s, index, action, id)
+        }
+    } else if decision is .Delete(index) {
+        if !background && s.deletion.is_some() { s.deleting = .Some(index) }
+        else { s.deletion = .None }
+    } else if decision == .Exit {
+        if background { ungrab(mut s.console); s.hide = true }
+        else { s.stop_all = true; s.close_after_stop = .Some(.Exit) }
+    } else if decision is .Tab(index) {
+        if background { close_tab(mut s, index) }
+        else { s.operation = .Some((index, .Off)); s.close_after_stop = .Some(.Tab(index)) }
+    } else if decision is .Force(index) && !background {
+        s.operation = .Some((index, .Off))
+    }
+}
+
+test "Live machine controls defer force and close until confirmation" {
+    let s = State { machines: [Machine { name: "Test", guest: "alpine-arm64", path: "Test.ftvm", status: "" }] }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Open { index: 0 }, mut cmds)
+    on(mut s, .Power { index: 0, op: .Start }, mut cmds)
+    assert s.operation == .Some((0, .Start))
+    s.operation = .None
+    s.machines[0].power = .Running
+    on(mut s, action_message("Restart", 0), mut cmds)
+    assert s.operation == .Some((0, .Restart))
+    on(mut s, action_message("Shut down", 0), mut cmds)
+    assert s.operation == .Some((0, .Shutdown))
+    s.operation = .None
+    on(mut s, .Ask { decision: .Force(0) }, mut cmds)
+    assert s.operation.is_none()
+    on(mut s, .Dismiss, mut cmds)
+    assert s.decision.is_none() && s.operation.is_none()
+    on(mut s, .Close { index: 0 }, mut cmds)
+    assert s.decision == .Some(.Tab(0)) && s.tabs.len() == 1
+    on(mut s, .Background, mut cmds)
+    assert s.tabs.is_empty() && running(s) && s.page == .Home
+    on(mut s, .Quit, mut cmds)
+    assert s.decision == .Some(.Exit) && !s.closing
+    on(mut s, .Confirm, mut cmds)
+    assert s.stop_all
+}
+
+test "Suspended machines resume from disk without keeping the workstation alive" {
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", status: "", power: .Suspended }] }
+    let cmds = ui.Cmds.new<Msg>()
+    assert !running(s) && actions(.Suspended)[0] == "Resume" && !actions(.Suspended).contains("Devices")
+    on(mut s, action_message("Resume", 0), mut cmds)
+    assert s.operation == .Some((0, .Start))
+    s.operation = .None
+    s.machines[0].power = .Paused
+    on(mut s, action_message("Suspend", 0), mut cmds)
+    assert s.suspending == .Some(0) && s.busy && s.operation.is_none()
+}
+
+@derive(Copy, Eq)
+pub enum OnClose { Ask, Background, PowerOff }
+
+fn OnClose.code(choice: OnClose) -> str {
+    match choice { .Ask => "ask", .Background => "run-in-background", .PowerOff => "power-off" }
+}
+
+fn request_close(mut s: State, decision: Decision) {
+    if s.operation.is_some() || s.picking || s.suspending.is_some() || s.snapshots.pending.is_some() || has_stops(s) {
+        s.status = "Finish the current operation before closing."
+        return
+    }
+    if decision is .Tab(index) {
+        if index >= s.machines.len() { return }
+        if !s.machines[index].power.is_live() { close_tab(mut s, index); return }
+    } else if !running(s) { s.closing = true; return }
+    match s.on_close {
+        .Ask => s.decision = .Some(decision),
+        .Background => decide(mut s, decision, true),
+        .PowerOff => decide(mut s, decision, false),
+    }
+}
+
+test "Saved close policy applies separately to tabs and the application" {
+    let cmds = ui.Cmds.new<Msg>()
+    for power in [Power.Running, Power.Paused] {
+        let machine = Machine { name: "Test", guest: "alpine-arm64", path: "Test.ftvm", status: "", power }
+        let s = State { machines: [machine.clone()], tabs: [0], on_close: .Background }
+        on(mut s, .Close { index: 0 }, mut cmds)
+        assert s.operation.is_none() && s.tabs.is_empty() && !s.hide
+        on(mut s, .Quit, mut cmds)
+        assert s.hide && !s.stop_all && !s.closing && s.decision.is_none()
+        let t = State { machines: [machine], tabs: [0], on_close: .PowerOff }
+        t.picking = true
+        on(mut t, .Quit, mut cmds)
+        assert !t.stop_all && t.tabs.len() == 1
+        t.picking = false
+        on(mut t, .Close { index: 0 }, mut cmds)
+        assert t.operation == .Some((0, .Off)) && t.tabs.len() == 1 && !t.stop_all
+        t.operation = .None
+        t.machines[0].power = .Off
+        finish_close(mut t)
+        assert t.tabs.is_empty()
+        t.machines[0].power = power
+        on(mut t, .Quit, mut cmds)
+        assert t.stop_all && t.decision.is_none()
+    }
+}
+
+fn finish_close(mut s: State) {
+    if has_stops(s) || s.stop_all || s.operation.is_some() { return }
+    let .Some(target) = s.close_after_stop.take() else { return }
+    if target == .Exit && !running(s) { s.closing = true; return }
+    if target is .Tab(index) && index < s.machines.len() && !s.machines[index].power.is_live() {
+        close_tab(mut s, index)
+        return
+    }
+    s.status = "The virtual machine did not stop."
+}
+
+test "A live guest or unfinished disk work prevents a pending close" {
+    let m = Machine { name: "Test", path: "Test.ftvm", status: "", power: .Running }
+    let s = State { machines: [m], tabs: [0], close_after_stop: .Some(.Exit) }
+    finish_close(mut s)
+    assert !s.closing && s.close_after_stop.is_none()
+    s.machines[0].power = .Off
+    s.machines[0].stopped = "pending"
+    s.close_after_stop = .Some(.Tab(0))
+    finish_close(mut s)
+    assert s.tabs.len() == 1 && s.close_after_stop == .Some(.Tab(0))
+}

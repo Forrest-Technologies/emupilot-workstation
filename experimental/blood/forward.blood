@@ -1,0 +1,94 @@
+namespace emupilot
+
+// Forwarding ports of this computer to a guest, also while it runs. A guest is
+// only ever reached through a network adapter that uses NAT; with bridged
+// networking the guest has its own address.
+
+pub struct Forward {
+    udp: bool = false,
+    // Empty means loopback only; "0.0.0.0" accepts from the network.
+    host_ip: str = "",
+    host_port: u16 = 0,
+    guest_port: u16 = 0,
+    description: str = "",
+}
+
+// The rule QEMU's hostfwd_add understands: transport:ip:port. The loopback
+// address is the default when the owner asked for none.
+pub fn forward_rule(forward: Forward) -> str {
+    let protocol = if forward.udp { "udp" } else { "tcp" }
+    let ip = if forward.host_ip.is_empty() { "127.0.0.1" } else { forward.host_ip.clone() }
+    "$protocol:$ip:${forward.host_port}"
+}
+
+// A forward that already sends this guest port, with the same transport, and
+// (when the owner asked for a specific host port) on that very port. Returns
+// the host port in use, so a repeat is answered without doing anything.
+pub fn existing_forward(forwards: Vec<Forward>, guest_port: u16, udp: bool, host_port: Option<u16>) -> Option<u16> {
+    for forward in forwards {
+        if forward.guest_port == guest_port && forward.udp == udp &&
+            (host_port is .None || host_port == .Some(forward.host_port)) {
+            return .Some(forward.host_port)
+        }
+    }
+    .None
+}
+
+// Whether a host port is already taken by a forward of the same transport.
+pub fn taken_forward(forwards: Vec<Forward>, host_port: u16, udp: bool) -> bool {
+    for forward in forwards {
+        if forward.host_port == host_port && forward.udp == udp { return true }
+    }
+    false
+}
+
+// Finds a free host port: the one asked for, or any free one when none is
+// named. Binding to the loopback address proves the port is free; the kernel
+// refuses a port somebody else already holds.
+pub fn free_port(wanted: Option<u16>, udp: bool) -> Result<u16, str> needs { std.os.Libc } {
+    let port = wanted ?? 0
+    let address = std.sys.SocketAddr.localhost(port)
+    let raw = if udp {
+        try { std.os.socket_of(std.os.SOCK_DGRAM)? } catch { _ => return .Err("The system could not open a socket.") }
+    } else {
+        try { std.os.socket_stream()? } catch { _ => return .Err("The system could not open a socket.") }
+    }
+    let fd = std.os.from_raw(raw)
+    let bound = try { std.os.bind(fd, address)? }
+    std.os.close(move fd) ?? ()
+    if bound.is_err() { return .Err("Port $port of this computer is in use") }
+    .Ok(port)
+}
+
+test "forward rules name transport, host and port" {
+    assert forward_rule(Forward { host_port: 2200 }) == "tcp:127.0.0.1:2200"
+    assert forward_rule(Forward { udp: true, host_port: 53 }) == "udp:127.0.0.1:53"
+    assert forward_rule(Forward { host_ip: "0.0.0.0", host_port: 8080 }) == "tcp:0.0.0.0:8080"
+    assert forward_rule(Forward { udp: true, host_ip: "192.168.1.7", host_port: 5353 }) == "udp:192.168.1.7:5353"
+}
+
+test "a repeated forward is answered with its host port" {
+    let forwards: Vec<Forward> = [Forward { guest_port: 80, host_port: 8080 }, Forward { udp: true, guest_port: 80, host_port: 8081 }]
+    assert existing_forward(forwards, 80, false, .None) == .Some(8080)
+    assert existing_forward(forwards, 80, false, .Some(8080)) == .Some(8080)
+    assert existing_forward(forwards, 80, true, .None) == .Some(8081)
+    // A different host port is a different forward, not a repeat.
+    assert existing_forward(forwards, 80, false, .Some(9999)).is_none()
+    assert existing_forward(forwards, 81, false, .None).is_none()
+}
+
+test "a host port cannot be forwarded to two guest ports" {
+    let forwards: Vec<Forward> = [Forward { guest_port: 22, host_port: 2222 }, Forward { guest_port: 23, host_port: 2223 }]
+    assert taken_forward(forwards, 2222, false)
+    assert taken_forward(forwards, 2223, false)
+    assert !taken_forward(forwards, 2224, false)
+    // TCP and UDP may share a number.
+    assert !taken_forward(forwards, 2222, true)
+}
+
+test "an unnamed port always binds" {
+    provide { std.os.Libc } {
+        assert free_port(.None, false).is_ok()
+        assert free_port(.None, true).is_ok()
+    }
+}

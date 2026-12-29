@@ -1,0 +1,369 @@
+namespace workstation
+
+// Agents that connect over HTTP (Streamable HTTP) and over a pair of line
+// streams. Mirrors crates/mcp/src/http.rs and crates/mcp/src/transport.rs,
+// reduced to the pure framing and security checks that can be tested.
+
+// The path agents use. Others lead nowhere.
+const PATH: str = "/mcp"
+const HEADER_MISMATCH: i32 = -32020
+const UNSUPPORTED_VERSION: i32 = -32022
+const INVALID_REQUEST: i32 = -32600
+const UNKNOWN_METHOD: i32 = -32601
+const PARSE_ERROR: i32 = -32700
+// Enough for a file of 64 MB in Base64.
+const LONGEST_BODY: u64 = 96 << 20
+const LONGEST_HEAD: u64 = 64 << 10
+const CURRENT: str = "2026-07-28"
+const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+
+priv fn is_known_version(v: str) -> bool {
+    v == "2026-07-28" || v == "2025-11-25" || v == "2025-06-18" || v == "2025-03-26" || v == "2024-11-05"
+}
+
+// Whether a request that a browser marks with where it comes from is from a
+// page on this computer.
+fn is_from_here(origin: str) -> bool {
+    let host = try {
+        let at = std.text.find(origin, "://")?
+        origin[at + 3..origin.len()].clone()
+    } catch { std.NotFound { .. } => { return false } }
+    let host = if host.starts_with("[") {
+        let rest = host[1..host.len()].clone()
+        try {
+            let at = std.text.find(rest, "]")?
+            rest[0..at].clone()
+        } catch { std.NotFound { .. } => { return false } }
+    } else {
+        try {
+            let at = std.text.find(host, ":")?
+            host[0..at].clone()
+        } catch { std.NotFound { .. } => host.clone() }
+    }
+    host == "localhost" || is_loopback_ip(host)
+}
+
+priv fn is_loopback_ip(host: str) -> bool {
+    if host == "::1" { return true }
+    let octets = host.split(".")
+    if octets.len() != 4 || octets[0] != "127" { return false }
+    for octet in octets {
+        let n = std.text.parse_u64(octet) ?? { return false }
+        if n > 255 { return false }
+    }
+    true
+}
+
+// Compares without telling by the time it takes how much was right.
+fn same(one: str, other: str) -> bool {
+    if one.len() != other.len() { return false }
+    let sum: u64 = 0
+    for i in 0..one.len() { sum |= one.byte(i).to_u64() ^ other.byte(i).to_u64() }
+    sum == 0
+}
+
+// A name in a header, where only plain signs can be.
+fn decoded(value: str) -> Option<str> {
+    if value.starts_with("=?base64?") && value.ends_with("?=") {
+        let inner = value[9..value.len() - 2].clone()
+        let bytes = emupilot.decode(inner) ?? { return .None }
+        let text = std.text.from_utf8_slice(bytes.view_of()) ?? { return .None }
+        return .Some(text.clone())
+    }
+    .Some(value.clone())
+}
+
+// An answer that says why there is none.
+fn problem(id: str, code: i32, message: str, data: str = "") -> str {
+    let extra = if data.is_empty() { "" } else { ",\"data\":$data" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}$extra}}"
+}
+
+// The status that goes with an answer. Before 2026-07-28 a request that
+// failed was still one that arrived.
+fn status(answer: str, is_current: bool) -> str {
+    let code = json_error_code(answer) ?? 0
+    if code == UNSUPPORTED_VERSION || code == HEADER_MISMATCH || code == INVALID_REQUEST || code == PARSE_ERROR {
+        return "400 Bad Request"
+    }
+    if code == UNKNOWN_METHOD && is_current { return "404 Not Found" }
+    "200 OK"
+}
+
+priv fn json_error_code(answer: str) -> Option<i32> {
+    try {
+        let root = std.json.Cursor.new(answer)
+        let error = root.field("error")?
+        let code = error.field("code")?
+        let raw = std.text.from_utf8_slice(code.raw()?)?
+        let n = std.text.parse_i64(raw)?
+        .Some(n.to_i32())
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+struct Header {
+    name: str,
+    value: str,
+}
+
+// What came before the body of a request.
+struct Head {
+    method: str,
+    path: str,
+    is_old: bool,
+    headers: Vec<Header>,
+}
+
+fn head_get(head: Head, name: str) -> Option<str> {
+    for i in 0..head.headers.len() {
+        if head.headers[i].name == name { return .Some(head.headers[i].value.clone()) }
+    }
+    .None
+}
+
+fn head_says(head: Head, name: str, word: str) -> bool {
+    match head_get(head, name) {
+        .Some(value) => std.text.lower(value).contains(std.text.lower(word)),
+        .None => false,
+    }
+}
+
+// One line, without its terminator, and the place after it.
+priv fn http_line(input: [u8], at: u64) -> Option<(str, u64)> {
+    if at >= input.len() { return .None }
+    let end = at
+    while end < input.len() && input[end] != 10 { end += 1 }
+    let line = std.text.trim(std.text.from_utf8_lossy(input[at..end]))
+    let next = if end < input.len() { end + 1 } else { end }
+    .Some((line.clone(), next))
+}
+
+// Parses a request head. Ok(None) when nothing more came, Err when it is not
+// a request.
+fn read_head(text: str) -> Result<Option<Head>, str> {
+    if text.is_empty() { return .Ok(.None) }
+    if !text.ends_with("\r\n\r\n") && !text.ends_with("\n\n") { return .Err("eof") }
+    let lines = text.split("\n")
+    let first = std.text.trim_end(lines[0])
+    let words = first.split(" ")
+    if words.len() < 3 { return .Err("request") }
+    let method = words[0].clone()
+    let path = words[1].split("?")[0].clone()
+    let is_old = words[2] == "HTTP/1.0"
+    let headers = Vec.new<Header>()
+    let used = lines[0].len() + 1
+    for i in 1..lines.len() {
+        let line = std.text.trim_end(lines[i])
+        if used + line.len() > LONGEST_HEAD { return .Err("head") }
+        if line.is_empty() { return .Ok(.Some(Head { method, path, is_old, headers })) }
+        let at = try { std.text.find(line, ":")? } catch { std.NotFound { .. } => { return .Err("header") } }
+        let name = std.text.lower(std.text.trim(line[0..at]))
+        let value = std.text.trim(line[at + 1..line.len()])
+        for j in 0..headers.len() {
+            if headers[j].name == name && headers[j].value != value {
+                let single = name == "host" || name == "content-length" || name == "authorization" ||
+                    name == "origin" || name == "transfer-encoding"
+                if single || name.starts_with("mcp-") { return .Err("duplicate") }
+            }
+        }
+        headers.push(Header { name: move name, value: move value })
+    }
+    .Err("eof")
+}
+
+priv fn copy_bytes(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for b in s { out.push(b) }
+    move out
+}
+
+// Reads the body, which only somebody who may come in gets to send.
+fn read_body(head: Head, input: [u8]) -> Option<Vec<u8>> {
+    if !head_says(head, "transfer-encoding", "chunked") {
+        let length = std.text.parse_u64(std.text.trim(head_get(head, "content-length") ?? "0")) ?? { return .None }
+        if length > LONGEST_BODY { return .None }
+        if input.len() < length { return .None }
+        return .Some(copy_bytes(input[0..length]))
+    }
+    let body = Vec.new<u8>()
+    let at: u64 = 0
+    loop {
+        let .Some((line, next)) = http_line(input, at) else { return .None }
+        at = next
+        let size = std.num.parse_u64_radix(std.text.trim(line.split(";")[0]), 16) ?? { return .None }
+        if size == 0 {
+            let p = at
+            loop {
+                let .Some((l, n)) = http_line(input, p) else { return .None }
+                p = n
+                if l.is_empty() { break }
+            }
+            return .Some(move body)
+        }
+        if size > LONGEST_BODY - body.len() { return .None }
+        if at + size > input.len() { return .None }
+        for i in at..at + size { body.push(input[i]) }
+        at += size
+        let .Some((l, n)) = http_line(input, at) else { return .None }
+        if !l.is_empty() { return .None }
+        at = n
+    }
+}
+
+priv fn message_id(message: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    match message.get_field("id")? {
+        .Some(value) => std.text.from_utf8_slice(value.raw()?)?,
+        .None => "null",
+    }
+}
+
+priv fn id_is_null(message: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match message.get_field("id")? {
+        .Some(value) => value.raw()?[0] == 110,
+        .None => true,
+    }
+}
+
+// What a request says about itself in its headers has to be what it says in
+// its body. Some(answer) is the error to send; None means it is fine.
+fn check_headers(head: Head, message: std.json.Cursor) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    let id = message_id(message)?
+    let method = message.str_or("method", "") ?? ""
+    let said = head_get(head, "mcp-protocol-version")
+    let params = message.field("params") ?? std.json.Cursor.new("{}")
+    let meta = params.field("_meta") ?? std.json.Cursor.new("{}")
+    let version_field = meta.get_field(VERSION_KEY)?
+    let meant: Option<str> = match version_field {
+        .Some(value) => .Some(value.as_str() ?? ""),
+        .None => .None,
+    }
+    let said_current = opt_eq(said, CURRENT)
+    let meant_current = opt_eq(meant, CURRENT)
+    if !said_current && !meant_current {
+        match said {
+            .Some(version) => {
+                if !is_known_version(version) {
+                    let requested = std.json.encode(version)
+                    let data = "{\"supported\":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"],\"requested\":$requested}"
+                    return .Some(problem(id, UNSUPPORTED_VERSION, "Unsupported protocol version", data))
+                }
+            },
+            .None => {},
+        }
+        return .None
+    }
+    if !said_current || (!id_is_null(message)? && !meant_current) {
+        let meant_text = match meant { .Some(v) => v, .None => "" }
+        return .Some(header_mismatch(id, "MCP-Protocol-Version", said, meant_text))
+    }
+    let method_ok = true
+    let method_reason = ""
+    let said_method = head_get(head, "mcp-method")
+    let decoded_method: Option<str> = match said_method { .Some(v) => decoded(v), .None => .None }
+    if decoded_method != .Some(method.clone()) {
+        method_ok = false
+        method_reason = mismatch_text("Mcp-Method", said_method, method)
+    }
+    if method_ok {
+        let named = if method == "tools/call" || method == "prompts/get" { "name" }
+            else if method == "resources/read" { "uri" } else { "" }
+        if !named.is_empty() {
+            let name = params.str_or(named, "") ?? ""
+            let said_name = head_get(head, "mcp-name")
+            let decoded_name: Option<str> = match said_name { .Some(v) => decoded(v), .None => .None }
+            if decoded_name != .Some(name.clone()) {
+                method_reason = mismatch_text("Mcp-Name", said_name, name)
+            }
+        }
+    }
+    if !method_reason.is_empty() {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$HEADER_MISMATCH,\"message\":${std.json.encode(method_reason)}}}")
+    }
+    .None
+}
+
+priv fn opt_eq(value: Option<str>, other: str) -> bool {
+    match value { .Some(v) => v == other, .None => false }
+}
+
+priv fn mismatch_text(name: str, said: Option<str>, meant: str) -> str {
+    match said {
+        .Some(value) => "Header mismatch: $name header value '${value}' does not match body value '${meant}'",
+        .None => "Header mismatch: the $name header is missing",
+    }
+}
+
+priv fn header_mismatch(id: str, name: str, said: Option<str>, meant: str) -> str {
+    let text = mismatch_text(name, said, meant)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$HEADER_MISMATCH,\"message\":${std.json.encode(text)}}}"
+}
+
+test "Only pages of this computer are let in" {
+    for here in ["http://localhost", "http://localhost:3000", "http://127.0.0.1:80", "http://[::1]:8080"] {
+        assert is_from_here(here)
+    }
+    for elsewhere in ["null", "", "https://example.com", "http://localhost.example.com", "http://192.168.1.2"] {
+        assert !is_from_here(elsewhere)
+    }
+    assert same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab")
+}
+
+test "Requests are read as they come" {
+    let .Ok(.Some(read)) = read_head("POST /mcp?x=1 HTTP/1.1\r\nHost: a\r\nCONTENT-length:  5 \r\n\r\n") else { assert false; return }
+    assert read.method == "POST" && read.path == "/mcp" && !read.is_old
+    assert head_get(read, "content-length") == .Some("5")
+    assert read_body(read, "hello, more") == .Some(std.bytes.of_str("hello"))
+    assert read_body(read, "hell").is_none()
+    let .Ok(none) = read_head("") else { assert false; return }
+    assert none.is_none()
+    for wrong in ["nonsense\r\n\r\n", "GET / HTTP/1.1\r\nno header\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\r\n"] {
+        assert read_head(wrong).is_err()
+    }
+    assert read_head("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n").is_err()
+    let endless = "GET / HTTP/1.1\r\n"
+    for _ in 0..20000 { endless.push("x: y\r\n") }
+    assert read_head(endless).is_err()
+
+    let .Ok(.Some(chunked)) = read_head("POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") else { assert false; return }
+    assert read_body(chunked, "5\r\nhello\r\n3;x=y\r\n, m\r\n0\r\n\r\n") == .Some(std.bytes.of_str("hello, m"))
+    for wrong in ["5\r\nhel", "x\r\n", "fffffffff\r\n", "2\r\nhello\r\n0\r\n\r\n"] {
+        assert read_body(chunked, wrong).is_none()
+    }
+}
+
+test "Headers and body have to agree" {
+    let meta = "{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}"
+    let call = "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"Grüße\",\"_meta\":$meta}}"
+    let message = std.json.Cursor.new(call)
+    let version = "MCP-Protocol-Version: 2026-07-28\r\n"
+    let .Ok(.Some(right)) = read_head("POST /mcp HTTP/1.1\r\n${version}Mcp-Method: tools/call\r\nMcp-Name: =?base64?R3LDvMOfZQ==?=\r\n\r\n") else { assert false; return }
+    assert check_headers(right, message)?.is_none()
+    for wrong in [
+        "",
+        version.clone(),
+        "${version}Mcp-Method: tools/call\r\n",
+        "${version}Mcp-Method: tools/list\r\nMcp-Name: =?base64?R3LDvMOfZQ==?=\r\n",
+        "${version}Mcp-Method: tools/call\r\nMcp-Name: other\r\n",
+        "MCP-Protocol-Version: 2025-06-18\r\n",
+    ] {
+        let .Ok(.Some(head)) = read_head("POST /mcp HTTP/1.1\r\n${wrong}\r\n") else { assert false; return }
+        let .Some(err) = check_headers(head, message)? else { assert false; return }
+        assert json_error_code(err) == .Some(HEADER_MISMATCH)
+    }
+    let ping = std.json.Cursor.new("{\"id\":1,\"method\":\"ping\"}")
+    let .Ok(.Some(empty)) = read_head("POST /mcp HTTP/1.1\r\n\r\n") else { assert false; return }
+    assert check_headers(empty, ping)?.is_none()
+    let .Ok(.Some(old)) = read_head("POST /mcp HTTP/1.1\r\nMCP-Protocol-Version: 2025-06-18\r\n\r\n") else { assert false; return }
+    assert check_headers(old, ping)?.is_none()
+    let .Ok(.Some(unknown)) = read_head("POST /mcp HTTP/1.1\r\nMCP-Protocol-Version: 1999-01-01\r\n\r\n") else { assert false; return }
+    let .Some(unsupported) = check_headers(unknown, ping)? else { assert false; return }
+    let cursor = std.json.Cursor.new(unsupported)
+    assert cursor.field("error")?.field("code")?.as_i64()? == UNSUPPORTED_VERSION.to_i64()
+    let .Ok(.Some(mismatch)) = read_head("POST /mcp HTTP/1.1\r\n${version}\r\n\r\n") else { assert false; return }
+    let .Some(err) = check_headers(mismatch, ping)? else { assert false; return }
+    assert std.json.Cursor.new(err).field("error")?.field("code")?.as_i64()? == HEADER_MISMATCH.to_i64()
+}

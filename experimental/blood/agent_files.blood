@@ -1,0 +1,287 @@
+namespace emupilot
+
+// One synchronized QGA connection owns the handle from open through close.
+// The caller keeps polling the display while guest commands are running.
+@derive(Copy, Eq)
+enum FilePhase { Start, Status, Open, Seek, Transfer, Close }
+
+pub struct FileRpc {
+    phase: FilePhase = .Start,
+    pid: u64 = 0,
+    handle: u64 = 0,
+    offset: u64 = 0,
+    writing: bool = false,
+    data: str = "",
+    count: u64 = 0,
+    failure: str = "",
+    scan: u64 = 0,
+    next: u64 = 0,
+    pause: u64 = 30000000,
+}
+
+pub fn agent_files_allowed(guest: str) -> bool { guest_fields(guest, false)[2] != "Windows" }
+
+pub fn Agent.file_link(move agent: Agent) -> GuestLink {
+    let Agent { fd, .. } = move agent
+    GuestLink { fd: move fd, files: Vec.new<std.os.Fd>(), agent: true, ready: true }
+}
+
+priv fn agent_quote(path: str) -> str {
+    let prefix = if path.starts_with("-") { "./" } else { "" }
+    let quoted = path.replace("'", "'\\''")
+    "'$prefix$quoted'"
+}
+
+priv fn desktop_command() -> str {
+    // Match transfer.rs on images with a locked default account. All account
+    // selection stays in the guest, only the resolved directory is returned.
+    let script = ""
+    script.push("\n")
+    script.push("user=$$(loginctl list-sessions --no-legend 2>/dev/null | awk '$$2 >= 1000 && $$2 < 60000 { print $$3; exit }')\n")
+    script.push("[ -n \"$$user\" ] || user=$$(awk -F: 'FNR == NR { if ($$2 !~ /^[!*]/) opens[$$1]; next }\n")
+    script.push("    $$3 >= 1000 && $$3 < 60000 && $$1 in opens { print $$1; exit }' /etc/shadow /etc/passwd 2>/dev/null)\n")
+    script.push("[ -n \"$$user\" ] || user=$$(awk -F: '$$3 >= 1000 && $$3 < 60000 { print $$1; exit }' /etc/passwd)\n")
+    script.push("[ -n \"$$user\" ] || user=root\n")
+    script.push("home=$$(awk -F: -v user=\"$$user\" '$$1 == user { print $$6; exit }' /etc/passwd)\n")
+    script.push("[ -d \"$$home\" ] || home=/root\n")
+    script.push("[ -d \"$$home\" ] || { echo \"There is no home folder.\" >&2; exit 1; }\n")
+    script.push("desktop=$$(sed -n 's/^XDG_DESKTOP_DIR=\"\\(.*\\)\"$$/\\1/p' \"$$home/.config/user-dirs.dirs\" 2>/dev/null | tail -n 1)\n")
+    script.push("case $$desktop in '$$HOME'*) desktop=$$home$${desktop#'$$HOME'};; esac\n")
+    script.push("for folder in \"$$desktop\" \"$$home/Desktop\" \"$$home\"; do\n")
+    script.push("    [ -n \"$$folder\" ] && [ -d \"$$folder\" ] && break\n")
+    script.push("done\n")
+    script.push("printf '%s\\n' \"$$folder\"\n")
+    script
+}
+
+priv fn agent_command(files: Files) -> str {
+    let path = agent_quote(files.remote)
+    let folder = agent_quote(files.folder)
+    let modified = files.modified
+    match files.step {
+        .Desktop => desktop_command(),
+        .List => "cd $folder && find . -mindepth 1 -maxdepth 1 -exec stat -c '%F|%s|%Y|%n' {} +",
+        .Inspect | .Look => "stat -L -c '%F|%s|%Y|%n' $path",
+        .Create | .RetryCreate => ": > $path",
+        .MakeFolder => "mkdir -p $folder",
+        .Remove => "rm -f $path",
+        .Stamp => if files.fresh { "touch -d @$modified $path; chown \"$(stat -c %u:%g $folder)\" $path" }
+            else { "touch -d @$modified $path" },
+        _ => "",
+    }
+}
+
+fn stat_entry(line: str) -> Option<GuestFile> {
+    let fields = line.split("|")
+    if fields.len() < 4 { return .None }
+    let folder = fields[0] == "directory"
+    let size = std.text.parse_u64(fields[1]) ?? { return .None }
+    let modified = std.text.parse_i64(fields[2]) ?? { return .None }
+    let start = fields[0].len() + fields[1].len() + fields[2].len() + 3
+    let name = line[start..line.len()]
+    let at = if name.starts_with("./") { 2u64 } else { 0u64 }
+    .Some(GuestFile { name: name[at..name.len()].clone(), folder, size: if folder { 0 } else { size }, modified })
+}
+
+fn agent_entries(output: str) -> Vec<GuestFile> {
+    let items = Vec.new<GuestFile>()
+    for line in output.split("\n") {
+        if stat_entry(line) is .Some(item) && plain_name(item.name) { items.push(move item) }
+    }
+    items.sort_by_key { item => if item.folder { "0${std.text.lower(item.name)}" } else { "1${std.text.lower(item.name)}" } }
+    items
+}
+
+priv fn agent_error(message: str) -> str {
+    for part in ["No such file", "nonexistent", "Not a directory"] {
+        if message.contains(part) { return "not_found" }
+    }
+    for part in ["ermission denied", "Read-only file system", "not permitted"] {
+        if message.contains(part) { return "denied" }
+    }
+    if message.contains("xists") { return "exists" }
+    if message.contains("No space left") { return "full" }
+    if message.contains("busy") { return "in_use" }
+    "other"
+}
+
+priv fn GuestLink.queue(mut link: GuestLink, command: str, arguments: str) {
+    link.tx.push_str("{\"execute\":\"$command\",\"arguments\":$arguments}\n")
+}
+
+fn GuestLink.agent_issue(mut link: GuestLink, files: Files, bytes: [u8]) -> bool needs { std.sys.Clock } {
+    if link.call.waiting || !link.tx.is_empty() { return false }
+    link.rpc = FileRpc {}
+    if files.step == .Read || files.step == .Write {
+        let writing = files.step == .Write
+        let mode = if writing { "r+" } else { "r" }
+        let path = std.json.encode(files.remote)
+        let data = std.text.from_utf8_slice(encode(bytes)) ?? { return false }
+        link.rpc = FileRpc { phase: .Open, writing, data: move data, offset: files.offset, count: bytes.len() }
+        link.queue("guest-file-open", "{\"path\":$path,\"mode\":\"$mode\"}")
+    } else {
+        let command = agent_command(files)
+        if command.is_empty() { return false }
+        let script = std.json.encode("export HOME=$${HOME:-/root}\nexport LC_ALL=C\n$command")
+        link.queue("guest-exec", "{\"path\":\"/bin/sh\",\"arg\":[\"-c\",$script],\"capture-output\":true}")
+    }
+    let timeout = if link.rpc.phase == .Open { 5000000000u64 } else { 30000000000u64 }
+    link.call = GuestCall { waiting: true, deadline: std.sys.Clock.now() + timeout }
+    true
+}
+
+priv fn GuestLink.finish_rpc(mut link: GuestLink, reason: str) {
+    link.call.answer = reason.clone()
+    link.call.received = true
+}
+
+priv fn GuestLink.close_handle(mut link: GuestLink, reason: str) {
+    link.rpc.failure = reason.clone()
+    link.rpc.phase = .Close
+    link.queue("guest-file-close", "{\"handle\":${link.rpc.handle}}")
+}
+
+priv fn status_text(value: std.json.Cursor, key: str) -> str fails { std.json.Bad, std.Malformed } {
+    let data = decode(value.str_or(key, "")?) ?? { fail std.Malformed { at: 0 } }
+    std.text.from_utf8_slice(data)?
+}
+
+priv fn GuestLink.agent_answer(mut link: GuestLink, line: str)
+    needs { std.sys.Clock } fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(line)
+    let check = root
+    check.skip_value()?
+    if !check.at_end() { fail std.Malformed { at: 0 } }
+    if root.opt_field("error")? is .Some(err) {
+        let reason = agent_error(err.str_or("desc", "")?)
+        if link.rpc.phase == .Seek || link.rpc.phase == .Transfer { link.close_handle(reason) }
+        else { link.finish_rpc(reason) }
+        return
+    }
+    let value = root.field("return")?
+    if link.rpc.phase != .Start && link.rpc.phase != .Status {
+        link.call.deadline = std.sys.Clock.now() + 5000000000
+    }
+    let handle = link.rpc.handle
+    match link.rpc.phase {
+        .Start => {
+            link.rpc.pid = value.field("pid")?.as_u64()?
+            link.rpc.phase = .Status
+            link.rpc.next = std.sys.Clock.now() + link.rpc.pause
+        },
+        .Status => {
+            if !value.field("exited")?.as_bool()? {
+                if link.rpc.pause < 1000000000 { link.rpc.pause = if link.rpc.pause >= 666666667 { 1000000000 } else { link.rpc.pause * 3 / 2 } }
+                link.rpc.next = std.sys.Clock.now() + link.rpc.pause
+                return
+            }
+            if value.bool_or("out-truncated", false)? { link.finish_rpc("other"); return }
+            if value.field("exitcode")?.as_i64()? != 0 {
+                link.finish_rpc(agent_error(status_text(value, "err-data")?))
+                return
+            }
+            link.call.payload.push_str(status_text(value, "out-data")?)
+            link.finish_rpc("")
+        },
+        .Open => {
+            let opened = value.as_u64()?
+            link.rpc.handle = opened
+            link.rpc.phase = .Seek
+            link.queue("guest-file-seek", "{\"handle\":$opened,\"offset\":${link.rpc.offset},\"whence\":0}")
+        },
+        .Seek => {
+            if value.field("position")?.as_u64()? != link.rpc.offset { link.close_handle("other"); return }
+            link.rpc.phase = .Transfer
+            if link.rpc.writing {
+                link.queue("guest-file-write", "{\"handle\":$handle,\"buf-b64\":\"${link.rpc.data}\"}")
+            } else { link.queue("guest-file-read", "{\"handle\":$handle,\"count\":262144}") }
+        },
+        .Transfer => {
+            let count = value.field("count")?.as_u64()?
+            if link.rpc.writing {
+                if count != link.rpc.count { link.close_handle("other"); return }
+            } else {
+                let data = decode(value.str_or("buf-b64", "")?) ?? { link.close_handle("other"); return }
+                if count != data.len() || count > 262144 { link.close_handle("other"); return }
+                link.call.payload.push_bytes(data)
+            }
+            link.close_handle("")
+        },
+        .Close => {
+            let reason = link.rpc.failure.clone()
+            link.finish_rpc(reason)
+        },
+    }
+}
+
+// QGA keeps handles across connections. On cancellation or timeout send
+// a final close if the channel can accept it. Never append to a partial
+// command or retry a close which has already been written.
+fn GuestLink.cancel_rpc(mut link: GuestLink) needs { std.sys.Net } {
+    if !link.agent || !link.call.waiting || link.call.received { return }
+    if link.rpc.phase == .Seek || link.rpc.phase == .Transfer {
+        if link.sent != 0 { return }
+        link.tx = std.bytes.Bytes.new()
+        link.close_handle("other")
+    }
+    if link.rpc.phase == .Close && !link.tx.is_empty() { link.flush() ?? { return } }
+}
+
+pub fn GuestLink.poll_files(mut link: GuestLink)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !link.call.waiting || link.call.received { return }
+    let now = std.sys.Clock.now()
+    if now >= link.call.deadline { fail std.Malformed { at: 0 } }
+    if link.rpc.next != 0 {
+        if now < link.rpc.next { return }
+        link.rpc.next = 0
+        link.queue("guest-exec-status", "{\"pid\":${link.rpc.pid}}")
+    }
+    link.flush()?
+    if !link.tx.is_empty() { return }
+    for _ in 0..16 {
+        let end = std.bytes.find_byte(link.rx, link.rpc.scan, link.rx.len(), 10)
+        if end >= 8388608 { fail std.Malformed { at: end } }
+        if end < link.rx.len() {
+            let line = take_line(mut link.rx, end)?
+            link.rpc.scan = 0
+            if !link.rx.is_empty() { fail std.Malformed { at: end } }
+            // A malformed seek or transfer response still leaves an open handle.
+            if link.rpc.phase == .Seek || link.rpc.phase == .Transfer {
+                link.agent_answer(line) ?? { link.close_handle("other"); return }
+            } else { link.agent_answer(line)? }
+            return
+        }
+        link.rpc.scan = end
+        let n = try { std.sys.Net.recv_upto(link.fd, mut link.rx, 65536)? } catch {
+            err => { if err.kind is .WouldBlock { return }; fail err },
+        }
+        if n == 0 { fail std.Malformed { at: 0 } }
+    }
+}
+
+test "Windows guests require Tools for file access" {
+    assert !agent_files_allowed("windows11-arm64")
+    assert !agent_files_allowed("windows-xp")
+    assert agent_files_allowed("alpine-arm64")
+    assert agent_quote("/data/O'Brien") == "'/data/O'\\''Brien'"
+    assert agent_quote("-folder") == "'./-folder'"
+}
+
+test "A deadline between agent polling and file advancement preserves the close request" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let link = GuestLink { fd, agent: true, files: Vec.new<std.os.Fd>(),
+            rpc: FileRpc { phase: .Transfer, handle: 40 }, call: GuestCall { waiting: true, deadline: 0 } }
+        let files = Files { step: .Read }
+        files.advance(mut link)
+        let pending = files.step == .Read && link.call.waiting
+        link.close()
+        assert pending
+        let reply = std.bytes.Bytes.new()
+        let expected = "{\"execute\":\"guest-file-close\",\"arguments\":{\"handle\":40}}\n"
+        while std.sys.Net.recv_upto(peer, mut reply, 256)? > 0 {}
+        assert std.text.from_utf8_lossy(reply.view_of()) == expected
+    }
+}

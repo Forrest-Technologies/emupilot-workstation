@@ -1,0 +1,198 @@
+namespace emupilot
+
+// Files in a clipboard that two computers share.
+//
+// Copying tells the other side only what there is. The contents are read when somebody pastes, which can be much
+// later or never.
+
+// Files and folders in one copy. Whoever has more is better off with a shared folder.
+pub const COPIED_MAX_FILES: u64 = 10000
+// Windows has room for this many characters in the list a program pastes from, one of them for the end.
+priv const COPIED_MAX_NAME: u64 = 259
+
+@derive(Eq)
+pub struct CopiedFiles {
+    // Names this copy when its files are read from the host.
+    offer: u64 = 0,
+    // Folders come before what is in them.
+    files: Vec<CopiedFile>,
+}
+
+@derive(Eq)
+pub struct CopiedFile {
+    // Below the place it is pasted to, with `/` between folders.
+    name: str,
+    folder: bool,
+    size: u64,
+    // Seconds since the Unix epoch.
+    modified: i64,
+    // Where it is on the side that offers it. The guest says, so that the host can read it there. The host keeps
+    // this to itself.
+    path: str = "",
+}
+
+// Reads what the other side sent. Names that could end up anywhere else than below the chosen place, or that
+// Windows cannot use, make the whole list unusable.
+pub fn CopiedFiles.parse(payload: [u8]) -> Option<CopiedFiles> {
+    let list = try { copied_parse(payload)? } catch { std.json.Bad { .. } => return .None }
+    let fine = !list.files.is_empty() && list.files.len() <= COPIED_MAX_FILES
+    if !fine { return .None }
+    for f in list.files {
+        if !copied_usable(f) { return .None }
+    }
+    .Some(list)
+}
+
+priv fn copied_utf16_len(text: str) -> u64 {
+    let units: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        let cp = std.text.scalar_at(text, pos)
+        units += if cp > 65535 { 2 } else { 1 }
+        pos += std.text.scalar_len(text.byte(pos))
+    }
+    units
+}
+
+priv fn copied_usable(f: CopiedFile) -> bool {
+    if copied_utf16_len(f.name) > COPIED_MAX_NAME { return false }
+    for part in f.name.split("/") {
+        if !plain_name(part) { return false }
+    }
+    true
+}
+
+priv fn copied_parse(payload: [u8]) -> CopiedFiles fails { std.json.Bad } {
+    let root = std.json.Cursor.new(payload)
+    let check = root
+    check.skip_value()?
+    if !check.at_end() {
+        fail std.json.Bad { at: check.offset(), expected: "end of JSON", found: .Other }
+    }
+    let offer = 0
+    if root.get_field("offer")? is .Some(value) { offer = value.as_u64()? }
+    let array = root.field("files")?
+    let files = Vec.new<CopiedFile>()
+    let cursor = array
+    while cursor.next_elem()? is .Some(item) {
+        let name = item.field("name")?.as_str()?
+        let folder = item.field("folder")?.as_bool()?
+        let size = item.field("size")?.as_u64()?
+        let modified = item.field("modified")?.as_i64()?
+        let path = ""
+        if item.get_field("path")? is .Some(value) { path = value.as_str()? }
+        files.push(CopiedFile { name: move name, folder, size, modified, path: move path })
+    }
+    CopiedFiles { offer, files }
+}
+
+// What was copied, without what is in the folders.
+pub fn CopiedFiles.top(c: CopiedFiles) -> Vec<CopiedFile> {
+    let result = Vec.new<CopiedFile>()
+    for f in c.files {
+        if !f.name.contains("/") { result.push(f.clone()) }
+    }
+    result
+}
+
+pub fn CopiedFiles.encode(c: CopiedFiles) -> str {
+    let encoded = Vec.new<str>()
+    for f in c.files {
+        let item = "{\"name\":${std.json.encode(f.name)},\"folder\":${f.folder},\"size\":${f.size},\"modified\":${f.modified}"
+        if !f.path.is_empty() { item.push(",\"path\":${std.json.encode(f.path)}") }
+        item.push("}")
+        encoded.push(move item)
+    }
+    "{\"offer\":${c.offer},\"files\":[${std.text.join(encoded, ",")}]}"
+}
+
+// Describes files, and folders with everything in them. Links are left out, because they could lead anywhere.
+pub fn copied_gather(paths: Vec<str>) -> Vec<CopiedFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = Vec.new<CopiedFile>()
+    for path in paths {
+        let .Some(base) = std.path.file_name_view(path) else {
+            fail std.sys.IoError { kind: .Other { code: 0 }, path: path.clone() }
+        }
+        let name = base.to_owned()
+        let about = std.sys.Fs.stat(path)?
+        // What the user has chosen counts, even if it is a link.
+        copied_walk(path, name, about, mut found)?
+    }
+    found
+}
+
+priv fn copied_walk(path: str, name: str, about: std.sys.Stat, mut found: Vec<CopiedFile>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if found.len() >= COPIED_MAX_FILES {
+        fail std.sys.IoError { kind: .Other { code: 0 }, path: "$name: These are more than $COPIED_MAX_FILES files." }
+    }
+    if copied_utf16_len(name) > COPIED_MAX_NAME {
+        fail std.sys.IoError { kind: .Other { code: 0 }, path: "$name: The path is too long." }
+    }
+    let folder = about.kind == .Dir
+    found.push(CopiedFile {
+        name: name.clone(),
+        folder,
+        size: if folder { 0 } else { about.len },
+        modified: disk_seconds(about.modified),
+        path: path.clone(),
+    })
+    if !folder { return }
+    let names = Vec.new<str>()
+    for item in std.sys.Fs.list(path)? { names.push(item.name.clone()) }
+    names.sort()
+    for child in names {
+        let child_path = std.path.join(path, child)
+        let entry = std.sys.Fs.lstat(child_path)?
+        if entry.kind != .Symlink {
+            copied_walk(child_path, "$name/$child", entry, mut found)?
+        }
+    }
+}
+
+test "copied folders come with everything in them" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("ftp-copied-")?
+        defer root.close_quiet()
+        let _ = std.sys.Fs.make_dir_all(root.join("a/b/empty")?)?
+        std.sys.Fs.write(root.join("a/b/two.txt")?, std.bytes.of_str("22"))?
+        std.sys.Fs.write(root.join("one.txt")?, std.bytes.of_str("1"))?
+        let inputs: Vec<str> = [root.join("one.txt")?, root.join("a")?]
+        let files = copied_gather(inputs)?
+        assert files.len() == 5
+        assert files[0].name == "one.txt" && !files[0].folder && files[0].size == 1
+        assert files[1].name == "a" && files[1].folder && files[1].size == 0
+        assert files[2].name == "a/b" && files[2].folder && files[2].size == 0
+        assert files[3].name == "a/b/empty" && files[3].folder && files[3].size == 0
+        assert files[4].name == "a/b/two.txt" && !files[4].folder && files[4].size == 2
+        assert std.sys.Fs.read(files[4].path)? == std.bytes.of_str("22")
+        let list = CopiedFiles { offer: 7, files: move files }
+        let wire = std.bytes.of_str(list.encode())
+        let read = CopiedFiles.parse(wire.view_of()) ?? { fail std.Malformed { at: 0 } }
+        assert read == list
+        let top = read.top()
+        assert top.len() == 2 && top[0].name == "one.txt" && top[1].name == "a"
+        let missing = root.join("missing")?
+        let missing_inputs: Vec<str> = [missing]
+        assert (try copied_gather(missing_inputs)).is_err()
+        let root_drive: Vec<str> = ["/"]
+        assert (try copied_gather(root_drive)).is_err()
+    }
+}
+
+test "copied names cannot lead anywhere else" {
+    let valid = std.bytes.of_str("{\"files\":[{\"name\":\"a/b.txt\",\"folder\":false,\"size\":1,\"modified\":0}]}")
+    let parsed = CopiedFiles.parse(valid.view_of()) ?? { fail std.Malformed { at: 0 } }
+    assert parsed.offer == 0
+    for name in ["", "/a", "../a", "a/../../b", "a//b", r#"a\b"#, "C:/a", "a/b:c", "a/NUL.txt", "a/", "a. /b"] {
+        let payload = std.bytes.of_str("{\"files\":[{\"name\":${std.json.encode(name)},\"folder\":false,\"size\":1,\"modified\":0}]}")
+        assert CopiedFiles.parse(payload.view_of()) == .None
+    }
+    let long = ""
+    for _ in 0..43 { long.push("abcdefg/") }
+    let stem = long[0..300].clone()
+    let payload = std.bytes.of_str("{\"files\":[{\"name\":${std.json.encode(stem)},\"folder\":false,\"size\":1,\"modified\":0}]}")
+    assert CopiedFiles.parse(payload.view_of()) == .None
+    let empty = std.bytes.of_str(r#"{"files":[]}"#)
+    assert CopiedFiles.parse(empty.view_of()) == .None
+}

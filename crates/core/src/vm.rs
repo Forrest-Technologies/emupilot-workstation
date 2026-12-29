@@ -1721,8 +1721,13 @@ fn port_is_open(qmp: &Qmp, id: &str) -> bool {
     // The port's state is only visible in the monitor's device tree.
     let Ok(tree) = qmp.execute("human-monitor-command", json!({ "command-line": "info qtree" })) else { return false };
     let text = tree.as_str().unwrap_or_default();
-    text.split_once(&format!("id \"{id}\""))
-        .is_some_and(|(_, rest)| rest.lines().take(12).any(|l| l.contains("guest on")))
+    guest_port_open(text, id)
+}
+
+fn guest_port_open(tree: &str, id: &str) -> bool {
+    tree.split_once(&format!("id \"{id}\"")).is_some_and(|(_, rest)| {
+        rest.lines().take_while(|line| !line.trim_start().starts_with("dev:")).any(|line| line.contains("guest on"))
+    })
 }
 
 pub fn explain_blocker(blocker: &str) -> String {
@@ -1761,6 +1766,15 @@ pub(crate) fn limited(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_guest_port_has_its_own_open_state() {
+        let tree = "dev: virtserialport, id \"tools-port\"\n  port 2, guest off, host on\n  \
+                    dev: virtserialport, id \"qga-port\"\n  port 1, guest on, host off\n";
+        assert!(!guest_port_open(tree, "tools-port"));
+        assert!(guest_port_open(tree, "qga-port"));
+        assert!(!guest_port_open(tree, "other"));
+    }
 
     #[test]
     fn log_errors_skip_the_command_line_and_warnings() {

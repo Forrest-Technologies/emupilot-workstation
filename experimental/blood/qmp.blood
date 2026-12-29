@@ -1,0 +1,262 @@
+namespace emupilot
+
+fn exercise(mut child: std.sys.IoChild) -> str fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let ports = Ports {}
+    let pending = std.bytes.Bytes.new()
+    let _ = response(mut child, mut pending, mut ports, 0)?
+    let transcript = ""
+    let id: u64 = 0
+    let commands: Vec<str> = ["qmp_capabilities", "query-status", "cont", "query-status",
+                              "stop", "query-status", "system_reset", "query-status", "quit"]
+    for command in commands {
+        id += 1
+        child.write_all("{\"execute\":\"$command\",\"id\":$id}\n")?
+        let state = response(mut child, mut pending, mut ports, id)?
+        if command == "query-status" { transcript.push("$state\n") }
+    }
+    transcript
+}
+
+pub fn lifecycle(arm: bool) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cmd = std.sys.command(if arm { "qemu-system-aarch64" } else { "qemu-system-x86_64" })
+    let machine = if arm { "virt,gic-version=3" } else { "q35,vmport=off" }
+    let cpu = if arm { "cortex-a72" } else { "qemu64" }
+    cmd.args = ["-nodefaults", "-no-user-config", "-M", machine, "-cpu", cpu, "-accel", "tcg",
+                "-m", "128", "-display", "none", "-S", "-qmp", "stdio"]
+    cmd.timeout_ns = 30000000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+    errdefer child.abort()
+    let states = exercise(mut child)?
+    if child.wait_within(5000000000)? != .Some(.Code { code: 0 }) { fail std.Malformed { at: 10 } }
+    child.abort()
+    states
+}
+
+// The saved-machine fixtures have a disk, no NIC and a PCI bus. An empty
+// network report is valid. All seven queries must leave power unchanged.
+priv fn check_inspector(mut vm: Vm, expected: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let views: Vec<Inspection> = [.Registers, .Processors, .Devices, .Pci, .Memory, .Disks, .Network]
+    for view in views {
+        let report = vm.inspect_hardware(view)
+        if (report.is_empty() && view != .Network) || report == "Hardware inspection failed." ||
+            report.contains("unknown command") || report.contains("\r") {
+            fail std.Malformed { at: 5 }
+        }
+    }
+    let overview = vm.inspect_hardware(.Overview)
+    if !overview.contains("CPU 0  PC 0x") || !overview.contains("  SP 0x") || !overview.ends_with(" registers") {
+        fail std.Malformed { at: 11 }
+    }
+    let objects = vm.inspect_hardware(.Objects)
+    if !objects.starts_with("/machine\n") || objects.split("\n").len() > 257 { fail std.Malformed { at: 10 } }
+    let map = vm.inspect_hardware(.MemoryMap)
+    if !map.starts_with("0x") || !map.contains(" RAM  ") { fail std.Malformed { at: 9 } }
+    let devices = vm.inspect_hardware(.PciDevices)
+    if !devices.contains("00:") { fail std.Malformed { at: 8 } }
+    let h = hardware(vm.config)?
+    let count = h.cores * h.sockets
+    let last = count - 1
+    let registers = vm.inspect_hardware(.CpuRegisters(last))
+    if !registers.starts_with("CPU#$last\n") || vm.inspect_hardware(.CpuRegisters(count)) != "Processor index out of range." {
+        fail std.Malformed { at: 7 }
+    }
+    if vm.command("query-status")? != expected { fail std.Malformed { at: 6 } }
+}
+
+// The comparison runner supplies a private machine folder and its expected UUID.
+fn saved_cycle(expected: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio,
+            std.sys.Clock, std.sys.Net, std.sys.Unix, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.sys.Fs.resolve("saved.ftvm")?
+    let drivers = AudioDrivers {}
+    let result = start_vm(path, expected, .Native, mut drivers, Networks {})
+    let .Ok(vm) = move result else { return "refused" }
+    defer vm.close()
+    let duplicate = start_vm(path, expected, .Native, mut drivers, Networks {})
+    if move duplicate is .Ok(other) { other.close(); fail std.Malformed { at: 1 } }
+    let display = connect_display(vm.socket())?
+    defer display.close()
+    let screen = Screen {}
+    let (tools, agent) = vm.guest_ports()?
+    if tools || agent { fail std.Malformed { at: 3 } }
+    let _ = vm.poll_events()?
+    let states = vm.command("query-status")?
+    let _ = vm.begin_execution()?
+    states.push("\n${vm.command("query-status")?}")
+    for _ in 0..250 {
+        if display.refresh(mut screen)? && !screen.pixels.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if screen.width == 0 || screen.height == 0 || screen.pixels.len() != screen.width * screen.height * 4 {
+        fail std.Malformed { at: 2 }
+    }
+    if display.resizable {
+        if !display.request_size(1280, 720) { fail std.Malformed { at: 4 } }
+        let _ = display.refresh(mut screen)?
+    }
+    check_inspector(mut vm, "running")?
+    display.nudge()?
+    display.pointer(0, 0, 0)?
+    display.key(0xffe1, true)?
+    std.sys.Clock.sleep(std.time.millis(10))
+    display.key(0xffe1, false)?
+    let _ = vm.command("stop")?
+    check_inspector(mut vm, "paused")?
+    states.push("\n${vm.command("query-status")?}")
+    let _ = vm.command("system_reset")?
+    let _ = vm.begin_execution()?
+    states.push("\n${vm.command("query-status")?}\n")
+    states
+}
+
+// Exercise devices against the comparison runner's isolated host-only VM.
+fn device_cycle(expected: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.sys.Fs.resolve("saved.ftvm")?
+    let drivers = AudioDrivers {}
+    let result = start_vm(path, expected, .SoftwareOnly, mut drivers, Networks {})
+    let .Ok(vm) = move result else { return "refused" }
+    defer vm.close()
+    let _ = vm.begin_execution()?
+    let started = std.sys.Clock.now()
+    for _ in 0..100 { let _ = vm.poll_events()? }
+    if std.sys.Clock.now() - started > 1000000000 { fail std.Malformed { at: 4 } }
+    let items = vm.devices()?
+    if !vm.clipboard_allowed()? { fail std.Malformed { at: 3 } }
+    if items.len() != 2 || items[1].network != "Host-only" { fail std.Malformed { at: 0 } }
+    let file = std.sys.Fs.resolve("café, test.iso")?
+    if vm.change_device(0, "$file.missing").is_empty() { fail std.Malformed { at: 1 } }
+    let insert = vm.change_device(0, file)
+    if !insert.is_empty() { return move insert }
+    if vm.devices()?[0].image != file { fail std.Malformed { at: 2 } }
+    let eject = vm.change_device(0, "")
+    if !eject.is_empty() { return move eject }
+    let toggle = vm.change_device(1, "")
+    if !toggle.is_empty() { return move toggle }
+    vm.screenshot(std.sys.Fs.resolve("screen.png")?)?
+    vm.ctrl_alt_del()?
+    vm.command("query-status")?
+}
+
+// Dump a known page from the disposable guest while stopped on both sides of migration.
+fn memory_cycle(expected: str, mode: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.sys.Fs.resolve("saved.ftvm")?
+    let drivers = AudioDrivers {}
+    let result = start_vm(path, expected, .SoftwareOnly, mut drivers, Networks {})
+    let vm = match move result {
+        .Err(reason) => { return reason },
+        .Ok(session) => move session,
+    }
+    defer vm.close()
+    let take = mode != "resume-memory"
+    if take {
+        let _ = vm.begin_execution()?
+        for _ in 0..100 {
+            std.sys.Clock.sleep(std.time.millis(100))
+            let _ = vm.execute("pmemsave", "{\"val\":20480,\"size\":2,\"filename\":\"marker.bin\"}")?
+            if std.sys.Fs.read_regular_bounded_nofollow("marker.bin", 2)?.to_str()? == "BL" { break }
+        }
+        let _ = vm.command("stop")?
+        if mode == "suspend" || mode == "suspend-paused" {
+            let _ = vm.execute("pmemsave", "{\"val\":20480,\"size\":4096,\"filename\":\"page.bin\"}")?
+            if mode == "suspend" { let _ = vm.command("cont")? }
+            let problem = vm.suspend()
+            if problem.is_empty() { return "suspended" }
+            let status = vm.command("query-status")?
+            return "$status|$problem"
+        }
+        let issue = vm.snapshot(.Take, "", "Paused")
+        if !issue.is_empty() { return issue }
+    }
+    let _ = vm.execute("pmemsave", "{\"val\":20480,\"size\":4096,\"filename\":\"page.bin\"}")?
+    let state = vm.command("query-status")?
+    let _ = vm.begin_execution() ?? { return "QEMU could not start the guest." }
+    if take {
+        let issue = vm.snapshot(.Take, "", "Running")
+        if !issue.is_empty() { return issue }
+    }
+    let after = vm.command("query-status")?
+    "$state|$after"
+}
+
+fn live_snapshot_cycle(fields: Vec<str>, mode: str) -> str
+    needs { Encoder, Decoder, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let count: u64 = if mode == "live-clone" { 5 } else { 3 }
+    if fields.len() != count || (fields[2] != "paused" && fields[2] != "running") { fail std.Malformed { at: 0 } }
+    let path = std.sys.Fs.resolve("saved.ftvm")?
+    let drivers = AudioDrivers {}
+    let result = start_vm(path, fields[0], .SoftwareOnly, mut drivers, Networks {})
+    let vm = match move result {
+        .Err(reason) => { return reason },
+        .Ok(session) => move session,
+    }
+    defer vm.close()
+    let _ = vm.begin_execution()?
+    if fields[2] == "paused" { let _ = vm.command("stop")? }
+    let before = vm.command("query-status")?
+    let issue = if mode == "auto-protect" {
+        if vm.protection_due() { vm.auto_protect() } else { "" }
+    } else if mode == "live-clone" {
+        let result = vm.clone_snapshot(fields[1], std.sys.Fs.resolve(".")?, fields[3], fields[4] == "linked")
+        if move result is .Err(reason) { return reason }
+        // A second edit must retain the registration held in the running session.
+        vm.snapshot(.Rename, fields[1], "Renamed")
+    } else { vm.snapshot(.Delete, fields[1], "") }
+    if mode == "auto-protect" && vm.command("query-status")? != before { return "Automatic capture changed guest power." }
+    if !issue.is_empty() { return issue }
+    let after = vm.command("query-status")?
+    "$before|$after"
+}
+
+fn options_cycle(expected: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.sys.Fs.resolve("saved.ftvm")?
+    let initial = hardware(std.sys.Fs.read_text(path)?)?
+    let edits: Vec<HardwareEdit> = [.Core { add: true }, .Memory { add: true }, .Sound,
+        .Adapter { value: "vga" }, .Engine { value: "emulated" }, .Firmware { value: "bios" }]
+    for edit in edits {
+        let current = hardware(std.sys.Fs.read_text(path)?)?
+        let issue = edit_hardware(path, expected, current, edit, true)
+        if !issue.is_empty() { return issue }
+    }
+    let updated = hardware(std.sys.Fs.read_text(path)?)?
+    if edit_hardware(path, expected, initial, .Sound, true).is_empty() ||
+        edit_hardware(path, expected, updated, .Board, true).is_empty() {
+        return "Stale settings or IDE board edit accepted."
+    }
+    let original = machine_options(std.sys.Fs.read_text(path)?)?
+    let edited = MachineOptions { clipboard: false, after: .Revert, close_tab: true }
+    let problem = update_options(path, expected, original, edited)
+    if !problem.is_empty() { return problem }
+    let drivers = AudioDrivers {}
+    let result = start_vm(path, expected, .SoftwareOnly, mut drivers, Networks {})
+    let vm = match move result {
+        .Err(reason) => { return reason },
+        .Ok(session) => move session,
+    }
+    defer vm.close()
+    let _ = vm.begin_execution()?
+    if export_machine(path, expected, .Some("disk0"), "$path.busy.qcow2") != "Power off the virtual machine before exporting it." {
+        return "Export did not respect the machine lock."
+    }
+    if edit_hardware(path, expected, updated, .Sound, true).is_empty() ||
+        vm.clipboard_allowed()? || update_options(path, expected, edited, original).is_empty() {
+        return "The offline edit did not respect session ownership."
+    }
+    let next = MachineOptions { after: .Take, scaling: false, autofit: false, fullscreen: true }
+    let issue = vm.update_options(edited, next)
+    if !issue.is_empty() { return issue }
+    if !vm.clipboard_allowed()? || vm.update_options(edited, original).is_empty() {
+        return "Stale edits or clipboard permissions were not handled."
+    }
+    vm.command("query-status")?
+}

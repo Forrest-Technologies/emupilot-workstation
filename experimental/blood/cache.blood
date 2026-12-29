@@ -1,0 +1,145 @@
+namespace emupilot
+
+priv fn file_digest(path: str, wide: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { return "" }
+    let sha256 = std.crypto.Sha256.new()
+    let sha512 = std.crypto.Sha512.new()
+    let offset: u64 = 0
+    let block = std.bytes.Bytes.new()
+    loop {
+        block.clear()
+        let count = std.sys.Fs.read_at(fd, offset, 1048576, mut block)?
+        if count == 0 { break }
+        if wide { sha512.update(block.view_of()) } else { sha256.update(block.view_of()) }
+        offset += count
+    }
+    let hex = ""
+    if wide {
+        for b in sha512.finish() { std.text.push_hex_u64(mut hex, b.to_u64(), 2) }
+    } else {
+        for b in sha256.finish() { std.text.push_hex_u64(mut hex, b.to_u64(), 2) }
+    }
+    hex
+}
+
+priv fn cached_name(name: str, guest: str) -> bool {
+    let prefix = "$guest-"
+    if !name.starts_with(prefix) || !name.ends_with(".qcow2") || name.len() <= prefix.len() + 6 { return false }
+    for i in prefix.len()..(name.len() - 6) {
+        let b = name.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 70 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn cached_files(folder: str, guest: str) -> (Vec<str>, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = Vec.new<str>()
+    let recent = ""
+    let newest = std.i64.MIN
+    for entry in std.sys.Fs.list_lossless(folder)?.entries {
+        if entry.kind != .File || !cached_name(entry.name, guest) { continue }
+        let path = "$folder/${entry.name}"
+        let .Ok(meta) = try std.sys.Fs.lstat(path) else { continue }
+        if meta.kind != .File { continue }
+        if meta.modified.ns >= newest {
+            newest = meta.modified.ns
+            recent = path.clone()
+        }
+        found.push(move path)
+    }
+    (move found, move recent)
+}
+
+priv fn fetch(folder: str, file: str, url: str, listing: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if !url.starts_with("https://") { return false }
+    let path = "$folder/$file"
+    let cmd = std.sys.command("curl")
+    cmd.cwd = folder.clone()
+    cmd.args = ["--disable", "--fail", "--location", "--silent", "--show-error", "--globoff",
+                "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "30",
+                "--speed-limit", "1", "--speed-time", "60", "--user-agent", "EmuPilot-Workstation",
+                "--continue-at", "-", "--output", file.clone()]
+    if listing { cmd.args.push("--max-filesize"); cmd.args.push("4194304") }
+    cmd.args.push("--")
+    cmd.args.push(url.clone())
+    let tries: u64 = 0
+    loop {
+        let before = if std.sys.Fs.exists(path)? { std.sys.Fs.lstat(path)?.len } else { 0u64 }
+        let output = std.sys.Process.run_status(cmd)?
+        if output.status == (.Code { code: 0 }) { return true }
+        if before > 0 && (output.status == (.Code { code: 33 }) || output.status == (.Code { code: 36 }) ||
+                          output.stderr.contains("416")) {
+            std.sys.Fs.remove(path)?
+            continue
+        }
+        if !std.sys.Fs.exists(path)? { return false }
+        let size = std.sys.Fs.lstat(path)?.len
+        if size == 0 || listing && size >= 4194304 { return false }
+        tries = if size > before { 1 } else { tries + 1 }
+        if tries >= 5 { return false }
+        std.sys.Clock.sleep(std.time.seconds((1u64 << tries).to_i64()))
+    }
+}
+
+priv fn read_listing(folder: str, url: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let id = new_uuid()?
+    let file = "$id.list.partial"
+    let path = "$folder/$file"
+    defer cleanup(path)
+    if !fetch(folder, file, url, true)? { return "" }
+    std.sys.Fs.read_regular_bounded_nofollow(path, 4194304)?.to_str()?
+}
+
+priv fn latest(folder: str, guest: str) -> (str, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let listing = read_listing(folder, listing_url(guest))?
+    if listing.is_empty() { return ("", "") }
+    let (url, digest) = resolve_image(guest, listing, "")
+    if guest.starts_with("alpine-") && !url.is_empty() {
+        let sums = read_listing(folder, "$url.sha512")?
+        return resolve_image(guest, listing, sums)
+    }
+    (move url, move digest)
+}
+
+pub fn cloud_disk(folder: str, guest: str) -> (str, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno } {
+    if listing_url(guest).is_empty() { return ("", "No installed image for that guest.") }
+    if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 448)? }
+    if std.sys.Fs.lstat(folder)?.kind != .Dir { return ("", "Cannot open the image cache.") }
+    let (kept, recent) = cached_files(folder, guest)?
+    let (url, digest) = latest(folder, guest) ?? ("", "")
+    if url.is_empty() || (digest.len() != 64 && digest.len() != 128) {
+        if !recent.is_empty() { return (move recent, "") }
+        return ("", "Could not find the current image for $guest.")
+    }
+    let key = digest[0..16].clone()
+    let path = "$folder/$guest-$key.qcow2"
+    if kept.contains(path) { return (move path, "") }
+    let id = new_uuid()?
+    let file = "$guest-$id.new.partial"
+    let tmp = "$folder/$file"
+    defer cleanup(tmp)
+    if !fetch(folder, file, url, false)? { return ("", "Could not download the installed image.") }
+    if file_digest(tmp, digest.len() == 128)? != digest {
+        return ("", "The download is damaged, or not what the distribution made. It was deleted. Try it again.")
+    }
+    std.sys.Fs.rename(tmp, path)?
+    for old in kept { cleanup(old) }
+    (move path, "")
+}
+
+test "Only the selected distribution's cached images qualify" {
+    assert cached_name("debian-x64-01aF.qcow2", "debian-x64")
+    assert !cached_name("debian-arm64-01af.qcow2", "debian-x64")
+    assert !cached_name("debian-x64-.qcow2", "debian-x64")
+    assert !cached_name("debian-x64-other.qcow2", "debian-x64")
+    assert !cached_name("debian-x64-01af.qcow2.partial", "debian-x64")
+}

@@ -1,0 +1,130 @@
+namespace space
+
+// What a file says about how it wants to be started.
+// Mirrors crates/space/src/elf.rs (ELF64 header/program-header & #! script parser).
+
+pub const ARM64: u16 = 183
+pub const X86_64: u16 = 62
+
+@derive(Copy, Eq)
+pub struct Load {
+    offset: u64 = 0,
+    address: u64 = 0,
+    in_file: u64 = 0,
+    in_memory: u64 = 0,
+    align: u64 = 0,
+    read: bool = false,
+    write: bool = false,
+    execute: bool = false,
+}
+
+pub struct Elf {
+    machine: u16 = 0,
+    moves: bool = false,
+    entry: u64 = 0,
+    headers: u64 = 0,
+    count: u16 = 0,
+    loads: Vec<Load> = [],
+    interpreter: Option<str> = .None,
+}
+
+pub enum Start {
+    Program { elf: Elf },
+    Script { interpreter: str, argument: Option<str> },
+}
+
+priv fn parse_script(head: [u8]) -> Option<Start> {
+    let end = head.len()
+    for i in 2..head.len() {
+        if head[i] == 10 { end = i; break }
+    }
+    let line = std.text.trim(std.text.from_utf8_lossy(head[2..end]))
+    if line.is_empty() { return .None }
+    let split = line.len()
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 32 || b == 9 { split = i; break }
+    }
+    let interpreter = line[0..split].clone()
+    if interpreter.is_empty() { return .None }
+    let rest = std.text.trim(line[split..line.len()])
+    let argument: Option<str> = if rest.is_empty() { .None } else { .Some(rest.clone()) }
+    .Some(Start.Script { interpreter: move interpreter, argument: move argument })
+}
+
+pub fn parse_start(data: [u8]) -> Option<Start> {
+    if data.len() >= 2 && data[0] == 35 && data[1] == 33 {
+        let limit = std.num.min(data.len(), 256)
+        return parse_script(data[0..limit])
+    }
+    if data.len() < 64 { return .None }
+    if data[0] != 0x7f || data[1] != 69 || data[2] != 76 || data[3] != 70 || data[4] != 2 || data[5] != 1 {
+        return .None
+    }
+    let kind = std.bytes.load_u16_le(data, 16)
+    if kind != 2 && kind != 3 { return .None }
+    let machine = std.bytes.load_u16_le(data, 18)
+    let entry = std.bytes.load_u64_le(data, 24)
+    let phoff = std.bytes.load_u64_le(data, 32)
+    let phentsize = std.bytes.load_u16_le(data, 54)
+    let phnum = std.bytes.load_u16_le(data, 56)
+    if phentsize != 56 || phnum == 0 || phnum > 256 { return .None }
+    let table_len = phentsize.to_u64() * phnum.to_u64()
+    if phoff > data.len() || table_len > data.len() - phoff { return .None }
+    let loads = Vec.new<Load>()
+    let interpreter: Option<str> = .None
+    let headers: u64 = 0
+    for i in 0..phnum.to_u64() {
+        let at = phoff + i * 56
+        let p_type = std.bytes.load_u32_le(data, at)
+        let p_flags = std.bytes.load_u32_le(data, at + 4)
+        let p_offset = std.bytes.load_u64_le(data, at + 8)
+        let p_vaddr = std.bytes.load_u64_le(data, at + 16)
+        let p_filesz = std.bytes.load_u64_le(data, at + 32)
+        let p_memsz = std.bytes.load_u64_le(data, at + 40)
+        let p_align = std.bytes.load_u64_le(data, at + 48)
+        if p_type == 1 {
+            if p_offset == 0 && headers == 0 { headers = p_vaddr + phoff }
+            loads.push(Load {
+                offset: p_offset,
+                address: p_vaddr,
+                in_file: p_filesz,
+                in_memory: p_memsz,
+                align: p_align,
+                read: (p_flags & 4) != 0,
+                write: (p_flags & 2) != 0,
+                execute: (p_flags & 1) != 0,
+            })
+        } else if p_type == 3 && p_filesz > 0 && p_filesz <= 4096 && p_offset <= data.len() && p_filesz <= data.len() - p_offset {
+            let raw = data[p_offset..p_offset + p_filesz]
+            let end = raw.len()
+            for j in 0..raw.len() { if raw[j] == 0 { end = j; break } }
+            interpreter = .Some(std.text.from_utf8_lossy(raw[0..end]))
+        }
+    }
+    if loads.is_empty() { return .None }
+    .Some(Start.Program { elf: Elf { machine, moves: kind == 3, entry, headers, count: phnum, loads, interpreter } })
+}
+
+test "elf parses scripts and 64-bit programs" {
+    let sh = parse_start(std.bytes.of_str("#!/bin/sh -eu\necho hi\n"))
+    assert sh is .Some(.Script { interpreter: "/bin/sh", argument: .Some("-eu") })
+    assert parse_start(std.bytes.of_str("#!   \n")).is_none()
+
+    let bin = std.bytes.Bytes.new()
+    bin.resize(120, 0)
+    bin.set(0, 0x7f); bin.set(1, 69); bin.set(2, 76); bin.set(3, 70)
+    bin.set(4, 2); bin.set(5, 1)
+    bin.set(16, 3)
+    bin.set(18, 183)
+    bin.set(24, 0x40); bin.set(25, 0x10)
+    bin.set(32, 64)
+    bin.set(54, 56)
+    bin.set(56, 1)
+    bin.set(64, 1)
+    bin.set(68, 5)
+    bin.set(96, 120)
+    bin.set(104, 120)
+    let parsed = parse_start(bin.view_of())
+    assert parsed is .Some(.Program { .. })
+}

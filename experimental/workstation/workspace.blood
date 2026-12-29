@@ -1,0 +1,219 @@
+namespace workstation
+
+priv fn action(index: u64) -> Msg {
+    match index {
+        0 => .Create,
+        1 => .Choose { folder: false },
+        2 => .Import,
+        _ => .Agents,
+    }
+}
+
+fn workspace(mut v: ui.View<Msg>, s: State) {
+    let available = v.height() - 50.0 - (if s.show_tabs { 32.0 } else { 0.0 }) - (if s.status_visible() { 34.0 } else { 0.0 })
+    let top = available * 0.08
+    if top > 56.0 { top = 56.0 }
+    if top < 8.0 { top = 8.0 }
+    v.col("center", ui.Box { align: .Center, pad: ui.Insets { top } }) { mut v =>
+        workspace_content(mut v, s)
+    }
+}
+
+priv fn workspace_content(mut v: ui.View<Msg>, s: State) {
+    v.col("workspace", ui.Box { w: .Fixed(600.0) }) { mut v =>
+        v.row("brand", ui.Box { h: .Fixed(23.0) }) { mut v =>
+            text(mut v, "EMUPILOT   /   WORKSTATION", 15.0, RED, ui.FACE_REGULAR)
+        }
+        v.row("title", ui.Box { h: .Fixed(41.0), align: .Center }) { mut v =>
+            text(mut v, "Workspace", 36.0, TEXT, ui.FACE_REGULAR)
+            v.space()
+            text(mut v, s.host, 15.0, DIM, ui.FACE_REGULAR)
+        }
+        v.spacer("lead", .Fill, .Fixed(9.0))
+        let icons: Vec<str> = ["desktopcomputer", "folder.fill", "square.and.arrow.down", "person.crop.circle"]
+        let actions = emupilot.home()
+        v.col("actions", ui.Box { gap: 5.0 }) { mut v =>
+            for i in 0..actions.len() {
+                let a = actions[i]
+                let fg = if i == 0 { RED } else { TEXT }
+                let bg = if i == 0 { 0x51192au32 } else if i == 3 { 0x362032u32 } else { PANEL }
+                let style = v.style(ui.Style { bg: .Some(ink(bg)), radius: 7.0, hover_bg: .Some(ink(0x6e2035)) })
+                v.row(a.title, ui.Box { style, h: .Fixed(73.0), pad: ui.Insets.xy(14.0, 0.0), align: .Center }) { mut v =>
+                    symbol(mut v, icons[i], 24.0, if i == 1 { 0xf6c252 } else { RED })
+                    v.spacer("offset", .Fixed(14.0), .Fixed(1.0))
+                    v.col("copy", ui.Box { gap: 4.0 }) { mut v =>
+                        text(mut v, a.title, 16.0, fg, ui.FACE_REGULAR)
+                        text(mut v, a.detail, 14.0, DIM, ui.FACE_REGULAR)
+                    }
+                    if !a.shortcut.is_empty() {
+                        v.row("shortcut", ui.Box { w: .Fixed(64.0), h: .Fixed(24.0), justify: .Center,
+                            style: fill(mut v, BG), align: .Center }) { mut v =>
+                            text(mut v, a.shortcut, 13.0, DIM, ui.FACE_REGULAR)
+                        }
+                        v.spacer("trailing", .Fixed(17.0), .Fixed(1.0))
+                    }
+                    text(mut v, "›", 18.0, DIM, ui.FACE_REGULAR)
+                }
+                v.on_click(action(i))
+            }
+        }
+        v.spacer("after", .Fill, .Fixed(13.0))
+        v.row("agents", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+            symbol(mut v, "circle.fill", 14.0, RED)
+            let access = if s.agents.enabled && s.listening { "Agent access enabled" } else { "Agent access disabled" }
+            text(mut v, access, 15.0, TEXT, ui.FACE_REGULAR)
+            v.space()
+            text(mut v, "Review permissions", 15.0, RED, ui.FACE_REGULAR)
+            v.on_click(.Agents)
+        }
+        v.spacer("upper", .Fill, .Fixed(8.0))
+        v.rect("rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
+        v.spacer("lower", .Fill, .Fixed(8.0))
+        for line in s.qemu.split("\n") {
+            v.row(line, ui.Box { h: .Fixed(33.0), align: .Center, gap: 8.0 }) { mut v =>
+                symbol(mut v, "info.circle.fill", 16.0, RED)
+                text(mut v, line, 15.0, TEXT, ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
+    let positions: Vec<f32> = [39.0, 75.0, 114.0, 159.0, 193.0, 237.0, 12.0, 12.0, 12.0, 8.0, 8.0, 8.0, 8.0, 8.0, 114.0]
+    let style = v.style(ui.Style { bg: .Some(ink(PANEL)), radius: 5.0 })
+    v.rect("dismiss", ui.Box { h: .Fill })
+    v.on_click(.Dismiss)
+    let left = if s.menu_anchor is .Some(rect) { rect.x } else { positions[index] }
+    v.col("placement", ui.Box { w: .Hug, pad: ui.Insets { left, top: menu_top(index, v.height(), s) } }) { mut v =>
+        v.col("menu", ui.Box { w: .Hug, style, gap: 3.0, pad: ui.Insets.all(6.0) }) { mut v =>
+            match index {
+                0 => {
+                    button(mut v, "Create a machine    Ctrl+N", false, .Create)
+                    button(mut v, "Open a machine      Ctrl+O", false, action(1))
+                    button(mut v, "Scan for Virtual Machines...", false, .Choose { folder: true })
+                    button(mut v, "Import a machine", false, action(2))
+                    if s.viewing is .Some(i) && s.machines[i].power == .Off {
+                        button(mut v, "Export to OVF...", false, .Export { index: i, disk: .None })
+                    }
+                    button(mut v, "Connect an AI agent...", false, .Agents)
+                    if s.viewing is .Some(i) { button(mut v, "Close Tab    Ctrl+W", false, .Close { index: i }) }
+                    button(mut v, "Refresh library", false, .Refresh)
+                    button(mut v, "Exit", false, .Quit)
+                },
+                1 => {
+                    button(mut v, "Virtual Network Editor...", false, .Networks)
+                    button(mut v, "Preferences    Ctrl+P", false, .Settings)
+                },
+                2 => {
+                    button(mut v, "Machines     F9", s.sidebar, .Sidebar)
+                    button(mut v, "Tabs", s.show_tabs, .Tabs)
+                    button(mut v, "Status Bar", s.show_status, .Status)
+                    if s.viewing is .Some(i) && s.machines[i].power.is_live() {
+                        button(mut v, "Console View", false, .Open { index: i })
+                        button(mut v, "Fit Guest Now", false, .FitGuest)
+                        button(mut v, "Fit Window Now", false, .FitWindow)
+                        let opts = s.machines[i].options
+                        checkbox(mut v, "Autofit Guest", opts.autofit, .Options { index: i,
+                            value: emupilot.MachineOptions { autofit: !opts.autofit, ..opts } })
+                    }
+                    selector(mut v, "Stretch Guest", 14)
+                    button(mut v, "Full screen    Ctrl+Alt+Enter", s.fullscreen, .Fullscreen)
+                },
+                3 => {
+                    if s.viewing is .Some(i) { let _ = controls(mut v, s, i, true) }
+                    else { text(mut v, "Select a machine first.", 15.0, TEXT, ui.FACE_REGULAR) }
+                },
+                4 => {
+                    button(mut v, "Home", s.page == .Home, .Home)
+                    for i in s.tabs { button(mut v, s.machines[i].name, s.viewing == .Some(i), .Open { index: i }) }
+                    button(mut v, "Next Tab    Ctrl+Tab", false, .Cycle { reverse: false })
+                    button(mut v, "Previous Tab    Ctrl+Shift+Tab", false, .Cycle { reverse: true })
+                },
+                6 => {
+                    let profiles = emupilot.catalog()
+                    v.scroll("guests", ui.Box { w: .Fixed(290.0), h: .Fixed(choice_height(6)) }) { mut v =>
+                        for i in 0..profiles.len() {
+                            button(mut v, guest_name(profiles[i]), i == s.selected, .Select { index: i })
+                        }
+                    }
+                },
+                14 => {
+                    button(mut v, "One pixel per pixel", s.stretch == .None, .StretchGuest { mode: .None })
+                    button(mut v, "Keep aspect ratio", s.stretch == .KeepAspect, .StretchGuest { mode: .KeepAspect })
+                    button(mut v, "Fill window", s.stretch == .Free, .StretchGuest { mode: .Free })
+                },
+                13 => {
+                    v.scroll("saved", ui.Box { w: .Fixed(220.0), h: .Fixed(120.0) }) { mut v =>
+                        for name in s.networks.segments {
+                            button(mut v, name, false, .Change { control: 7, value: name.clone() })
+                        }
+                    }
+                },
+                7 => choices(mut v, s, false),
+                8 => choices(mut v, s, true),
+                10 | 11 | 12 => { if s.viewing is .Some(i) { hardware_menu(mut v, s, i, index) } },
+                9 => { if s.viewing is .Some(i) { policy_menu(mut v, i, s.machines[i].options) } },
+                _ => text(mut v, "EmuPilot Workstation • Blood Experimental", 15.0, TEXT, ui.FACE_REGULAR),
+            }
+        }
+    }
+}
+
+fn agents_page(mut v: ui.View<Msg>, s: State) {
+    text(mut v, "Connect an AI agent", 20.0, TEXT, ui.FACE_BOLD)
+    if s.agent_config.is_empty() {
+        text(mut v, "The local agent connection is unavailable.", 15.0, DIM, ui.FACE_REGULAR)
+    } else {
+        text(mut v, "Keep Workstation open while your client connects. Agents use the machines in this window.", 15.0, TEXT, ui.FACE_REGULAR)
+        for line in s.agent_config.split("\n") { text(mut v, line, 13.0, DIM, ui.FACE_REGULAR) }
+        button(mut v, "Copy configuration", false, .CopyAgent)
+    }
+    text(mut v, "Agent permissions", 20.0, TEXT, ui.FACE_BOLD)
+    v.toggle_on("agent-enable", "Enable agent access", s.agents.enabled) { value => Msg.AgentEnabled { value } }
+    let width = v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 })
+    for i in 0..4 {
+        let label = match i {
+            0 => "Use machines", 1 => "Inspect and change hardware", 2 => "Create machines", _ => "Delete machines",
+        }
+        let current = match i {
+            0 => s.agents.operate, 1 => s.agents.hardware, 2 => s.agents.create, _ => s.agents.delete,
+        }
+        if width < 510.0 { text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR) }
+        v.row("agent-rule-$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            if width >= 510.0 { text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR) }
+            for p in [emupilot.Permission.Allow, emupilot.Permission.Ask, emupilot.Permission.Deny] {
+                button(mut v, p.label(), current == p, .AgentRule { index: i, value: p })
+            }
+        }
+    }
+}
+
+fn preferences(mut v: ui.View<Msg>, s: State) {
+    text(mut v, "Preferences", 20.0, TEXT, ui.FACE_BOLD)
+    v.toggle_on("reopen", "Open the tabs from last time when the app starts", s.reopen) { value => Msg.Reopen { value } }
+    text(mut v, "When closing with virtual machines still running", 15.0, TEXT, ui.FACE_REGULAR)
+    let width = v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 })
+    v.row("close choices", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        button(mut v, "Ask me", s.on_close == .Ask, .ClosePolicy { choice: .Ask })
+        button(mut v, "Run in Background", s.on_close == .Background, .ClosePolicy { choice: .Background })
+        if width >= 310.0 { button(mut v, "Power Off", s.on_close == .PowerOff, .ClosePolicy { choice: .PowerOff }) }
+    }
+    if width < 310.0 { button(mut v, "Power Off", s.on_close == .PowerOff, .ClosePolicy { choice: .PowerOff }) }
+    if s.on_close == .PowerOff {
+        text(mut v, "Closing will force power off. Unsaved work will be lost.", 15.0, TEXT, ui.FACE_REGULAR)
+    }
+    text(mut v, "Input", 20.0, TEXT, ui.FACE_BOLD)
+    let input = s.capture
+    checkbox(mut v, "Give the guest the keyboard while the pointer is over it", input.motion,
+        .CaptureOptions { value: Capture { motion: !input.motion, ..input } })
+    checkbox(mut v, "Give the guest keyboard and pointer on mouse click", input.click,
+        .CaptureOptions { value: Capture { click: !input.click, ..input } })
+    checkbox(mut v, "Give the guest the keyboard on key press", input.key,
+        .CaptureOptions { value: Capture { key: !input.key, ..input } })
+    text(mut v, "Press Ctrl+Alt to release input. Press Ctrl+G to capture it.", 15.0, TEXT, ui.FACE_REGULAR)
+    text(mut v, "Locations", 20.0, TEXT, ui.FACE_BOLD)
+    text(mut v, "Default location for new virtual machines   ${s.machine_folder}", 15.0, TEXT, ui.FACE_REGULAR)
+    button(mut v, "Choose machine folder", false, .ChooseMachineFolder)
+    text(mut v, s.qemu, 15.0, TEXT, ui.FACE_REGULAR)
+    button(mut v, "Choose QEMU folder", false, .ChooseQemu)
+}

@@ -1,0 +1,149 @@
+namespace emupilot
+
+@derive(Copy)
+pub struct Ports {
+    capture: u64 = 0,
+    captured: bool = false,
+    failed: bool = false,
+    rejected: bool = false,
+    shutting_down: bool = false,
+    guest_shutdown: bool = false,
+    tools: bool = false,
+    agent: bool = false,
+    generation: u64 = 0,
+    agent_generation: u64 = 0,
+}
+
+// UI commands and the idle poll share the same QMP stream. A pending
+// screen reply must never be mistaken for a synchronous command response.
+fn Ports.screen_reply(mut ports: Ports, msg: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if ports.capture == 0 || ports.captured || msg.field("id")?.as_u64()? != ports.capture { return false }
+    ports.failed = msg.get_field("error")?.is_some() || msg.get_field("return")?.is_none()
+    ports.captured = true
+    true
+}
+
+test "Only the matching QMP reply completes an asynchronous screen request" {
+    let ports = Ports { capture: 8 }
+    assert !ports.screen_reply(std.json.Cursor.new(r#"{"id":9,"return":{}}"#))?
+    assert !ports.captured
+    assert ports.screen_reply(std.json.Cursor.new(r#"{"id":8,"error":{}}"#))?
+    assert ports.failed && ports.captured && !ports.rejected
+}
+
+fn Ports.event(mut ports: Ports, msg: std.json.Cursor) fails { std.json.Bad } {
+    let event = msg.field("event")?.as_str()?
+    if event == "SHUTDOWN" {
+        ports.shutting_down = true
+        ports.guest_shutdown = msg.field("data")?.bool_or("guest", false)?
+        return
+    }
+    if event != "VSERPORT_CHANGE" { return }
+    let data = msg.field("data")?
+    let open = data.field("open")?.as_bool()?
+    match data.field("id")?.as_str()? {
+        "tools-port" => { ports.tools = open; ports.generation += 1 },
+        "qga-port" => { ports.agent = open; ports.agent_generation += 1 },
+        _ => {},
+    }
+}
+
+// QMP is line-delimited. Preserve partial messages and bytes following a reply.
+fn response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut ports: Ports, id: u64) -> str
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    monitor_result(mut child, mut pending, mut ports, id, false)?
+}
+
+fn monitor_result(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut ports: Ports, id: u64, raw: bool) -> str
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    while true {
+        let end: u64 = 0
+        while true {
+            while end < pending.len() && pending.view_of()[end] != 10 { end += 1 }
+            if end < pending.len() { break }
+            if child.read_stdout_within(mut pending, 10000000000)? == 0 { fail std.Malformed { at: id } }
+            if pending.len() > 1048576 { fail std.Malformed { at: id } }
+        }
+        let line = take_line(mut pending, end)?
+        let msg = std.json.Cursor.new(line)
+        if id == 0 {
+            let _ = msg.field("QMP")?
+            return ""
+        }
+        if (try msg.field("event")).is_ok() { ports.event(msg)?; continue }
+        if ports.screen_reply(msg)? { continue }
+        if msg.field("id")?.as_u64()? != id { fail std.Malformed { at: id } }
+        if msg.get_field("error")?.is_some() {
+            ports.rejected = true
+            fail std.Malformed { at: id }
+        }
+        let answer = msg.field("return")?
+        if raw { return std.text.from_utf8_slice(answer.raw()?)? }
+        if (try answer.as_str()) is .Ok(text) { return text.clone() }
+        if (try answer.field("status")) is .Ok(status) { return status.as_str()? }
+        return ""
+    }
+    fail std.Malformed { at: id }
+}
+
+fn take_line(mut pending: std.bytes.Bytes, end: u64) -> str fails { std.Malformed } {
+    let line = std.text.from_utf8_slice(pending.view_of()[0..end])?
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(pending.view_of()[end + 1..pending.len()])
+    pending = move tail
+    line
+}
+
+test "fragmented Unicode monitor event followed by a reply" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_str("{\"event\":\"")
+    buffer.push_byte(0xc3)
+    buffer.push_byte(0xa9)
+    buffer.push_str("\"}")
+    let end = buffer.len()
+    buffer.push_str("\n{}\n")
+    assert take_line(mut buffer, end)? == "{\"event\":\"é\"}"
+    assert take_line(mut buffer, 2)? == "{}"
+}
+
+// Between synchronous commands there are only asynchronous events. Never
+// wait for QEMU on an idle frame, even with a partially received event.
+pub fn Vm.poll_events(mut vm: Vm) -> bool fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let changed = false
+    for _ in 0..32 {
+        let end = std.bytes.find_byte(vm.pending, 0, vm.pending.len(), 10)
+        if end < vm.pending.len() {
+            let line = take_line(mut vm.pending, end)?
+            let msg = std.json.Cursor.new(line)
+            if msg.get_field("event")?.is_some() {
+                vm.ports.event(msg)?
+                changed = true
+            } else if vm.ports.screen_reply(msg)? { changed = true }
+            continue
+        }
+        if vm.pending.len() > 1048576 { fail std.Malformed { at: end } }
+        let count = try { vm.child.read_stdout_within(mut vm.pending, 0)? } catch {
+            err => { if err.kind is .TimedOut { return changed }; fail err },
+        }
+        if count == 0 { break }
+    }
+    changed
+}
+
+test "Tools port reopening replaces the connection even between frames" {
+    let ports = Ports {}
+    let open = "{\"event\":\"VSERPORT_CHANGE\",\"data\":{\"id\":\"tools-port\",\"open\":true}}"
+    ports.event(std.json.Cursor.new(open))?
+    ports.event(std.json.Cursor.new(open.replace("true", "false")))?
+    ports.event(std.json.Cursor.new(open))?
+    assert ports.tools && !ports.agent && ports.generation == 3
+}
+
+test "QEMU shutdown distinguishes guest and host requests" {
+    let ports = Ports {}
+    let shutdown = "{\"event\":\"SHUTDOWN\",\"data\":{\"guest\":true}}"
+    ports.event(std.json.Cursor.new(shutdown))?
+    assert ports.shutting_down && ports.guest_shutdown
+    ports.event(std.json.Cursor.new(shutdown.replace("true", "false")))?
+    assert ports.shutting_down && !ports.guest_shutdown
+}

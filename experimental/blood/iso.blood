@@ -1,0 +1,93 @@
+namespace emupilot
+
+fn joliet_name(raw: [u8]) -> str {
+    let name = ""
+    let high: u32 = 0
+    for i in 0..(raw.len() / 2) {
+        let unit = raw[2 * i].to_u32() * 256 + raw[2 * i + 1].to_u32()
+        if high != 0 {
+            if unit >= 0xdc00 && unit <= 0xdfff {
+                std.text.push_scalar(mut name, 65536 + (high - 0xd800) * 1024 + unit - 0xdc00)
+                high = 0
+                continue
+            }
+            std.text.push_scalar(mut name, 0xfffd)
+            high = 0
+        }
+        if unit >= 0xd800 && unit <= 0xdbff { high = unit }
+        else { std.text.push_scalar(mut name, unit) }
+    }
+    if high != 0 { std.text.push_scalar(mut name, 0xfffd) }
+    name
+}
+
+fn extent(fd: std.os.Fd, item: Entry) -> Vec<u8> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    if item.size > 268435456 { fail std.Malformed { at: item.offset } }
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, item.offset, item.size, mut bytes)? != item.size {
+        fail std.Malformed { at: item.offset }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+fn directory(fd: std.os.Fd, dir: Entry, joliet: bool) -> Vec<Entry> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let data = extent(fd, dir)?
+    let items = Vec.new<Entry>()
+    let pos: u64 = 0
+    let end = data.len()
+    while pos < end {
+        let size = data[pos].to_u64()
+        if size == 0 {
+            pos = (pos / 2048 + 1) * 2048
+            continue
+        }
+        if size < 34 || pos + size > end { break }
+        let start = pos
+        pos += size
+        let n = data[start + 32].to_u64()
+        if 33 + n > size { continue }
+        let raw = data[start + 33..start + 33 + n]
+        if n == 1 && raw[0] <= 1 { continue }
+        let name = if joliet { joliet_name(raw) } else { std.text.from_utf8_lossy(raw) }
+        let length = name.len()
+        for i in 0..name.len() {
+            if name.byte(i) == 59 { length = i }
+        }
+        if length > 0 && name.byte(length - 1) == 46 { length -= 1 }
+        items.push(entry(data, start, name[0..length].clone()))
+    }
+    items
+}
+
+pub fn iso_files(fd: std.os.Fd, path: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let (label, current, joliet) = volume(fd)?
+    let result = "$label\n"
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if !current.directory { return result }
+        let found = for item in directory(fd, current, joliet)? {
+            if lower_ascii(item.name, false) == lower_ascii(part, false) {
+                current = item.clone()
+                break true
+            }
+        } else { false }
+        if !found { return result }
+    }
+    if current.directory {
+        for file in directory(fd, current, joliet)? {
+            if !file.directory {
+                let content = encode(extent(fd, file)?)
+                result.push("${file.name}|${std.text.from_utf8_lossy(content)}\n")
+            }
+        }
+    }
+    result
+}
+
+test "Joliet supplementary characters and odd length" {
+    assert joliet_name([0xd8, 0x3d, 0xde, 0x00, 1]) == "😀"
+    assert joliet_name([0xd8, 0x3d]) == "�"
+}

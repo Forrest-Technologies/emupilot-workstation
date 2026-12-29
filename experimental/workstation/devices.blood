@@ -1,0 +1,237 @@
+namespace workstation
+
+@derive(Copy, Eq)
+pub enum DeviceAction { List, Insert(u64), Eject(u64), Link(u64), Keys, Capture, Image }
+
+fn device_action(mut vm: emupilot.Vm, mut items: Vec<emupilot.Device>, action: DeviceAction) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    match action {
+        .Image => return "Requires EmuPilot Tools and clipboard sharing",
+        .List => items = vm.devices() ?? { return "Could not read the machine devices." },
+        .Insert(i) => {
+            let .Some(path) = picker(.Image, "") else { return "Could not open the image picker." }
+            if !path.is_empty() { return vm.change_device(i, path) }
+        },
+        .Eject(i) | .Link(i) => return vm.change_device(i, ""),
+        .Keys => { vm.ctrl_alt_del() ?? { return "QEMU could not send Ctrl+Alt+Del." } },
+        .Capture => {
+            let .Some(path) = picker(.Screenshot, "") else {
+                return "Could not open the screenshot dialog."
+            }
+            if !path.is_empty() { vm.screenshot(path) ?? { return "QEMU could not save the screenshot." } }
+        },
+    }
+    ""
+}
+
+fn offline_device(mut machine: Machine, action: DeviceAction) -> str needs { std.sys.Fs, std.sys.Process } {
+    let image = ""
+    let index = match action {
+        .Insert(i) => {
+            let .Some(path) = picker(.Image, "") else { return "Could not open the image picker." }
+            if path.is_empty() { return "" }
+            image = path.clone()
+            i
+        },
+        .Link(i) | .Eject(i) => i,
+        _ => { return "The virtual machine is not running." },
+    }
+    if index >= machine.devices.len() || ((action is .Link(_)) == machine.devices[index].network.is_empty()) {
+        return "The device changed. Reopen the machine."
+    }
+    emupilot.update_device(machine.path, machine.id, mut machine.devices, index, image)
+}
+
+fn device_rows(mut v: ui.View<Msg>, index: u64, items: Vec<emupilot.Device>) {
+    for i in 0..items.len() {
+        let item = items[i]
+        let id = item.id
+        if item.network.is_empty() {
+            v.row("drive$i", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                text(mut v, id, 15.0, TEXT, ui.FACE_REGULAR)
+                button(mut v, "Choose image", false, .DeviceAction { index, action: .Insert(i) })
+                button(mut v, "Eject", false, .DeviceAction { index, action: .Eject(i) })
+            }
+            if !item.image.is_empty() { text(mut v, item.image, 12.0, DIM, ui.FACE_REGULAR) }
+        } else {
+            let network = item.network
+            checkbox(mut v, "$id · $network", item.connected, .DeviceAction { index, action: .Link(i) })
+        }
+    }
+}
+
+fn device_popup(mut v: ui.View<Msg>, s: State, index: u64, x: f32, y: f32) {
+    v.rect("dismiss-devices", ui.Box { h: .Fill })
+    v.on_click(.Dismiss)
+    let left = if x + 340.0 > v.width() { v.width() - 340.0 } else { x }
+    let height = 142.0 + s.devices.len().to_f32() * 34.0
+    for item in s.devices { if !item.image.is_empty() { height += 21.0 } }
+    let top = if y + height > v.height() { v.height() - height } else { y }
+    if top < 0.0 { top = 0.0; height = v.height() }
+    v.col("device-position", ui.Box { w: .Hug, pad: ui.Insets { left, top } }) { mut v =>
+        v.scroll("devices", ui.Box { w: .Fixed(340.0), h: .Fixed(height), style: fill(mut v, PANEL),
+                 gap: 3.0, pad: ui.Insets.all(6.0) }) { mut v =>
+            device_rows(mut v, index, s.devices)
+            button(mut v, "Send Ctrl+Alt+Del", false, .DeviceAction { index, action: .Keys })
+            if s.machines[index].send_image {
+                button(mut v, "Send clipboard image to guest", false, .DeviceAction { index, action: .Image })
+            } else { text(mut v, "Send clipboard image to guest", 15.0, DIM, ui.FACE_REGULAR) }
+            button(mut v, "Save screenshot", false, .DeviceAction { index, action: .Capture })
+            button(mut v, "Send files to guest", false, .PickFiles { index, choice: .Desktop })
+        }
+    }
+}
+
+test "Devices dismisses on Escape and routes commands to its original machine" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Devices { index: 2, x: 12.0, y: 70.0 }, mut cmds)
+    assert s.popup.is_some() && s.device_action == .Some((2, .List))
+    s.device_action = .None
+    on(mut s, .Dismiss, mut cmds)
+    assert s.popup.is_none() && s.device_action.is_none()
+    on(mut s, .DeviceAction { index: 2, action: .Link(1) }, mut cmds)
+    assert s.device_action == .Some((2, .Link(1)))
+}
+
+// Ask AppKit for a fresh PNG only after an explicit menu click. Do not
+// transmit the original file, clipboard metadata or a file URL.
+fn send_image(mut link: emupilot.GuestLink) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    cmd.args = ["-l", "JavaScript", "-e", "ObjC.import('AppKit')",
+        "-e", "function run(){",
+        "-e", "const board = $.NSPasteboard.generalPasteboard",
+        "-e", "const kind = board.availableTypeFromArray($([$.NSPasteboardTypePNG,$.NSPasteboardTypeTIFF]))",
+        "-e", "if (!kind.js) return",
+        "-e", "const bitmap = $.NSBitmapImageRep.imageRepWithData(board.dataForType(kind))",
+        "-e", "const w = bitmap.pixelsWide, h = bitmap.pixelsHigh",
+        "-e", "if (!w || !h || w>16384 || h>16384 || w*h>16777216) return",
+        "-e", "const png = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG,$({}))",
+        "-e", "if (png.length <= 67108864) $.NSFileHandle.fileHandleWithStandardOutput.writeData(png)",
+        "-e", "}"]
+    cmd.timeout_ns = 5000000000
+    let message = "No supported image on the clipboard."
+    let output = std.sys.run_bytes(cmd, 67108864) ?? { return move message }
+    if output.status != (.Code { code: 0 }) || output.truncated || output.stdout.is_empty() { return move message }
+    if !link.image(output.stdout) { return "EmuPilot Tools is not responding." }
+    ""
+}
+
+// The helper decodes in another process and waits for a one-byte grant.
+// Only a still-focused foreground guest can grant publication on a later tick.
+linear struct ImageCopy {
+    child: std.sys.IoChild,
+    png: std.bytes.Bytes,
+    sent: u64 = 0,
+    deadline: u64,
+    granted: bool = false,
+}
+
+priv fn begin_guest_image(mut jobs: Vec<ImageCopy>, move png: std.bytes.Bytes) -> bool
+    needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    cmd.args = ["-l", "JavaScript", "-e", "ObjC.import('AppKit')",
+        "-e", "function run(argv){",
+        "-e", "const input = $.NSFileHandle.fileHandleWithStandardInput",
+        "-e", "const data = $.NSMutableData.data, size = Number(argv[0])",
+        "-e", "while (data.length < size) { const part = input.readDataOfLength(size-data.length); if (!part.length) return; data.appendData(part) }",
+        "-e", "const bitmap = $.NSBitmapImageRep.imageRepWithData(data)",
+        "-e", "if (!bitmap.js) return",
+        "-e", "const w = bitmap.pixelsWide, h = bitmap.pixelsHigh",
+        "-e", "if (!w || !h || w>16384 || h>16384 || w*h>16777216) return",
+        "-e", "const encoded = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG,$({}))",
+        "-e", "if (!encoded.length) return",
+        "-e", "$.NSFileHandle.fileHandleWithStandardOutput.writeData($('R').dataUsingEncoding($.NSUTF8StringEncoding))",
+        "-e", "if (!input.readDataOfLength(1).isEqualToData($('Y').dataUsingEncoding($.NSUTF8StringEncoding))) return",
+        "-e", "const board = $.NSPasteboard.generalPasteboard",
+        "-e", "board.clearContents",
+        "-e", "if (board.setDataForType(encoded, $.NSPasteboardTypePNG)) return 'copied'",
+        "-e", "}"]
+    cmd.timeout_ns = 5000000000
+    let size = png.len()
+    cmd.args.push("$size")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }) ?? { return false }
+    jobs.push(ImageCopy { child: move child, png: move png, deadline: std.sys.Clock.now() + cmd.timeout_ns })
+    true
+}
+
+priv fn cancel_guest_image(mut jobs: Vec<ImageCopy>) needs { std.sys.Process } {
+    if (try jobs.pop()) is .Ok(job) { let ImageCopy { child, .. } = move job; child.abort() }
+}
+
+priv fn image_step(mut job: ImageCopy) -> bool needs { std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    if start >= job.deadline { return false }
+    if job.child.try_wait()?.is_some() { return false }
+    if job.granted { return true }
+    while job.sent < job.png.len() {
+        let n = job.child.write_some(job.png.view_of()[job.sent..job.png.len()])?
+        job.sent += n
+        if n == 0 || std.sys.Clock.now() - start >= 1000000 { return true }
+    }
+    let ready = std.bytes.Bytes.new()
+    if job.child.read_stdout_within(mut ready, 0)? != 1 || ready.byte(0) != 82 { return false }
+    if job.child.write_some("Y")? != 1 { return false }
+    job.granted = true
+    job.png = std.bytes.Bytes.new()
+    true
+}
+
+priv fn poll_guest_image(mut jobs: Vec<ImageCopy>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if jobs.is_empty() { return true }
+    let waiting = try { image_step(mut jobs[0])? } catch {
+        err => { err.kind is .WouldBlock || err.kind is .TimedOut },
+    }
+    if waiting { return true }
+    let .Ok(job) = try jobs.pop() else { return false }
+    let ImageCopy { granted, deadline, child, .. } = move job
+    if !granted || std.sys.Clock.now() >= deadline { child.abort(); return false }
+    let out = child.close() ?? { return false }
+    out.status == (.Code { code: 0 }) && out.stderr.is_empty() && std.text.trim(out.stdout) == "copied"
+}
+
+
+linear struct ClipboardQueue {
+    images: Vec<ImageCopy>,
+    previous_text: Option<str> = .None,
+}
+
+fn ClipboardQueue.close(move queue: ClipboardQueue) needs { std.sys.Process } {
+    let ClipboardQueue { images, .. } = move queue
+    images.drain_with { move job =>
+        let ImageCopy { child, .. } = move job
+        child.abort()
+    }
+}
+
+fn route_clipboard(mut queue: ClipboardQueue, allowed: bool, move incoming: Option<emupilot.GuestClipboard>, mut status: str)
+    -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    if !allowed {
+        cancel_guest_image(mut queue.images)
+        queue.previous_text = .None
+        return .None
+    }
+    let failed = false
+    match move incoming {
+        .Some(.Text { value }) => {
+            cancel_guest_image(mut queue.images)
+            queue.previous_text = .None
+            return .Some(move value)
+        },
+        .Some(.Image { png, previous }) => {
+            queue.previous_text = move previous
+            failed = !begin_guest_image(mut queue.images, move png)
+        },
+        .None => {},
+    }
+    if failed || !poll_guest_image(mut queue.images) {
+        status = "Could not copy guest image to the clipboard."
+        return queue.previous_text.take()
+    }
+    if queue.images.is_empty() || queue.images[0].granted {
+        queue.previous_text = .None
+    }
+    .None
+}

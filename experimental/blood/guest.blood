@@ -1,0 +1,195 @@
+namespace emupilot
+
+// Only send power requests to a port that the guest has opened. The host
+// socket itself exists even when there is no software listening inside.
+fn guest_port(tree: str, id: str) -> bool {
+    let parts = tree.split("id \"$id\"")
+    if parts.len() < 2 { return false }
+    let lines = parts[1].split("\n")
+    for i in 0..lines.len() {
+        if lines[i].trim().starts_with("dev:") { break }
+        if lines[i].contains("guest on") { return true }
+    }
+    false
+}
+
+pub fn Vm.guest_ports(mut vm: Vm) -> (bool, bool)
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let tree = vm.execute("human-monitor-command", "{\"command-line\":\"info qtree\"}")?
+    (guest_port(tree, "tools-port"), guest_port(tree, "qga-port"))
+}
+
+fn send_packet(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let n = std.sys.Net.send_from(fd, bytes, offset)?
+        if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Guest channel" } }
+        offset += n
+    }
+}
+
+priv fn deliver(path: str, bytes: std.bytes.Bytes) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    send_packet(fd, bytes)?
+}
+
+pub fn tools_power(path: str, reboot: bool) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let header = "{\"type\":\"shutdown\",\"reboot\":$reboot}"
+    let frame = std.bytes.Bytes.new()
+    append_frame(mut frame, header, "")
+    deliver(path, frame)?
+}
+
+// Retain a pending exchange across frames so an unresponsive agent never
+// blocks input or display refresh for the other machines.
+pub linear struct Agent {
+    fd: std.os.Fd,
+    token: u64,
+    started: u64,
+    reboot: bool,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    marked: bool = false,
+    requested: bool = false,
+    network: bool = false,
+    addresses: Vec<str> = [],
+    skipped: u64 = 0,
+    scanned: u64 = 0,
+}
+
+pub fn Agent.close(move a: Agent) needs { std.sys.Net } {
+    let Agent { fd, .. } = move a
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn agent_start(path: str, reboot: bool) -> Agent
+    needs { std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let token = std.bytes.load_u32_le(std.sys.Random.bytes(4)?, 0).to_u64()
+    let fd = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(255)
+    bytes.push_str("{\"execute\":\"guest-sync-delimited\",\"arguments\":{\"id\":$token}}\n")
+    send_packet(fd, bytes)?
+    Agent { fd: move fd, token, started: std.sys.Clock.now(), reboot }
+}
+
+pub fn Agent.ready(mut a: Agent) -> bool needs { std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if std.sys.Clock.now() - a.started >= 5000000000 { fail std.Malformed { at: 0 } }
+    for _ in 0..16 {
+        if !a.marked {
+            let at = std.bytes.find_byte(a.rx, 0, a.rx.len(), 255)
+            a.skipped += at
+            if a.skipped >= 1048576 { fail std.Malformed { at } }
+            a.marked = at < a.rx.len()
+            a.rx.consume(if a.marked { at + 1 } else { at })
+        }
+        if a.marked {
+            let end = std.bytes.find_byte(a.rx, a.scanned, a.rx.len(), 10)
+            if end >= 8388608 { fail std.Malformed { at: end } }
+            if end < a.rx.len() {
+                let line = take_line(mut a.rx, end)?
+                a.scanned = 0
+                let document = std.json.Cursor.new(line)
+                document.skip_value()?
+                if !document.at_end() { fail std.Malformed { at: end } }
+                let reply = std.json.Cursor.new(line)
+                if a.requested {
+                    if reply.get_field("error")?.is_some() { fail std.Malformed { at: end } }
+                    let result = reply.field("return")?
+                    if a.network { a.addresses = interface_addresses(result) }
+                    return true
+                }
+                if (try { reply.field("return")?.as_u64()? }) is .Ok(value) && value == a.token {
+                    if !a.rx.is_empty() { fail std.Malformed { at: end } }
+                    let command = if a.network { "guest-network-get-interfaces" } else { "guest-ping" }
+                    let ping = std.bytes.Bytes.new()
+                    ping.push_str("{\"execute\":\"$command\"}\n")
+                    send_packet(a.fd, ping)?
+                    a.requested = true
+                } else { a.marked = false }
+                continue
+            }
+            a.scanned = end
+        }
+        let count = try { std.sys.Net.recv_upto(a.fd, mut a.rx, 16384)? } catch {
+            err => {
+                if err.kind is .WouldBlock { return false }
+                fail err
+            },
+        }
+        if count == 0 { fail std.Malformed { at: 0 } }
+    }
+    false
+}
+
+priv fn interface_addresses(result: std.json.Cursor) -> Vec<str> {
+    let values = Vec.new<str>()
+    let interfaces = result
+    while (try interfaces.next_elem()) is .Ok(.Some(item)) {
+        let .Ok(ips) = try item.field("ip-addresses") else { continue }
+        while (try ips.next_elem()) is .Ok(.Some(entry)) {
+            if (try { entry.field("ip-address")?.as_str()? }) is .Ok(ip) { values.push(move ip) }
+        }
+    }
+    let info = GuestIdentity {}
+    ranked_addresses(mut info, values)
+    move info.addresses
+}
+
+test "Guest agent ignores missing and malformed interface fields" {
+    let reply = std.json.Cursor.new(r#"[null,{},{"ip-addresses":1},{"ip-addresses":[null,{"ip-address":42},{"ip-address":"10.0.2.15"},{"ip-address":"::1"}]}]"#)
+    let ips = interface_addresses(reply)
+    assert ips.len() == 1 && ips[0] == "10.0.2.15"
+}
+
+// Send on the synchronized channel. A replacement client may have joined
+// the stream in the middle of a request.
+pub fn Agent.power(a: Agent) needs { std.sys.Net } fails { std.sys.IoError } {
+    let mode = if a.reboot { "reboot" } else { "powerdown" }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("{\"execute\":\"guest-shutdown\",\"arguments\":{\"mode\":\"$mode\"}}\n")
+    send_packet(a.fd, bytes)?
+}
+
+test "Guest software must open its side of a port" {
+    let tree = "dev: virtserialport, id \"tools-port\"\n  guest off\n"
+    assert !guest_port(tree, "tools-port")
+    assert !guest_port(tree, "qga-port")
+    let adjacent = "${tree}  dev: virtserialport, id \"qga-port\"\n  port 1, guest on, host off\n"
+    assert !guest_port(adjacent, "tools-port")
+    assert guest_port(adjacent, "qga-port")
+    assert guest_port(tree.replace("guest off", "guest on"), "tools-port")
+}
+
+test "Dropping a partial address reply closes its connection before a fresh exchange" {
+    provide { std.sys.Host } {
+        for pass in 0..2 {
+            let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move peer)
+            {
+                let a = Agent { fd, token: 17, started: std.sys.Clock.now(), reboot: false, network: true }
+                defer a.close()
+                let greeting = std.bytes.Bytes.new()
+                greeting.push_byte(255)
+                greeting.push_str("{\"return\":17}\n")
+                send_packet(peer, greeting)?
+                assert !a.ready()?
+                let request = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_upto(peer, mut request, 256)? > 0
+                assert std.text.from_utf8_lossy(request.view_of()) == "{\"execute\":\"guest-network-get-interfaces\"}\n"
+                std.sys.Net.send(peer, "{\"return\":[{\"ip-addresses\":[")?
+                assert !a.ready()? && a.addresses.is_empty()
+                if pass == 1 {
+                    std.sys.Net.send(peer, "{\"ip-address\":\"10.0.2.15\"}]}]}\n")?
+                    assert a.ready()? && a.addresses.len() == 1 && a.addresses[0] == "10.0.2.15"
+                }
+            }
+            let request = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(peer, mut request, 256)? == 0
+        }
+    }
+}

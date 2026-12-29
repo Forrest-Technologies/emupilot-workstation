@@ -1,0 +1,615 @@
+namespace workstation
+
+fn guest_name(profile: str) -> str {
+    let fields = profile.split("|")
+    let arch = if fields[3] == "Aarch64" { "ARM64" } else { "x64" }
+    let title = fields[1].clone()
+    "$title · $arch"
+}
+
+fn change_guest(mut s: State, index: u64) {
+    let profiles = emupilot.catalog()
+    if index >= profiles.len() { return }
+    let next = emupilot.recommended(profiles[index], s.cpus)
+    if !s.draft.profile.is_empty() && s.draft.name != s.draft.profile.split("|")[1] {
+        next.name = s.draft.name.clone()
+    }
+    next.iso = s.draft.iso.clone()
+    s.draft = move next
+    s.number = .None
+    s.ready = false
+    focus_password(mut s, false)
+    s.selected = index
+}
+
+pub struct NumberEdit {
+    control: u64,
+    value: str,
+}
+
+priv fn number_bounds(s: State, control: u64) -> (u64, u64) {
+    let low = if control == 1 { 64u64 } else { 1u64 }
+    let high = match control { 0 => std.num.max(1, s.cpus), 1 => std.num.max(512, s.max_memory), _ => 2048u64 }
+    (low, high)
+}
+
+// egui integer fields step by one, including logarithmic sliders. Read
+// the draft on dispatch so consecutive key events accumulate before paint.
+fn step_number(mut s: State, control: u64, up: bool) {
+    if s.page != .Create || s.busy || control > 2 { return }
+    let current = match control { 0 => s.draft.cores, 1 => s.draft.memory, _ => s.draft.gib }
+    let (low, high) = number_bounds(s, control)
+    let bounded = std.num.max(low, std.num.min(high, current))
+    let next = if up && bounded < high { bounded + 1 }
+               else if !up && bounded > low { bounded - 1 } else { bounded }
+    edit(mut s, control, "$next")
+    s.number = .None
+}
+
+// Keep partial entry separate from the bounded values used for creation.
+fn type_number(mut s: State, control: u64, move value: str) {
+    if s.page != .Create || control > 2 || s.busy { return }
+    let cleaned = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let end = i + std.text.scalar_len(value.byte(i))
+        let part = value[i..end]
+        if !std.text.trim(part).is_empty() { cleaned.push(if part == "−" { "-" } else { part }) }
+        i = end
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(cleaned)
+    if parsed is .Some(num) && !std.f64.is_nan(num) {
+        let (low, high) = number_bounds(s, control)
+        let bounded = if num <= low.to_f64() { low } else if num >= high.to_f64() { high }
+            else { std.f64.round(num).to_u64() }
+        edit(mut s, control, "$bounded")
+    }
+    s.number = .Some(NumberEdit { control, value: move value })
+}
+
+fn edit(mut s: State, control: u64, value: str) {
+    match control {
+        0 => s.draft.cores = std.text.parse_u64(value) ?? s.draft.cores,
+        1 => s.draft.memory = std.text.parse_u64(value) ?? s.draft.memory,
+        2 => s.draft.gib = std.text.parse_u64(value) ?? s.draft.gib,
+        3 => s.draft.firmware = value.clone(),
+        4 => s.draft.bus = value.clone(),
+        5 => {
+            s.draft.network = value.clone()
+            if value == "lan-segment" { s.draft.segment = "Private" }
+        },
+        6 => s.draft.nic = value.clone(),
+        _ => s.draft.segment = value.clone(),
+    }
+}
+
+priv fn read_label(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (label, _, _) = emupilot.volume(fd)?
+    label
+}
+
+priv fn suggestion(path: str, label: str) -> Option<u64> {
+    let id = emupilot.detect(label)
+    if id.is_empty() {
+        let parts = path.split("/")
+        id = emupilot.query_catalog("media", parts[parts.len() - 1]).split("\n")[0].split("|")[1].clone()
+    }
+    let profiles = emupilot.catalog()
+    for i in 0..profiles.len() { if profiles[i].split("|")[0] == id { return .Some(i) } }
+    .None
+}
+
+fn pick_iso() -> Msg needs { std.sys.Fs, std.sys.Process } {
+    let .Some(path) = picker(.Iso, "") else { return .PickerFailed }
+    if path.is_empty() { return .Dismiss }
+    let index = suggestion(path, read_label(path) ?? "")
+    .Media { path: move path, suggestion: index }
+}
+
+fn submit(folder: str, draft: emupilot.Draft, account: Option<emupilot.Account>, qemu_dir: str) -> Msg
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.os.Libc, emupilot.Encoder, emupilot.Decoder } {
+    let error = emupilot.create_machine(folder, draft, account, emupilot.Qemu { directory: qemu_dir.clone() }) ?? {
+        return .Failed { reason: "Cannot create the machine. Check QEMU, disk space and folder permissions." }
+    }
+    if !error.is_empty() { return .Failed { reason: move error } }
+    let name = draft.name
+    let machine = read_machine("$folder/$name/$name.ftvm") ?? {
+        return .Failed { reason: "The machine was created but could not be opened." }
+    }
+    .Chosen { folder: false, items: [move machine] }
+}
+
+priv fn options(nic: bool, arm: bool) -> Vec<str> {
+    if !nic {
+        let buses: Vec<str> = ["nvme|NVMe", "sata|SATA", "scsi|SCSI", "virtio|VirtIO", "usb|USB"]
+        if !arm { buses.push("ide|IDE") }
+        return move buses
+    }
+    let list: Vec<str> = [
+        "virtio|VirtIO (fastest, needs driver on Windows)", "e1000e|Intel e1000e",
+        "usb-net|USB Ethernet", "vmxnet3|vmxnet3", "igb|Intel 82576 (igb, as in servers)",
+        "e1000|Intel e1000 (Windows Vista and 7)",
+    ]
+    if !arm {
+        list.push("e1000-82545em|Intel e1000 82545EM (macOS and Darwin)")
+        list.push("i82559er|Intel PRO/100 (i82559)")
+    }
+    list.push("rtl8139|Realtek RTL8139 (Windows 2000 and XP)")
+    if !arm {
+        list.push("pcnet|AMD PCnet (DOS, Windows 98 and TempleOS)")
+        list.push("tulip|DEC 21143 Tulip (systems of the nineties)")
+        list.push("ne2k-pci|NE2000 on PCI (small and self-made systems)")
+        list.push("ne2k-isa|NE2000 on ISA, port 0x300 and IRQ 10 (DOS)")
+    }
+    list
+}
+
+fn choice_height(index: u64) -> f32 {
+    match index { 6 => 320.0, 7 => 168.0, _ => 216.0 }
+}
+
+fn menu_top(index: u64, height: f32, s: State) -> f32 {
+    if index < 6 { return 32.0 }
+    if index >= 6 && index <= 8 && s.menu_anchor is .Some(anchor) {
+        let size = choice_height(index) + 12.0
+        if anchor.y + anchor.h + size <= height { return anchor.y + anchor.h }
+        if anchor.y >= size { return anchor.y - size }
+        return std.num.max(0.0, height - size)
+    }
+    if index == 6 { return 97.0 }
+    if index >= 9 {
+        let size: f32 = if index == 11 || index == 13 { 164.0 } else { 102.0 }
+        if s.menu_anchor is .Some(rect) {
+            if rect.y + rect.h + size <= height { return rect.y + rect.h }
+            if rect.y > size { return rect.y - size }
+        }
+        return if height > size { (height - size) * 0.5 } else { 0.0 }
+    }
+    let arm = s.draft.profile.split("|")[3] == "Aarch64"
+    let top = if arm { 267.0 } else { 301.0 }
+    if index == 8 {
+        top += 122.0
+        if s.draft.network == "lan-segment" { top += 34.0 }
+    }
+    if top + 240.0 > height { return height - 240.0 }
+    top
+}
+
+fn choices(mut v: ui.View<Msg>, s: State, nic: bool) {
+    let arm = s.draft.profile.split("|")[3] == "Aarch64"
+    let current = if nic { s.draft.nic } else { s.draft.bus }
+    let items = options(nic, arm)
+    v.scroll("choices", ui.Box { w: .Fixed(if nic { 376.0 } else { 140.0 }), h: .Fixed(choice_height(if nic { 8 } else { 7 })) }) { mut v =>
+        for item in items {
+            let fields = item.split("|")
+            button(mut v, fields[1], current == fields[0], .Change { control: if nic { 6 } else { 4 }, value: fields[0].clone() })
+        }
+    }
+}
+
+// Keep the Rust control bounds when the host's default font has wider glyphs.
+priv fn form_size(mut v: ui.View<Msg>, title: str, available: f32) -> f32 {
+    let measured = v.measure_text(title, ui.Font.sized(15.0, ui.FACE_REGULAR))
+    if measured > available { return 15.0 * available / measured }
+    15.0
+}
+
+priv fn form_label(mut v: ui.View<Msg>, label: str, width: f32) {
+    let size = form_size(mut v, label, width)
+    let style = v.style(ui.Style { color: .Some(ink(TEXT)), font: ui.Font.sized(size, ui.FACE_REGULAR) })
+    v.text_box(label, label, .Fixed(width), .Hug, style)
+}
+
+// Logical widths from the desktop ComboBox at 15 pt and 1x. Keep the
+// click target and popup anchor independent of the platform font.
+priv fn selector_width(title: str, index: u64) -> f32 {
+    if index == 7 { return 100.0 }
+    if index != 6 && index != 8 { return 0.0 }
+    match title {
+        "Windows 11 ARM64 · ARM64" => 222.5625,
+        "Windows 11 x64 · x64" => 174.5625,
+        "Windows 10 x64 · x64" => 174.5625,
+        "Windows Server 2025 · x64" => 209.5625,
+        "Windows Server 2022 · x64" => 209.5625,
+        "Windows 8.1 x64 · x64" => 178.5625,
+        "Windows 7 x64 · x64" => 165.5625,
+        "Windows 7 32-bit · x64" => 180.5625,
+        "Windows XP · x64" => 145.5625,
+        "Windows 2000 · x64" => 163.5625,
+        "Windows 95, 98 and Me · x64" => 223.5625,
+        "Ubuntu 64-bit ARM · ARM64" => 216.5625,
+        "Debian 64-bit ARM · ARM64" => 213.5625,
+        "Fedora 64-bit ARM · ARM64" => 212.5625,
+        "Red Hat Enterprise Linux 64-bit ARM · ARM64" => 331.5625,
+        "openSUSE 64-bit ARM · ARM64" => 233.5625,
+        "Alpine Linux ARM64 · ARM64" => 223.5625,
+        "Other Linux 64-bit ARM · ARM64" => 246.5625,
+        "Ubuntu 64-bit · x64" => 157.5625,
+        "Debian 64-bit · x64" => 154.5625,
+        "Arch Linux 64-bit · x64" => 178.5625,
+        "openSUSE 64-bit · x64" => 174.5625,
+        "Fedora 64-bit · x64" => 153.5625,
+        "Red Hat Enterprise Linux 64-bit · x64" => 272.5625,
+        "Alpine Linux · x64" => 146.5625,
+        "Other Linux 64-bit · x64" => 187.5625,
+        "FreeBSD 64-bit ARM · ARM64" => 223.5625,
+        "OpenBSD 64-bit ARM · ARM64" => 231.5625,
+        "NetBSD 64-bit ARM · ARM64" => 218.5625,
+        "FreeBSD 64-bit · x64" => 164.5625,
+        "OpenBSD 64-bit · x64" => 172.5625,
+        "NetBSD 64-bit · x64" => 159.5625,
+        "Darwin and PureDarwin 64-bit · x64" => 269.5625,
+        "Solaris and illumos · x64" => 187.5625,
+        "Haiku 64-bit · x64" => 144.5625,
+        "ReactOS · x64" => 119.5625,
+        "TempleOS · x64" => 131.5625,
+        "MS-DOS and FreeDOS · x64" => 210.5625,
+        "Other, on an older PC · x64" => 207.5625,
+        "Other 64-bit ARM · ARM64" => 205.5625,
+        "Other 64-bit · x64" => 146.5625,
+        "VirtIO (fastest, needs driver on Windows)" => 302.6875,
+        "Intel e1000e" => 112.3125,
+        "USB Ethernet" => 116.875,
+        "vmxnet3" => 100.0,
+        "Intel 82576 (igb, as in servers)" => 226.6875,
+        "Intel e1000 (Windows Vista and 7)" => 256.6875,
+        "Intel e1000 82545EM (macOS and Darwin)" => 315.6875,
+        "Intel PRO/100 (i82559)" => 183.6875,
+        "Realtek RTL8139 (Windows 2000 and XP)" => 305.6875,
+        "AMD PCnet (DOS, Windows 98 and TempleOS)" => 340.6875,
+        "DEC 21143 Tulip (systems of the nineties)" => 304.6875,
+        "NE2000 on PCI (small and self-made systems)" => 327.6875,
+        "NE2000 on ISA, port 0x300 and IRQ 10 (DOS)" => 332.6875,
+        _ => 0.0,
+    }
+}
+
+test "Create selectors have desktop measurements for every guest and network adapter" {
+    for profile in emupilot.catalog() { assert selector_width(guest_name(profile), 6) >= 100.0 }
+    for item in options(true, false) { assert selector_width(item.split("|")[1], 8) >= 100.0 }
+}
+
+fn selector(mut v: ui.View<Msg>, title: str, index: u64) {
+    let style = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(0x6e2035)), radius: 3.0 })
+    let width = selector_width(title, index)
+    v.row(title, ui.Box { w: if width > 0.0 { .Fixed(width) } else { .Hug }, h: .Fixed(28.0), align: .Center, gap: 2.0, style, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        if width > 0.0 { form_label(mut v, title, width - 22.0) }
+        else { text(mut v, title, 15.0, TEXT, ui.FACE_REGULAR) }
+        symbol(mut v, "chevron.down", 12.0, TEXT)
+    }
+    v.on_click(.Menu { index })
+    v.on_input({ move ev =>
+        if ev.kind is .Down { button: .Left, .. } ||
+            ev.kind is .Key { key: .Enter, repeat: false } || ev.kind is .Key { key: .Space, repeat: false } {
+            .Send(Msg.Dropdown { index, rect: ev.rect })
+        } else { .Pass }
+    })
+}
+
+fn checkbox(mut v: ui.View<Msg>, title: str, checked: bool, move action: Msg) {
+    v.row(title, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 4.0 }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: fill(mut v, if checked { ACTIVE } else { 0x50323d }) }) { mut v =>
+            if checked { symbol(mut v, "checkmark", 14.0, TEXT) }
+        }
+        text(mut v, title, 15.0, TEXT, ui.FACE_REGULAR)
+    }
+    v.on_click(move action)
+}
+
+priv fn combo(mut v: ui.View<Msg>, d: emupilot.Draft, arm: bool, nic: bool) {
+    let current = if nic { d.nic } else { d.bus }
+    let label = if nic { "Network adapter" } else { "Disk controller" }
+    v.row(label, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        for item in options(nic, arm) {
+            let fields = item.split("|")
+            if fields[0] == current {
+                selector(mut v, fields[1], if nic { 8 } else { 7 })
+                break
+            }
+        }
+        let size = if nic && std.os.linux() { 13.0 } else { 15.0 }
+        text(mut v, label, size, TEXT, ui.FACE_REGULAR)
+    }
+}
+
+priv fn slider(mut v: ui.View<Msg>, number: Option<NumberEdit>, label: str, control: u64, value: u64, low: u64, high: u64) {
+    let log = control != 0
+    let start = if log { std.f32.log2(low.to_f32()) } else { low.to_f32() }
+    let end = if log { std.f32.log2(high.to_f32()) } else { high.to_f32() }
+    let current = if log { std.f32.log2(value.to_f32()) } else { value.to_f32() }
+    let pos = if end > start { ui.clamp01((current - start) / (end - start)) } else { 0.0 }
+    v.row(label, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("slider", ui.Box { w: .Fixed(100.0), h: .Fixed(28.0), align: .Center }) { mut v =>
+            v.rect("filled", ui.Box { w: .Fixed(90.0 * pos), h: .Fixed(8.0), style: fill(mut v, RED) })
+            v.rect("handle", ui.Box { w: .Fixed(10.0), h: .Fixed(16.0), style: fill(mut v, TEXT) })
+            v.rect("rail", ui.Box { h: .Fixed(8.0), style: fill(mut v, ACTIVE) })
+        }
+        v.on_drag({ ev =>
+            let x = start + ev.ratio_x() * (end - start)
+            let n = ((if log { std.f32.exp2(x) } else { x }) + 0.5).to_u64()
+            .Some(Msg.Change { control, value: "$n" })
+        })
+        v.describe_range(value.to_f32(), low.to_f32(), high.to_f32(), true, true)
+        let width = if value < 1000 { 40.0f32 } else if value < 10000 { 44.0f32 } else { 54.0f32 }
+        let shown = if number is .Some(n) && n.control == control { n.value.clone() } else { "$value" }
+        let style = v.style(ui.Style { bg: .Some(ink(PANEL)), color: .Some(ink(TEXT)),
+            pad: ui.Insets.xy(2.0, 0.0), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+        v.field("value", label, shown, ui.FieldSpec { w: .Fixed(width), h: .Fixed(28.0), style }) { move value =>
+            Msg.Number { control, value: move value }
+        }
+        v.on_key(.Up, ui.Mods {}, .StepNumber { control, up: true })
+        v.on_key(.Down, ui.Mods {}, .StepNumber { control, up: false })
+        v.on_key(.Enter, ui.Mods {}, .EndNumber { control, clear: true })
+        v.on_key(.Escape, ui.Mods {}, .EndNumber { control, clear: true })
+        v.on_input { move e =>
+            if e.kind is .Blur { .Send(.EndNumber { control, clear: false }) } else { .Pass }
+        }
+        text(mut v, label, 15.0, TEXT, ui.FACE_REGULAR)
+    }
+}
+
+priv fn buttons(mut v: ui.View<Msg>, label: str, current: str, control: u64, choices: Vec<str>) {
+    v.row(label, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        form_label(mut v, label, if control == 5 { 59.5 } else { 65.3125 })
+        for item in choices {
+            let fields = item.split("|")
+            let action = Msg.Change { control, value: fields[0].clone() }
+            let selected = current == fields[0]
+            let width: f32 = match fields[0] {
+                "none" => 45.3125, "nat" => 37.3125, "host-only" => 72.1875, "lan-segment" => 98.875,
+                "bios" => 41.84375, "uefi" => 37.75, "uefi-secure" => 90.875, _ => 0.0,
+            }
+            if width > 0.0 { form_button(mut v, fields[1], width, selected, move action) }
+            else { button(mut v, fields[1], selected, move action) }
+        }
+    }
+}
+
+priv fn form_button(mut v: ui.View<Msg>, title: str, width: f32, selected: bool, move msg: Msg) {
+    let size = form_size(mut v, title, width - 8.0)
+    let style = v.style(ui.Style { bg: .Some(ink(if selected { ACTIVE } else { PANEL })), color: .Some(ink(TEXT)),
+        hover_bg: .Some(ink(0x6e2035)), radius: 3.0, pad: ui.Insets.xy(4.0, 1.0),
+        font: ui.Font.sized(size, ui.FACE_REGULAR) })
+    v.button_box(title, title, .Fixed(width), .Fixed(28.0), style, move msg)
+}
+
+fn create_page(mut v: ui.View<Msg>, s: State) {
+    let d = s.draft
+    let arm = d.profile.split("|")[3] == "Aarch64"
+    v.row("heading", ui.Box { h: .Fixed(21.0) }) { mut v =>
+        text(mut v, "Create a machine", 18.0, TEXT, ui.FACE_BOLD)
+    }
+    v.row("guest", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        selector(mut v, guest_name(d.profile), 6)
+        text(mut v, "Guest OS", 15.0, TEXT, ui.FACE_REGULAR)
+    }
+    v.row("name", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        form_label(mut v, "Name", 40.3)
+        v.field("input", "Name", d.name, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value => Msg.DraftName { value: move value } }
+    }
+    slider(mut v, s.number, "CPU cores", 0, d.cores, 1, s.cpus)
+    slider(mut v, s.number, "Memory (MiB)", 1, d.memory, 64, s.max_memory)
+    slider(mut v, s.number, "Disk (GiB)", 2, d.gib, 1, 2048)
+    if !arm { buttons(mut v, "Firmware", d.firmware, 3, ["bios|BIOS", "uefi|UEFI", "uefi-secure|Secure Boot"]) }
+    combo(mut v, d, arm, false)
+    checkbox(mut v, "Compress disk", d.compressed, .Compressed { value: !d.compressed })
+    buttons(mut v, "Network", d.network, 5, ["none|None", "nat|NAT", "host-only|Host-only", "lan-segment|LAN segment"])
+    if d.network != "lan-segment" { v.spacer("empty segment row", .Fill, .Fixed(14.0)) }
+    if d.network == "lan-segment" {
+        v.row("segment", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            text(mut v, "Segment name", 15.0, TEXT, ui.FACE_REGULAR)
+            v.field("input", "Segment name", d.segment, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value =>
+                Msg.Change { control: 7, value: move value }
+            }
+            if !s.networks.segments.is_empty() { selector(mut v, "Saved segments", 13) }
+        }
+    }
+    if d.network != "none" { combo(mut v, d, arm, true) }
+    for image in emupilot.cloud_images() {
+        let fields = image.split("|")
+        if fields[0] == d.profile.split("|")[0] {
+            let name = fields[1].clone()
+            let size = fields[2].clone()
+            checkbox(mut v, "Download installed $name ($size MB)", s.ready, .Ready)
+            break
+        }
+    }
+    if s.ready { account_form(mut v, s) }
+    else { form_button(mut v, "Choose installation ISO", 164.8, false, .Install) }
+    if !s.ready && !d.iso.is_empty() {
+        text(mut v, d.iso, 15.0, TEXT, ui.FACE_REGULAR)
+        if s.suggestion is .Some(index) {
+            if index != s.selected {
+                let name = emupilot.catalog()[index].split("|")[1].clone()
+                button(mut v, "Use $name defaults", false, .Select { index })
+            }
+        } else { text(mut v, "Unknown disc. Choose a guest OS or a generic profile above.", 15.0, TEXT, ui.FACE_REGULAR) }
+        button(mut v, "Remove ISO", false, .Media { path: "", suggestion: .None })
+    }
+    form_button(mut v, "Create machine", 114.3, false, .Submit)
+}
+
+test "Guest change keeps custom names and media, resets the machine choices" {
+    let state = State { cpus: 2 }
+    change_guest(mut state, 0)
+    let first = state.draft.name.clone()
+    change_guest(mut state, 1)
+    assert state.draft.name != first
+    state.draft.name = "Keep this"
+    state.draft.iso = "/guest.iso"
+    let rows = emupilot.catalog()
+    for i in 0..rows.len() {
+        state.draft.network = "none"
+        state.draft.compressed = true
+        change_guest(mut state, i)
+        assert state.draft.name == "Keep this" && state.draft.iso == "/guest.iso"
+        assert state.draft.network == "nat" && !state.draft.compressed
+        assert state.draft.cores <= 2 && state.draft.cores > 0
+        assert state.draft.profile == rows[i]
+    }
+    assert suggestion("/unknown.iso", "A64FRE") == .Some(0)
+    assert suggestion("/Windows 11 x64.iso", "") == .Some(1)
+    assert suggestion("/unrecognized.iso", "").is_none()
+}
+
+test "Create controls respond in workstation order and reject invalid names" {
+    let scene = ui.Scene.open<Msg>(512, 1180.0, 780.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let state = State { cpus: 8, max_memory: 8192 }
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'n' }, mods: ui.Mods { ctrl: true } }, draw, dispatch)
+    assert state.page == .Create
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 50.0, y: 154.0 }, draw, dispatch)
+    scene.input_with(mut state, .Move { x: 107.0, y: 154.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 107.0, y: 154.0 }, draw, dispatch)
+    assert state.draft.cores == 8
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 133.0, y: 154.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 133.0, y: 154.0 }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
+    scene.input_with(mut state, .Commit { text: "4" }, draw, dispatch)
+    assert state.draft.cores == 4
+    scene.input_with(mut state, .Key { key: .Up }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Up }, draw, dispatch)
+    assert state.draft.cores == 6
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Key { key: .Down }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Down }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Escape }, draw, dispatch)
+    assert state.draft.cores == 4 && state.number.is_none()
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 133.0, y: 185.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 133.0, y: 185.0 }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
+    scene.input_with(mut state, .Commit { text: "1" }, draw, dispatch)
+    assert state.draft.memory == 64
+    scene.input_with(mut state, .Commit { text: "024" }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Enter }, draw, dispatch)
+    assert state.draft.memory == 1024 && state.number.is_none()
+    type_number(mut state, 1, "64")
+    step_number(mut state, 1, false)
+    assert state.draft.memory == 64 && state.number.is_none()
+    step_number(mut state, 1, true)
+    assert state.draft.memory == 65
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 133.0, y: 219.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 133.0, y: 219.0 }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
+    scene.input_with(mut state, .Commit { text: "9999" }, draw, dispatch)
+    assert state.draft.gib == 2048
+    scene.input_with(mut state, .Key { key: .Up }, draw, dispatch)
+    assert state.draft.gib == 2048
+    scene.input_with(mut state, .Key { key: .Down }, draw, dispatch)
+    assert state.draft.gib == 2047
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 30.0, y: 288.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 30.0, y: 288.0 }, draw, dispatch)
+    assert state.draft.compressed && state.number.is_none()
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 100.0, y: 320.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 100.0, y: 320.0 }, draw, dispatch)
+    assert state.draft.network == "none"
+    state.draft.name = "../bad"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 56.0, y: 406.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 56.0, y: 406.0 }, draw, dispatch)
+    assert !state.submitting && !state.status.is_empty()
+    state.draft.name = "New machine"
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Down { x: 56.0, y: 406.0 }, draw, dispatch)
+    scene.input_with(mut state, .Up { x: 56.0, y: 406.0 }, draw, dispatch)
+    assert state.submitting
+}
+
+test "Create controls normalize typed sizes and keep invalid entry out of the machine" {
+    let state = State { page: .Create, cpus: 8, max_memory: 8192 }
+    type_number(mut state, 1, "2 048")
+    assert state.draft.memory == 2048
+    type_number(mut state, 1, "2e4")
+    assert state.draft.memory == 8192
+    type_number(mut state, 2, "22.7")
+    assert state.draft.gib == 23
+    type_number(mut state, 2, "oops")
+    assert state.draft.gib == 23
+    type_number(mut state, 2, "−3")
+    assert state.draft.gib == 1
+    type_number(mut state, 0, "10")
+    assert state.draft.cores == 8
+}
+
+test "Create menu anchors use the presented control after scrolling" {
+    let scene = ui.Scene.open<Msg>(512, 680.0, 460.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    let s = State { page: .Create, cpus: 8, max_memory: 8192 }
+    let profiles = emupilot.catalog()
+    for i in 0..profiles.len() {
+        if profiles[i].starts_with("alpine-arm64|") { change_guest(mut s, i); break }
+    }
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 30.0, y: 82.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 30.0, y: 82.0 }, draw, dispatch)
+    assert s.menu == .Some(6) && s.menu_anchor.is_some()
+    assert menu_top(6, 460.0, s) == 97.0
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 490.0, y: 150.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 490.0, y: 150.0 }, draw, dispatch)
+    assert s.menu.is_none()
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Wheel { x: 60.0, y: 210.0, dy: 60.0 }, draw, dispatch)
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 40.0, y: 192.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: 192.0 }, draw, dispatch)
+    assert s.menu == .Some(7)
+    let .Some(rect) = s.menu_anchor else { assert false; return }
+    assert rect.y <= 192.0 && rect.y + rect.h >= 192.0
+    let top = menu_top(7, 460.0, s)
+    assert top == rect.y + rect.h
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 40.0, y: top + 16.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: top + 16.0 }, draw, dispatch)
+    assert s.menu.is_none() && s.draft.bus == "nvme"
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 40.0, y: 314.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: 314.0 }, draw, dispatch)
+    assert s.menu == .Some(8)
+    let .Some(nic) = s.menu_anchor else { assert false; return }
+    let above = menu_top(8, 460.0, s)
+    assert above + 228.0 == nic.y
+    let _ = scene.step_with(s, mut window, font, draw)
+    scene.input_with(mut s, .Down { x: 40.0, y: above + 46.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: above + 46.0 }, draw, dispatch)
+    assert s.menu.is_none() && s.draft.nic == "e1000e"
+}
+
+priv fn selector_fixture(s: State, mut v: ui.View<Msg>) {
+    v.col("fixture", ui.Box { pad: ui.Insets.all(18.0) }) { mut v =>
+        selector(mut v, "Choice", s.selected)
+    }
+}
+
+test "Create menu keyboard activation keeps the control bounds across selector types" {
+    let window = ui.Window.headless(.Dark)
+    let font = ui.OutlineText {}
+    for index in 6u64..15u64 {
+        let scene = ui.Scene.open<Msg>(64, 680.0, 460.0)
+        scene.prefer(.Instant)
+        let state = State { page: .Create, selected: index }
+        let _ = scene.step_with(state, mut window, font, selector_fixture)
+        scene.input_with(mut state, .Key { key: .Tab }, selector_fixture, dispatch)
+        let _ = scene.step_with(state, mut window, font, selector_fixture)
+        scene.input_with(mut state, .Key { key: if index % 2 == 0 { .Enter } else { .Space } }, selector_fixture, dispatch)
+        assert state.menu == .Some(index)
+        let .Some(anchor) = state.menu_anchor else { assert false; return }
+        assert anchor.x == 18.0 && anchor.y == 18.0 && anchor.h == 28.0
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut state, .EndNumber { control: 1, clear: false }, mut cmds)
+        assert state.menu == .Some(index) && state.menu_anchor.is_some()
+    }
+}

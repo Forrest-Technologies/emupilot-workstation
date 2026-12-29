@@ -431,7 +431,7 @@ impl Unattended<'_> {
         let a = self.account;
         let keys: Vec<_> = self.ssh_key.lines().map(str::trim).filter(|k| !k.is_empty()).collect();
         let small = self.guest.id.starts_with("alpine") || self.guest.family == Family::Other;
-        let config = json!({
+        let mut config = json!({
             "hostname": self.host_name().to_lowercase(),
             "users": [{
                 "name": a.user.trim(),
@@ -440,7 +440,6 @@ impl Unattended<'_> {
                 "shell": if small { "/bin/sh" } else { "/bin/bash" },
                 "lock_passwd": false,
                 "plain_text_passwd": a.password,
-                "ssh_authorized_keys": keys,
             }],
             "ssh_pwauth": true,
             "package_update": true,
@@ -452,6 +451,10 @@ impl Unattended<'_> {
                  || { rc-update add qemu-guest-agent; rc-service qemu-guest-agent restart; }",
             ],
         });
+        // Cloud-init requires at least one entry when this field is present.
+        if !keys.is_empty() {
+            config["users"][0]["ssh_authorized_keys"] = json!(keys);
+        }
         format!("#cloud-config\n{}\n", serde_json::to_string_pretty(&config).unwrap())
     }
 
@@ -725,6 +728,11 @@ mod tests {
         let text = unattended("debian-arm64", &account).cloud();
         let value: serde_json::Value = serde_json::from_str(text.strip_prefix("#cloud-config\n").unwrap()).unwrap();
         assert_eq!(value["users"][0]["ssh_authorized_keys"], json!(["ssh-ed25519 AAAA somebody"]));
+        let mut alpine = unattended("alpine-arm64", &account);
+        alpine.ssh_key = "  \n";
+        let text = alpine.cloud();
+        let value: serde_json::Value = serde_json::from_str(text.strip_prefix("#cloud-config\n").unwrap()).unwrap();
+        assert!(value["users"][0].get("ssh_authorized_keys").is_none());
         let text = unattended("fedora-arm64", &account).kickstart();
         assert!(text.contains(r#"--password='a&'"'"'b"<' --plaintext"#), "{text}");
     }
