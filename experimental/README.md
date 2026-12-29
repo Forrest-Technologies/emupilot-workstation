@@ -108,6 +108,13 @@ dialog, live independent disks and compressed clones remain open.
 Blood rolls back if a board file would overwrite a cloned disk. Use a
 destination that supports hard links.
 
+**Delete from disk** asks for confirmation before permanently deleting a
+powered-off or suspended machine. It removes the configuration first, then
+local disks, snapshots, setup and board files, firmware state, logs and the
+captures directory. External disks and unrelated files stay in place. An
+existing linked clone blocks deletion. If cleanup fails after configuration
+removal, the message lists the remaining files. Compressed disks are unsupported.
+
 Full screen (Ctrl+Alt+Enter) keeps the console controls visible. Under View,
 Stretch Guest keeps the aspect ratio by default. Fill window stretches both
 axes. One pixel per pixel centers the guest and clips any excess at the edges.

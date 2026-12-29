@@ -1310,6 +1310,78 @@ ethernet1.connectionType = "bridged"
                 raise ValueError(f"Import did not reject and clean up {name}")
 
 
+def compare_deletions():
+    for program in PROGRAMS:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run(PROGRAMS[0], "create", b"", root)
+            config = next(c for c in (json.loads(p.read_bytes()) for p in root.glob("*.ftvm"))
+                          if c["guest"] == "alpine-x64")
+            key = uuid.UUID(config["id"]).hex
+            (root / ".deletion-fixture").write_text(key)
+            folder = root / "disposable"
+            folder.mkdir()
+            external = root / "external.raw"
+            external.write_bytes(b"shared data")
+            config["disks"] = [dict(id="disk0", bus="virtio", file="disk.brimg"),
+                               dict(id="disk1", bus="virtio", file=str(external), independent=True)]
+            config["options"]["board"] = dict(firmware=None, identity={}, old_pc=False, all_levels=False,
+                                              acpi_tables=["board.aml", "acpi.ftvm", "board.ftvm", "absent"], config_files={})
+            prior = dict(config, disks=[dict(id="disk0", bus="virtio", file="old.qcow2")])
+            clone = root / "linked.ftvm"
+            clone.write_bytes(b"linked")
+            snap = dict(id=str(uuid.uuid4()), name="Before", config=prior, created="2025-01-01T00:00:00Z",
+                        disks={"disk0": "frozen.qcow2"}, memory="before.vmsn", nvram="old.nvram", clones=[str(clone.resolve())])
+            config.update(saved_state=dict(file="suspended.vmss", shared=False), setup_volume="install.img",
+                          snapshots=dict(items=[snap], current=snap["id"]))
+            saved = folder / "saved.ftvm"
+            saved.write_text(json.dumps(config))
+            for name in ["disk.brimg", "old.qcow2", "frozen.qcow2", "board.aml", "acpi.ftvm", "before.vmsn", "old.nvram",
+                         "suspended.vmss", "install.img", "saved.nvram", "emupilot-workstation.log",
+                         "emupilot-workstation-previous.log", "agents.log", "agents-previous.log", "personal.txt"]:
+                (folder / name).write_bytes(b"test")
+            with (folder / "acpi.ftvm").open("ab") as board:
+                board.truncate(17 << 20)
+            (folder / "board.ftvm").write_text(json.dumps({"table": "x" * (17 << 20)}))
+            (folder / "captures/nested").mkdir(parents=True)
+            (folder / "captures/nested/frame.png").write_bytes(b"frame")
+            (folder / "captures/external").symlink_to(root, target_is_directory=True)
+            def remove():
+                return run(program, "delete-fixture", key.encode(), root)[0]
+            before = set(folder.rglob("*"))
+            expected = f"The linked clone '{clone.resolve()}' depends on this virtual machine. Delete it first."
+            if remove() != (expected.encode(), b"") or set(folder.rglob("*")) != before:
+                raise ValueError("Machine deletion failed to protect a linked clone")
+            clone.unlink()
+            result = remove()
+            left = {p.name for p in folder.iterdir()}
+            if result != (b"", b"") or left != {"personal.txt"} or external.read_bytes() != b"shared data":
+                raise ValueError(f"Machine deletion mismatch for {program.name} {result!r} {left!r}")
+            (folder / "personal.txt").unlink()
+            saved.write_text(json.dumps(config))
+            if program == PROGRAMS[1]:
+                (folder / "disk.brimg").write_bytes(bytes(4096) + b"EPBRDISK")
+                if remove() != (b"Deleting compressed disks is unavailable.", b"") or not saved.exists():
+                    raise ValueError("Packed disk with secondary header was deleted")
+                (folder / "disk.brimg").unlink()
+                (folder / "acpi.ftvm").write_bytes(saved.read_bytes())
+                if remove() != (b"A machine configuration cannot be deleted as an attached disk.", b"") or not saved.exists():
+                    raise ValueError("Attached configuration was deleted")
+                (folder / "acpi.ftvm").unlink()
+                changed = run(program, "stale-delete-fixture", key.encode(), root)[0]
+                if changed != (b"The machine file changed. Reopen it before deleting.", b"") or not saved.exists():
+                    raise ValueError("A stale machine deletion plan was accepted")
+            (folder / "board.aml").mkdir()
+            result = remove()
+            expected = f"Some files could not be deleted:\n{(folder / 'board.aml').resolve()}"
+            if result != (expected.encode(), b"") or saved.exists() or not (folder / "board.aml").is_dir():
+                raise ValueError(f"Unexpected partial machine deletion result {result!r}")
+            (folder / "board.aml").rmdir()
+            saved.write_text(json.dumps(config))
+            if remove() != (b"", b"") or folder.exists():
+                raise ValueError("Empty machine folder left behind")
+
+
 def compare_clones():
     """Clone a powered-off machine without inheriting the source disk chain."""
     results = []
@@ -2285,6 +2357,8 @@ def main():
         live.append("export")
         compare_clones()
         live.append("clone")
+        compare_deletions()
+        live.append("delete-machine")
         compare_snapshots()
         live.extend(["snapshot", "power-off-policy"])
         results = []

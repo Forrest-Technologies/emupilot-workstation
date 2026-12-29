@@ -1,0 +1,175 @@
+namespace emupilot
+
+pub struct Deletion {
+    path: str,
+    expected: str,
+    original: str,
+    files: Vec<str>,
+}
+
+priv fn collect_disks(config: str, mut files: Vec<str>) -> bool fails { std.json.Bad, std.Malformed } {
+    for disk in snap_items(config, "disks")? {
+        if std.json.Cursor.new(disk).opt_field("compressed")?.is_some() { return false }
+        files.push(snap_text(disk, "file")?)
+    }
+    true
+}
+
+priv fn collect_owned(path: str, config: str, mut files: Vec<str>) -> str
+    needs { std.sys.Fs } fails { std.json.Bad, std.Malformed, std.sys.IoError } {
+    let tree = snap_field(config, "snapshots", "{}")?
+    let items = snap_items(tree, "items")?
+    for item in items {
+        let dependent = snap_clone(item)?
+        if !dependent.is_empty() {
+            return "The linked clone '$dependent' depends on this virtual machine. Delete it first."
+        }
+    }
+    let packed = "Deleting compressed disks is unavailable."
+    if !collect_disks(config, mut files)? { return packed }
+    for item in items {
+        if !collect_disks(snap_field(item, "config", "{}")?, mut files)? { return packed }
+        let map = std.json.Cursor.new(snap_field(item, "disks", "{}")?)
+        while map.next_field()? is .Some(pair) { files.push(pair.value.as_str()?) }
+        files.push(snap_text(item, "nvram")?)
+        files.push(snap_text(item, "memory")?)
+    }
+    if std.json.Cursor.new(config).opt_field("saved_state")? is .Some(saved) { files.push(saved.field("file")?.as_str()?) }
+    files.push(snap_text(config, "setup_volume")?)
+    for board in board_files(config)? { files.push(board.clone()) }
+    let stem = snap_stem(path)
+    files.push("$stem.nvram")
+    files.push("${ascii_only(stem)}.nvram")
+    for log in ["emupilot-workstation.log", "emupilot-workstation-previous.log", "agents.log", "agents-previous.log"] {
+        files.push(log.clone())
+    }
+    files.sort()
+    ""
+}
+
+priv fn protected_file(folder: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let packed = std.text.lower(name).ends_with(".brimg")
+    if !packed && !vm_filename(name) { return "" }
+    let path = "$folder/$name"
+    if !std.sys.Fs.exists(path)? || std.sys.Fs.lstat(path)?.kind != .File { return "" }
+    if packed {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for offset in [0u64, 4096u64] {
+            let bytes = std.bytes.Bytes.new()
+            if std.sys.Fs.read_at(fd, offset, 8, mut bytes)? == 8 && std.text.from_utf8_lossy(bytes.view_of()) == "EPBRDISK" {
+                return "Deleting compressed disks is unavailable."
+            }
+        }
+    } else {
+        // A board binary can also have this extension. Check for a JSON
+        // object before reading any more of the file.
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let prefix = std.bytes.Bytes.new()
+        let offset: u64 = 0
+        let object = false
+        while !object {
+            prefix.clear()
+            let n = std.sys.Fs.read_at(fd, offset, 4096, mut prefix)?
+            if n == 0 { return "" }
+            for b in prefix.view_of() {
+                if b == 32 || b == 9 || b == 10 || b == 13 { continue }
+                if b != 123 { return "" }
+                object = true
+                break
+            }
+            offset += n
+        }
+        let size = std.sys.Fs.stat_fd(fd)?.len
+        let content = std.sys.Fs.read_regular_bounded_nofollow(path, size)?
+        if (problems(content.view_of()) ?? "invalid") != "invalid" {
+            return "A machine configuration cannot be deleted as an attached disk."
+        }
+    }
+    ""
+}
+
+pub fn plan_deletion(path: str, expected: str) -> Result<Deletion, str> needs { std.sys.Fs } {
+    let original = snap_read(path) ?? { return .Err("Could not read the machine.") }
+    let issue = check_identity(original, expected)
+    if !issue.is_empty() { return .Err(move issue) }
+    let candidates = Vec.new<str>()
+    let problem = collect_owned(path, original, mut candidates) ?? { return .Err("Could not list the machine files.") }
+    if !problem.is_empty() { return .Err(move problem) }
+    let files = Vec.new<str>()
+    for file in candidates {
+        if !own_file(file, false) || file.contains("\x00") { continue }
+        let refusal = protected_file(parent_dir(path), file) ?? { return .Err("Could not verify the machine files.") }
+        if !refusal.is_empty() { return .Err(move refusal) }
+        if files.is_empty() || files[files.len() - 1] != file { files.push(file.clone()) }
+    }
+    .Ok(Deletion { path: path.clone(), expected: expected.clone(), original: move original, files: move files })
+}
+
+// Walk only the reserved captures directory through directory descriptors.
+// A link inside it is unlinked as an entry, never opened as a directory.
+priv fn remove_captures(dir: std.os.DirFd, name: [u8], depth: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let meta = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.sys.stat_mode(meta) & 0xf000 != 0x4000 {
+        dir.unlink_at_bytes(name, 0)?
+        return
+    }
+    if depth == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    let device = std.sys.stat_dev(dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)
+    if std.sys.stat_dev(meta) != device { fail std.os.Errno { code: std.os.EXDEV } }
+    let folder = dir.open_dir_at_nofollow_bytes(name)?
+    defer folder.close_quiet()
+    if std.sys.stat_dev(folder.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) != device {
+        fail std.os.Errno { code: std.os.EXDEV }
+    }
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    while cursor.next(folder, mut buf, 32768)? is .Some(entry) {
+        let child = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
+        remove_captures(folder, child, depth - 1)?
+    }
+    dir.unlink_at_bytes(name, std.os.AT_REMOVEDIR)?
+}
+
+pub fn delete_machine(plan: Deletion) -> str needs { std.sys.Fs, std.os.Libc } {
+    let guard = std.sys.Fs.try_lock_path(plan.path) ?? { return "Could not lock the machine." }
+    let .Some(lock) = move guard else { return "Power off the virtual machine before deleting it." }
+    defer lock.release()
+    let current = plan_deletion(plan.path, plan.expected)
+    let verified = match move current {
+        .Err(reason) => { return reason },
+        .Ok(fresh) => move fresh,
+    }
+    if verified.original != plan.original { return "The machine file changed. Reopen it before deleting." }
+    let folder = parent_dir(plan.path)
+    let dir = std.os.DirFd.open_dir_nofollow(folder) ?? { return "Could not open the machine folder." }
+    defer dir.close_quiet()
+    let parts = plan.path.split("/")
+    let name = parts[parts.len() - 1]
+    if !vm_filename(name) || !own_file(name, false) || name.contains("\x00") { return "Invalid machine path." }
+    dir.unlink_at(name, 0) ?? { return "Could not delete the machine configuration." }
+    let failed = Vec.new<str>()
+    for file in verified.files {
+        if (try dir.unlink_at(file, 0)) is .Err(error) && error.code != std.os.ENOENT {
+            failed.push("$folder/$file")
+        }
+    }
+    if (try remove_captures(dir, "captures", 128)) is .Err(error) && error.code != std.os.ENOENT {
+        failed.push("$folder/captures")
+    }
+    // The configuration is gone. Remove only the empty sentinel used by
+    // try_lock_path, after the last operation that needs serialization.
+    let sentinel = ".$name.lock"
+    if (try std.sys.Fs.lstat("$folder/$sentinel")) is .Ok(info) && info.kind == .File && info.len == 0 {
+        if (try dir.unlink_at(sentinel, 0)) is .Err(error) && error.code != std.os.ENOENT {
+            failed.push("$folder/$sentinel")
+        }
+    }
+    if (try std.os.rmdir(folder)) is .Err(error) &&
+        error.code != std.os.ENOTEMPTY && error.code != std.os.EEXIST && error.code != std.os.ENOENT {
+        failed.push(folder.clone())
+    }
+    if !failed.is_empty() { return "Some files could not be deleted:\n${std.text.join(failed, "\n")}" }
+    ""
+}

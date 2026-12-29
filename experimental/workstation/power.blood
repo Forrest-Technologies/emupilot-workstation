@@ -9,7 +9,7 @@ fn Power.is_live(power: Power) -> bool { power == .Running || power == .Paused }
 pub enum Operation { Suspend, Start, Pause, Resume, Shutdown, Restart, Off }
 
 @derive(Copy, Eq)
-pub enum Decision { Snapshot(u64, u64, emupilot.SnapAction), Force(u64), Tab(u64), Exit }
+pub enum Decision { Delete(u64), Snapshot(u64, u64, emupilot.SnapAction), Force(u64), Tab(u64), Exit }
 
 fn power_label(power: Power) -> str {
     match power { .Suspended => "Suspended", .Off => "Powered off", .Running => "Powered on", .Paused => "Paused" }
@@ -101,6 +101,10 @@ fn confirmation(mut v: ui.View<Msg>, s: State, decision: Decision) {
                 } else {
                     text(mut v, "Permanently delete snapshot $name?", 15.0, TEXT, ui.FACE_REGULAR)
                 }
+            } else if decision is .Delete(i) {
+                text(mut v, "Confirm", 18.0, TEXT, ui.FACE_BOLD)
+                let m = s.machines[i]
+                text(mut v, "Permanently delete ${m.name} and its disks from ${emupilot.parent_dir(m.path)}?", 15.0, TEXT, ui.FACE_REGULAR)
             } else if decision is .Force(i) {
                 text(mut v, "Confirm", 18.0, TEXT, ui.FACE_BOLD)
                 let name = s.machines[i].name
@@ -115,7 +119,7 @@ fn confirmation(mut v: ui.View<Msg>, s: State, decision: Decision) {
                 text(mut v, "Powering off is like pulling the plug. Unsaved work will be lost.", 15.0, TEXT, ui.FACE_REGULAR)
             }
             v.row("choices", ui.Box { gap: 8.0 }) { mut v =>
-                if decision is .Force(_) || decision is .Snapshot(_, _, _) {
+                if decision is .Delete(_) || decision is .Force(_) || decision is .Snapshot(_, _, _) {
                     button(mut v, "Cancel", false, .Dismiss)
                     button(mut v, "Continue", true, .Confirm)
                 } else {
@@ -150,6 +154,9 @@ fn decide(mut s: State, decision: Decision, background: bool) {
             let id = s.snapshots.items[row].id.clone()
             queue_snapshot(mut s, index, action, id)
         }
+    } else if decision is .Delete(index) {
+        if !background && s.deletion.is_some() { s.deleting = .Some(index) }
+        else { s.deletion = .None }
     } else if decision == .Exit {
         if background { ungrab(mut s.console); s.hide = true }
         else { s.stop_all = true; s.close_after_stop = .Some(.Exit) }

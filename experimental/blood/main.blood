@@ -98,6 +98,21 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         }
         return
     }
+    if mode == "delete-fixture" || mode == "stale-delete-fixture" {
+        let expected = input.to_str()?
+        let folder = std.sys.Fs.resolve(".")?
+        if std.sys.Fs.read_text("$folder/.deletion-fixture")? != expected { fail std.Malformed { at: 0 } }
+        if std.sys.Fs.lstat("$folder/disposable")?.kind != .Dir { fail std.Malformed { at: 0 } }
+        let result = plan_deletion("$folder/disposable/saved.ftvm", expected)
+        match move result {
+            .Err(message) => std.sys.Stdio.write_out(message)?,
+            .Ok(plan) => {
+                if mode == "stale-delete-fixture" { plan.original.push(" ") }
+                std.sys.Stdio.write_out(delete_machine(plan))?
+            },
+        }
+        return
+    }
     if mode == "clone" {
         let fields = input.to_str()?.split("\x00")
         if fields.len() != 3 && fields.len() != 4 { fail std.Malformed { at: 0 } }

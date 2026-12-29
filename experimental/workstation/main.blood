@@ -6,6 +6,7 @@ pub enum Msg {
     Import, ImportName { value: str }, Location { value: str }, BrowseImport,
     ImportGuest { profile: str }, Firmware { value: str }, Convert,
     CloneName { value: str }, Linked { value: bool }, CloneMachine { index: u64 },
+    DeleteMachine { index: u64 },
     Export { index: u64, disk: Option<str> },
     Dropdown { index: u64, rect: ui.Rect },
     Hardware { index: u64, edit: emupilot.HardwareEdit },
@@ -39,6 +40,9 @@ pub struct State {
     clone_name: str = "",
     linked: bool = false,
     cloning: Option<emupilot.CloneRequest> = .None,
+    preview_delete: Option<u64> = .None,
+    deletion: Option<emupilot.Deletion> = .None,
+    deleting: Option<u64> = .None,
     exporting: Option<ExportRequest> = .None,
     fullscreen: bool = false,
     menu_anchor: Option<ui.Rect> = .None,
@@ -404,7 +408,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         return
     }
     if s.decision is .Some(decision) {
-        if msg is .Dismiss { s.decision = .None }
+        if msg is .Dismiss { s.decision = .None; s.deletion = .None }
         if msg is .Confirm { decide(mut s, decision, false) }
         if msg is .Background { decide(mut s, decision, true) }
         return
@@ -439,6 +443,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .CloneName { value } => s.clone_name = move value,
         .Linked { value } => s.linked = value,
         .CloneMachine { index } => request_clone(mut s, index),
+        .DeleteMachine { index } => s.preview_delete = .Some(index),
         .Export { index, disk } => request_export(mut s, index, disk),
         .Hardware { index, edit } => {
             if s.viewing == .Some(index) && (s.page == .MachineSettings || s.page == .Machine) &&
@@ -701,6 +706,12 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                     finish_password_input(mut state, clipboard)
                     runner.invalidate(ui.app.MAIN)
                 } else { focus_password(mut state, false) }
+            }
+            if state.preview_delete.is_some() || state.deleting.is_some() {
+                provide { std.tasks.PoolTasks } {
+                    step_deletion(mut runner, mut state, mut sessions, small)
+                }
+                runner.invalidate(ui.app.MAIN)
             }
             if state.save_preferences || state.hide {
                 state.save_preferences = false

@@ -19,8 +19,11 @@ fn export_view(mut v: ui.View<Msg>, m: Machine, index: u64, width: f32) {
         }
     }
     v.rect("disk-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
-    if m.power == .Off { button(mut v, "Export to OVF", false, .Export { index, disk: .None }) }
-    else { text(mut v, "Export to OVF", 15.0, DIM, ui.FACE_REGULAR) }
+    v.row("export-actions", ui.Box { gap: 8.0, h: .Fixed(28.0), align: .Center }) { mut v =>
+        if m.power == .Off { button(mut v, "Export to OVF", false, .Export { index, disk: .None }) }
+        else { text(mut v, "Export to OVF", 15.0, DIM, ui.FACE_REGULAR) }
+        button(mut v, "Delete from disk", false, .DeleteMachine { index })
+    }
 }
 
 fn request_export(mut s: State, index: u64, disk: Option<str>) {

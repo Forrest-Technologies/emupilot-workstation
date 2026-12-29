@@ -126,6 +126,25 @@ fn main() {
                 );
             }
         }
+        "delete-fixture" => {
+            use emupilot_core::{
+                host::Host,
+                vm::{Env, Vm},
+            };
+            let expected = text();
+            let folder = std::env::current_dir().unwrap();
+            let path = folder.join("disposable/saved.ftvm");
+            assert!(folder.join("disposable").symlink_metadata().unwrap().is_dir());
+            assert!(path.symlink_metadata().unwrap().is_file());
+            assert_eq!(std::fs::read_to_string(folder.join(".deletion-fixture")).unwrap(), expected);
+            let env = Env { host: Host, run_dir: folder, prefs: Default::default(), sink: Box::new(|_| {}) };
+            let vm = Vm::open(env.into(), &path).unwrap();
+            let config = vm.status().config;
+            assert_eq!(config.id.simple().to_string(), expected);
+            if let Err(error) = vm.delete_from_disk() {
+                print!("{error}");
+            }
+        }
         "clone" => {
             use emupilot_core::{
                 host::Host,
