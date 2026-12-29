@@ -180,7 +180,7 @@ pub fn stretch(app: &App) -> Vec<Entry> {
     Builder::new(app, None)
         .item("&Keep Aspect Ratio", Cmd::SetStretch(Stretch::KeepAspect))
         .item("&Free Stretch", Cmd::SetStretch(Stretch::Free))
-        .item("&Actual Size", Cmd::SetStretch(Stretch::None))
+        .item("&Actual Size or Smaller", Cmd::SetStretch(Stretch::None))
         .done()
 }
 
