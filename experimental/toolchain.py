@@ -1,6 +1,7 @@
 """Resolve the upstream release on every build. Never reuse an older compiler on failure."""
 import hashlib
 import json
+import os
 import platform
 import re
 import shutil
@@ -16,8 +17,13 @@ HOSTS = {("Linux", "x86_64"): "linux-x86_64", ("Linux", "aarch64"): "linux-arm64
 
 def fetch(url, dest):
     timeout = "300" if url.endswith("/latest") else "1200"
-    subprocess.run(["curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
-                    "--retry", "3", "--max-time", timeout, "-o", dest, url], check=True)
+    cmd = ["curl", "--proto", "=https", "--proto-redir", "=https", "--http1.1", "-fsSL",
+           "--retry", "5", "--retry-all-errors", "--retry-delay", "5", "--max-time", timeout]
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token and url.startswith("https://api.github.com/"):
+        cmd.extend(["-H", f"Authorization: Bearer {token}"])
+    cmd.extend(["-o", dest, url])
+    subprocess.run(cmd, check=True)
 
 
 def asset(release, host):
