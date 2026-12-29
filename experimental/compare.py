@@ -1474,6 +1474,12 @@ def check_saved():
                                 autofit_guest=False, match_scaling=False, close_tab_on_power_off=False, copy_paste=True)
                 if result != (b"running", b"") or options != expected:
                     raise ValueError(f"Power settings mismatch {result}")
+                hardware = dict(config, cpu=dict(config["cpu"], cores=config["cpu"]["cores"] + 1),
+                                memory_mib=512, sound=True, accel="emulated", firmware="bios",
+                                display=dict(config["display"], adapter="vga"), options=expected)
+                if json.loads(saved.read_bytes()) != hardware:
+                    raise ValueError("Offline hardware edits changed unexpected fields")
+                compare_plan(saved.read_bytes(), folder)
                 saved.write_bytes(before)
             output, _ = run(PROGRAMS[1], "saved", key, folder)
             if output != (b"prelaunch\nrunning\npaused\nrunning\n", b""):

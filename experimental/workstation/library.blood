@@ -13,10 +13,7 @@ pub struct Machine {
     path: str,
     guest: str = "",
     arch: str = "",
-    memory: u64 = 0,
-    sockets: u64 = 0,
-    cores: u64 = 0,
-    firmware: str = "",
+    hardware: emupilot.MachineHardware = emupilot.MachineHardware {},
     status: str,
 }
 
@@ -27,7 +24,6 @@ priv fn uuid_key(id: str) -> str {
 
 priv fn decode_machine(path: str, raw: [u8]) -> Machine fails { std.json.Bad } {
     let root = std.json.Cursor.new(raw)
-    let cpu = root.field("cpu")?
     let issues = emupilot.problems(raw)?
     if issues == "invalid" { return Machine { path: path.clone(), name: path.clone(), status: "Cannot read configuration" } }
     Machine {
@@ -39,10 +35,7 @@ priv fn decode_machine(path: str, raw: [u8]) -> Machine fails { std.json.Bad } {
         path: path.clone(),
         guest: root.field("guest")?.as_str()?,
         arch: root.field("arch")?.as_str()?,
-        memory: root.field("memory_mib")?.as_u64()?,
-        sockets: cpu.field("sockets")?.as_u64()?,
-        cores: cpu.field("cores")?.as_u64()?,
-        firmware: root.field("firmware")?.as_str()?,
+        hardware: emupilot.hardware(raw)?,
         status: if issues.is_empty() { "Basic checks passed" } else { "Needs review" },
     }
 }
@@ -89,17 +82,16 @@ fn machine_details(mut v: ui.View<Msg>, s: State, index: u64) {
     if !m.guest.is_empty() {
         let _ = controls(mut v, s, index, false)
         v.rect("rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
-        let cpus = m.sockets * m.cores
+        let cpus = m.hardware.sockets * m.hardware.cores
         let arch = if m.arch == "aarch64" { "ARM64" } else { "x64" }
-        text(mut v, "${m.guest}    $arch    $cpus CPUs    ${m.memory} MiB", 15.0, TEXT, ui.FACE_REGULAR)
+        text(mut v, "${m.guest}    $arch    $cpus CPUs    ${m.hardware.memory} MiB", 15.0, TEXT, ui.FACE_REGULAR)
     }
     text(mut v, m.path, 12.0, DIM, ui.FACE_REGULAR)
     if m.guest.is_empty() { text(mut v, m.status, 15.0, RED, ui.FACE_REGULAR) }
     if !m.guest.is_empty() {
         text(mut v, m.description, 15.0, TEXT, ui.FACE_REGULAR)
         options_view(mut v, index, m.options)
-        text(mut v, "Firmware    ${m.firmware}", 15.0, TEXT, ui.FACE_REGULAR)
-        text(mut v, "CPU sockets    ${m.sockets}    Cores per socket    ${m.cores}", 15.0, TEXT, ui.FACE_REGULAR)
+        hardware_view(mut v, index, m, v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 }))
     }
 }
 

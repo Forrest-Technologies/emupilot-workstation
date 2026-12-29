@@ -1,6 +1,8 @@
 namespace workstation
 
 pub enum Msg {
+    Dropdown { index: u64, rect: ui.Rect },
+    Hardware { index: u64, edit: emupilot.HardwareEdit },
     Fullscreen,
     MachineSettings { index: u64 }, Options { index: u64, value: emupilot.MachineOptions },
     Snapshots { index: u64 }, SnapshotName { value: str },
@@ -21,6 +23,9 @@ pub enum Msg {
 @derive(Copy, Eq) pub enum Page { MachineSettings, Home, Create, Machine, Snapshots, Files, Agents, Settings }
 pub struct State {
     fullscreen: bool = false,
+    menu_anchor: Option<ui.Rect> = .None,
+    host_arm: bool = false,
+    hardware_edit: Option<(u64, emupilot.HardwareEdit)> = .None,
     option_edit: Option<(u64, emupilot.MachineOptions)> = .None,
     suspending: Option<u64> = .None,
     snapshots: Snapshots = Snapshots {},
@@ -282,6 +287,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
     if msg is .PollCreation { return }
     s.popup = .None
+    s.menu_anchor = .None
     let old = s.menu
     s.menu = .None
     s.status = ""
@@ -297,6 +303,12 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if index < s.machines.len() {
                 select(mut s, .Some(index))
                 s.page = .MachineSettings
+            }
+        },
+        .Hardware { index, edit } => {
+            if s.viewing == .Some(index) && (s.page == .MachineSettings || s.page == .Machine) &&
+                index < s.machines.len() && s.machines[index].power == .Off {
+                s.hardware_edit = .Some((index, move edit))
             }
         },
         .Options { index, value } => {
@@ -415,6 +427,10 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Tabs => s.show_tabs = !s.show_tabs,
         .Search { value } => s.search = move value,
         .Dismiss => {},
+        .Dropdown { index, rect } => {
+            s.menu = .Some(index)
+            s.menu_anchor = .Some(rect)
+        },
         .Menu { index } => { if old != .Some(index) { s.menu = .Some(index) } },
         .Pending { name } => s.status = "$name is unavailable in this experimental build.",
         .Close { index } => {
@@ -477,6 +493,7 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Ra
     if std.sys.Env.var("EMUPILOT_BLOOD_CREATE") == .Some("1") { state.page = .Create }
     let gb = (bytes + 1073741823) >> 30
     state.host = if gb == 0 { "$cpus CPUs" } else { "$cpus CPUs    /    $gb GB RAM" }
+    state.host_arm = probe("/usr/bin/uname", ["-m"]) == "arm64"
     let version = probe("qemu-system-aarch64", ["--version"]).split("\n")[0].split(" ")
     state.qemu = "QEMU not found."
     if version.len() >= 4 {
@@ -496,6 +513,19 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Ra
         defer sessions.drain_with { move session => session.close() }
         while next_frame(mut runner, mut state, small) {
             step_machines(mut runner, mut state, mut sessions)
+            if state.hardware_edit.take() is .Some((index, edit)) {
+                if index < state.machines.len() && state.machines[index].power == .Off && state.machines[index].stopped.is_empty() {
+                    let m = state.machines[index]
+                    state.status = emupilot.edit_hardware(m.path, m.id, m.hardware, edit, state.host_arm)
+                    if state.status.is_empty() {
+                        let refreshed: Option<Machine> = try read_machine(m.path)
+                        if move refreshed is .Some(machine) && machine.id == m.id {
+                            state.machines[index] = move machine
+                        } else { state.status = "Hardware saved. Reopen the machine to refresh its settings." }
+                    }
+                    runner.invalidate(ui.app.MAIN)
+                }
+            }
             if state.option_edit is .Some((index, value)) {
                 state.option_edit = .None
                 state.status = apply_options(mut state.machines[index], index, value, mut sessions)

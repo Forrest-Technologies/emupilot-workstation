@@ -172,6 +172,19 @@ fn options_cycle(expected: str) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.sys.Fs.resolve("saved.ftvm")?
+    let initial = hardware(std.sys.Fs.read_text(path)?)?
+    let edits: Vec<HardwareEdit> = [.Core { add: true }, .Memory { add: true }, .Sound,
+        .Adapter { value: "vga" }, .Engine { value: "emulated" }, .Firmware { value: "bios" }]
+    for edit in edits {
+        let current = hardware(std.sys.Fs.read_text(path)?)?
+        let issue = edit_hardware(path, expected, current, edit, true)
+        if !issue.is_empty() { return issue }
+    }
+    let updated = hardware(std.sys.Fs.read_text(path)?)?
+    if edit_hardware(path, expected, initial, .Sound, true).is_empty() ||
+        edit_hardware(path, expected, updated, .Board, true).is_empty() {
+        return "Stale settings or IDE board edit accepted."
+    }
     let original = machine_options(std.sys.Fs.read_text(path)?)?
     let edited = MachineOptions { clipboard: false, after: .Revert, close_tab: true }
     let problem = update_options(path, expected, original, edited)
@@ -183,7 +196,8 @@ fn options_cycle(expected: str) -> str
     }
     defer vm.close()
     let _ = vm.begin_execution()?
-    if vm.clipboard_allowed()? || update_options(path, expected, edited, original).is_empty() {
+    if edit_hardware(path, expected, updated, .Sound, true).is_empty() ||
+        vm.clipboard_allowed()? || update_options(path, expected, edited, original).is_empty() {
         return "The offline edit did not respect session ownership."
     }
     let next = MachineOptions { after: .Take, scaling: false, autofit: false, fullscreen: true }

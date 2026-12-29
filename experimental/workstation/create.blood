@@ -103,7 +103,14 @@ priv fn options(nic: bool, arm: bool) -> Vec<str> {
 fn menu_top(index: u64, height: f32, s: State) -> f32 {
     if index < 6 { return 32.0 }
     if index == 6 { return 97.0 }
-    if index == 9 { return if height < 510.0 { height - 124.0 } else { 386.0 } }
+    if index >= 9 {
+        let size: f32 = if index == 11 { 164.0 } else { 102.0 }
+        if s.menu_anchor is .Some(rect) {
+            if rect.y + rect.h + size <= height { return rect.y + rect.h }
+            if rect.y > size { return rect.y - size }
+        }
+        return if height > size { (height - size) * 0.5 } else { 0.0 }
+    }
     let arm = s.draft.profile.split("|")[3] == "Aarch64"
     let top = if arm { 267.0 } else { 301.0 }
     if index == 8 {
@@ -134,6 +141,12 @@ fn selector(mut v: ui.View<Msg>, title: str, index: u64) {
         symbol(mut v, "chevron.down", 12.0, TEXT)
     }
     v.on_click(.Menu { index })
+    if index >= 9 {
+        v.on_input({ move ev =>
+            if ev.kind is .Down { button: .Left, .. } { .Send(Msg.Dropdown { index, rect: ev.rect }) }
+            else { .Pass }
+        })
+    }
 }
 
 fn checkbox(mut v: ui.View<Msg>, title: str, checked: bool, move action: Msg) {

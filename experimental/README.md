@@ -49,6 +49,12 @@ Restoring a snapshot that includes memory can restart the guest. Suspension
 and unexpected exits skip these actions. A changed machine file cancels
 a queued snapshot action.
 
+While powered off, Machine Settings can adjust cores per socket, memory,
+sound, acceleration, graphics adapter, firmware and the x86 board. An IDE
+disk requires the older board. Suspended guests must resume and shut down
+before hardware changes. Reopen the machine if another editor changes its
+hardware.
+
 Full screen (Ctrl+Alt+Enter) keeps the console controls visible. Autofit
 requests a resolution through EmuPilot Tools and, when supported, the RFB
 server. The guest decides whether to accept it. Display scaling is saved

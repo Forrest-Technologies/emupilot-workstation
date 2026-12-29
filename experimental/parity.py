@@ -33,11 +33,11 @@ PORTS = {
 def port_units(port):
     shared = {
         "launch.blood": ["catalog.blood"],
-        "model.blood": ["options.blood"],
+        "model.blood": ["options.blood", "hardware.blood"],
         "files.blood": ["agent_files.blood", "base64.blood", "guest.blood", "tools.blood", "launch.blood", "catalog.blood"],
         "guest.blood": ["agent_files.blood", "files.blood", "monitor.blood", "runtime.blood", "tools.blood"],
         "snapshot.blood": ["options.blood", "configuration.blood", "devices.blood", "runtime.blood", "monitor.blood", "launch.blood"],
-        "qmp.blood": ["options.blood", "snapshot.blood", "monitor.blood", "runtime.blood", "rfb.blood", "devices.blood"],
+        "qmp.blood": ["hardware.blood", "options.blood", "snapshot.blood", "monitor.blood", "runtime.blood", "rfb.blood", "devices.blood"],
         "iso.blood": ["volume.blood"],
         "library.blood": ["discovery.blood", "configuration.blood"],
         "image.blood": ["configuration.blood", "import.blood"],

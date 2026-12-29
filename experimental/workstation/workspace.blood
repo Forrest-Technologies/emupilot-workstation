@@ -78,11 +78,12 @@ priv fn workspace_content(mut v: ui.View<Msg>, s: State) {
 }
 
 fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
-    let positions: Vec<f32> = [39.0, 75.0, 114.0, 159.0, 193.0, 237.0, 12.0, 12.0, 12.0, 8.0]
+    let positions: Vec<f32> = [39.0, 75.0, 114.0, 159.0, 193.0, 237.0, 12.0, 12.0, 12.0, 8.0, 8.0, 8.0, 8.0]
     let style = v.style(ui.Style { bg: .Some(ink(PANEL)), radius: 5.0 })
     v.rect("dismiss", ui.Box { h: .Fill })
     v.on_click(.Dismiss)
-    v.col("placement", ui.Box { w: .Hug, pad: ui.Insets { left: positions[index], top: menu_top(index, v.height(), s) } }) { mut v =>
+    let left = if s.menu_anchor is .Some(rect) { rect.x } else { positions[index] }
+    v.col("placement", ui.Box { w: .Hug, pad: ui.Insets { left, top: menu_top(index, v.height(), s) } }) { mut v =>
         v.col("menu", ui.Box { w: .Hug, style, gap: 3.0, pad: ui.Insets.all(6.0) }) { mut v =>
             match index {
                 0 => {
@@ -122,6 +123,7 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                 },
                 7 => choices(mut v, s, false),
                 8 => choices(mut v, s, true),
+                10 | 11 | 12 => { if s.viewing is .Some(i) { hardware_menu(mut v, s, i, index) } },
                 9 => { if s.viewing is .Some(i) { policy_menu(mut v, i, s.machines[i].options) } },
                 _ => text(mut v, "EmuPilot Workstation • Blood Experimental", 15.0, TEXT, ui.FACE_REGULAR),
             }
