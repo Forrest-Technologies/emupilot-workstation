@@ -17,7 +17,7 @@ fn change_guest(mut s: State, index: u64) {
     next.iso = s.draft.iso.clone()
     s.draft = move next
     s.ready = false
-    s.password_focus = false
+    focus_password(mut s, false)
     s.selected = index
 }
 

@@ -17,7 +17,7 @@ pub enum Msg {
     Console { event: ConsoleEvent }, Tick, Ask { decision: Decision }, Confirm, Background,
     Devices { index: u64, x: f32, y: f32 }, DeviceAction { index: u64, action: DeviceAction },
     Power { index: u64, op: Operation },
-    PollCreation, Ready, User { value: str }, Password { value: str }, Erase, PasswordFocus { active: bool },
+    PollCreation, Ready, User { value: str }, Password { value: str }, PasswordEdit { action: PasswordAction, extend: bool }, PasswordFocus { active: bool },
     DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
     Install, Media { path: str, suggestion: Option<u64> }, Submit, Failed { reason: str },
     Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
@@ -62,6 +62,8 @@ pub struct State {
     ready: bool = false,
     account: emupilot.Account = emupilot.Account {},
     password_focus: bool = false,
+    password_pending: Vec<PasswordInput> = [],
+    password_edit: PasswordEditState = PasswordEditState {},
     busy: bool = false,
     picking: bool = false,
     submitting: bool = false,
@@ -469,19 +471,12 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Compressed { value } => s.draft.compressed = value,
         .Ready => {
             s.ready = !s.ready
-            s.password_focus = false
+            focus_password(mut s, false)
         },
         .User { value } => s.account.user = move value,
-        .Password { value } => s.account.password.push(value),
-        .PasswordFocus { active } => s.password_focus = active,
-        .Erase => {
-            let password = s.account.password
-            if !password.is_empty() {
-                let i = password.len() - 1
-                while i > 0 && (password.byte(i) & 192) == 128 { i -= 1 }
-                s.account.password = password[0..i].clone()
-            }
-        },
+        .Password { value } => password_input(mut s, .Text { value: move value }),
+        .PasswordFocus { active } => focus_password(mut s, active),
+        .PasswordEdit { action, extend } => password_input(mut s, .Edit { action, extend }),
         .Install => s.installing = true,
         .Media { path, suggestion } => {
             s.draft.iso = move path
@@ -608,6 +603,16 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
         defer sessions.drain_with { move session => session.close() }
         while next_frame(mut runner, mut state, small) {
             step_machines(mut runner, mut state, mut sessions)
+            if !state.password_pending.is_empty() {
+                if password_active(state) && runner.window(ui.app.MAIN) is .Some(info) && info.focused {
+                    let clipboard: Option<str> = .None
+                    let _ = runner.with_window(ui.app.MAIN) { mut window =>
+                        clipboard = window.clipboard_read()
+                    }
+                    finish_password_input(mut state, clipboard)
+                    runner.invalidate(ui.app.MAIN)
+                } else { focus_password(mut state, false) }
+            }
             if state.save_preferences || state.hide {
                 state.save_preferences = false
                 if folder.is_empty() || !save(state, folder) {
@@ -712,7 +717,11 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
             if state.submitting {
                 state.submitting = false
                 let account: Option<emupilot.Account> = if state.ready { .Some(state.account.clone()) } else { .None }
-                if state.ready { state.account = emupilot.Account {} }
+                if state.ready {
+                    state.account = emupilot.Account {}
+                    focus_password(mut state, false)
+                    state.password_edit = PasswordEditState {}
+                }
                 let draft = state.draft.clone()
                 let result = provide { std.tasks.PoolTasks } {
                     scope {

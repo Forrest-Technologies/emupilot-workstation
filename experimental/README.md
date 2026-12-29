@@ -19,9 +19,11 @@ verifies a new download against the distribution’s SHA-256 or SHA-512 checksum
 before caching it under `.images`. If metadata is unavailable it uses the latest
 cached image for that guest. As in Rust, previously cached images are trusted.
 Keep the workspace private. The cloud-init setup disk in the VM folder contains
-the guest password in plain text. The password field supports text entry and
-backspace. Paste and cursor editing remain missing. Installed images currently
-require compression to be off.
+the guest password in plain text. The masked password field supports typing, cursor
+movement, drag and keyboard selection, deletion and explicit Cmd+V or Ctrl+V
+paste while focused. Copy leaves the clipboard unchanged. Cut removes the
+selection without exporting it. Installed images currently require compression
+to be off.
 
 Open a machine (Ctrl+O) selects a saved configuration. File → Scan for Virtual
 Machines adds configurations from a folder. Both use the macOS chooser
