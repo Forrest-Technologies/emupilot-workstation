@@ -189,7 +189,8 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         while std.sys.Clock.now() - started < 8000000000 {
             link.poll()?
             if link.ready && !queued {
-                if !link.resolution(1280, 720) || !link.image(input.view_of()) || !link.power(true) { fail std.Malformed { at: 0 } }
+                if !link.resolution(1280, 720) || !link.paste_text("Étage 🩸\n第二行") ||
+                    !link.image(input.view_of()) || !link.power(true) { fail std.Malformed { at: 0 } }
                 queued = true
             }
             if queued && link.tx.is_empty() { return }

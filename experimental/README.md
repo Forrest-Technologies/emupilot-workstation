@@ -132,9 +132,20 @@ controls automatic capture on click, key press and hover. Hover capture
 requires an absolute pointer and ends when the pointer leaves the image
 with no buttons down. The workstation uses scan codes for supported keys
 after QEMU advertises extended key events. Committed text uses RFB symbols.
+Command+C, X and V send the corresponding Control shortcuts to a captured
+guest. A paste requests host text only for the visible machine with clipboard
+sharing enabled and a connected Tools service. The keyboard shortcut still
+works with the guest's own clipboard when sharing is off.
+
 The keyboard queue spaces key events by at least 10 ms. Ctrl+Alt+Insert sends Ctrl+Alt+Delete to the guest.
 Ctrl+Alt+Left and Ctrl+Alt+Right switch tabs. Ctrl+M opens snapshots when
 the host has keyboard control.
+
+The visible display asks QEMU to keep scanning every 500 ms while idle
+and every 30 ms for 180 ms after a change, subject to UI tick timing.
+Hidden sessions wait two seconds between completed updates. Large replies
+continue draining across ticks. An instrumented macOS run received a Caps Lock
+LED change from a disposable x86 QEMU guest. Synchronizing the host and guest lock keys remains open.
 
 Preferences also controls what happens when
 you close a tab or quit while guests are running. Ask me is the default.
@@ -266,7 +277,7 @@ Each CI host publishes its own gap analysis in the job summary.
   An isolated Alpine ARM64 VM with the QEMU agent provisioned separately
   rebooted and powered down from an instrumented macOS workstation.
   A separate persistent Tools test compares the greeting, clock sync,
-  clipboard payload and restart against Rust. It exercises partial frames,
+  UTF-8 text, image payload and restart against Rust. It exercises partial frames,
   simultaneous 2 MiB sends and receives, and malformed greetings. The native
   test uses isolated PNG, TIFF and empty pasteboards. In a separate
   instrumented run a network-isolated Alpine ARM64 fixture opened the

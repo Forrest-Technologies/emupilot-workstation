@@ -5,6 +5,7 @@ linear struct Live {
     vm: emupilot.Vm,
     display: emupilot.Display,
     keyboard: InputQueue = InputQueue {},
+    cadence: Cadence = Cadence {},
     screen: emupilot.Screen = emupilot.Screen {},
     fit_width: f32 = 0.0,
     fit_power: Power = .Off,
@@ -68,6 +69,29 @@ struct InputQueue {
     pending: Vec<GuestInput> = [],
     head: u64 = 0,
     next_key: u64 = 0,
+    paste_deadline: u64 = 0,
+}
+
+@derive(Copy, Eq)
+enum PasteState { Sending, Sent, Cancel }
+
+priv fn resolve_paste(mut events: Vec<GuestInput>, start: u64, action: GuestInput) {
+    for i in start..events.len() {
+        if events[i] == .Paste {
+            events[i] = action
+            if action == .Skip && i + 1 < events.len() { events[i + 1] = .Skip }
+        }
+    }
+}
+
+// Tools and RFB are separate streams. Never release V before the clipboard
+// frame leaves the Tools queue. The protocol has no guest acknowledgement.
+priv fn InputQueue.finish_paste(mut q: InputQueue, now: u64, state: PasteState) -> bool {
+    if state == .Sending && now < q.paste_deadline { return true }
+    let sent = state == .Sent
+    resolve_paste(mut q.pending, q.head, if sent { .Key { symbol: 'v', down: true } } else { .Skip })
+    q.paste_deadline = 0
+    sent
 }
 
 fn InputQueue.enqueue(mut q: InputQueue, events: Vec<GuestInput>) {
@@ -85,6 +109,7 @@ fn InputQueue.enqueue(mut q: InputQueue, events: Vec<GuestInput>) {
 fn InputQueue.ready(mut q: InputQueue, now: u64) -> Option<GuestInput> {
     if q.head == q.pending.len() { return .None }
     let event = q.pending[q.head]
+    if event == .Paste { return .None }
     if event is .Key { .. } || event is .Symbol { .. } {
         if now < q.next_key { return .None }
         q.next_key = now + 10000000
@@ -106,6 +131,7 @@ priv fn send_input(mut display: emupilot.Display, mut keyboard: InputQueue, now:
     while display.input_ready()? {
         let .Some(input) = keyboard.ready(now) else { return }
         match input {
+            .Paste | .Skip => {},
             .ResetMotion => display.previous = .None,
             .Key { symbol, down } => display.key(symbol, down)?,
             .Symbol { symbol, down } => display.symbol(symbol, down)?,
@@ -206,15 +232,35 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
     }
     let visible = active(state)
     if visible != state.displayed || state.decision.is_some() { ungrab(mut state.console) }
+    let paste = state.console.inputs.contains(.Paste) && state.console.grab && can_capture(state)
     if state.displayed is .Some(index) && !state.console.inputs.is_empty() {
         for i in 0..sessions.len() {
             if sessions[i].index == index {
+                if state.console.inputs.contains(.Paste) {
+                    let action = if paste { GuestInput.Key { symbol: 'v', down: true } } else { GuestInput.Skip }
+                    if paste && visible == .Some(index) && state.machines[index].options.clipboard &&
+                        sessions[i].generation == sessions[i].vm.ports.generation && sessions[i].vm.ports.tools &&
+                        !sessions[i].tools.is_empty() && sessions[i].tools[0].ready && (sessions[i].vm.clipboard_allowed() ?? false) {
+                        if sessions[i].keyboard.paste_deadline != 0 { action = .Skip }
+                        else {
+                            let _ = runner.with_window(ui.app.MAIN) { mut window =>
+                                if window.clipboard_read() is .Some(text) {
+                                    action = if sessions[i].tools[0].paste_text(text) { .Paste } else { .Skip }
+                                }
+                            }
+                        }
+                        if action == .Paste { sessions[i].keyboard.paste_deadline = std.sys.Clock.now() + 5000000000 }
+                        if action == .Skip { state.status = "Clipboard busy. Paste canceled." }
+                    }
+                    resolve_paste(mut state.console.inputs, 0, action)
+                }
                 sessions[i].keyboard.enqueue(state.console.inputs)
                 break
             }
         }
         state.console.inputs.clear()
     }
+    state.display_pending = false
     state.input_pending = false
     for j in 0..sessions.len() {
         if !sessions[j].keyboard.pending.is_empty() || !sessions[j].display.tx.is_empty() {
@@ -297,6 +343,16 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
         let enabled = poll_tools(mut sessions[i])
         let lost_tools = generation != sessions[i].generation || sessions[i].tools.is_empty()
         if lost_tools { sessions[i].tools_size = .None }
+        if sessions[i].keyboard.paste_deadline != 0 {
+            let allowed = enabled && !lost_tools && state.machines[index].options.clipboard &&
+                visible == .Some(index) && state.console.grab
+            let drained = allowed && sessions[i].tools[0].tx.is_empty()
+            if !sessions[i].keyboard.finish_paste(std.sys.Clock.now(), if !allowed { .Cancel }
+                else if drained { .Sent } else { .Sending }) {
+                state.status = "Clipboard transfer interrupted. Paste canceled."
+                runner.invalidate(ui.app.MAIN)
+            }
+        }
         let ports = sessions[i].vm.ports
         let lost_agent = sessions[i].agent_generation != ports.agent_generation || !ports.agent
         sessions[i].agent_generation = ports.agent_generation
@@ -326,9 +382,9 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
             state.status = move message
             runner.invalidate(ui.app.MAIN)
         }
+        if visible == .Some(index) { fit_guest(mut runner, mut state, mut sessions[i]) }
+        let refresh: Option<bool> = try poll_screen(mut sessions[i], visible == .Some(index), std.sys.Clock.now())
         if visible == .Some(index) {
-            fit_guest(mut runner, mut state, mut sessions[i])
-            let refresh: Option<bool> = try poll_screen(mut sessions[i])
             if state.console.absolute != sessions[i].display.absolute {
                 state.console.absolute = sessions[i].display.absolute
                 if state.console.hovering { ungrab(mut state.console) }
@@ -353,7 +409,12 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
                     sessions[i].display.previous = .None
                     state.console.viewport = viewport
                 }
-                if !sessions[i].screen.pixels.is_empty() && (refresh == .Some(true) || changed || state.console.crop != crop) {
+                // Drain a moving frame promptly without uploading the entire
+                // texture on every chunk. An idle socket returns to normal ticks.
+                state.display_pending = refresh == .Some(true) && sessions[i].display.rows > 0
+                let paint = sessions[i].cadence.paint_due(std.sys.Clock.now(), state.display_pending,
+                    refresh == .Some(true) || changed || state.console.crop != crop)
+                if !sessions[i].screen.pixels.is_empty() && paint {
                     upload_frame(mut runner, mut state.console, sessions[i].screen, crop)
                     runner.invalidate(ui.app.MAIN)
                 }
@@ -365,8 +426,101 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
     state.stop_all = false
 }
 
-priv fn poll_screen(mut live: Live) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
-    live.display.refresh(mut live.screen)?
+priv fn poll_screen(mut live: Live, visible: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    paced_refresh(mut live.display, mut live.screen, mut live.cadence, visible, now)?
+}
+
+@derive(Copy)
+struct Cadence {
+    hidden_until: u64 = 0,
+    fast_until: u64 = 0,
+    next_scan: u64 = 0,
+    next_paint: u64 = 0,
+    dirty: bool = false,
+}
+
+priv fn Cadence.paint_due(mut c: Cadence, now: u64, partial: bool, changed: bool) -> bool {
+    c.dirty = c.dirty || changed
+    if !c.dirty || (partial && now < c.next_paint) { return false }
+    c.dirty = false
+    c.next_paint = now + 33000000
+    true
+}
+
+test "Guest display coalesces partial uploads and always paints the final chunk" {
+    let c = Cadence {}
+    assert c.paint_due(0, true, true)
+    assert !c.paint_due(1000000, true, true)
+    assert c.paint_due(33000000, true, true)
+    assert !c.paint_due(34000000, true, true)
+    assert c.paint_due(35000000, false, false)
+    assert !c.paint_due(36000000, false, false)
+    assert c.paint_due(37000000, false, true)
+}
+
+priv fn paced_refresh(mut display: emupilot.Display, mut screen: emupilot.Screen, mut cadence: Cadence,
+    visible: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    // Only postpone the next request. A large reply can take many ticks.
+    if !visible && display.waiting && now < cadence.hidden_until { return false }
+    display.defer_requests = !visible
+    let changed = display.refresh(mut screen)?
+    if display.waiting && !visible { cadence.hidden_until = now + 2000000000 }
+    if !visible {
+        cadence.next_scan = 0
+        cadence.fast_until = 0
+        return changed
+    }
+    // QEMU lengthens the interval between scans on a static screen. Like
+    // Rust, send empty ClientCutText while visible to keep the server awake.
+    if changed { cadence.fast_until = now + 180000000 }
+    let interval = if now < cadence.fast_until { 30000000u64 } else { 500000000u64 }
+    if cadence.next_scan != 0 && now >= cadence.next_scan {
+        display.nudge()?
+        cadence.next_scan = now + interval
+    } else if cadence.next_scan == 0 || cadence.next_scan > now + interval {
+        cadence.next_scan = now + interval
+    }
+    changed
+}
+
+test "Guest display scans respect idle, animation and hidden view intervals" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let display = emupilot.Display.from_socket(move fd)
+        defer display.close()
+        display.width = 1
+        display.height = 1
+        let screen = emupilot.Screen {}
+        let timer = Cadence {}
+        let sent = std.bytes.Bytes.new()
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 0)?
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 499999999)?
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 500000000)?
+        assert std.sys.Net.recv_upto(peer, mut sent, 32)? == 8
+        let empty: Vec<u8> = [6,0,0,0,0,0,0,0]
+        assert sent.view_of() == empty
+        let frame: Vec<u8> = [0,0,0,1,0,0,0,0,0,1,0,1,0,0,0,0,1,2,3,0]
+        display.rx.push_bytes(frame)
+        assert paced_refresh(mut display, mut screen, mut timer, true, 510000000)?
+        assert timer.next_scan == 540000000
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 540000000)?
+        assert std.sys.Net.recv_upto(peer, mut sent, 32)? == 18
+        assert sent.byte(18) == 6
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 690000000)?
+        assert timer.next_scan == 1190000000
+        display.rx.push_bytes(frame)
+        assert paced_refresh(mut display, mut screen, mut timer, false, 700000000)?
+        assert display.waiting && timer.hidden_until == 2700000000
+        assert !paced_refresh(mut display, mut screen, mut timer, false, 2699999999)?
+        assert !paced_refresh(mut display, mut screen, mut timer, false, 2700000000)?
+        assert !display.waiting && std.sys.Net.recv_upto(peer, mut sent, 32)? == 18
+        display.rx.push_bytes(frame)
+        assert paced_refresh(mut display, mut screen, mut timer, false, 2720000000)?
+        assert display.waiting
+        assert !paced_refresh(mut display, mut screen, mut timer, true, 2720000001)?
+        assert !display.waiting && std.sys.Net.recv_upto(peer, mut sent, 32)? == 10
+    }
 }
 
 test "Guest delivery spaces key events and preserves pointer button transitions" {
@@ -417,5 +571,71 @@ test "Guest keyboard retains a release when the RFB socket and transmit buffer a
         }
         assert q.pending.is_empty() && sent.len() == total + 12
         assert sent.byte(total) == 255 && sent.byte(total + 3) == 0 && sent.byte(total + 11) == 30
+    }
+}
+
+test "Guest hidden display drains a large update before waiting and resumes on visibility" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let display = emupilot.Display.from_socket(move fd)
+        defer display.close()
+        display.width = 1024
+        display.height = 1025
+        let screen = emupilot.Screen {}
+        let timer = Cadence {}
+        let header: Vec<u8> = [0,0,0,1,0,0,0,0,4,0,4,1,0,0,0,0]
+        let block = std.Vec.zeroed_u8(4194304)
+        let row = std.Vec.zeroed_u8(4096)
+        row[0] = 42
+        for i in 0..2 {
+            display.rx.push_bytes(header)
+            display.rx.push_bytes(block)
+            let now = i * 3000000000
+            assert paced_refresh(mut display, mut screen, mut timer, false, now)?
+            assert display.rows == 1 && !display.waiting
+            display.rx.push_bytes(row)
+            assert paced_refresh(mut display, mut screen, mut timer, i == 1, now + 33000000)?
+            assert display.rows == 0 && display.waiting == (i == 0)
+            assert screen.pixels[4194304] == 42
+            if i == 0 {
+                assert !paced_refresh(mut display, mut screen, mut timer, false, now + 2033000000)?
+            }
+        }
+    }
+}
+
+test "Guest paste waits for Tools under pressure with Ctrl already held and cancels on loss" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let link = emupilot.GuestLink.from_socket(move fd)
+        link.ready = true
+        defer link.close()
+        let text = ""
+        for _ in 0..65536 { text.push("0123456789ABCDEF") }
+        assert link.paste_text(text)
+        let q = InputQueue { paste_deadline: 5000000000 }
+        let paste: Vec<GuestInput> = [.Paste, .Key { symbol: 'v', down: false }]
+        q.enqueue(paste)
+        link.poll()?
+        assert !link.tx.is_empty() && q.finish_paste(1, .Sending) && q.ready(1).is_none()
+        let received = std.bytes.Bytes.new()
+        for _ in 0..1024 {
+            if link.tx.is_empty() { break }
+            assert std.sys.Net.recv_upto(peer, mut received, 131072)? > 0
+            link.poll()?
+            assert q.ready(2).is_none()
+        }
+        assert link.tx.is_empty() && q.finish_paste(3, .Sent)
+        assert q.ready(3) == .Some(GuestInput.Key { symbol: 'v', down: true })
+        assert q.ready(10000003) == .Some(GuestInput.Key { symbol: 'v', down: false })
+        for state in [PasteState.Cancel, PasteState.Sending] {
+            q.enqueue(paste)
+            q.paste_deadline = 20000000
+            assert !q.finish_paste(20000000, state)
+            assert q.ready(20000000) == .Some(.Skip) && q.ready(20000000) == .Some(.Skip)
+            assert q.pending.is_empty() && q.paste_deadline == 0
+        }
     }
 }

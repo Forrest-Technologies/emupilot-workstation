@@ -80,12 +80,16 @@ pub fn GuestLink.sync_time(mut link: GuestLink) needs { std.sys.Clock } {
     }
 }
 
+pub fn GuestLink.from_socket(move fd: std.os.Fd) -> GuestLink {
+    GuestLink { fd: move fd, files: Vec.new<std.os.Fd>() }
+}
+
 pub fn open_tools(path: str, version: str) -> GuestLink needs { std.sys.Unix, std.sys.Net, std.sys.Clock }
     fails { std.sys.IoError } {
     let fd = std.sys.Unix.connect(path)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
-    let link = GuestLink { fd: move fd, files: Vec.new<std.os.Fd>() }
+    let link = GuestLink.from_socket(move fd)
     let name = std.json.encode(version)
     append_frame(mut link.tx, "{\"type\":\"hello\",\"protocol\":1,\"version\":$name}", "")
     link.sync_time()
@@ -101,6 +105,12 @@ pub fn GuestLink.power(mut link: GuestLink, reboot: bool) -> bool {
 pub fn GuestLink.resolution(mut link: GuestLink, width: u64, height: u64) -> bool {
     if !link.ready || link.tx.len() > 4096 { return false }
     append_frame(mut link.tx, "{\"type\":\"set_resolution\",\"width\":$width,\"height\":$height}", "")
+    true
+}
+
+pub fn GuestLink.paste_text(mut link: GuestLink, text: str) -> bool {
+    if !link.ready || link.agent || text.len() > 67108864 || link.tx.len() > 4096 { return false }
+    append_frame(mut link.tx, "{\"type\":\"clipboard\",\"kind\":\"text\"}", text)
     true
 }
 
@@ -157,4 +167,23 @@ test "Tools skips corrupt frames and preserves partial payloads" {
         assert receive_frames(mut rx, mut call) == (i + 1 == message.len())
     }
     assert rx.is_empty()
+}
+
+test "Guest text paste requires a ready Tools connection with room in the queue" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let link = GuestLink { fd, files: Vec.new<std.os.Fd>() }
+        defer link.close()
+        assert !link.paste_text("not ready") && link.tx.is_empty()
+        link.ready = true
+        link.agent = true
+        assert !link.paste_text("wrong protocol") && link.tx.is_empty()
+        link.agent = false
+        assert link.paste_text("é")
+        assert std.bytes.load_u32_le(link.tx.view_of(), 8) == 2
+        link.tx.push_bytes(std.Vec.zeroed_u8(4097))
+        let before = link.tx.len()
+        assert !link.paste_text("busy") && link.tx.len() == before
+    }
 }

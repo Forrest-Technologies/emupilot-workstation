@@ -20,10 +20,13 @@ pub linear struct Display {
     rows: u64 = 0,
     offset: u64 = 0,
     full: bool = true,
+    defer_requests: bool = false,
+    waiting: bool = false,
     resized: bool = false,
     resizable: bool = false,
     absolute: bool = true,
     extended_keys: bool = false,
+    leds: Option<u8> = .None,
     legacy_keys: Vec<u32> = [],
     previous: Option<(u64, u64)> = .None,
 }
@@ -100,7 +103,22 @@ fn Display.dimensions(mut d: Display, w: u64, h: u64) fails { std.Malformed } {
     d.full = true
 }
 
+pub fn Display.nudge(mut d: Display) needs { std.sys.Net } fails { std.sys.IoError } {
+    if !d.tx.is_empty() { return }
+    d.tx.push_bytes([6u8,0,0,0,0,0,0,0])
+    d.flush()?
+}
+
 fn Display.request(mut d: Display) {
+    if d.defer_requests || d.tx.len() > 65526 {
+        d.waiting = true
+        return
+    }
+    d.send_request()
+}
+
+fn Display.send_request(mut d: Display) {
+    d.waiting = false
     d.tx.push_byte(3)
     d.tx.push_byte(if d.full { 0 } else { 1 })
     d.tx.push_u32_be(0)
@@ -133,9 +151,11 @@ pub fn connect_display(path: str) -> Display needs { std.sys.Unix, std.sys.Net, 
     let name = std.bytes.load_u32_be(d.rx.view_of(), 20).to_u64()
     if name > 1048576 { fail std.Malformed { at: 20 } }
     d.exchange(name, start)?
-    // Little-endian BGRX, then Raw, CopyRect, ExtendedDesktopSize (-308), DesktopSize (-223) and QEMU pointer mode (-257) and extended keys (-258).
+    // Little-endian BGRX, then Raw, CopyRect, ExtendedDesktopSize (-308), DesktopSize (-223) and QEMU
+    // pointer mode (-257), extended keys (-258) and keyboard LEDs (-261).
     let setup: Vec<u8> = [0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
-                          2, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 254, 204, 255, 255, 255, 33, 255, 255, 254, 255, 255, 255, 254, 254]
+                          2, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 254, 204, 255, 255, 255, 33,
+                          255, 255, 254, 255, 255, 255, 254, 254, 255, 255, 254, 251]
     d.tx.push_bytes(setup)
     d.request()
     d.exchange(0, start)?
@@ -273,6 +293,7 @@ fn Display.decode(mut d: Display, mut screen: Screen) -> bool fails { std.Malfor
                 d.resizable = true
             }
             if encoding == 1 && left < 16 { break }
+            if encoding == 0xfffffefb && left < 13 { break }
             d.rectangles -= 1
             if encoding == 1 {
                 let sx = std.bytes.load_u16_be(d.rx.view_of(), at + 12).to_u64()
@@ -292,6 +313,9 @@ fn Display.decode(mut d: Display, mut screen: Screen) -> bool fails { std.Malfor
                     changed = true
                 }
                 at += 4
+            } else if encoding == 0xfffffefb {
+                d.leds = .Some(d.rx.byte(at + 12))
+                at += 1
             } else if encoding == 0xfffffefe {
                 d.extended_keys = true
             } else if encoding == 0xfffffeff {
@@ -344,16 +368,34 @@ fn Display.decode(mut d: Display, mut screen: Screen) -> bool fails { std.Malfor
     changed
 }
 
-pub fn Display.refresh(mut d: Display, mut screen: Screen) -> bool needs { std.sys.Net }
+pub fn Display.refresh(mut d: Display, mut screen: Screen) -> bool needs { std.sys.Net, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed } {
     d.flush()?
+    if d.waiting {
+        if d.tx.len() > 65526 { return false }
+        d.send_request()
+    }
     // At most one resize and 4 MiB of new input per tick.
     d.resized = false
     let changed = d.decode(mut screen)?
     d.flush()?
-    for _ in 0..32 {
-        if d.resized { break }
-        if !d.receive(131072)? { break }
+    // macOS Unix sockets often yield only 8 KiB before QEMU can refill
+    // them. Allow the writer to run between chunks of an active frame.
+    // Never wait for the first byte or repeatedly retry a stalled writer.
+    let started = std.sys.Clock.now()
+    let budget = 4194304u64
+    let progress = false
+    for _ in 0..1024 {
+        if d.resized || budget == 0 || std.sys.Clock.now() - started >= 2000000 { break }
+        let before = d.rx.len()
+        if !d.receive(std.num.min(131072, budget))? {
+            if !progress || (d.rows == 0 && d.rectangles == 0) { break }
+            progress = false
+            std.sys.Clock.sleep(std.time.nanos(20000))
+            continue
+        }
+        progress = true
+        budget -= d.rx.len() - before
         if d.decode(mut screen)? { changed = true }
         d.flush()?
     }
@@ -496,5 +538,25 @@ test "Guest extended key support is negotiated before sending QEMU scan codes" {
             4,0,0,0,0,0,255,81, 255,0,0,1,0,0,0,0,0,0,0,203, 255,0,0,0,0,0,0,0,0,0,0,203,
             255,0,0,1,0,0,0,0,0,0,0,30, 4,0,0,0,0,0,0,65]
         assert sent.into_vec() == expected
+    }
+}
+
+test "RFB keyboard lights wait for the byte and preserve the next rectangle" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let d = Display { fd, width: 1, height: 1 }
+        defer d.close()
+        let screen = Screen {}
+        let header: Vec<u8> = [0,0,0,2, 0,0,0,0,0,0,0,0,255,255,254,251]
+        d.rx.push_bytes(header)
+        assert !d.decode(mut screen)? && d.leds.is_none() && d.rectangles == 2
+        d.rx.push_bytes([4u8, 0,0,0,0,0,0,0,0,255,255,254,255])
+        assert !d.decode(mut screen)? && d.leds == .Some(4) && !d.absolute
+        assert d.rx.is_empty() && d.rectangles == 0
+        header[3] = 1
+        d.rx.push_bytes(header)
+        d.rx.push_byte(0)
+        assert !d.decode(mut screen)? && d.leds == .Some(0)
     }
 }

@@ -2,7 +2,7 @@ namespace workstation
 
 @derive(Copy, Eq)
 pub enum GuestInput {
-    ResetMotion,
+    ResetMotion, Paste, Skip,
     Key { symbol: u32, down: bool },
     Symbol { symbol: u32, down: bool },
     Pointer { x: u64, y: u64, buttons: u8 },
@@ -241,6 +241,26 @@ fn console_event(mut c: Console, move event: ConsoleEvent) {
     guest_key(mut c, 0xffe3, e.mods.ctrl)
     guest_key(mut c, 0xffe9, e.mods.opt)
     guest_key(mut c, 0xffeb, e.mods.cmd)
+    // The desktop sends Ctrl+C/X/V to the guest even when Tools is absent.
+    // Release the guest Windows key only for the duration of a Mac shortcut.
+    if e.kind is .Key { key: .Char { ch }, repeat } && (e.mods.cmd || e.mods.ctrl) && !e.mods.shift && !e.mods.opt {
+        let key = ch | 32u32
+        if key == 'c' || key == 'x' || key == 'v' {
+            if repeat { return }
+            if e.mods.cmd { guest_key(mut c, 0xffeb, false) }
+            guest_key(mut c, 0xffe3, true)
+            if key == 'v' {
+                c.inputs.push(.Paste)
+                c.inputs.push(.Key { symbol: key, down: false })
+            } else {
+                guest_key(mut c, key, true)
+                guest_key(mut c, key, false)
+            }
+            guest_key(mut c, 0xffe3, e.mods.ctrl)
+            if e.mods.cmd { guest_key(mut c, 0xffeb, true) }
+            return
+        }
+    }
     match e.kind {
         .Key { key, .. } => guest_key(mut c, named_key(key), true),
         .KeyUp { key } => guest_key(mut c, named_key(key), false),
@@ -469,4 +489,34 @@ test "Guest key repeats and text echoes do not duplicate a physical key" {
     assert c.inputs[3] == GuestInput.Key { symbol: 65, down: false }
     console_event(mut c, sample_input(.Text { text: "é" }, ui.Mods {}))
     assert c.inputs[4] == GuestInput.Symbol { symbol: 233, down: true }
+}
+
+test "Guest clipboard shortcuts restore modifiers and request text only on explicit paste" {
+    let c = Console { width: 640, height: 480, grab: true }
+    let cmd = ui.Mods { cmd: true }
+    let shortcuts: Vec<u32> = ['c', 'x', 'v']
+    for key in shortcuts {
+        console_event(mut c, sample_input(.Key { key: .Char { ch: key }, repeat: false }, cmd))
+        assert c.inputs.contains(.Paste) == (key == 'v')
+        assert c.held.len() == 1 && c.held[0] == 0xffeb
+        let n = c.inputs.len()
+        assert c.inputs[n - 6] == GuestInput.Key { symbol: 0xffeb, down: false }
+        assert c.inputs[n - 5] == GuestInput.Key { symbol: 0xffe3, down: true }
+        if key == 'v' { assert c.inputs[n - 4] == .Paste }
+        else { assert c.inputs[n - 4] == GuestInput.Key { symbol: key, down: true } }
+        assert c.inputs[n - 3] == GuestInput.Key { symbol: key, down: false }
+        assert c.inputs[n - 2] == GuestInput.Key { symbol: 0xffe3, down: false }
+        assert c.inputs[n - 1] == GuestInput.Key { symbol: 0xffeb, down: true }
+    }
+    c.inputs.clear()
+    ungrab(mut c)
+    assert !c.inputs.contains(.Paste) && c.held.is_empty()
+    let ctrl = ui.Mods { ctrl: true }
+    console_event(mut c, sample_input(.Key { key: .Char { ch: 'v' }, repeat: false }, ctrl))
+    assert !c.inputs.contains(.Paste)
+    c.grab = true
+    console_event(mut c, sample_input(.Key { key: .Char { ch: 'v' }, repeat: true }, ctrl))
+    assert !c.inputs.contains(.Paste)
+    console_event(mut c, sample_input(.Key { key: .Char { ch: 'V' }, repeat: false }, ctrl))
+    assert c.inputs.contains(.Paste)
 }

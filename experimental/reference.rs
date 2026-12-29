@@ -204,6 +204,12 @@ fn main() {
             .unwrap();
             while !matches!(read_frame::<GuestMessage>(&mut wire).unwrap().0, GuestMessage::Hello { .. }) {}
             write_frame(&mut wire, &HostMessage::SetResolution { width: 1280, height: 720 }, &[]).unwrap();
+            write_frame(
+                &mut wire,
+                &HostMessage::Clipboard { kind: ClipboardKind::Text },
+                "Étage 🩸\n第二行".as_bytes(),
+            )
+            .unwrap();
             write_frame(&mut wire, &HostMessage::Clipboard { kind: ClipboardKind::Image }, &input).unwrap();
             write_frame(&mut wire, &HostMessage::Shutdown { reboot: true }, &[]).unwrap();
         }

@@ -273,13 +273,16 @@ def tools_session(program, payload):
                         # Force full-duplex pressure while the outgoing image is still queued.
                         conn.sendall(frame(b'{"type":"addresses","ips":[]}', payload))
                     resolution = read(stream)
+                    text = read(stream)
+                    if json.loads(text[0]) != {"type": "clipboard", "kind": "text"} or text[1] != "Étage 🩸\n第二行".encode():
+                        raise ValueError("Unexpected Tools text clipboard frame")
                     image = read(stream)
                     power = read(stream)
                     if image[1] != payload or stream.read(1):
                         raise ValueError("Unexpected Tools image or trailing bytes")
                 if proc.communicate(timeout=10) != (b"", b"") or proc.returncode:
                     raise ValueError("Unexpected Tools client diagnostics")
-                return hello, resolution, image, power
+                return hello, resolution, text, image, power
             finally:
                 if proc.poll() is None:
                     proc.kill()

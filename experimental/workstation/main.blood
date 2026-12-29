@@ -45,6 +45,7 @@ pub struct State {
     device_action: Option<(u64, DeviceAction)> = .None,
     console: Console = Console {},
     input_pending: bool = false,
+    display_pending: bool = false,
     capture: Capture = Capture {},
     stretch: Stretch = .KeepAspect,
     fit: Option<(u64, Fit)> = .None,
@@ -547,7 +548,8 @@ priv fn probe(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
 fn next_frame(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, small: bool) -> bool
     needs { ui.WindowHost } {
     runner.next(mut state, { s, mut shell =>
-        if s.input_pending { shell.every("keyboard", std.time.millis(10), .Tick) }
+        if s.display_pending { shell.every("frame", std.time.millis(1), .Tick) }
+        else if s.input_pending { shell.every("keyboard", std.time.millis(10), .Tick) }
         else if running(s) || s.picking || s.busy { shell.every("console", std.time.millis(33), .Tick) }
         let minimum = ui.Size { w: 680.0, h: 460.0 }
         let size = if small { minimum } else { ui.Size { w: 1180.0, h: 780.0 } }
