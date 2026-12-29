@@ -104,7 +104,7 @@ fn menu_top(index: u64, height: f32, s: State) -> f32 {
     if index < 6 { return 32.0 }
     if index == 6 { return 97.0 }
     if index >= 9 {
-        let size: f32 = if index == 11 { 164.0 } else { 102.0 }
+        let size: f32 = if index == 11 || index == 13 { 164.0 } else { 102.0 }
         if s.menu_anchor is .Some(rect) {
             if rect.y + rect.h + size <= height { return rect.y + rect.h }
             if rect.y > size { return rect.y - size }
@@ -244,6 +244,7 @@ fn create_page(mut v: ui.View<Msg>, s: State) {
             v.field("input", "Segment name", d.segment, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value =>
                 Msg.Change { control: 7, value: move value }
             }
+            if !s.networks.segments.is_empty() { selector(mut v, "Saved segments", 13) }
         }
     }
     if d.network != "none" { combo(mut v, d, arm, true) }

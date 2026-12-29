@@ -38,7 +38,7 @@ fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
     if state.machines[index].power.is_live() { return }
     let path = state.machines[index].path
     let id = state.machines[index].id
-    let result = emupilot.start_vm(path, id, state.hvf, "coreaudio")
+    let result = emupilot.start_vm(path, id, state.hvf, "coreaudio", state.networks)
     match move result {
         .Err(reason) => state.status = move reason,
         .Ok(vm) => {

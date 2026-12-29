@@ -1,0 +1,62 @@
+namespace workstation
+
+priv fn network_input(mut v: ui.View<Msg>, s: State, index: u64, label: str, width: f32) {
+    v.field(label, label, s.network_fields[index], ui.FieldSpec { w: .Fixed(width), h: .Fixed(21.0) }) { move value =>
+        Msg.NetworkField { index, value: move value }
+    }
+}
+
+fn network_editor(mut v: ui.View<Msg>, s: State) {
+    text(mut v, "Virtual Network Editor", 20.0, TEXT, ui.FACE_BOLD)
+    text(mut v, "Changes apply when machines next power on.", 15.0, TEXT, ui.FACE_REGULAR)
+    let width = v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 })
+    for i in 0..2 {
+        let title = if i == 0 { "NAT" } else { "Host-only" }
+        text(mut v, title, 20.0, TEXT, ui.FACE_BOLD)
+        v.row(title, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            text(mut v, "Subnet", 15.0, TEXT, ui.FACE_REGULAR)
+            network_input(mut v, s, i * 2, "Subnet", 146.0)
+            if width >= 335.0 { text(mut v, "First DHCP host", 15.0, TEXT, ui.FACE_REGULAR) }
+            if width >= 398.0 { network_input(mut v, s, i * 2 + 1, "First DHCP host", 55.0) }
+        }
+        if width < 398.0 {
+            v.row("$title DHCP", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                if width < 335.0 { text(mut v, "First DHCP host", 15.0, TEXT, ui.FACE_REGULAR) }
+                network_input(mut v, s, i * 2 + 1, "First DHCP host", 55.0)
+            }
+        }
+    }
+    text(mut v, "LAN segments (comma separated)", 15.0, TEXT, ui.FACE_REGULAR)
+    network_input(mut v, s, 4, "LAN segments", 288.0)
+    button(mut v, "Apply", false, .ApplyNetworks)
+    button(mut v, "Close", false, .CloseNetworks)
+}
+
+fn apply_networks(mut s: State, folder: str) needs { std.sys.Fs } {
+    s.apply_networks = false
+    let result = emupilot.network_settings(s.network_fields)
+    match move result {
+        .Err(error) => s.status = move error,
+        .Ok(networks) => {
+            let previous = s.networks.clone()
+            s.networks = move networks
+            if folder.is_empty() || !save(s, folder) {
+                s.networks = move previous
+                s.status = "Could not save network settings."
+            } else { s.status = "Network settings saved." }
+        },
+    }
+}
+
+test "Closing network settings discards unapplied edits and returns Home" {
+    let state = State {}
+    let commands = ui.Cmds.new<Msg>()
+    on(mut state, .Networks, mut commands)
+    assert state.page == .Networks && state.network_fields[1] == "128"
+    on(mut state, .NetworkField { index: 1, value: "239" }, mut commands)
+    assert state.network_fields[1] == "239" && state.networks.nat.first == 128
+    on(mut state, .CloseNetworks, mut commands)
+    assert state.page == .Home
+    on(mut state, .Networks, mut commands)
+    assert state.network_fields[1] == "128"
+}

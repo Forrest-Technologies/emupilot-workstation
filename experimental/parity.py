@@ -17,6 +17,7 @@ PORTS = {
     "crates/core/src/library.rs": "library.blood",
     "crates/machine/src/model.rs": "model.blood",
     "crates/machine/src/catalog.rs": "catalog.blood",
+    "crates/machine/src/prefs.rs": "networks.blood",
     "crates/machine/src/lan.rs": "lan.blood",
     "crates/machine/src/plan.rs": "launch.blood",
     "crates/machine/src/iso.rs": "iso.blood",
@@ -34,7 +35,8 @@ PORTS = {
 
 def port_units(port):
     shared = {
-        "launch.blood": ["catalog.blood", "lan.blood"],
+        "launch.blood": ["catalog.blood", "lan.blood", "networks.blood"],
+        "networks.blood": ["model.blood", "launch.blood", "runtime.blood"],
         "lan.blood": ["launch.blood", "runtime.blood", "devices.blood"],
         "model.blood": ["options.blood", "hardware.blood"],
         "files.blood": ["agent_files.blood", "base64.blood", "guest.blood", "tools.blood", "launch.blood", "catalog.blood"],

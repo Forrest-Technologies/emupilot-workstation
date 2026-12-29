@@ -1,0 +1,73 @@
+namespace emupilot
+
+pub struct Subnet {
+    base: str,
+    first: u64 = 128,
+}
+
+pub struct Networks {
+    nat: Subnet = Subnet { base: "192.168.80.0" },
+    host_only: Subnet = Subnet { base: "192.168.81.0" },
+    segments: Vec<str> = [],
+}
+
+fn Subnet.arguments(net: Subnet) -> str {
+    let base = net.base
+    let prefix = base[0..base.len()-1]
+    "net=$base/24,dhcpstart=$prefix${net.first}"
+}
+
+fn subnet(address: str, dhcp: str) -> Result<Subnet, str> {
+    let base = std.text.trim(address)
+    if !valid_ip(base) { return .Err("'$address' is not a valid subnet address.") }
+    let octets = base.split(".")
+    let second = std.text.parse_u64(octets[1]) ?? 0
+    if octets[3] != "0" || !(octets[0] == "10" || octets[0] == "192" && second == 168 ||
+        octets[0] == "172" && second >= 16 && second <= 31) {
+        return .Err("Use a private subnet address that ends in .0, such as 192.168.80.0.")
+    }
+    let text = std.text.trim(dhcp)
+    let start: u64 = if text.starts_with("+") { 1 } else { 0 }
+    let error = "The first DHCP address must be between 4 and 239."
+    for i in start..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return .Err(error) }
+    }
+    let first = std.text.parse_u64(text[start..text.len()]) ?? 0
+    if first < 4 || first > 239 { return .Err(error) }
+    .Ok(Subnet { base: base.clone(), first })
+}
+
+pub fn network_settings(fields: Vec<str>) -> Result<Networks, str> {
+    if fields.len() != 5 { return .Err("Enter both networks.") }
+    let a = subnet(fields[0], fields[1])
+    let nat = match move a { .Ok(n) => move n, .Err(error) => { return .Err(move error) }, }
+    let b = subnet(fields[2], fields[3])
+    let host_only = match move b { .Ok(n) => move n, .Err(error) => { return .Err(move error) }, }
+    if nat.base == host_only.base { return .Err("Choose different subnets for NAT and host-only.") }
+    let segments = Vec.new<str>()
+    for item in fields[4].split(",") {
+        let name = std.text.trim(item)
+        if name.is_empty() || segments.contains(name) { continue }
+        let error = name_problem(name)
+        if !error.is_empty() { return .Err(move error) }
+        segments.push(name.clone())
+    }
+    .Ok(Networks { nat: move nat, host_only: move host_only, segments: move segments })
+}
+
+pub fn Networks.fields(n: Networks) -> Vec<str> {
+    [n.nat.base.clone(), "${n.nat.first}", n.host_only.base.clone(), "${n.host_only.first}", std.text.join(n.segments, ", ")]
+}
+
+test "Private subnets, DHCP edges and ordered saved LAN names" {
+    let .Ok(n) = network_settings([" 172.31.1.0 ", "+4", "10.2.3.0", "239", "Lab, Lab, ,lab, Test"]) else { assert false; return }
+    assert n.nat.arguments() == "net=172.31.1.0/24,dhcpstart=172.31.1.4"
+    assert n.host_only.arguments() == "net=10.2.3.0/24,dhcpstart=10.2.3.239"
+    assert n.fields()[4] == "Lab, lab, Test"
+    for base in ["172.32.0.0", "172.15.1.0", "192.167.1.0", "10.0.1.1", "10.01.1.0", "10.0.0.0"] {
+        assert network_settings([base.clone(), "4", "10.0.0.0", "4", ""]).is_err()
+    }
+    for d in ["3", "240", "1_0", "4.0", ""] {
+        assert subnet("192.168.2.0", d).is_err()
+    }
+}

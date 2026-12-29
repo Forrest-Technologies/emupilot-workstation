@@ -41,10 +41,10 @@ fn saved_cycle(expected: str) -> str
             std.sys.Clock, std.sys.Net, std.sys.Unix, std.os.Libc }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.sys.Fs.resolve("saved.ftvm")?
-    let result = start_vm(path, expected, false, "none")
+    let result = start_vm(path, expected, false, "none", Networks {})
     let .Ok(vm) = move result else { return "refused" }
     defer vm.close()
-    let duplicate = start_vm(path, expected, false, "none")
+    let duplicate = start_vm(path, expected, false, "none", Networks {})
     if move duplicate is .Ok(other) { other.close(); fail std.Malformed { at: 1 } }
     let display = connect_display(vm.socket())?
     defer display.close()
@@ -82,7 +82,7 @@ fn device_cycle(expected: str) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.sys.Fs.resolve("saved.ftvm")?
-    let result = start_vm(path, expected, false, "none")
+    let result = start_vm(path, expected, false, "none", Networks {})
     let .Ok(vm) = move result else { return "refused" }
     defer vm.close()
     let _ = vm.begin_execution()?
@@ -111,7 +111,7 @@ fn memory_cycle(expected: str, mode: str) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.sys.Fs.resolve("saved.ftvm")?
-    let result = start_vm(path, expected, false, "none")
+    let result = start_vm(path, expected, false, "none", Networks {})
     let vm = match move result {
         .Err(reason) => { return reason },
         .Ok(session) => move session,
@@ -153,7 +153,7 @@ fn live_delete_cycle(fields: Vec<str>) -> str
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if fields.len() != 3 || (fields[2] != "paused" && fields[2] != "running") { fail std.Malformed { at: 0 } }
     let path = std.sys.Fs.resolve("saved.ftvm")?
-    let result = start_vm(path, fields[0], false, "none")
+    let result = start_vm(path, fields[0], false, "none", Networks {})
     let vm = match move result {
         .Err(reason) => { return reason },
         .Ok(session) => move session,
@@ -189,7 +189,7 @@ fn options_cycle(expected: str) -> str
     let edited = MachineOptions { clipboard: false, after: .Revert, close_tab: true }
     let problem = update_options(path, expected, original, edited)
     if !problem.is_empty() { return problem }
-    let result = start_vm(path, expected, false, "none")
+    let result = start_vm(path, expected, false, "none", Networks {})
     let vm = match move result {
         .Err(reason) => { return reason },
         .Ok(session) => move session,

@@ -236,7 +236,7 @@ fn segment_key(name: str) -> str {
     move hex
 }
 
-priv fn network_backend(nic: std.json.Cursor, id: str, run_dir: str) -> str fails { std.json.Bad } {
+priv fn network_backend(nic: std.json.Cursor, id: str, options: LaunchOptions) -> str fails { std.json.Bad } {
     let network = nic.field("network")?
     let kind = network.field("kind")?.as_str()?
     if kind == "bridged" {
@@ -245,12 +245,13 @@ priv fn network_backend(nic: std.json.Cursor, id: str, run_dir: str) -> str fail
     }
     if kind == "lan-segment" {
         let key = segment_key(network.field("name")?.as_str()?)
+        let run_dir = options.run_dir
         let path = escaped_path("$run_dir/lan-$key")
         return "stream,id=$id,server=off,reconnect-ms=1000,addr.type=unix,addr.path=$path"
     }
     let backend = match kind {
-        "nat" => "user,id=$id,net=192.168.80.0/24,dhcpstart=192.168.80.128",
-        "host-only" => "user,id=$id,net=192.168.81.0/24,dhcpstart=192.168.81.128,restrict=on",
+        "nat" => "user,id=$id,${options.networks.nat.arguments()}",
+        "host-only" => "user,id=$id,${options.networks.host_only.arguments()},restrict=on",
         _ => return "",
     }
     if nic.get_field("forwards")? is .Some(rules) {
@@ -267,7 +268,7 @@ priv fn network_backend(nic: std.json.Cursor, id: str, run_dir: str) -> str fail
     move backend
 }
 
-priv fn network_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, first: u64, run_dir: str)
+priv fn network_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, first: u64, options: LaunchOptions)
     -> str fails { std.json.Bad } {
     let .Some(nics) = root.get_field("nics")? else { return "" }
     // ISA must precede PCI NE2000 devices, preserving their original boot priorities.
@@ -281,7 +282,7 @@ priv fn network_args(mut args: Vec<str>, root: std.json.Cursor, hw: Hardware, fi
             if (pass == 0) != (model == "ne2k-isa") { continue }
             let id = nic.field("id")?.as_str()?
             let mac = nic.field("mac")?.as_str()?
-            let backend = network_backend(nic, id, run_dir)?
+            let backend = network_backend(nic, id, options)?
             if backend.is_empty() { return "Unknown network type." }
             pair(mut args, "-netdev", backend)
             let port = hw.input
@@ -338,6 +339,7 @@ pub struct LaunchOptions {
     audio: str = "none",
     seed_present: bool = true,
     run_dir: str = "/run",
+    networks: Networks = Networks {},
 }
 
 // The caller validates with problems(), checks setup_volume existence and sets QEMU's working directory.
@@ -424,7 +426,7 @@ pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails {
     let boot: u64 = 1
     let disk_error = storage_args(mut args, root, hw, serial, seed, mut boot)?
     if !disk_error.is_empty() { return ([], disk_error) }
-    let net_error = network_args(mut args, root, hw, boot, options.run_dir)?
+    let net_error = network_args(mut args, root, hw, boot, options)?
     if !net_error.is_empty() { return ([], net_error) }
     let display_error = screen_args(mut args, root, arm, guest[11], options.display)?
     if !display_error.is_empty() { return ([], display_error) }

@@ -324,13 +324,20 @@ fn main() {
                 println!();
             }
         }
-        "plan" | "problems" => {
+        "subnet" => {
+            let (base, first) = text().split_once('\0').unwrap();
+            match emupilot_machine::prefs::Subnet::parse(base, first) {
+                Ok(net) => print!("net={},dhcpstart={}", net.cidr(), net.dhcp_start()),
+                Err(error) => print!("{error}"),
+            }
+        }
+        "plan" | "problems" | "subnet-plan" => {
             use emupilot_machine::model::VmConfig;
             let path = std::path::Path::new("fixture.ftvm");
             std::fs::File::create_new(path).unwrap().write_all(&input).unwrap();
             let loaded = VmConfig::load(path);
             std::fs::remove_file(path).unwrap();
-            if mode == "plan" {
+            if mode != "problems" {
                 use emupilot_machine::{
                     host::{Accel, Qemu},
                     plan::{self, PlanInput, Sockets},
@@ -340,7 +347,12 @@ fn main() {
                 let run_dir = std::path::Path::new("/run");
                 let qemu = Qemu { dir: "/fixture/bin".into(), version: (0, 0, 0) };
                 let sockets = Sockets::new(run_dir, config.id);
-                let networks = Networks::default();
+                let mut networks = Networks::default();
+                if mode == "subnet-plan" {
+                    use emupilot_machine::prefs::Subnet;
+                    networks.nat = Subnet::parse("172.31.3.0", "239").unwrap();
+                    networks.host_only = Subnet::parse("10.0.1.0", "4").unwrap();
+                }
                 let args = plan::command_line(&PlanInput {
                     config: &config,
                     qemu: &qemu,

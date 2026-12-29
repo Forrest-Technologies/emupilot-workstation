@@ -204,7 +204,27 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         std.sys.Stdio.write_out(if sent { "sent" } else { "unavailable" })?
         return
     }
-    if mode == "plan" {
+    if mode == "subnet" {
+        let fields = input.to_str()?.split("\x00")
+        if fields.len() != 2 { fail std.Malformed { at: 0 } }
+        let result = subnet(fields[0], fields[1])
+        match move result {
+            .Ok(net) => std.sys.Stdio.write_out(net.arguments())?,
+            .Err(error) => std.sys.Stdio.write_out(error)?,
+        }
+        return
+    }
+    if mode == "plan" || mode == "subnet-plan" {
+        let networks = Networks {}
+        if mode == "subnet-plan" {
+            let fields = networks.fields()
+            fields[0] = "172.31.3.0"
+            fields[1] = "239"
+            fields[2] = "10.0.1.0"
+            fields[3] = "4"
+            let .Ok(custom) = network_settings(fields) else { fail std.Malformed { at: 0 } }
+            networks = move custom
+        }
         let root = std.json.Cursor.new(input.view_of())
         let arch = root.field("arch")?.as_str()?
         let firmware = root.field("firmware")?.as_str()?
@@ -215,7 +235,7 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         let code = if firmware == "bios" { "" } else { "/fixture/bin/../share/qemu/edk2-$arch$suffix-code.fd" }
         let nvram = if firmware == "bios" { "" } else { "machine.nvram" }
         let (args, issue) = launch_plan(input.view_of(), LaunchOptions {
-            accel: "tcg", code, nvram, display: "/run/$key.vnc", channels: "/run/$key"
+            accel: "tcg", networks: move networks, code, nvram, display: "/run/$key.vnc", channels: "/run/$key"
         })?
         if !issue.is_empty() { fail std.Malformed { at: 0 } }
         for arg in args { std.sys.Stdio.write_out("$arg\0")? }

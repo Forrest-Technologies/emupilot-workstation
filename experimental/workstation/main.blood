@@ -1,6 +1,7 @@
 namespace workstation
 
 pub enum Msg {
+    Networks, NetworkField { index: u64, value: str }, ApplyNetworks, CloseNetworks,
     Import, ImportName { value: str }, Location { value: str }, BrowseImport,
     ImportGuest { profile: str }, Firmware { value: str }, Convert,
     Export { index: u64, disk: Option<str> },
@@ -23,8 +24,11 @@ pub enum Msg {
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
 }
-@derive(Copy, Eq) pub enum Page { MachineSettings, Home, Create, Machine, Snapshots, Files, Agents, Settings }
+@derive(Copy, Eq) pub enum Page { Networks, MachineSettings, Home, Create, Machine, Snapshots, Files, Agents, Settings }
 pub struct State {
+    networks: emupilot.Networks = emupilot.Networks {},
+    network_fields: Vec<str> = [],
+    apply_networks: bool = false,
     review: Option<Review> = .None,
     importing: Option<ImportJob> = .None,
     exporting: Option<ExportRequest> = .None,
@@ -240,6 +244,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                                 .Machine | .MachineSettings => { if s.viewing is .Some(i) { machine_details(mut v, s, i) } },
                                 .Create => create_page(mut v, s),
                                 .Agents => agents_page(mut v),
+                                .Networks => network_editor(mut v, s),
                                 .Settings => preferences(mut v, s),
                             }
                         }
@@ -436,6 +441,15 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         },
         .Failed { reason } => s.status = move reason,
+        .Networks => {
+            if s.network_fields.is_empty() { s.network_fields = s.networks.fields() }
+            s.page = .Networks
+        },
+        .NetworkField { index, value } => {
+            if index < s.network_fields.len() { s.network_fields[index] = move value }
+        },
+        .ApplyNetworks => s.apply_networks = true,
+        .CloseNetworks => { s.network_fields = []; s.page = .Home },
         .Settings => s.page = .Settings,
         .Agents => s.page = .Agents,
         .Select { index } => change_guest(mut s, index),
@@ -535,6 +549,10 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
         defer sessions.drain_with { move session => session.close() }
         while next_frame(mut runner, mut state, small) {
             step_machines(mut runner, mut state, mut sessions)
+            if state.apply_networks {
+                apply_networks(mut state, folder)
+                runner.invalidate(ui.app.MAIN)
+            }
             if check_destination(mut state) { runner.invalidate(ui.app.MAIN) }
             if state.importing.take() is .Some(action) {
                 provide { std.tasks.PoolTasks } {

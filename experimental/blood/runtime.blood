@@ -160,7 +160,7 @@ test "QEMU stream reconnect units change at 9.2" {
     assert !seconds_reconnect("QEMU emulator version 10.1.0")
 }
 
-priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str, socket: str) -> (std.sys.Command, str)
+priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str, socket: str, networks: Networks) -> (std.sys.Command, str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.json.Bad, std.Malformed, std.sys.Nonzero, std.os.Errno } {
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
@@ -199,7 +199,7 @@ priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str
     let seed = root.opt_str("setup_volume")? ?? ""
     let present = !seed.is_empty() && own_file(seed, false) && std.sys.Fs.exists("$folder/$seed")?
     let (args, error) = launch_plan(raw.view_of(), LaunchOptions {
-        accel, run_dir: lan_root(), code: code.clone(), nvram: vars, display: socket.clone(), channels: socket.clone(), audio: audio.clone(), seed_present: present
+        accel, networks: networks.clone(), run_dir: lan_root(), code: code.clone(), nvram: vars, display: socket.clone(), channels: socket.clone(), audio: audio.clone(), seed_present: present
     })?
     if !error.is_empty() { return (std.sys.command(""), move error) }
     let checked = false
@@ -222,7 +222,7 @@ priv fn prepare(mut config: str, path: str, expected: str, hvf: bool, audio: str
     (move command, "")
 }
 
-pub fn start_vm(path: str, expected: str, hvf: bool, audio: str) -> Result<Vm, str>
+pub fn start_vm(path: str, expected: str, hvf: bool, audio: str, networks: Networks) -> Result<Vm, str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Unix, std.sys.Net } {
     let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
     let .Some(lock) = move guard else { return .Err("The virtual machine is already powered on.") }
@@ -230,7 +230,7 @@ pub fn start_vm(path: str, expected: str, hvf: bool, audio: str) -> Result<Vm, s
     let directory = "/tmp/ep-$id"
     let socket = "$directory/display"
     let config = ""
-    let (cmd, error) = prepare(mut config, path, expected, hvf, audio, socket) ?? {
+    let (cmd, error) = prepare(mut config, path, expected, hvf, audio, socket, networks) ?? {
         lock.release()
         return .Err("Could not prepare this configuration and its firmware. Check the files and QEMU installation.")
     }

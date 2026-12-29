@@ -109,6 +109,11 @@ after the guest starts. Shared snapshot memory stays available. Suspend
 refuses to overwrite an existing file. Keep the machine and its disks
 together and use the same QEMU build and accelerator when resuming memory.
 
+Edit → Virtual Network Editor configures separate private /24 subnets for
+NAT and host-only networking. The first DHCP host must be between 4 and 239.
+Apply saves the settings for the next power-on. Enter comma-separated LAN
+names to make them available under Saved segments when creating a machine.
+
 Saved NAT adapters support TCP and UDP forwarding. An omitted host address binds
 to loopback. Review saved forwards before starting a guest. Host-only adapters
 use restricted networking. Bridged adapters need a preconfigured TAP interface.

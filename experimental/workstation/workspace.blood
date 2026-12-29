@@ -78,7 +78,7 @@ priv fn workspace_content(mut v: ui.View<Msg>, s: State) {
 }
 
 fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
-    let positions: Vec<f32> = [39.0, 75.0, 114.0, 159.0, 193.0, 237.0, 12.0, 12.0, 12.0, 8.0, 8.0, 8.0, 8.0]
+    let positions: Vec<f32> = [39.0, 75.0, 114.0, 159.0, 193.0, 237.0, 12.0, 12.0, 12.0, 8.0, 8.0, 8.0, 8.0, 8.0]
     let style = v.style(ui.Style { bg: .Some(ink(PANEL)), radius: 5.0 })
     v.rect("dismiss", ui.Box { h: .Fill })
     v.on_click(.Dismiss)
@@ -96,7 +96,10 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                     button(mut v, "Refresh library", false, .Refresh)
                     button(mut v, "Exit", false, .Quit)
                 },
-                1 => button(mut v, "Preferences    Ctrl+P", false, .Settings),
+                1 => {
+                    button(mut v, "Virtual Network Editor...", false, .Networks)
+                    button(mut v, "Preferences    Ctrl+P", false, .Settings)
+                },
                 2 => {
                     button(mut v, "Machines     F9", s.sidebar, .Sidebar)
                     button(mut v, "Tabs", s.show_tabs, .Tabs)
@@ -118,6 +121,13 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                     v.scroll("guests", ui.Box { w: .Fixed(290.0), h: .Fixed(320.0) }) { mut v =>
                         for i in 0..profiles.len() {
                             button(mut v, guest_name(profiles[i]), i == s.selected, .Select { index: i })
+                        }
+                    }
+                },
+                13 => {
+                    v.scroll("saved", ui.Box { w: .Fixed(220.0), h: .Fixed(120.0) }) { mut v =>
+                        for name in s.networks.segments {
+                            button(mut v, name, false, .Change { control: 7, value: name.clone() })
                         }
                     }
                 },

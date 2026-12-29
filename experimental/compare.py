@@ -630,12 +630,12 @@ def compare_guest_power():
             power_exchange(program, "agent", "reboot", case)
 
 
-def compare_plan(raw, directory):
+def compare_plan(raw, directory, mode="plan"):
     """Compare ordered arguments, allowing only the two monitor transports and initial pause."""
     config = json.loads(raw)
     plans = []
     for program in PROGRAMS:
-        (data, stderr), _ = run(program, "plan", raw, directory)
+        (data, stderr), _ = run(program, mode, raw, directory)
         if stderr or not data.endswith(b"\0"):
             raise ValueError(f"{program.name} invalid plan output")
         plans.append(data[:-1].decode().split("\0"))
@@ -748,6 +748,17 @@ def compare_networks():
                           for i, (net, model) in enumerate(zip(networks, ["ne2k-pci", "e1000", "ne2k-isa",
                                                                           "rtl8139", "pcnet"], strict=True))]
         compare_plan(json.dumps(config).encode(), folder)
+        compare_plan(json.dumps(config).encode(), folder, "subnet-plan")
+        for address, first in [
+            ("10.0.0.0", "4"), ("172.16.3.0", "239"), (" 192.168.3.0 ", " +004 "),
+            ("172.15.3.0", "10"), ("172.32.0.0", "10"), ("192.168.1.1", "128"),
+            ("10.01.0.0", "20"), ("invalid", "3"), ("10.0.0.0", "240"),
+            ("10.0.0.0", "3"), ("10.0.0.0", "1_0"), ("10.0.0.0", ""),
+        ]:
+            payload = f"{address}\0{first}".encode()
+            rust, blood = [run(p, "subnet", payload, folder)[0] for p in PROGRAMS]
+            if rust != blood or rust[1] or not rust[0]:
+                raise ValueError(f"Subnet mismatch for {payload!r} {rust!r} {blood!r}")
         for i, program in enumerate(PROGRAMS):
             check_lan_switch(program, folder, bool(i))
         name = f"Lab {uuid.uuid4().hex}"

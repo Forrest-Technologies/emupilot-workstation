@@ -1,6 +1,7 @@
 namespace workstation
 
 struct Session {
+    networks: emupilot.Networks = emupilot.Networks {},
     library: Vec<str> = [],
     tabs: Vec<str> = [],
     sidebar: bool = true,
@@ -17,12 +18,40 @@ priv fn path_list(root: std.json.Cursor, name: str) -> Vec<str> fails { std.json
     paths
 }
 
+priv fn read_networks(root: std.json.Cursor) -> emupilot.Networks fails { std.json.Bad, std.Malformed } {
+    let defaults = emupilot.Networks {}
+    let .Some(net) = root.get_field("networks")? else { return defaults }
+    let fields = defaults.fields()
+    for i in 0..2 {
+        let key = if i == 0 { "nat" } else { "host_only" }
+        if net.get_field(key)? is .Some(part) {
+            fields[2*i] = part.field("base")?.as_str()?
+            let first = part.field("dhcp_first")?.as_u64()?
+            fields[2*i+1] = "$first"
+        }
+    }
+    let names = path_list(net, "segments")?
+    let .Ok(networks) = emupilot.network_settings(fields) else { fail std.Malformed { at: 0 } }
+    networks.segments = move names
+    move networks
+}
+
+priv fn encode_networks(n: emupilot.Networks) -> str {
+    let nat = std.json.encode(n.nat.base)
+    let host = std.json.encode(n.host_only.base)
+    let names = std.json.encode(n.segments)
+    let doc = "{\"nat\":{\"base\":$nat,\"dhcp_first\":${n.nat.first}},"
+    doc.push("\"host_only\":{\"base\":$host,\"dhcp_first\":${n.host_only.first}},\"segments\":$names}")
+    move doc
+}
+
 priv fn decode_session(raw: [u8]) -> Session fails { std.json.Bad, std.Malformed } {
     let root = std.json.Cursor.new(raw)
     let cursor = root
     cursor.skip_value()?
     if !cursor.at_end() { fail std.Malformed { at: 0 } }
     Session {
+        networks: read_networks(root)?,
         library: path_list(root, "library")?,
         tabs: path_list(root, "open_tabs")?,
         sidebar: root.bool_or("show_library", true)?,
@@ -41,11 +70,13 @@ fn encode_session(s: State) -> str {
     let paths = std.json.encode(library)
     let open = std.json.encode(tabs)
     let doc = "{\"library\":$paths,\"open_tabs\":$open,"
+    doc.push("\"networks\":${encode_networks(s.networks)},")
     doc.push("\"show_library\":${s.sidebar},\"show_status_bar\":${s.show_status},\"reopen_tabs\":${s.reopen}}\n")
     doc
 }
 
 priv fn restore_tabs(mut s: State, prefs: Session) {
+    s.networks = prefs.networks.clone()
     s.sidebar = prefs.sidebar
     s.show_status = prefs.status_bar
     s.reopen = prefs.reopen
