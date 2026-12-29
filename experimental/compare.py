@@ -1044,6 +1044,97 @@ def snapshot_trace(program, folder):
     return trace
 
 
+def compare_exports():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        run(PROGRAMS[0], "create", b"", root)
+        profiles = [json.loads(p.read_bytes()) for p in root.glob("*.ftvm")]
+        if not profiles:
+            raise ValueError("No OVF reference profiles")
+        for profile in profiles:
+            compare("ovf", json.dumps(profile).encode(), cwd=root)
+        vm = root / "VM"
+        vm.mkdir()
+        config = next(p for p in profiles if p["guest"] == "alpine-x64")
+        disks = [dict(id=f"disk{i}", file=name, bus="virtio", independent=i == 1)
+                 for i, name in enumerate(["active, café.qcow2", "independent.raw"])]
+        config.update(name="Apps & données", disks=disks, cpu=dict(sockets=2, cores=3))
+        saved = vm / "saved.ftvm"
+        original = json.dumps(config).encode()
+        saved.write_bytes(original)
+        key = uuid.UUID(config["id"]).hex
+
+        def qemu(*args):
+            return subprocess.check_output(args, cwd=vm, timeout=30)
+
+        def export(program, disk, path, expected=key, reject=False):
+            request = "\0".join([expected, disk, str(path)]).encode()
+            (out, err), _ = run(program, "export", request, vm)
+            if err or bool(out) != reject:
+                raise ValueError(f"{program.name} export of {disk!r} returned {out!r} {err!r}")
+
+        qemu("qemu-img", "create", "-q", "-f", "qcow2", "base.qcow2", "4M")
+        qemu("qemu-io", "-f", "qcow2", "-c", "write -P 61 0 4096", "base.qcow2")
+        qemu("qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", "base.qcow2", disks[0]["file"])
+        qemu("qemu-io", "-f", "qcow2", "-c", "write -P 107 65536 4096", disks[0]["file"])
+        (vm / disks[1]["file"]).write_bytes(b"independent data" * 65536)
+        sources = {p: p.read_bytes() for p in vm.iterdir()}
+        documents = []
+        for program in PROGRAMS:
+            dest = root / program.name
+            dest.mkdir()
+            export(program, "", dest)
+            folder = dest / config["name"]
+            descriptor = folder / (config["name"] + ".ovf")
+            documents.append(descriptor.read_bytes())
+            for i, disk in enumerate(disks):
+                flat = dest / f"export {i}.qcow2"
+                export(program, disk["id"], flat)
+                vmdk = folder / f"{config['name']}-disk{i+1}.vmdk"
+                for output, fmt in [(flat, "qcow2"), (vmdk, "vmdk")]:
+                    info = json.loads(qemu("qemu-img", "info", "--output=json", output))
+                    if info["format"] != fmt or "backing-filename" in info:
+                        raise ValueError(f"Export is not standalone {output}")
+                    qemu("qemu-img", "compare", "-q", "-f", "raw" if i else "qcow2", "-F", fmt, disk["file"], output)
+            if any(path.read_bytes() != data for path, data in sources.items()):
+                raise ValueError("Export modified the source")
+        if documents[0] != documents[1]:
+            raise ValueError("Multi-disk OVF descriptors differ")
+        for fmt in ["vmdk", "vdi", "vhdx"]:
+            source = "converted." + fmt
+            qemu("qemu-img", "convert", "-f", "qcow2", "-O", fmt, disks[0]["file"], source)
+            saved.write_text(json.dumps(dict(config, disks=[dict(disks[0], file=source)])))
+            for program in PROGRAMS:
+                flat = root / program.name / f"from-{fmt}.qcow2"
+                export(program, "disk0", flat)
+                qemu("qemu-img", "compare", "-q", "-f", "qcow2", "-F", "qcow2", disks[0]["file"], flat)
+        saved.write_bytes(original)
+        blood = PROGRAMS[1]
+        before = {p: p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+        export(blood, "", dest, reject=True)
+        export(blood, "disk0", dest / "export 0.qcow2", reject=True)
+        export(blood, "disk0", dest / "wrong.qcow2", "0" * 32, True)
+        export(blood, "unknown", dest / "missing.qcow2", reject=True)
+        saved.write_text(json.dumps(dict(config, disks=[dict(disks[0], compressed="base.brimg")])))
+        export(blood, "disk0", dest / "packed.qcow2", reject=True)
+        saved.write_text(json.dumps(dict(config, saved_state={})))
+        export(blood, "disk0", dest / "suspended.qcow2", reject=True)
+        saved.write_bytes(original)
+        if before != {p: p.read_bytes() for p in dest.rglob("*") if p.is_file()}:
+            raise ValueError("Rejected export changed files")
+        (vm / disks[1]["file"]).unlink()
+        failed = root / "partial"
+        failed.mkdir()
+        export(blood, "", failed, reject=True)
+        if list(failed.iterdir()):
+            raise ValueError("Partial appliance left after second disk failed")
+        (vm / "base.qcow2").rename(root / "outside.qcow2")
+        (vm / "base.qcow2").symlink_to(root / "outside.qcow2")
+        export(blood, "disk0", failed / "symlink.qcow2", reject=True)
+        if list(failed.iterdir()):
+            raise ValueError("Followed a symlink outside the machine")
+
+
 def compare_snapshots():
     traces = []
     for program in PROGRAMS:
@@ -1683,6 +1774,8 @@ def main():
         live.extend(["draft", "packed"])
         live.append(compare_storage())
         live.append("storage")
+        compare_exports()
+        live.append("export")
         compare_snapshots()
         live.extend(["snapshot", "power-off-policy"])
         results = []

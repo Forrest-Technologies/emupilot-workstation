@@ -1,0 +1,95 @@
+namespace workstation
+
+pub struct ExportRequest {
+    path: str,
+    expected: str,
+    disk: Option<str>,
+}
+
+fn export_view(mut v: ui.View<Msg>, m: Machine, index: u64, width: f32) {
+    for disk in m.disks {
+        let font = ui.Font.sized(15.0, ui.FACE_REGULAR)
+        let wrap = v.measure_text(disk.file, font) + v.measure_text("Export", font) + 18.0 > width
+        if wrap { text(mut v, disk.file, 15.0, TEXT, ui.FACE_REGULAR) }
+        v.row(disk.id, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            if !wrap { text(mut v, disk.file, 15.0, TEXT, ui.FACE_REGULAR) }
+            if m.power == .Off && !disk.packed {
+                button(mut v, "Export", false, .Export { index, disk: .Some(disk.id.clone()) })
+            } else { text(mut v, "Export", 15.0, DIM, ui.FACE_REGULAR) }
+        }
+    }
+    v.rect("disk-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
+    if m.power == .Off { button(mut v, "Export to OVF", false, .Export { index, disk: .None }) }
+    else { text(mut v, "Export to OVF", 15.0, DIM, ui.FACE_REGULAR) }
+}
+
+fn request_export(mut s: State, index: u64, disk: Option<str>) {
+    if s.viewing != .Some(index) || index >= s.machines.len() || s.exporting.is_some() ||
+        (s.page != .MachineSettings && s.page != .Machine) { return }
+    let m = s.machines[index]
+    if m.power != .Off || !m.stopped.is_empty() { return }
+    let found = disk.is_none()
+    for item in m.disks {
+        if disk is .Some(id) && item.id != id { continue }
+        if item.packed { s.status = "Exporting compressed disks is unavailable."; return }
+        found = true
+    }
+    if found { s.exporting = .Some(ExportRequest { path: m.path.clone(), expected: m.id.clone(), disk: disk.clone() }) }
+}
+
+priv fn choose_export(single: bool) -> Option<str> needs { std.sys.Process } {
+    if !single { return picker("POSIX path of (choose folder)") }
+    let .Some(paths) = pick_files("disk.qcow2") else { return .None }
+    if paths.is_empty() { return .Some("") }
+    .Some(paths[0].clone())
+}
+
+fn run_export(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, mut sessions: Vec<Live>, small: bool,
+              request: ExportRequest)
+    needs { std.tasks.Tasks, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc,
+            std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    state.busy = true
+    defer { state.busy = false }
+    let single = request.disk.is_some()
+    let selected = scope {
+        let job = fork { choose_export(single) }
+        while !job.is_finished() {
+            if !next_frame(mut runner, mut state, small) { break }
+            step_machines(mut runner, mut state, mut sessions)
+        }
+        job.join_ok()
+    }
+    let .Some(destination) = move selected else { state.status = "Could not open the destination chooser."; return }
+    if destination.is_empty() || state.closing { return }
+    state.status = if single { "Copying the disk…" } else { "Exporting…" }
+    runner.invalidate(ui.app.MAIN)
+    let result = scope {
+        let job = fork { emupilot.export_machine(request.path, request.expected, request.disk, destination) }
+        while !job.is_finished() {
+            if !next_frame(mut runner, mut state, small) { break }
+            step_machines(mut runner, mut state, mut sessions)
+        }
+        job.join_ok()
+    }
+    state.status = move result
+}
+
+test "Disk export targets a specific offline machine and disk" {
+    let s = State { machines: [Machine { name: "Test", path: "Test.ftvm", id: "chosen", status: "",
+        disks: [emupilot.DiskChoice { id: "disk0", file: "boot.qcow2", packed: false }] }] }
+    select(mut s, .Some(0))
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Export { index: 0, disk: .Some("removed") }, mut cmds)
+    assert s.exporting.is_none()
+    for power in [Power.Paused, Power.Running, Power.Suspended] {
+        s.machines[0].power = power
+        on(mut s, .Export { index: 0, disk: .None }, mut cmds)
+        assert s.exporting.is_none()
+    }
+    s.machines[0].power = .Off
+    on(mut s, .Export { index: 0, disk: .Some("disk0") }, mut cmds)
+    let .Some(request) = s.exporting.take() else { assert false; return }
+    assert request.expected == "chosen" && request.path == "Test.ftvm" && request.disk == .Some("disk0")
+    on(mut s, .Export { index: 0, disk: .None }, mut cmds)
+    assert s.exporting.is_some()
+}

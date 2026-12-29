@@ -57,6 +57,18 @@ pub fn main() needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Clock, s
         std.sys.Stdio.write_out(live_delete_cycle(input.to_str()?.split("\x00"))?)?
         return
     }
+    if mode == "ovf" {
+        let disks: Vec<ExportDisk> = [ExportDisk { file: "a&<b>\".vmdk", size: 123456, capacity: 1u64 << 36 }]
+        std.sys.Stdio.write_out(ovf_document(input.view_of(), disks)?)?
+        return
+    }
+    if mode == "export" {
+        let fields = input.to_str()?.split("\x00")
+        if fields.len() != 3 { fail std.Malformed { at: 0 } }
+        let disk: Option<str> = if fields[1].is_empty() { .None } else { .Some(fields[1].clone()) }
+        std.sys.Stdio.write_out(export_machine(std.sys.Fs.resolve("saved.ftvm")?, fields[0], disk, fields[2]))?
+        return
+    }
     if mode == "snapshot" {
         let fields = input.to_str()?.split("\x00")
         if fields.len() != 4 { fail std.Malformed { at: 0 } }

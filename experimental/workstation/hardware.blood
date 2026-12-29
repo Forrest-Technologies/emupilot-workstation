@@ -101,11 +101,11 @@ test "Narrow machine view anchors the adapter menu after scrolling to the last r
     let _ = scene.step_with(s, mut window, font, draw)
     scene.input_with(mut s, .Wheel { x: 60.0, y: 210.0, dy: 1000.0 }, draw, dispatch)
     let _ = scene.step_with(s, mut window, font, draw)
-    scene.input_with(mut s, .Down { x: 40.0, y: 270.0 }, draw, dispatch)
-    scene.input_with(mut s, .Up { x: 40.0, y: 270.0 }, draw, dispatch)
+    scene.input_with(mut s, .Down { x: 40.0, y: 229.0 }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: 40.0, y: 229.0 }, draw, dispatch)
     assert s.menu == .Some(11)
     let .Some(rect) = s.menu_anchor else { assert false; return }
-    assert rect.y <= 270.0 && rect.y + rect.h >= 270.0
+    assert rect.y <= 229.0 && rect.y + rect.h >= 229.0
     let top = menu_top(11, 460.0, s)
     assert top == rect.y + rect.h || top + 164.0 == rect.y
     let _ = scene.step_with(s, mut window, font, draw)

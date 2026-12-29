@@ -9,8 +9,12 @@
       "rust": "b55e952d11059129a98679d8ad78368e08ccb98e760de35004ffe5fddd6e89bc"
     },
     "crates/core/src/library.rs": {
-      "blood": "274dfdb963c0462fe426cc276f4cc064d9003016358c9e9841f9f300934bcd6e",
+      "blood": "33bfa467dd0571fb838e8fceafd8185be27e1c46bd89a6f4c15ccdd23bbc3e24",
       "rust": "435ca8207c4d673ec7419e2886d129213a27cc98cc2d91b06959ff2185b1bb2b"
+    },
+    "crates/core/src/ovf.rs": {
+      "blood": "a1d4f6780e6265b4401c6d35cc0b03099bc6e0e10bc4f6f26dd48ea2b4d26904",
+      "rust": "c24aa0595acb5200cff1de37e02b1633e489c2ee184583d7ae1d95f701089844"
     },
     "crates/core/src/remote.rs": {
       "blood": "609941fccf70e02a011bdd98e2169002fddeca093c077b2f3005ad01b1066d6d",
@@ -57,7 +61,7 @@
       "rust": "18620b82d29cc3b9e9216636e0bd0364d33f96899c47c49e5e2f050d6be41aa1"
     },
     "crates/machine/src/qmp.rs": {
-      "blood": "b8b944bab9999e3ade9a940dd720577798ba2ba017078cd5b2c0628e52ee644f",
+      "blood": "1401ac09b4a93e10f0ed40e8dfc4b236d7ba6d240dd6e438090cb909077e4751",
       "rust": "c0ee11dcb0bfed045554f9e3fb9ee41126bc44fe3419d0d324d655222c62f7eb"
     },
     "crates/machine/src/settings.rs": {
@@ -82,8 +86,8 @@
     "app": "d36c8dca79b72d1160bd3bbc4c74b7f82ed4059701c618c7222a195606edd468",
     "core": "7d531cc7080786a8d8114b17379274bdc1c94f722d38e269c70a1bc948351bfb",
     "desktop": "62bef46da352d9fec922a700d567e8d70090f70f76c4aad5be95959f59757779",
-    "experimental/blood": "37a9ccc9e5a766c7162a012b628ddbfeef6896fdf5cce7dacb1944d43feece53",
-    "experimental/workstation": "c30d166222b62e171d3fe4becee0048b20fa470eafe4fd2a2efb8351bbdf1958",
+    "experimental/blood": "aadf0cf719f5df9e3fdbf607fb72106fa137a59c42b27c50459f5a148d8f9205",
+    "experimental/workstation": "1fa5c07b79b556cbffb4489a0c29dc3bd984030cde0ebc330f1f5169ab33098d",
     "machine": "bda6305d99bfb0876e58760fa1115fd75a236b7cb9c2647f348f2249f4acbf30",
     "mcp": "760199a05dfe2d3cb9d4b19baa7636e002d7c9c043ef19b88ae66fcbf396bbbd",
     "space": "f042f73d79b6712dc7f47131d2030b32809f5f8c64ef04f0eb9f5aaf9cd8a627",

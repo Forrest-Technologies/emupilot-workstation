@@ -89,6 +89,33 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "export" => {
+            use emupilot_core::{
+                host::Host,
+                vm::{Env, Vm},
+            };
+            let fields: Vec<_> = text().split('\0').collect();
+            let [expected, disk, destination] = fields.as_slice() else { panic!("Invalid export request") };
+            let folder = std::env::current_dir().unwrap();
+            let path = folder.join("saved.ftvm");
+            let env = Env { host: Host, run_dir: folder, prefs: Default::default(), sink: Box::new(|_| {}) };
+            let vm = Vm::open(env.into(), &path).unwrap();
+            let config = vm.status().config;
+            assert_eq!(config.id.simple().to_string(), *expected);
+            let target = std::path::Path::new(destination);
+            if disk.is_empty() {
+                let directory = target.join(&config.name);
+                std::fs::create_dir(&directory).unwrap();
+                vm.export_ovf(&directory).unwrap();
+            } else {
+                assert!(!target.exists());
+                vm.export_disk(disk, target).unwrap();
+            }
+        }
+        "ovf" => {
+            let config = serde_json::from_slice(&input).unwrap();
+            print!("{}", emupilot_core::ovf::write(&config, &[("a&<b>\".vmdk".into(), 123456, 1 << 36)]));
+        }
         "snapshot" => {
             if let Err(problem) = snapshot(text()) {
                 print!("{problem}");

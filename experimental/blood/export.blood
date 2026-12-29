@@ -1,0 +1,149 @@
+namespace emupilot
+
+pub struct DiskChoice {
+    id: str,
+    file: str,
+    packed: bool,
+}
+
+pub fn export_choices(raw: [u8]) -> Vec<DiskChoice> fails { std.json.Bad } {
+    let choices = Vec.new<DiskChoice>()
+    if std.json.Cursor.new(raw).opt_field("disks")? is .Some(items) {
+        let cursor = items
+        while cursor.next_elem()? is .Some(disk) {
+            choices.push(DiskChoice { id: disk.field("id")?.as_str()?, file: disk.field("file")?.as_str()?,
+                packed: disk.opt_field("compressed")?.is_some() })
+        }
+    }
+    move choices
+}
+
+// Follow only regular local layers. Inspect the header before a converter can
+// open a backing file or external data file on behalf of a machine.
+priv fn export_source(folder: str, file: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let layer = file.clone()
+    let seen = Vec.new<str>()
+    loop {
+        if !snap_local(layer) || seen.contains(layer) { fail std.Malformed { at: 0 } }
+        let path = "$folder/$layer"
+        if std.sys.Fs.lstat(path)?.kind != .File { fail std.Malformed { at: 0 } }
+        let lower = std.text.lower(layer)
+        if lower.ends_with(".raw") || lower.ends_with(".img") {
+            return if seen.is_empty() { "raw" } else { "qcow2" }
+        }
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd, 0, 104, mut bytes)?
+        let data = bytes.view_of()
+        if n >= 72 && seen.is_empty() {
+            // A nonzero VMDK capacity identifies a self-contained sparse image.
+            // Descriptor-only extents need separate validation before opening.
+            if le32(data, 0) == 0x564d444b {
+                for i in 12..20 { if data[i] != 0 { return "vmdk" } }
+                fail std.Malformed { at: 12 }
+            }
+            if le32(data, 0) == 0x78646876 && le32(data, 4) == 0x656c6966 { return "vhdx" }
+            if lower.ends_with(".vdi") && le32(data, 64) == 0xbeda107f { return "vdi" }
+        }
+        if n < 72 || data[0] != 81 || data[1] != 70 || data[2] != 73 || data[3] != 251 ||
+            data[4] != 0 || data[5] != 0 || data[6] != 0 || (data[7] != 2 && data[7] != 3) ||
+            (data[7] == 3 && (n < 104 || data[79] & 4 != 0)) { fail std.Malformed { at: 0 } }
+        let offset: u64 = 0
+        let length: u64 = 0
+        for i in 8..16 { offset = (offset << 8) | data[i].to_u64() }
+        for i in 16..20 { length = (length << 8) | data[i].to_u64() }
+        if offset == 0 && length == 0 { return "qcow2" }
+        if offset < 72 || offset > 2097152 || length == 0 || length > 1023 { fail std.Malformed { at: 8 } }
+        let name = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd, offset, length, mut name)? != length { fail std.Malformed { at: 16 } }
+        seen.push(move layer)
+        layer = std.text.from_utf8_slice(name.view_of())?
+    }
+}
+
+priv fn copy_image(folder: str, file: str, target: str, appliance: bool) -> u64
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
+    let format = export_source(folder, file)?
+    let info = snap_image(folder, ["info", "-f", format.clone(), "--output=json", file.clone()])?
+    let root = std.json.Cursor.new(info)
+    if format != "qcow2" && root.opt_field("backing-filename")?.is_some() { fail std.Malformed { at: 0 } }
+    let capacity = root.field("virtual-size")?.as_u64()?
+    let args: Vec<str> = ["convert", "-p", "-O", if appliance { "vmdk" } else { "qcow2" }]
+    if appliance { args.push("-o"); args.push("subformat=streamOptimized") }
+    args.push("-f")
+    args.push(move format)
+    args.push(file.clone())
+    args.push(target.clone())
+    let _ = snap_image(folder, args)?
+    capacity
+}
+
+priv fn discard_export(target: str, created: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    for file in created { cleanup(file) }
+    if (try std.os.rmdir(target)).is_err() { std.sys.Stdio.eprintln("Could not remove $target") }
+}
+
+priv fn export_appliance(folder: str, config: str, disks: Vec<DiskChoice>, destination: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
+    let name = std.json.Cursor.new(config).field("name")?.as_str()?
+    let problem = name_problem(name)
+    if !problem.is_empty() { return problem }
+    for disk in disks { if disk.packed { return "Exporting compressed disks is unavailable." } }
+    let parent = std.sys.Fs.resolve(destination)?
+    let target = "$parent/$name"
+    if (try std.sys.Fs.create_dir_mode(target, 448)).is_err() { return "Choose a location where the machine folder does not already exist." }
+    let files = Vec.new<ExportDisk>()
+    let created = Vec.new<str>()
+    errdefer discard_export(target, created)
+    for i in 0..disks.len() {
+        let file = "$name-disk${i + 1}.vmdk"
+        let output = "$target/$file"
+        created.push(output.clone())
+        let capacity = copy_image(folder, disks[i].file, output, true)?
+        files.push(ExportDisk { file: move file, size: std.sys.Fs.lstat(output)?.len, capacity })
+    }
+    let document = ovf_document(config, files)?
+    std.sys.Fs.write_atomic("$target/$name.ovf", document)?
+    ""
+}
+
+priv fn export_locked(path: str, expected: str, disk_id: Option<str>, destination: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad, std.os.Errno } {
+    let config = snap_read(path)?
+    let issue = check_identity(config, expected)
+    if !issue.is_empty() { return issue }
+    if std.json.Cursor.new(config).opt_field("saved_state")?.is_some() { return "Power off the virtual machine before exporting it." }
+    let folder = parent_dir(path)
+    let disks = export_choices(config)?
+    let .Some(id) = disk_id else { return export_appliance(folder, config, disks, destination)? }
+    for disk in disks {
+        if disk.id != id { continue }
+        if disk.packed { return "Exporting compressed disks is unavailable." }
+        if !destination.starts_with("/") || std.sys.Fs.exists(destination)? { return "Choose a new file for the exported disk." }
+        let staging = "${parent_dir(destination)}/.${new_uuid()?}"
+        std.sys.Fs.create_dir_mode(staging, 448)?
+        let temp = "$staging/disk.qcow2"
+        defer {
+            cleanup(temp)
+            if (try std.os.rmdir(staging)).is_err() { std.sys.Stdio.eprintln("Could not remove $staging") }
+        }
+        let _ = copy_image(folder, disk.file, temp, false)?
+        // Publish without replacing a file created while conversion was running.
+        if (try std.os.link(temp, destination)).is_err() { return "Could not create the exported disk. Choose a new file." }
+        return ""
+    }
+    "This disk is not there any more."
+}
+
+pub fn export_machine(path: str, expected: str, disk_id: Option<str>, destination: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Random, std.sys.Stdio } {
+    let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
+    let .Some(lock) = move guard else { return "Power off the virtual machine before exporting it." }
+    defer lock.release()
+    export_locked(path, expected, disk_id, destination) ?? "Export failed. Check the disk chain, destination and available space."
+}

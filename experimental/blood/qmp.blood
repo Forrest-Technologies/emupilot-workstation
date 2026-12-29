@@ -196,6 +196,9 @@ fn options_cycle(expected: str) -> str
     }
     defer vm.close()
     let _ = vm.begin_execution()?
+    if export_machine(path, expected, .Some("disk0"), "$path.busy.qcow2") != "Power off the virtual machine before exporting it." {
+        return "Export did not respect the machine lock."
+    }
     if edit_hardware(path, expected, updated, .Sound, true).is_empty() ||
         vm.clipboard_allowed()? || update_options(path, expected, edited, original).is_empty() {
         return "The offline edit did not respect session ownership."

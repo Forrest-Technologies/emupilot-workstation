@@ -1,6 +1,7 @@
 namespace workstation
 
 pub struct Machine {
+    disks: Vec<emupilot.DiskChoice> = [],
     files: emupilot.Files = emupilot.Files {},
     picker: Option<FileChoice> = .None,
     send_image: bool = false,
@@ -36,6 +37,7 @@ priv fn decode_machine(path: str, raw: [u8]) -> Machine fails { std.json.Bad } {
         guest: root.field("guest")?.as_str()?,
         arch: root.field("arch")?.as_str()?,
         hardware: emupilot.hardware(raw)?,
+        disks: emupilot.export_choices(raw)?,
         status: if issues.is_empty() { "Basic checks passed" } else { "Needs review" },
     }
 }
@@ -91,7 +93,9 @@ fn machine_details(mut v: ui.View<Msg>, s: State, index: u64) {
     if !m.guest.is_empty() {
         text(mut v, m.description, 15.0, TEXT, ui.FACE_REGULAR)
         options_view(mut v, index, m.options)
-        hardware_view(mut v, index, m, v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 }))
+        let width = v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 })
+        hardware_view(mut v, index, m, width)
+        export_view(mut v, m, index, width)
     }
 }
 

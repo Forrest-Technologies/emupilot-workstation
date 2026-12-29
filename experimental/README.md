@@ -55,6 +55,14 @@ disk requires the older board. Suspended guests must resume and shut down
 before hardware changes. Reopen the machine if another editor changes its
 hardware.
 
+The powered-off machine view offers **Export** beside each disk and **Export
+to OVF** below the disks. Choose a new filename for a standalone QCOW2 copy
+or a parent folder for a new machine-named folder with an OVF descriptor and
+stream-optimized VMDKs. Local QCOW2 layers are flattened. Raw and standalone
+sparse VMDK, VDI and VHDX sources are also supported. Keep the source
+unchanged during conversion. Packed disks, external data files and split VMDKs
+remain unsupported. Single-disk export needs a destination with hard links.
+
 Full screen (Ctrl+Alt+Enter) keeps the console controls visible. Autofit
 requests a resolution through EmuPilot Tools and, when supported, the RFB
 server. The guest decides whether to accept it. Display scaling is saved
