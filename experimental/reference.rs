@@ -126,6 +126,28 @@ fn main() {
                 );
             }
         }
+        "clone" => {
+            use emupilot_core::{
+                host::Host,
+                vm::{Env, Vm},
+            };
+            let fields: Vec<_> = text().split('\0').collect();
+            let (expected, name, kind, snapshot) = match fields.as_slice() {
+                [id, name, kind] => (id, name, kind, None),
+                [id, name, kind, from] => (id, name, kind, Some(from.parse().unwrap())),
+                _ => panic!("Invalid clone request"),
+            };
+            let folder = std::env::current_dir().unwrap();
+            let path = folder.join("saved.ftvm");
+            let env = Env { host: Host, run_dir: folder, prefs: Default::default(), sink: Box::new(|_| {}) };
+            let vm = Vm::open(env.into(), &path).unwrap();
+            let config = vm.status().config;
+            assert_eq!(config.id.simple().to_string(), *expected);
+            match vm.clone_to(snapshot, *kind == "linked", name, path.parent().unwrap()) {
+                Ok(_) => print!("ok"),
+                Err(error) => print!("{error}"),
+            }
+        }
         "export" => {
             use emupilot_core::{
                 host::Host,

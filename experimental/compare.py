@@ -1,5 +1,6 @@
 """Run identical byte streams through the two release binaries."""
 import argparse
+import filecmp
 import base64
 import hashlib
 import json
@@ -1309,6 +1310,158 @@ ethernet1.connectionType = "bridged"
                 raise ValueError(f"Import did not reject and clean up {name}")
 
 
+def compare_clones():
+    """Clone a powered-off machine without inheriting the source disk chain."""
+    results = []
+    for program in PROGRAMS:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run(PROGRAMS[0], "create", b"", root)
+            profile = next(c for c in (json.loads(p.read_bytes()) for p in root.glob("*.ftvm"))
+                           if c["guest"] == "alpine-x64")
+            profile.update(id="b9fd7363-8341-41d8-93bb-99a972fa1787", name="Original",
+                           disks=[dict(id="disk0", bus="virtio", file="active.qcow2", independent=False),
+                                  dict(id="disk1", bus="virtio", file="other.raw", independent=True)],
+                           setup_volume="install.img", future={"opaque": 2**64 - 1})
+            profile["options"]["board"] = dict(firmware=None, identity={}, old_pc=False, all_levels=False,
+                                               acpi_tables=["table.aml", "missing.aml", "directory"],
+                                               config_files={"opt/a": "shared.bin", "opt/b": "shared.bin"})
+            saved = root / "saved.ftvm"
+            saved.write_text(json.dumps(profile))
+            key = uuid.UUID(profile["id"]).hex
+            name = "Copie 雪"
+            def clone(label, kind="full", identity=key, snapshot_id=None):
+                fields = [identity, label, kind]
+                if snapshot_id:
+                    fields.append(snapshot_id)
+                (out, err), _ = run(program, "clone", "\0".join(fields).encode(), root)
+                if err:
+                    raise ValueError(f"Clone diagnostics {err!r}")
+                return out.decode()
+
+            def img(*args):
+                return subprocess.check_output(["qemu-img", *args], cwd=root, timeout=30)
+
+            img("create", "-q", "-f", "qcow2", "base.qcow2", "4M")
+            subprocess.run(["qemu-io", "-c", "write -P 63 0 4096", "base.qcow2"], cwd=root,
+                           capture_output=True, check=True, timeout=30)
+            img("create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", "base.qcow2", "active.qcow2")
+            (root / "other.raw").write_bytes(b"independent data" * 65536)
+            (root / "saved.nvram").write_bytes(b"firmware state")
+            (root / "install.img").write_bytes(b"private setup")
+            (root / "directory").mkdir()
+            (root / "acpi").write_bytes(b"table")
+            (root / "table.aml").symlink_to("acpi")
+            with (root / "shared.bin").open("wb") as data:
+                data.seek(64 * 1024 * 1024)
+                data.write(b"tail")
+            if program == PROGRAMS[1] and clone(name, identity="0" * 32) != "The virtual machine identity changed.":
+                raise ValueError("Cloned a machine after its identity changed")
+            saved.write_text(json.dumps(dict(profile, saved_state=dict(file="state.vmsn", shared=False))))
+            if clone(name) != "Choose a snapshot to clone, or power off the virtual machine first.":
+                raise ValueError("Accepted a suspended machine")
+            saved.write_text(json.dumps(profile))
+            if clone(name, "linked") != "Choose a snapshot to clone, or power off the virtual machine first.":
+                raise ValueError("Linked clone accepted without a snapshot")
+            if clone(name) != "ok":
+                raise ValueError(f"Could not clone with {program.name}")
+            output = root / name
+            expected = {f"{name}.ftvm", f"{name}.qcow2", f"{name}-disk1.qcow2", f"{name}.nvram", "shared.bin", "table.aml"}
+            if {p.name for p in output.iterdir()} != expected:
+                raise ValueError("Clone file set differs")
+            for old, new in [("saved.nvram", f"{name}.nvram"), ("table.aml", "table.aml"), ("shared.bin", "shared.bin")]:
+                if (output / new).is_symlink() or not filecmp.cmp(root / old, output / new, shallow=False):
+                    raise ValueError("Cloned firmware or board file mismatch")
+            raw = (output / f"{name}.ftvm").read_bytes()
+            if run(PROGRAMS[0], "problems", raw, output)[0] != (b"", b""):
+                raise ValueError("Rust rejected the clone")
+            config = json.loads(raw)
+            ident = uuid.UUID(config.pop("id"))
+            if ident.version != 4 or ident.hex == key or config["name"] != name:
+                raise ValueError("Cloned machine identity was not renewed")
+            for before, after in zip(profile["nics"], config["nics"], strict=True):
+                mac = after.pop("mac")
+                if mac == before["mac"] or not re.fullmatch("52:54:00(:[0-9a-f]{2}){3}", mac):
+                    raise ValueError("Clone did not renew the network address")
+            for before, after in zip(profile["disks"], config["disks"], strict=True):
+                path = output / after["file"]
+                img("compare", "-q", before["file"], path)
+                if "backing-filename" in json.loads(img("info", "--output=json", path)):
+                    raise ValueError("Full clone still depends on its parent")
+            if clone(name) == "ok" or (output / f"{name}.ftvm").read_bytes() != raw:
+                raise ValueError("Existing clone was overwritten")
+            snap_id = "a68fa049-be43-4366-8dcf-25d8794873e6"
+            frozen = dict(profile, description="Before the change", setup_volume=None)
+            snapshot = dict(id=snap_id, name="Before", created="2025-01-01T00:00:00Z", config=frozen,
+                            disks={"disk0": "base.qcow2"}, nvram="before.nvram", clones=[])
+            state = dict(profile, snapshots=dict(current=snap_id, items=[snapshot]))
+            (root / "before.nvram").write_bytes(b"earlier firmware state")
+            saved.write_text(json.dumps(state))
+            subprocess.run(["qemu-io", "-c", "write -P 42 0 4096", "active.qcow2"], cwd=root,
+                           capture_output=True, check=True, timeout=30)
+            if clone("Gone", "full", snapshot_id="00000000-0000-0000-0000-000000000000") != "The snapshot no longer exists.":
+                raise ValueError("Missing snapshot was accepted")
+            for label, kind in [("Separate", "full"), ("Linked", "linked")]:
+                outcome = clone(label, kind, snapshot_id=snap_id)
+                if outcome != "ok":
+                    raise ValueError(f"Snapshot clone with {program.name} failed {outcome}")
+                folder = root / label
+                path = folder / f"{label}.ftvm"
+                restored = json.loads(path.read_bytes())
+                if restored["description"] != "Before the change" or restored.get("snapshots", {}).get("items"):
+                    raise ValueError("Clone did not use the selected snapshot configuration")
+                if (folder / f"{label}.nvram").read_bytes() != b"earlier firmware state":
+                    raise ValueError("Snapshot clone used current firmware state")
+                for disk, source in zip(restored["disks"], ["base.qcow2", "other.raw"], strict=True):
+                    copy = folder / disk["file"]
+                    img("compare", "-q", source, copy)
+                    base = json.loads(img("info", "--output=json", copy)).get("backing-filename")
+                    expected_base = str((root / source).resolve()) if kind == "linked" and source == "base.qcow2" else None
+                    if base != expected_base:
+                        raise ValueError(f"Incorrect backing file {base!r}, expected {expected_base!r}")
+                clones = json.loads(saved.read_bytes())["snapshots"]["items"][0].get("clones", [])
+                if clones != ([str(path.resolve())] if kind == "linked" else []):
+                    raise ValueError("Snapshot clone registration differs")
+            before_failure = saved.read_bytes()
+            (root / "other.raw").rename(root / "hidden.raw")
+            if (clone("Broken", "linked", snapshot_id=snap_id) == "ok" or (root / "Broken").exists()
+                    or saved.read_bytes() != before_failure):
+                raise ValueError("Failed linked clone left output or changed the snapshot")
+            (root / "hidden.raw").rename(root / "other.raw")
+            saved.write_text(json.dumps(profile))
+            board = profile["options"]["board"]
+            board["config_files"] = {"opt/a": "Collision.nvram"}
+            (root / "Collision.nvram").write_bytes(b"board data")
+            saved.write_text(json.dumps(profile))
+            if clone("Collision") != "ok" or (root / "Collision/Collision.nvram").read_bytes() != b"board data":
+                raise ValueError("Board file did not take precedence over copied NVRAM")
+            if (root / "collision.nvram").exists():
+                board["config_files"] = {"opt/a": "alias.nvram", "opt/b": "ALIAS.nvram"}
+                (root / "alias.nvram").write_bytes(b"aliased board data")
+                saved.write_text(json.dumps(profile))
+                if clone("Alias") != "ok" or (root / "Alias/Alias.nvram").read_bytes() != b"aliased board data":
+                    raise ValueError("Case-insensitive board file collision differs")
+                board["config_files"] = {"opt/a": "Collision.nvram"}
+                saved.write_text(json.dumps(profile))
+            if program == PROGRAMS[1]:
+                # A board file may not overwrite a disk that Blood just converted.
+                board["config_files"] = {"opt/a": "Conflict.qcow2"}
+                (root / "Conflict.qcow2").write_bytes(b"board data")
+                saved.write_text(json.dumps(profile))
+                if clone("Conflict") == "ok" or (root / "Conflict").exists():
+                    raise ValueError("Clone did not roll back after board file conflict")
+                board["config_files"] = {"opt/a": "Collision.nvram"}
+                saved.write_text(json.dumps(profile))
+            (root / "other.raw").unlink()
+            if clone("Incomplete") == "ok" or (root / "Incomplete").exists():
+                raise ValueError("Failed clone left a partial copy")
+            if json.loads(saved.read_bytes()) != profile:
+                raise ValueError("Cloning changed the source configuration")
+            results.append(config)
+    if results[0] != results[1]:
+        raise ValueError(f"Clone configuration differs from Rust {results}")
+
+
 def compare_exports():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2086,6 +2239,8 @@ def main():
         live.append("import")
         compare_exports()
         live.append("export")
+        compare_clones()
+        live.append("clone")
         compare_snapshots()
         live.extend(["snapshot", "power-off-policy"])
         results = []

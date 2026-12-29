@@ -193,7 +193,7 @@ pub fn import_appliance(spec: Appliance, parent: str, qemu: Qemu = Qemu {}) -> s
         } else {
             let ext = std.text.rfind(disk.file, ".") ?? disk.file.len()
             let source = "$folder/import-${new_uuid()?}${disk.file[ext..disk.file.len()]}"
-            extract_ova(spec.archive, disk.offset, disk.size, source)?
+            copy_file_range(spec.archive, disk.offset, disk.size, source)?
             defer cleanup(source)
             import_drive(source, temp, true, qemu)?
         }

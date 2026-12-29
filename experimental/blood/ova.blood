@@ -85,7 +85,7 @@ pub fn ova_descriptor(path: str, entries: Vec<OvaEntry>) -> str needs { std.sys.
     fail std.Malformed { at: 0 }
 }
 
-pub fn extract_ova(path: str, offset: u64, size: u64, target: str) needs { std.sys.Fs, std.sys.Stdio }
+pub fn copy_file_range(path: str, offset: u64, size: u64, target: str) needs { std.sys.Fs, std.sys.Stdio }
     fails { std.Malformed, std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move fd)

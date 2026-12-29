@@ -95,6 +95,18 @@ sparse VMDK, VDI and VHDX sources are also supported. Keep the source
 unchanged during conversion. Packed disks, external data files and split VMDKs
 remain unsupported. Single-disk export needs a destination with hard links.
 
+To make an independent copy, power off the machine, enter a **Clone name**
+below the export controls and choose **Clone**. The copy opens in a new tab
+and uses the machine destination in Preferences. It gets a new ID and MAC
+addresses. Disk layers are flattened. Firmware settings and local board files
+are copied. Snapshots, saved memory and the setup disk stay with the original.
+Linked copies require a snapshot. The comparison suite exercises full and
+linked copies from snapshots through the Blood engine. The desktop Clone row
+uses the current machine, as in Rust. The separate snapshot selection dialog
+and cloning snapshots of running machines or compressed disks remain open.
+Blood rolls back if a board file would overwrite a cloned disk. Use a
+destination that supports hard links.
+
 Full screen (Ctrl+Alt+Enter) keeps the console controls visible. Under View,
 Stretch Guest keeps the aspect ratio by default. Fill window stretches both
 axes. One pixel per pixel centers the guest and clips any excess at the edges.

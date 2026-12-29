@@ -96,6 +96,7 @@ fn machine_details(mut v: ui.View<Msg>, s: State, index: u64) {
         let width = v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 })
         hardware_view(mut v, index, m, width)
         export_view(mut v, m, index, width)
+        clone_view(mut v, s, index, width)
     }
 }
 

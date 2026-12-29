@@ -46,7 +46,7 @@ def port_units(port):
         "rfb.blood": ["keys.blood"],
         "qmp.blood": ["keys.blood", "lan.blood", "hardware.blood", "options.blood", "snapshot.blood", "monitor.blood", "runtime.blood", "rfb.blood", "devices.blood"],
         "iso.blood": ["volume.blood"],
-        "library.blood": ["discovery.blood", "configuration.blood", "export.blood", "ovf.blood"],
+        "library.blood": ["discovery.blood", "configuration.blood", "clone.blood", "export.blood", "ovf.blood"],
         "ovf.blood": ["appliance.blood", "descriptor.blood", "ova.blood", "vmx.blood", "configuration.blood", "model.blood", "snapshot.blood", "export.blood", "hardware.blood", "catalog.blood", "launch.blood", "volume.blood"],
         "image.blood": ["configuration.blood", "import.blood"],
         "settings.blood": ["binary.blood"],
