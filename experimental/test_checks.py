@@ -9,6 +9,32 @@ import toolchain
 
 
 class Checks(unittest.TestCase):
+    def test_desktop_account_order(self):
+        # Exercise the Rust selector against synthetic guest data only.
+        # compare.py also checks the exact script sent by Blood over QGA.
+        source = (Path(__file__).resolve().parents[1] / "crates/core/src/transfer.rs").read_text()
+        command = source.split('const FIND_DESKTOP: &str = r#"', 1)[1].split('"#;', 1)[0]
+        command = command.replace("/etc/passwd", "./accounts").replace("/etc/shadow", "./states")
+        command = command.replace("/root", "./admin")
+        command = 'loginctl() { printf "%s\\n" "$1" "$session"; }\n' + command
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for home in ("locked", "active", "admin"):
+                (root / home / "Desktop").mkdir(parents=True)
+            (root / "states").write_text("locked:!:0\nactive::0\n")
+            admin = "root:x:0:0::./admin:/bin/sh\n"
+            people = "locked:x:1000:1000::./locked:/bin/sh\nactive:x:1001:1001::./active:/bin/sh\n"
+            for accounts, session, chosen in [
+                (admin + people, "", "active"),
+                (admin + people, "1 1000 locked", "locked"),
+                (admin, "", "admin"),
+            ]:
+                (root / "accounts").write_text(accounts)
+                result = subprocess.run(["/bin/sh", "-c", command], cwd=root, check=True,
+                                        env={"PATH": "/usr/bin:/bin", "session": session},
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual((result.stdout, result.stderr), (f"./{chosen}/Desktop\n", ""))
+
     def test_advice_is_a_failure(self):
         report = dict(count=0, warnings=0, errors=0, advice=0, findings=[], dead={"dead_count": 0})
         self.assertTrue(diagnostics.clean("lint", report))

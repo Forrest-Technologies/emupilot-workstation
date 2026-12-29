@@ -155,6 +155,20 @@ def compare_drafts():
                     raise ValueError(f"{mode} left files after a partial qemu-img write")
 
 
+def agent_sync(conn, stream):
+    if stream.read(1) != b"\xff":
+        raise ValueError("Missing sync delimiter")
+    sync = json.loads(stream.readline(4096))
+    token = sync["arguments"]["id"]
+    if sync != {"execute": "guest-sync-delimited", "arguments": {"id": token}} or not 0 <= token < 2**32:
+        raise ValueError("Invalid sync request")
+    conn.sendall(b'partial\xff{"return":-1}\n\xff{"ret')
+    time.sleep(0.005)
+    conn.sendall(b'urn":' + str(token).encode() + b'}\n')
+    if json.loads(stream.readline(4096)) != {"execute": "guest-ping"}:
+        raise ValueError("Missing agent ping")
+
+
 def power_exchange(program, channel, mode, case="ok"):
     # Both binaries use relative paths. Keep sockaddr_un short even on macOS.
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
@@ -178,17 +192,7 @@ def power_exchange(program, channel, mode, case="ok"):
                             raise ValueError("Invalid EmuPilot Tools shutdown frame")
                         request = frame
                     else:
-                        if stream.read(1) != b"\xff":
-                            raise ValueError("Missing sync delimiter")
-                        sync = json.loads(stream.readline(4096))
-                        token = sync["arguments"]["id"]
-                        if sync != {"execute": "guest-sync-delimited", "arguments": {"id": token}} or not 0 <= token < 2**32:
-                            raise ValueError("Invalid sync request")
-                        conn.sendall(b'partial\xff{"return":-1}\n\xff{"ret')
-                        time.sleep(0.005)
-                        conn.sendall(b'urn":' + str(token).encode() + b'}\n')
-                        if json.loads(stream.readline(4096)) != {"execute": "guest-ping"}:
-                            raise ValueError("Missing agent ping")
+                        agent_sync(conn, stream)
                         if case != "timeout":
                             conn.sendall({"ok": b'{"return":{}}\n', "invalid": b'{"return":{} }broken\n',
                                           "error": b'{"error":{"desc":"refused"}}\n'}[case])
@@ -441,7 +445,175 @@ def compare_files():
         raise ValueError("File messages did not round trip through Rust Tools")
 
 
+def agent_file_session(program, scenario, desktop_script=None):
+    """Model AgentFiles in crates/core/src/remote.rs without running guest scripts."""
+    action = "download" if scenario in {"denied", "invalid-seek", "invalid-count", "timeout"} else scenario
+    if scenario == "short-write":
+        action = "folder"
+    chunk = 262144
+    data = bytes(range(256)) * 2048 + b"\x00\xffend"
+    desktop = "/home/O'Brien/My Desktop"
+    listing = ("regular file|1|1700000000|./z ü.txt\n"
+               "regular file|1|1700000000|./../escape\n"
+               "directory|4096|1700000000|./Work\n"
+               "regular file|1|1700000000|./NUL.txt\n"
+               "bad stat\nregular file|1|1700000000|./A's file\n")
+    expected = b""
+    pid = 70
+
+    def encoded(payload):
+        return base64.b64encode(payload).decode()
+
+    def request(command):
+        line = stream.readline(2 * chunk)
+        if not line:
+            raise ValueError(f"Agent {scenario} disconnected before {command}")
+        message = json.loads(line)
+        if message.get("execute") != command:
+            raise ValueError(f"Agent {scenario} expected {command}, got {message.get('execute')}")
+        return message
+
+    def reply(message, result, error=None):
+        response = {"error": {"class": "GenericError", "desc": error}} if error else {"return": result}
+        if "id" in message:
+            response["id"] = message["id"]
+        conn.sendall(json.dumps(response).encode() + b"\n")
+
+    def exchange(command, arguments, result, error=None):
+        message = request(command)
+        if message.get("arguments") != arguments:
+            raise ValueError(f"Agent {scenario} incorrect {command} arguments")
+        reply(message, result, error)
+
+    def shell(required, output="", problem=""):
+        nonlocal pid
+        message = request("guest-exec")
+        args = message["arguments"]
+        flag, script = args["arg"]
+        if (args["path"] != "/bin/sh" or flag != "-c" or args.get("capture-output") is not True
+                or not all(part in script for part in required)):
+            raise ValueError(f"Agent {scenario} expected shell fragments {required}, got {script!r}")
+        if desktop_script is not None and pid == 70 and not script.endswith(desktop_script):
+            raise ValueError("Guest desktop selection differs from Rust")
+        pid += 1
+        reply(message, {"pid": pid})
+        if pid == 71:
+            exchange("guest-exec-status", {"pid": pid}, {"exited": False})
+        status = {"exited": True, "exitcode": int(bool(problem))}
+        if output:
+            status["out-data"] = encoded(output.encode())
+        if problem:
+            status["err-data"] = encoded(problem.encode())
+        exchange("guest-exec-status", {"pid": pid}, status)
+
+    def transfer(path, upload):
+        offsets = list(range(0, len(data), chunk))
+        if not upload:
+            offsets.append(len(data))
+        for handle, offset in enumerate(offsets, 40):
+            part = data[offset:offset + chunk]
+            exchange("guest-file-open", {"path": path, "mode": "r+" if upload else "r"}, handle)
+            if scenario == "invalid-seek":
+                exchange("guest-file-seek", {"handle": handle, "offset": offset, "whence": 0}, {})
+                exchange("guest-file-close", {"handle": handle}, {})
+                return
+            exchange("guest-file-seek", {"handle": handle, "offset": offset, "whence": 0},
+                     {"position": offset, "eof": not part})
+            denied = scenario == "denied" and offset == chunk
+            if scenario == "timeout":
+                request("guest-file-read")
+                if request("guest-file-close")["arguments"] != {"handle": handle}:
+                    raise ValueError("Agent failed to release the open handle on timeout")
+                return
+            if scenario == "invalid-count":
+                exchange("guest-file-read", {"handle": handle, "count": chunk}, {"count": "invalid"})
+                exchange("guest-file-close", {"handle": handle}, {})
+                return
+            if scenario == "short-write":
+                exchange("guest-file-write", {"handle": handle, "buf-b64": encoded(part)},
+                         {"count": len(part) - 1, "eof": False})
+                exchange("guest-file-close", {"handle": handle}, {})
+                return
+            if upload:
+                exchange("guest-file-write", {"handle": handle, "buf-b64": encoded(part)},
+                         {"count": len(part), "eof": False})
+            else:
+                exchange("guest-file-read", {"handle": handle, "count": chunk},
+                         {"count": len(part), "buf-b64": encoded(part), "eof": not part},
+                         "Permission denied" if denied else None)
+            exchange("guest-file-close", {"handle": handle}, {})
+            if denied:
+                return
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as server:
+        root = Path(tmp)
+        target = root / "saved"
+        source = root / "source.bin"
+        source.write_bytes(data)
+        os.utime(source, (1700000000, 1700000000))
+        server.bind(str(root / "guest.sock"))
+        server.listen(1)
+        server.settimeout(10)
+        with subprocess.Popen([program, "agent-files"], cwd=tmp, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                proc.stdin.write(action.encode())
+                proc.stdin.close()
+                proc.stdin = None
+                conn, _ = server.accept()
+                with conn, conn.makefile("rb") as stream:
+                    conn.settimeout(10)
+                    agent_sync(conn, stream)
+                    conn.sendall(b'{"return":{}}\n')
+                    if action == "browse":
+                        shell(["XDG_DESKTOP_DIR"], desktop + "\n")
+                        shell([r"'/home/O'\''Brien/My Desktop'", "find", "%F|%s|%Y|%n"], listing)
+                        expected = "WorkA's filez ü.txt".encode()
+                    elif action == "folder":
+                        folder = ["'/data'", "find", "%F|%s|%Y|%n"]
+                        shell(["stat -L", "'/data/source.bin'"], problem="No such file or directory")
+                        shell([": > '/data/source.bin'"])
+                        transfer("/data/source.bin", True)
+                        if scenario == "short-write":
+                            shell(["rm -f '/data/source.bin'"])
+                            expected = b"The guest could not do this with '/data/source.bin'."
+                        else:
+                            shell(["touch -d @1700000000 '/data/source.bin'", "chown", "stat -c %u:%g '/data'", "'/data/source.bin'"])
+                            shell(folder, listing + f"regular file|{len(data)}|1700000000|./source.bin\n")
+                            expected = "WorkA's filesource.binz ü.txt".encode()
+                    else:
+                        shell(["stat -L", "'/data/source'"], f"regular file|{len(data)}|1700000000|/data/source\n")
+                        transfer("/data/source", False)
+                        if scenario == "timeout":
+                            expected = b"The QEMU guest agent is not responding."
+                        if scenario in {"invalid-seek", "invalid-count"}:
+                            expected = b"The guest could not do this with '/data/source'."
+                        if scenario == "denied":
+                            expected = b"The guest denies access to '/data/source'. Try again with system rights."
+                    out, err = proc.communicate(timeout=10)
+                    if out != expected or err or proc.returncode or stream.read(1):
+                        raise ValueError(f"Unexpected agent {scenario} result {out!r} {err!r}")
+                if scenario == "download":
+                    if target.read_bytes() != data or int(target.stat().st_mtime) != 1700000000:
+                        raise ValueError("Agent download contents or timestamp differ")
+                elif target.exists():
+                    raise ValueError(f"Unexpected agent {scenario} output file")
+                if list(root.glob("*.part")):
+                    raise ValueError("Agent leaked a temporary file")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+
 def compare_guest_power():
+    compare("file-routes", b"")
+    (desktop, err), _ = run(PROGRAMS[0], "desktop-script", b"", None)
+    if err or not desktop:
+        raise ValueError("Missing Rust desktop selection script")
+    agent_file_session(PROGRAMS[1], "browse", desktop.decode())
+    for scenario in ["folder", "download", "denied", "short-write", "invalid-seek", "invalid-count", "timeout"]:
+        agent_file_session(PROGRAMS[1], scenario)
     compare_files()
     compare_tools_session()
     for channel in ["agent", "tools"]:

@@ -76,7 +76,7 @@ Use the run results below to see which checks passed on this host.
 
 | Area | Evidence | Remaining work |
 |---|---|---|
-| Guest files | Rust path, name and collision comparisons. Rust decodes the simulated Tools conversations. An isolated Alpine ARM64 fixture exchanged a 524,544-byte file through QEMU with matching digests. | Test the real Windows service and native dialogs. Implement guest-agent fallback and recursive copies. |
+| Guest files | Rust path, name and collision comparisons. Rust decodes the simulated Tools conversations. Non-Windows fallback and Desktop lookup compared with Rust. Separate isolated Alpine runs returned matching 524,544-byte files through a Tools fixture and the real QEMU guest agent. | Test Windows Tools, interactive native dialogs and other guest distributions. Implement recursive copies. Guest handle release is best effort on connection loss. |
 | Guest integration | Tools greeting, clock, power and outgoing clipboard image frames. An Alpine fixture verified a private PNG digest. An Alpine guest running the QEMU agent rebooted and powered off. | Automatic clipboard sync, guest login and complete service integration. |
 | VM controls | Saved machine launch, serial QMP, RFB frames and input. Disposable VM checks cover media, adapter toggles, capture, Ctrl+Alt+Del, save rollback and startup link ordering. | Guest carrier and key behavior, display recovery, nonblocking startup, suspend, snapshots, advanced networking and power policies. |
 | Storage | Raw and QCOW2 import, disk operations, attachment and preallocation. Rust reads the packed overlay. | Independent packed storage server and compressed disks. |

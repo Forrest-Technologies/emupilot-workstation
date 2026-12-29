@@ -30,6 +30,17 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "desktop-script" => {
+            let source = include_str!("../crates/core/src/transfer.rs");
+            let (_, start) = source.split_once("const FIND_DESKTOP: &str = r#\"").unwrap();
+            print!("{}", start.split_once("\"#;").unwrap().0);
+        }
+        "file-routes" => {
+            use emupilot_machine::catalog::{Family, GUESTS};
+            for guest in GUESTS {
+                println!("{}|{}", guest.id, guest.family != Family::Windows);
+            }
+        }
         "file-names" => {
             use emupilot_core::{remote::join_guest, transfer::free_name};
             let mut fields = text().split('\0');

@@ -49,8 +49,10 @@ fn receive_frames(mut rx: std.bytes.Bytes, mut call: GuestCall) -> bool {
     found
 }
 
-pub linear struct Tools {
+pub linear struct GuestLink {
     fd: std.os.Fd,
+    agent: bool = false,
+    rpc: FileRpc = FileRpc {},
     files: Vec<std.os.Fd>,
     temporary: str = "",
     ready: bool = false,
@@ -60,14 +62,15 @@ pub linear struct Tools {
     sent: u64 = 0,
 }
 
-pub fn Tools.close(move link: Tools) needs { std.sys.Net, std.sys.Fs } {
+pub fn GuestLink.close(move link: GuestLink) needs { std.sys.Net, std.sys.Fs } {
+    link.cancel_rpc()
     link.close_file()
-    let Tools { fd, files, .. } = move link
+    let GuestLink { fd, files, .. } = move link
     files.drain_with { move file => std.sys.Fs.close_quiet(move file) }
     std.sys.Net.close_quiet(move fd)
 }
 
-pub fn Tools.sync_time(mut link: Tools) needs { std.sys.Clock } {
+pub fn GuestLink.sync_time(mut link: GuestLink) needs { std.sys.Clock } {
     let now = std.sys.Clock.wall().ns
     let secs = now / 1000000000
     let nanos = now % 1000000000
@@ -77,31 +80,31 @@ pub fn Tools.sync_time(mut link: Tools) needs { std.sys.Clock } {
     }
 }
 
-pub fn open_tools(path: str, version: str) -> Tools needs { std.sys.Unix, std.sys.Net, std.sys.Clock }
+pub fn open_tools(path: str, version: str) -> GuestLink needs { std.sys.Unix, std.sys.Net, std.sys.Clock }
     fails { std.sys.IoError } {
     let fd = std.sys.Unix.connect(path)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
-    let link = Tools { fd: move fd, files: Vec.new<std.os.Fd>() }
+    let link = GuestLink { fd: move fd, files: Vec.new<std.os.Fd>() }
     let name = std.json.encode(version)
     append_frame(mut link.tx, "{\"type\":\"hello\",\"protocol\":1,\"version\":$name}", "")
     link.sync_time()
     move link
 }
 
-pub fn Tools.power(mut link: Tools, reboot: bool) -> bool {
+pub fn GuestLink.power(mut link: GuestLink, reboot: bool) -> bool {
     if link.tx.len() >= 67112960 { return false }
     append_frame(mut link.tx, "{\"type\":\"shutdown\",\"reboot\":$reboot}", "")
     true
 }
 
-pub fn Tools.image(mut link: Tools, png: [u8]) -> bool {
+pub fn GuestLink.image(mut link: GuestLink, png: [u8]) -> bool {
     if !link.ready || png.len() > 67108864 || png.is_empty() || link.tx.len() > 4096 { return false }
     append_frame(mut link.tx, "{\"type\":\"clipboard\",\"kind\":\"image\"}", png)
     true
 }
 
-priv fn Tools.flush(mut link: Tools) needs { std.sys.Net } fails { std.sys.IoError } {
+fn GuestLink.flush(mut link: GuestLink) needs { std.sys.Net } fails { std.sys.IoError } {
     if link.sent < link.tx.len() {
         let n = try { std.sys.Net.send_from(link.fd, link.tx, link.sent)? } catch {
             err => { if err.kind is .WouldBlock { return }; fail err },
@@ -112,7 +115,7 @@ priv fn Tools.flush(mut link: Tools) needs { std.sys.Net } fails { std.sys.IoErr
     }
 }
 
-pub fn Tools.poll(mut link: Tools) needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn GuestLink.poll(mut link: GuestLink) needs { std.sys.Net } fails { std.sys.IoError } {
     // A full send buffer must not prevent us from draining guest traffic.
     link.flush()?
     for _ in 0..8 {

@@ -62,13 +62,87 @@ fn disconnect_files(mut m: Machine) {
     if interrupted { m.files.problem = "Requires a connection to EmuPilot Tools." }
 }
 
-fn poll_files(mut live: Live, mut m: Machine, generation: u64)
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    if generation != live.generation || live.tools.is_empty() || !live.tools[0].ready {
-        disconnect_files(mut m)
+@derive(Copy, Eq)
+enum FileRoute { None, Tools, Agent }
+
+priv fn file_route(tools: bool, agent: bool, guest: str) -> FileRoute {
+    if tools { return .Tools }
+    if agent && emupilot.agent_files_allowed(guest) { return .Agent }
+    .None
+}
+
+priv fn close_file_route(mut live: Live) needs { std.sys.Net, std.sys.Fs } {
+    if (try live.syncing.pop()) is .Ok(client) { client.close() }
+    if (try live.file_link.pop()) is .Ok(link) { link.close() }
+    live.file_route = .None
+}
+
+priv fn step_file_agent(mut live: Live, mut files: emupilot.Files) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if live.file_link.is_empty() {
+        if live.syncing.is_empty() {
+            let socket = live.vm.socket()
+            let client = emupilot.agent_start("$socket.qga", false) ?? { return false }
+            live.syncing.push(move client)
+        }
+        let ready = live.syncing[0].ready() ?? { return false }
+        if !ready { return true }
+        let .Ok(client) = try live.syncing.pop() else { return false }
+        live.file_link.push(client.file_link())
+    }
+    live.file_link[0].poll_files() ?? { return false }
+    files.advance(mut live.file_link[0])
+    true
+}
+
+// A native picker may outlive either service. Bind before showing the
+// dialog and discard its result if the original connection disappears.
+@derive(Copy) struct FileDisconnect { tools: bool, agent: bool }
+
+fn poll_files(mut live: Live, mut m: Machine, lost: FileDisconnect)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if files_idle(m) {
+        if live.file_route == .None { disconnect_files(mut m) }
+        close_file_route(mut live)
         return
     }
-    if m.files.step != .Idle { m.files.advance(mut live.tools[0]) }
+    if live.file_route == .None {
+        live.file_route = file_route(!live.tools.is_empty() && live.tools[0].ready, live.vm.ports.agent, m.guest)
+        if live.file_route == .None {
+            disconnect_files(mut m)
+            m.files.problem = if emupilot.agent_files_allowed(m.guest) {
+                "Neither EmuPilot Tools nor the QEMU guest agent (qemu-guest-agent) runs in the guest."
+            } else { "EmuPilot Tools is not running in the guest." }
+            return
+        }
+        if live.file_route == .Agent && !live.pending.is_empty() {
+            disconnect_files(mut m)
+            m.files.problem = "Waiting for the guest agent."
+            live.file_route = .None
+            return
+        }
+    } else if (live.file_route == .Agent && lost.agent) || (live.file_route == .Tools && lost.tools) {
+        disconnect_files(mut m)
+        m.files.problem = "The guest file connection closed."
+        close_file_route(mut live)
+        return
+    }
+    if m.picker.is_some() { return }
+    live.listed_on_agent = live.file_route == .Agent
+    if live.file_route == .Tools {
+        m.files.advance(mut live.tools[0])
+    } else if !step_file_agent(mut live, mut m.files) {
+        disconnect_files(mut m)
+        m.files.problem = "The QEMU guest agent is not responding."
+    }
+    if files_idle(m) { close_file_route(mut live) }
+}
+
+test "File access prefers Tools and never uses the agent for Windows" {
+    assert file_route(true, true, "alpine-arm64") == .Tools
+    assert file_route(false, true, "alpine-arm64") == .Agent
+    assert file_route(false, true, "windows-xp") == .None
+    assert file_route(false, false, "alpine-arm64") == .None
 }
 
 fn files_view(mut v: ui.View<Msg>, s: State, index: u64) {
@@ -77,7 +151,7 @@ fn files_view(mut v: ui.View<Msg>, s: State, index: u64) {
     let _ = controls(mut v, s, index, false)
     v.rect("machine-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
     text(mut v, "Guest files", 18.0, TEXT, ui.FACE_BOLD)
-    text(mut v, "Requires EmuPilot Tools.", 15.0, DIM, ui.FACE_REGULAR)
+    text(mut v, "Requires EmuPilot Tools or a connected guest agent.", 15.0, DIM, ui.FACE_REGULAR)
     let files = m.files
     let width = v.width() - 16.0 - (if s.sidebar { s.panel } else { 0.0 })
     let widths: Vec<f32> = [v.measure_text("Desktop", ui.Font.sized(15.0, ui.FACE_REGULAR)) + 10.0,

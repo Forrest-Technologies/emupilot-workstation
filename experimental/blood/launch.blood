@@ -31,7 +31,7 @@ priv fn disk_format(path: str) -> str {
     "qcow2"
 }
 
-priv fn guest_fields(id: str, arm: bool) -> Vec<str> {
+fn guest_fields(id: str, arm: bool) -> Vec<str> {
     let fallback = if arm { "other-arm64" } else { "other-x64" }
     let found = Vec.new<str>()
     for profile in catalog() {

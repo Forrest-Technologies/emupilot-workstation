@@ -8,13 +8,20 @@ linear struct Live {
     asked: bool = false,
     display_lost: Option<u64> = .None,
     pending: Vec<emupilot.Agent>,
-    tools: Vec<emupilot.Tools>,
+    tools: Vec<emupilot.GuestLink>,
+    syncing: Vec<emupilot.Agent>,
+    file_link: Vec<emupilot.GuestLink>,
+    file_route: FileRoute = .None,
+    listed_on_agent: bool = false,
+    agent_generation: u64 = 0,
     next_probe: u64 = 0,
     generation: u64 = 0,
 }
 
 fn Live.close(move live: Live) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
-    let Live { vm, display, pending, tools, .. } = move live
+    let Live { vm, display, pending, tools, syncing, file_link, .. } = move live
+    syncing.drain_with { move agent => agent.close() }
+    file_link.drain_with { move link => link.close() }
     tools.drain_with { move link => link.close() }
     pending.drain_with { move agent => agent.close() }
     display.close()
@@ -44,7 +51,8 @@ priv fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
                 state.status = "QEMU could not start the guest."
                 return
             }
-            sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>(), tools: Vec.new<emupilot.Tools>() })
+            sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>(), tools: Vec.new<emupilot.GuestLink>(),
+                syncing: Vec.new<emupilot.Agent>(), file_link: Vec.new<emupilot.GuestLink>() })
             state.machines[index].power = .Running
         },
     }
@@ -78,7 +86,7 @@ priv fn fallback(mut live: Live, reboot: bool) -> str {
 
 priv fn request_power(mut live: Live, reboot: bool) -> str
     needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random } {
-    if !live.pending.is_empty() { return "Waiting for the guest agent." }
+    if !live.pending.is_empty() || live.file_route == .Agent { return "Waiting for the guest agent." }
     let (tools, agent) = live.vm.guest_ports() ?? (false, false)
     let prefix = live.vm.socket()
     if tools && !live.tools.is_empty() && live.tools[0].power(reboot) {
@@ -220,9 +228,14 @@ fn step_machines(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut state: State, 
         }
         let generation = sessions[i].generation
         let enabled = poll_tools(mut sessions[i])
-        if !files_idle(state.machines[index]) || !state.machines[index].files.folder.is_empty() &&
-            (generation != sessions[i].generation || sessions[i].tools.is_empty()) {
-            poll_files(mut sessions[i], mut state.machines[index], generation)
+        let lost_tools = generation != sessions[i].generation || sessions[i].tools.is_empty()
+        let ports = sessions[i].vm.ports
+        let lost_agent = sessions[i].agent_generation != ports.agent_generation || !ports.agent
+        sessions[i].agent_generation = ports.agent_generation
+        let stale = if sessions[i].listed_on_agent { lost_agent } else { lost_tools }
+        if !files_idle(state.machines[index]) || sessions[i].file_route != .None ||
+            (!state.machines[index].files.folder.is_empty() && stale) {
+            poll_files(mut sessions[i], mut state.machines[index], FileDisconnect { tools: lost_tools, agent: lost_agent })
             if files_idle(state.machines[index]) {
                 let problem = state.machines[index].files.problem
                 if !problem.is_empty() { state.status = "${state.machines[index].name}: $problem" }

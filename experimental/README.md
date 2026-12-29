@@ -50,10 +50,12 @@ machine file. Disconnected adapters start with the link down before guest
 execution. Send clipboard image to guest becomes available when the guest
 greets the workstation over EmuPilot Tools and sharing is enabled. Only an
 explicit click requests an image from the Mac pasteboard. Files browses guest folders
-through EmuPilot Tools. Sending from Devices chooses available names on the
+through EmuPilot Tools. On non-Windows guests it falls back to the QEMU guest
+agent, which runs file operations with system privileges. A transfer stays on
+its selected connection. Sending from Devices chooses available names on the
 guest Desktop. Sending from Files can overwrite files in the selected guest
 folder. Save as requires a new host filename. The preview transfers regular
-files only. Recursive folders, QEMU guest-agent file access and automatic
+files only. Recursive folders and automatic
 clipboard synchronization are pending.
 Release captured input with Ctrl+Alt. Run in Background keeps the workstation
 process responsible for QEMU. There is no recovery after losing that process.
@@ -201,6 +203,15 @@ Each CI host publishes its own gap analysis in the job summary.
   the guest Desktop, checked the uploaded 524,544-byte file by SHA-256 and
   returned it. The saved file matched byte for byte. This fixture exercised
   the guest channel independently of the Windows service.
+- Eight simulated QEMU guest-agent sessions cover desktop browsing, binary
+  uploads and downloads, denied reads, short writes, malformed replies and
+  timeout cleanup. The suite compares the Desktop lookup script with Rust
+  and checks guest-family routing across all profiles. Release of an open
+  guest handle is best effort if the transport breaks. An instrumented Mac
+  run transferred a 524,544-byte file both ways through a real QEMU guest
+  agent inside a network-isolated Alpine ARM64 VM. The returned file matched
+  byte for byte. Delayed picker substitutes exercised workstation polling
+  during selection. Interactive native file dialogs remain unverified.
 - An instrumented macOS Metal run booted an isolated Alpine ARM64 guest to
   its login prompt. Its cloud-init seed passed the bundled schema. With no
   network, package installation failed and guest tools were unavailable.

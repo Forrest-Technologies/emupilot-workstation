@@ -7,6 +7,7 @@ pub struct Ports {
     tools: bool = false,
     agent: bool = false,
     generation: u64 = 0,
+    agent_generation: u64 = 0,
 }
 
 fn Ports.event(mut ports: Ports, msg: std.json.Cursor) fails { std.json.Bad } {
@@ -21,7 +22,7 @@ fn Ports.event(mut ports: Ports, msg: std.json.Cursor) fails { std.json.Bad } {
     let open = data.field("open")?.as_bool()?
     match data.field("id")?.as_str()? {
         "tools-port" => { ports.tools = open; ports.generation += 1 },
-        "qga-port" => ports.agent = open,
+        "qga-port" => { ports.agent = open; ports.agent_generation += 1 },
         _ => {},
     }
 }
