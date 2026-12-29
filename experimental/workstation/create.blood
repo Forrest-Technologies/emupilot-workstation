@@ -27,6 +27,25 @@ pub struct NumberEdit {
     value: str,
 }
 
+priv fn number_bounds(s: State, control: u64) -> (u64, u64) {
+    let low = if control == 1 { 64u64 } else { 1u64 }
+    let high = match control { 0 => std.num.max(1, s.cpus), 1 => std.num.max(512, s.max_memory), _ => 2048u64 }
+    (low, high)
+}
+
+// egui integer fields step by one, including logarithmic sliders. Read
+// the draft on dispatch so consecutive key events accumulate before paint.
+fn step_number(mut s: State, control: u64, up: bool) {
+    if s.page != .Create || s.busy || control > 2 { return }
+    let current = match control { 0 => s.draft.cores, 1 => s.draft.memory, _ => s.draft.gib }
+    let (low, high) = number_bounds(s, control)
+    let bounded = std.num.max(low, std.num.min(high, current))
+    let next = if up && bounded < high { bounded + 1 }
+               else if !up && bounded > low { bounded - 1 } else { bounded }
+    edit(mut s, control, "$next")
+    s.number = .None
+}
+
 // Keep partial entry separate from the bounded values used for creation.
 fn type_number(mut s: State, control: u64, move value: str) {
     if s.page != .Create || control > 2 || s.busy { return }
@@ -40,8 +59,7 @@ fn type_number(mut s: State, control: u64, move value: str) {
     }
     let parsed: Option<f64> = try std.num.parse_f64(cleaned)
     if parsed is .Some(num) && !std.f64.is_nan(num) {
-        let low = if control == 1 { 64u64 } else { 1u64 }
-        let high = match control { 0 => std.num.max(1, s.cpus), 1 => std.num.max(512, s.max_memory), _ => 2048u64 }
+        let (low, high) = number_bounds(s, control)
         let bounded = if num <= low.to_f64() { low } else if num >= high.to_f64() { high }
             else { std.f64.round(num).to_u64() }
         edit(mut s, control, "$bounded")
@@ -321,6 +339,8 @@ priv fn slider(mut v: ui.View<Msg>, number: Option<NumberEdit>, label: str, cont
         v.field("value", label, shown, ui.FieldSpec { w: .Fixed(width), h: .Fixed(28.0), style }) { move value =>
             Msg.Number { control, value: move value }
         }
+        v.on_key(.Up, ui.Mods {}, .StepNumber { control, up: true })
+        v.on_key(.Down, ui.Mods {}, .StepNumber { control, up: false })
         v.on_key(.Enter, ui.Mods {}, .EndNumber { control, clear: true })
         v.on_key(.Escape, ui.Mods {}, .EndNumber { control, clear: true })
         v.on_input { move e =>
@@ -454,6 +474,12 @@ test "Create controls respond in workstation order and reject invalid names" {
     scene.input_with(mut state, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
     scene.input_with(mut state, .Commit { text: "4" }, draw, dispatch)
     assert state.draft.cores == 4
+    scene.input_with(mut state, .Key { key: .Up }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Up }, draw, dispatch)
+    assert state.draft.cores == 6
+    let _ = scene.step_with(state, mut window, font, draw)
+    scene.input_with(mut state, .Key { key: .Down }, draw, dispatch)
+    scene.input_with(mut state, .Key { key: .Down }, draw, dispatch)
     scene.input_with(mut state, .Key { key: .Escape }, draw, dispatch)
     assert state.draft.cores == 4 && state.number.is_none()
     let _ = scene.step_with(state, mut window, font, draw)
@@ -465,12 +491,21 @@ test "Create controls respond in workstation order and reject invalid names" {
     scene.input_with(mut state, .Commit { text: "024" }, draw, dispatch)
     scene.input_with(mut state, .Key { key: .Enter }, draw, dispatch)
     assert state.draft.memory == 1024 && state.number.is_none()
+    type_number(mut state, 1, "64")
+    step_number(mut state, 1, false)
+    assert state.draft.memory == 64 && state.number.is_none()
+    step_number(mut state, 1, true)
+    assert state.draft.memory == 65
     let _ = scene.step_with(state, mut window, font, draw)
     scene.input_with(mut state, .Down { x: 133.0, y: 219.0 }, draw, dispatch)
     scene.input_with(mut state, .Up { x: 133.0, y: 219.0 }, draw, dispatch)
     scene.input_with(mut state, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, dispatch)
     scene.input_with(mut state, .Commit { text: "9999" }, draw, dispatch)
     assert state.draft.gib == 2048
+    scene.input_with(mut state, .Key { key: .Up }, draw, dispatch)
+    assert state.draft.gib == 2048
+    scene.input_with(mut state, .Key { key: .Down }, draw, dispatch)
+    assert state.draft.gib == 2047
     let _ = scene.step_with(state, mut window, font, draw)
     scene.input_with(mut state, .Down { x: 30.0, y: 288.0 }, draw, dispatch)
     scene.input_with(mut state, .Up { x: 30.0, y: 288.0 }, draw, dispatch)

@@ -18,7 +18,7 @@ pub enum Msg {
     Devices { index: u64, x: f32, y: f32 }, DeviceAction { index: u64, action: DeviceAction },
     Power { index: u64, op: Operation },
     PollCreation, Ready, User { value: str }, Password { value: str }, PasswordEdit { action: PasswordAction, extend: bool }, PasswordFocus { active: bool },
-    Number { control: u64, value: str }, EndNumber { control: u64, clear: bool },
+    StepNumber { control: u64, up: bool }, Number { control: u64, value: str }, EndNumber { control: u64, clear: bool },
     DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
     Install, Media { path: str, suggestion: Option<u64> }, Submit, Failed { reason: str },
     Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
@@ -521,6 +521,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .DraftName { value } => s.draft.name = move value,
         .Number { control, value } => type_number(mut s, control, move value),
+        .StepNumber { control, up } => step_number(mut s, control, up),
         .EndNumber { .. } => {},
         .Change { control, value } => {
             if control <= 2 { s.number = .None }
