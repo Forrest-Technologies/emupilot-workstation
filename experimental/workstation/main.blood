@@ -30,7 +30,7 @@ pub enum Msg {
     ChooseQemu, QemuFolder { path: str, status: str },
     ChooseMachineFolder, MachineFolder { path: str },
     Refresh, Refreshed { items: Vec<Machine> }, Quit, SaveFailed, Reopen { value: bool }, PickerFailed, Choose { folder: bool }, Chosen { folder: bool, items: Vec<Machine> },
-    CopyAgent, AgentEnabled { value: bool }, AgentRule { index: u64, value: emupilot.Permission },
+    AnswerAgent { ticket: u64, allow: bool }, CopyAgent, AgentEnabled { value: bool }, AgentRule { index: u64, value: emupilot.Permission },
     Home, Create, Agents, Settings, Open { index: u64 }, Close { index: u64 },
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
@@ -38,6 +38,9 @@ pub enum Msg {
 @derive(Copy, Eq) pub enum Page { Networks, MachineSettings, Home, Create, Machine, Snapshots, Inspector, Files, Agents, Settings }
 pub struct State {
     agent_config: str = "",
+    permissions_epoch: u64 = 0,
+    question: Option<AgentRequest> = .None,
+    response: Option<(u64, bool)> = .None,
     copy_agent: bool = false,
     listening: bool = false,
     agents: emupilot.Agents = emupilot.Agents {},
@@ -368,6 +371,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         if s.popup is .Some((index, x, y)) { device_popup(mut v, s, index, x, y) }
         if s.review is .Some(r) { review_view(mut v, r) }
         if s.decision is .Some(decision) { confirmation(mut v, s, decision) }
+        if can_ask(s) && s.question is .Some(q) { agent_dialog(mut v, q) }
     }
 }
 
@@ -381,6 +385,13 @@ fn select(mut s: State, next: Option<u64>) {
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .AnswerAgent { ticket, allow } {
+        if can_ask(s) && s.question is .Some(q) && q.ticket == ticket && s.response.is_none() {
+            s.response = .Some((ticket, allow))
+        }
+        return
+    }
+    if can_ask(s) && s.question.is_some() && !(msg is .Quit) { return }
     if msg is .EndNumber { control, clear } {
         if s.number is .Some(n) && n.control == control { s.number = .None }
         if clear { cmds.focus(ui.Id.none()) }
@@ -588,9 +599,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         },
         .SaveFailed => s.status = "Could not save workspace. Check folder permissions and available space.",
+        .AnswerAgent { .. } => {},
         .CopyAgent => { s.copy_agent = true },
-        .AgentEnabled { value } => { s.agents.enabled = value; s.save_preferences = true },
+        .AgentEnabled { value } => { s.permissions_epoch += 1; s.agents.enabled = value; s.save_preferences = true },
         .AgentRule { index, value } => {
+            s.permissions_epoch += 1
             match index {
                 0 => { s.agents.operate = value }, 1 => { s.agents.hardware = value },
                 2 => { s.agents.create = value }, _ => { s.agents.delete = value },
@@ -818,7 +831,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         state.storing = false
                     }
                     step_machines(mut runner, mut state, mut sessions)
-                    if !bridges.is_empty() { bridges[0].step(state) }
+                    if !bridges.is_empty() && bridges[0].step(mut state) { runner.invalidate(MAIN) }
                     if state.copy_agent {
                         state.copy_agent = false
                         let _ = runner.with_window(MAIN) { mut window =>

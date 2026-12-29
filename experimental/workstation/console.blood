@@ -52,7 +52,7 @@ fn guest_focus() -> ui.Id {
 }
 
 fn can_capture(s: State) -> bool {
-    !s.console.image.is_none() && s.popup.is_none() && s.menu.is_none() && s.decision.is_none() &&
+    s.question.is_none() && !s.console.image.is_none() && s.popup.is_none() && s.menu.is_none() && s.decision.is_none() &&
         s.review.is_none() && !s.busy && !s.picking && !s.hide && !s.closing && s.close_after_stop.is_none()
 }
 

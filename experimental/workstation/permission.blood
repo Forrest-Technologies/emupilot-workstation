@@ -1,0 +1,190 @@
+namespace workstation
+
+struct AgentRequest {
+    ticket: u64,
+    generation: u64,
+    caller: str,
+    machine: str,
+    name: str,
+    path: str,
+    uri: str,
+    rpc_id: str,
+    until: u64,
+}
+
+struct Conversation {
+    caller: str = "An agent",
+    question: Option<AgentRequest> = .None,
+    notice: str = "",
+}
+
+fn introduce(mut client: Conversation, info: std.json.Cursor) {
+    let name = info.str_or("title", info.str_or("name", "") ?? "") ?? ""
+    let visible = ""
+    let offset: u64 = 0
+    let count: u64 = 0
+    while offset < name.len() && count < 60 {
+        let code = std.text.scalar_at(name, offset)
+        offset += std.text.scalar_len(name.byte(offset))
+        if code < 32 || (code >= 127 && code < 160) || code == 1564 ||
+            (code >= 8203 && code <= 8207) || (code >= 8232 && code <= 8238) ||
+            (code >= 8294 && code <= 8297) { continue }
+        std.text.push_scalar(mut visible, code)
+        count += 1
+    }
+    if !visible.trim().is_empty() { client.caller = visible.trim().clone() }
+}
+
+fn can_ask(s: State) -> bool {
+    s.decision.is_none() && s.review.is_none() && s.importing.is_none() && !s.busy && !s.closing &&
+        !s.hide && !s.picking && s.close_after_stop.is_none()
+}
+
+fn agent_dialog(mut v: ui.View<Msg>, q: AgentRequest) {
+    v.rect("agent-shield", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x10090e, 0.65)) }) })
+    v.col("agent-center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("permission", ui.Box { w: .Fixed(460.0), gap: 8.0, pad: ui.Insets.all(10.0), style: fill(mut v, PANEL) }) { mut v =>
+            text(mut v, "Agent permission", 18.0, TEXT, ui.FACE_BOLD)
+            text(mut v, "Requested by ${q.caller}", 15.0, TEXT, ui.FACE_REGULAR)
+            text(mut v, "Read the machine summary for ${q.name}", 15.0, TEXT, ui.FACE_BOLD)
+            v.row("response", ui.Box { gap: 8.0 }) { mut v =>
+                button(mut v, "Deny", false, .AnswerAgent { ticket: q.ticket, allow: false })
+                button(mut v, "Allow once", false, .AnswerAgent { ticket: q.ticket, allow: true })
+            }
+        }
+    }
+}
+
+priv fn ascii_fold(value: str) -> str {
+    let folded = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let c = std.text.scalar_at(value, i)
+        std.text.push_scalar(mut folded, if c >= 65 && c <= 90 { c + 32 } else { c })
+        i += std.text.scalar_len(value.byte(i))
+    }
+    folded
+}
+
+fn resolve_agent_vm(s: State, label: str) -> Result<u64, str> {
+    let name = label.trim()
+    let key = ascii_fold(name)
+    let all = Vec.new<str>()
+    let live = Vec.new<str>()
+    let found: Option<u64> = .None
+    let multiple = false
+    let last: u64 = 0
+    let running: u64 = 0
+    for i in 0..s.machines.len() {
+        let m = s.machines[i]
+        if s.agents.decide(.Operate, m.id) == .Deny { continue }
+        if mcp_uuid(emupilot.machine_key(m.id)) == key { return .Ok(i) }
+        all.push("'${m.name}'")
+        last = i
+        if m.power.is_live() { live.push("'${m.name}'"); running = i }
+        if ascii_fold(m.name) == key {
+            if found.is_some() { multiple = true }
+            found = .Some(i)
+        }
+    }
+    if all.is_empty() { return .Err("There is no virtual machine yet. Make one with create_vm.") }
+    let list = std.text.join(all, ", ")
+    if name.is_empty() {
+        if live.len() == 1 { return .Ok(running) }
+        if live.len() > 1 {
+            let names = std.text.join(live, ", ")
+            return .Err("Several virtual machines are running. Name one in `vm`: $names.")
+        }
+        if all.len() == 1 { return .Ok(last) }
+        return .Err("No virtual machine is running. Name the one you mean in `vm`: $list.")
+    }
+    if multiple { return .Err("Several virtual machines are named '$name'. Use the id from list_vms.") }
+    if found is .Some(index) { return .Ok(index) }
+    .Err("There is no virtual machine '$name'. There are $list.")
+}
+
+fn read_error(id: str, uri: str, reason: str) -> str {
+    mcp_error(id, -32602, reason, ",\"data\":{\"uri\":${std.json.encode(uri)}}")
+}
+
+fn answer_read(s: State, mut client: Conversation, q: AgentRequest, granted: bool) -> str {
+    if granted && q.generation == s.permissions_epoch && s.agents.decide(.Operate, q.machine) != .Deny {
+        for m in s.machines {
+            if m.id == q.machine && m.path == q.path && m.name == q.name {
+                let payload = std.json.encode(mcp_summary(m, emupilot.catalog()))
+                client.notice = "${q.caller} · ${q.name} · Looking at it"
+                return mcp_complete(q.rpc_id, "\"contents\":[{\"uri\":${std.json.encode(q.uri)},\"mimeType\":\"application/json\",\"text\":$payload}],\"ttlMs\":0,\"cacheScope\":\"private\"")
+            }
+        }
+    }
+    read_error(q.rpc_id, q.uri, "Permission was not granted.")
+}
+
+fn request_read(s: State, mut client: Conversation, id: str, uri: str) -> str {
+    if !s.agents.enabled {
+        return read_error(id, uri, "The user has turned off the use of virtual machines by agents, in the preferences of EmuPilot Workstation.")
+    }
+    if !uri.starts_with("vm://") || uri[5..uri.len()].contains("/") {
+        return read_error(id, uri, "There is nothing at '$uri'.")
+    }
+    let i = match resolve_agent_vm(s, uri[5..uri.len()]) {
+        .Ok(i) => i,
+        .Err(reason) => { return read_error(id, uri, reason) },
+    }
+    let m = s.machines[i]
+    let q = AgentRequest { ticket: 0, generation: s.permissions_epoch, caller: client.caller.clone(), machine: m.id.clone(), name: m.name.clone(),
+        path: m.path.clone(), uri: uri.clone(), rpc_id: id.clone(), until: 0 }
+    if s.agents.decide(.Operate, m.id) == .Ask {
+        client.question = .Some(move q)
+        return ""
+    }
+    answer_read(s, mut client, q, true)
+}
+
+test "Allow once is scoped to the requesting machine, connection and ticket" {
+    let s = State {}
+    let id = "00000000000000000000000000000001"
+    s.machines.push(Machine { id: id.clone(), name: "Studio", path: "/one", status: "", guest: "other" })
+    let c = Conversation {}
+    let _ = mcp_dispatch(s, mut c, r#"{"method":"initialize","id":1,"params":{"clientInfo":{"name":"  Test\n app "}}}"#)?
+    assert c.caller == "Test app"
+    let call = r#"{"id":"r","method":"resources/read","params":{"uri":"vm://studio"}}"#
+    assert mcp_dispatch(s, mut c, call)?.is_empty()
+    let .Some(q) = c.question.take() else { assert false; return }
+    q.ticket = 44
+    s.question = .Some(q.clone())
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .AnswerAgent { ticket: 43, allow: true }, mut cmds)
+    assert s.response.is_none()
+    on(mut s, .AnswerAgent { ticket: 44, allow: true }, mut cmds)
+    let .Some((ticket, allow)) = s.response else { assert false; return }
+    assert ticket == 44 && allow
+    assert answer_read(s, mut c, q, allow).contains("contents")
+    assert mcp_dispatch(s, mut c, call)?.is_empty()
+    assert c.question.is_some()
+    assert !answer_read(s, mut c, q, false).contains("contents")
+    s.permissions_epoch += 1
+    assert !answer_read(s, mut c, q, true).contains("contents")
+    s.permissions_epoch = q.generation
+    s.machines[0].path = "/replacement"
+    assert !answer_read(s, mut c, q, true).contains("contents")
+    s.machines[0].path = "/one"
+    s.agents.remember(.Operate, id, .Deny)
+    assert !answer_read(s, mut c, q, true).contains("contents")
+    s.question = .None
+    let fresh = Conversation {}
+    let reply = mcp_dispatch(s, mut fresh, call)?
+    assert fresh.question.is_none() && reply.contains("-32602")
+}
+
+test "Name and UUID resolution considers only visible machines" {
+    let s = State {}
+    let id = "00000000000000000000000000000001"
+    s.machines.push(Machine { id: id.clone(), name: "Studio", path: "/one", status: "" })
+    s.machines.push(Machine { id: "00000000000000000000000000000002", name: "studio", path: "/two", status: "", power: .Paused })
+    assert resolve_agent_vm(s, "STUDIO").is_err()
+    assert (match resolve_agent_vm(s, "00000000-0000-0000-0000-000000000001") { .Ok(index) => index, .Err(_) => 99 }) == 0
+    assert (match resolve_agent_vm(s, "") { .Ok(index) => index, .Err(_) => 99 }) == 1
+    s.agents.remember(.Operate, id, .Deny)
+    assert (match resolve_agent_vm(s, "studio") { .Ok(index) => index, .Err(_) => 99 }) == 1
+}

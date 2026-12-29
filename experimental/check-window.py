@@ -290,10 +290,12 @@ def check_agents(program, source, reference=None):
         env = {**os.environ, "EMUPILOT_BLOOD_HOME": str(home), "EMUPILOT_BLOOD_LIBRARY": str(library)}
         path = Path(f"/tmp/ep-blood-{os.geteuid()}") / f"mcp-{hashlib.sha256(os.fsencode(home)).hexdigest()[:32]}.sock"
         prefs = home / ".blood-preferences.json"
-        for enabled in (True, False):
-            rules = {"enabled": enabled, "machines": {machines[1]["id"]: {"operate": "deny"}}}
+        for enabled, policy in [(True, "allow"), (True, "ask"), (False, "allow")]:
+            rules = {"enabled": enabled, "operate": policy, "machines": {machines[1]["id"]: {"operate": "deny"}}}
             prefs.write_text(json.dumps({"agents": rules}))
-            cmd = [program, "--headless-render", home / "test.png", "--frames", "120000"]
+            # Vulkan waits between frames, while Metal drains simulated frames immediately.
+            frames = "120000" if sys.platform == "darwin" else "1200"
+            cmd = [program, "--headless-render", home / "test.png", "--frames", frames]
             with subprocess.Popen(cmd, cwd=home, env=env, stdin=subprocess.DEVNULL) as desktop:
                 try:
                     until = time.monotonic() + 15
@@ -317,9 +319,28 @@ def check_agents(program, source, reference=None):
                     messages = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
                                 {"method": "notifications/initialized"},
                                 {"id": 2, "method": "tools/call", "params": {"name": "list_vms"}}]
+                    read = {"id": 4, "method": "resources/read", "params": {"uri": "vm://"+machines[0]["id"]}}
+                    if enabled and policy == "ask":
+                        with socket.socket(socket.AF_UNIX) as client:
+                            client.settimeout(5)
+                            client.connect(str(path))
+                            cancel = {"method": "notifications/cancelled", "params": {"requestId": 4}}
+                            client.sendall((json.dumps(read)+"\n"+json.dumps(cancel)+"\n").encode())
+                            with client.makefile("rb") as pending:
+                                rejection = json.loads(pending.readline())
+                            if "error" not in rejection or "contents" in rejection:
+                                raise ValueError("Canceled request released a summary")
+                    else:
+                        messages.append(read)
                     reply = subprocess.run([program, "mcp"], cwd=home, env=env, check=True, timeout=10,
                                            input="".join(json.dumps(m)+"\n" for m in messages), capture_output=True, text=True)
-                    hello, listing = [json.loads(line)["result"] for line in reply.stdout.splitlines()]
+                    answers = [json.loads(line) for line in reply.stdout.splitlines()]
+                    hello, listing = [row["result"] for row in answers[:2]]
+                    if enabled and policy == "allow":
+                        if json.loads(answers[2]["result"]["contents"][0]["text"])["id"] != machines[0]["id"]:
+                            raise ValueError("Wrong machine in MCP summary")
+                    if not enabled and "error" not in answers[2]:
+                        raise ValueError("Disabled MCP exposed a summary")
                     if reply.stderr or hello["protocolVersion"] != "2024-11-05" or listing["isError"] == enabled:
                         raise ValueError("Bad MCP initialize or list_vms")
                     if enabled:
@@ -330,7 +351,15 @@ def check_agents(program, source, reference=None):
                         queries = messages + [{"id": 3, "method": "resources/list"}]
                         output = subprocess.check_output([reference, "agent-inventory"], cwd=library, timeout=10,
                             input=json.dumps({"messages": queries, "agents": rules}).encode())
-                        original = [json.loads(line)["result"] for line in output.splitlines()]
+                        originals = [json.loads(line) for line in output.splitlines()]
+                        if len(answers) == 3:
+                            if enabled:
+                                for entry in [answers[2], originals[2]]:
+                                    obj = entry["result"]["contents"][0]
+                                    obj["text"] = json.loads(obj["text"])
+                            if answers[2] != originals[2]:
+                                raise ValueError(f"MCP summary differs from Rust: {answers[2]} vs {originals[2]}")
+                        original = [row["result"] for row in [originals[0], originals[1], originals[-1]]]
                         if original[0]["protocolVersion"] != hello["protocolVersion"] or original[0]["capabilities"] != hello["capabilities"]:
                             raise ValueError("MCP handshake differs from Rust")
                         if original[2]["resources"] != c["result"]["resources"]:

@@ -8,6 +8,10 @@ linear struct AgentClient {
     input: std.bytes.Bytes = std.bytes.Bytes.new(),
     output: std.bytes.Bytes = std.bytes.Bytes.new(),
     scanned: u64 = 0,
+    checked: u64 = 0,
+    start: u64 = 0,
+    conversation: Conversation = Conversation {},
+    generation: u64 = 0,
 }
 
 fn AgentClient.close(move c: AgentClient) needs { std.sys.Net } {
@@ -20,6 +24,7 @@ linear struct Bridge {
     guard: std.sys.Fs.Lock,
     listener: std.os.Fd,
     clients: Vec<AgentClient> = [],
+    serial: u64 = 0,
 }
 
 fn Bridge.close(move b: Bridge) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
@@ -63,7 +68,56 @@ fn listen_agents(path: str) -> Option<Bridge> needs { std.sys.Fs, std.sys.Net, s
     .Some(Bridge { path: path.clone(), guard: move guard, listener: move listener })
 }
 
-priv fn service_client(mut c: AgentClient, s: State) -> bool needs { std.sys.Net } {
+priv fn matching_id(a: std.json.Cursor, expected: str) -> bool fails { std.json.Bad, std.Malformed } {
+    if a.raw()?[0] == 34 && expected.starts_with("\"") {
+        return a.as_str()? == std.json.Cursor.new(expected).as_str()?
+    }
+    std.text.from_utf8_slice(a.raw()?)? == expected
+}
+
+priv fn cancels_request(line: [u8], expected: str) -> bool fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(line)
+    if root.get_field("id")? is .Some(other) { return matching_id(other, expected)? }
+    if root.str_or("method", "")? != "notifications/cancelled" { return false }
+    matching_id(root.field("params")?.field("requestId")?, expected)?
+}
+
+priv fn service_client(mut c: AgentClient, s: State, now: u64) -> bool needs { std.sys.Net } {
+    if c.output.len() > 0 && c.generation != s.permissions_epoch { return false }
+    if c.conversation.question is .Some(pending) {
+        // Read without blocking while the user decides. A disconnected caller
+        // cannot use a later answer, even if its file descriptor is reused.
+        if c.input.len() >= LINE_LIMIT { return false }
+        match try std.sys.Net.recv_upto(c.fd, mut c.input, 16384) {
+            .Err(err) => if !(err.kind is .WouldBlock) { return false },
+            .Ok(n) => if n == 0 { return false },
+        }
+        let cancelled = false
+        while c.checked < c.input.len() {
+            if c.input.view_of()[c.checked] == 10 {
+                let line = c.input.view_of()[c.start..c.checked]
+                if (cancels_request(line, pending.rpc_id) ?? false) { cancelled = true; break }
+                c.start = c.checked + 1
+            }
+            c.checked += 1
+        }
+        let permitted = !cancelled && pending.generation == s.permissions_epoch &&
+            s.agents.decide(.Operate, pending.machine) != .Deny && now < pending.until
+        let yes = false
+        if permitted {
+            let .Some((ticket, allow)) = s.response else { return true }
+            if ticket != pending.ticket { return true }
+            yes = allow
+        }
+        let .Some(q) = c.conversation.question.take() else { return false }
+        c.start = 0
+        c.checked = 0
+        let result = answer_read(s, mut c.conversation, q, yes)
+        if result.len() > 8388608 { return false }
+        c.output.push_bytes(result)
+        c.output.push_bytes("\n")
+        c.generation = s.permissions_epoch
+    }
     if c.output.len() > 0 {
         match try std.sys.Net.send_from(c.fd, c.output, 0) {
             .Err(err) => { return err.kind is .WouldBlock },
@@ -89,7 +143,8 @@ priv fn service_client(mut c: AgentClient, s: State) -> bool needs { std.sys.Net
         if line[i] != 32 && line[i] != 13 && line[i] != 9 { break false }
     } else { true }
     if !blank {
-        let reply = answer_agent(s, line)
+        let reply = mcp_dispatch(s, mut c.conversation, line) ?? mcp_error("null", -32700, "This is not JSON.")
+        c.generation = s.permissions_epoch
         if reply.len() > 8388608 { return false }
         if !reply.is_empty() { c.output.push_bytes(reply); c.output.push_bytes("\n") }
     }
@@ -98,7 +153,8 @@ priv fn service_client(mut c: AgentClient, s: State) -> bool needs { std.sys.Net
     true
 }
 
-fn Bridge.step(mut b: Bridge, s: State) needs { std.sys.Net, std.sys.Unix } {
+fn Bridge.step(mut b: Bridge, mut s: State) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let now = std.sys.Clock.now()
     while b.clients.len() < 16 {
         let .Ok(fd) = try std.sys.Unix.accept(b.listener) else { break }
         if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
@@ -107,12 +163,47 @@ fn Bridge.step(mut b: Bridge, s: State) needs { std.sys.Net, std.sys.Unix } {
         }
         b.clients.push(AgentClient { fd: move fd })
     }
+    let next: Option<AgentRequest> = .None
+    let first = std.u64.MAX
+    let changed = false
     let i: u64 = 0
     while i < b.clients.len() {
-        if service_client(mut b.clients[i], s) { i += 1; continue }
+        if service_client(mut b.clients[i], s, now) {
+            if !b.clients[i].conversation.notice.is_empty() {
+                s.status = b.clients[i].conversation.notice.clone()
+                b.clients[i].conversation.notice = ""
+                changed = true
+            }
+            if b.clients[i].conversation.question.take() is .Some(q) {
+                if q.ticket == 0 {
+                    b.serial += 1
+                    q.ticket = b.serial
+                    q.until = now + 120000000000
+                }
+                if q.ticket < first {
+                    first = q.ticket
+                    next = .Some(q.clone())
+                }
+                b.clients[i].conversation.question = .Some(move q)
+            }
+            i += 1
+            continue
+        }
         let .Ok(dead) = try b.clients.swap_remove(i) else { break }
         dead.close()
     }
+    s.response = .None
+    let old = if s.question is .Some(q) { q.ticket } else { std.u64.MAX }
+    if first != old {
+        s.question = move next
+        if s.question.is_some() {
+            ungrab(mut s.console)
+            s.menu = .None
+            s.popup = .None
+        }
+        changed = true
+    }
+    changed
 }
 
 
@@ -170,4 +261,44 @@ fn agent_relay(path: str) -> bool needs { std.sys.Stdio, std.sys.Unix, std.sys.N
 fn agent_configuration(program: str) -> str {
     let exe = std.json.encode(program)
     "{\n  \"mcpServers\": {\n    \"emupilot\": {\n      \"command\": $exe,\n      \"args\": [\n        \"mcp\"\n      ]\n    }\n  }\n}"
+}
+
+test "Cancellation compares decoded request IDs without merging strings and numbers" {
+    let cancel = r#"{"method":"notifications/cancelled","params":{"requestId":"a\u0062"}}"#
+    assert cancels_request(cancel, r#""ab""#)?
+    assert !cancels_request(cancel, r#""abc""#)?
+    assert !cancels_request(r#"{"id":"1","method":"ping"}"#, "1")?
+    assert cancels_request(r#"{"id":1,"method":"ping"}"#, "1")?
+}
+
+test "Permission expires even if an Allow click arrives in the frame at the deadline" {
+    provide { std.sys.Host } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let c = AgentClient { fd }
+        defer c.close()
+        let s = State {}
+        let id = "00000000000000000000000000000001"
+        s.machines.push(Machine { id, name: "Studio", path: "/one", status: "" })
+        let call = r#"{"id":3,"method":"resources/read","params":{"uri":"vm://Studio"}}"#
+        for ticket in 1..4 {
+            std.sys.Net.send(peer, "$call\n")?
+            assert service_client(mut c, s, 1)
+            let .Some(q) = c.conversation.question.take() else { assert false; return }
+            q.ticket = ticket
+            q.until = 100
+            c.conversation.question = .Some(move q)
+            s.response = .Some((ticket + 1, true))
+            assert service_client(mut c, s, 10) && c.conversation.question.is_some()
+            s.response = .Some((ticket, true))
+            if ticket == 3 { s.agents.enabled = false }
+            assert service_client(mut c, s, if ticket == 2 { 100 } else { 99 })
+            let buf = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(peer, mut buf, 8192)? > 0
+            let response = std.text.from_utf8_slice(buf.view_of())?
+            assert response.contains("contents") == (ticket == 1)
+            assert response.contains("error") == (ticket != 1)
+            s.response = .None
+        }
+    }
 }

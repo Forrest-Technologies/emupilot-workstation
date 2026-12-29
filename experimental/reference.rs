@@ -128,7 +128,12 @@ fn inventory_reference(input: &str) {
         fn delete(&self, _: &Arc<Vm>) -> anyhow::Result<()> { anyhow::bail!("Read-only fixture") }
         fn software(&self) -> anyhow::Result<Software> { anyhow::bail!("Read-only fixture") }
         fn region(&self) -> (String, String) { Default::default() }
-        fn allow(&self, _: &Caller, _: &Right) -> anyhow::Result<()> { anyhow::bail!("Read-only fixture") }
+        fn allow(&self, _: &Caller, right: &Right) -> anyhow::Result<()> {
+            use emupilot_core::agents::Permission;
+            anyhow::ensure!(matches!(right, Right::Operate(_)), "Read-only fixture");
+            anyhow::ensure!(self.0.prefs.lock().unwrap().agents.decide(right) == Permission::Allow, "Permission was not granted.");
+            Ok(())
+        }
         fn notice(&self, _: &Caller, _: &Arc<Vm>, _: &str, _: bool) -> anyhow::Result<()> { Ok(()) }
     }
     let doc: serde_json::Value = serde_json::from_str(input).unwrap();
@@ -147,6 +152,10 @@ fn inventory_reference(input: &str) {
     let link = Link::new(|_| {});
     for message in doc["messages"].as_array().unwrap() {
         match message["method"].as_str().unwrap_or_default() {
+            "resources/read" => {
+                let id = message["params"]["uri"].as_str().unwrap().strip_prefix("vm://").unwrap();
+                assert!(!id.contains('/'));
+            }
             "tools/call" => assert_eq!(message["params"]["name"], "list_vms"),
             "initialize" | "ping" | "notifications/initialized" | "resources/list" | "tools/list"
             | "server/discover" | "unknown" => {}

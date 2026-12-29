@@ -15,6 +15,7 @@ fn forget_deleted(mut s: State, index: u64) {
     for tab in s.tabs { tabs.push(if tab > index { tab - 1 } else { tab }) }
     s.tabs = move tabs
     let _ = s.machines.remove(index) ?? { return }
+    s.permissions_epoch += 1
     s.snapshots = Snapshots {}
     s.popup = .None
     s.displayed = .None

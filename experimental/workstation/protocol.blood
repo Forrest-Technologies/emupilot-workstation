@@ -1,6 +1,6 @@
 namespace workstation
 
-priv fn mcp_error(id: str, code: i32, reason: str, extra: str = "") -> str {
+fn mcp_error(id: str, code: i32, reason: str, extra: str = "") -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(reason)}$extra}}"
 }
 
@@ -8,15 +8,30 @@ priv fn mcp_info() -> str {
     "{\"name\":\"emupilot-workstation\",\"title\":\"EmuPilot Workstation\",\"version\":${std.json.encode(workstation_version())}}"
 }
 
-priv fn mcp_complete(id: str, fields: str) -> str {
+fn mcp_complete(id: str, fields: str) -> str {
     let result = if fields.is_empty() { "" } else { "$fields," }
     result.push(r#""resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":"#)
     result.push(mcp_info())
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$result}}}"
 }
 
-priv fn mcp_uuid(key: str) -> str {
+fn mcp_uuid(key: str) -> str {
     "${key[0..8]}-${key[8..12]}-${key[12..16]}-${key[16..20]}-${key[20..32]}"
+}
+
+fn mcp_summary(m: Machine, profiles: Vec<str>) -> str {
+    let name = std.json.encode(m.name)
+    let id = mcp_uuid(emupilot.machine_key(m.id))
+    let guest = m.guest.clone()
+    for profile in profiles {
+        let parts = profile.split("|")
+        if parts[0] == m.guest { guest = parts[1].clone(); break }
+    }
+    let commands = if m.tools_ready && m.power == .Running { "ready (EmuPilot Tools)" } else if m.power == .Running { "not ready (starting, or without EmuPilot Tools or agent)" } else { "not ready" }
+    let item = "{\"name\":$name,\"id\":\"$id\",\"guest\":${std.json.encode(guest)},\"power\":${std.json.encode(power_label(m.power))},\"commands\":${std.json.encode(commands)}"
+    if !m.description.is_empty() { item.push(",\"description\":${std.json.encode(m.description)}") }
+    item.push("}")
+    item
 }
 
 priv fn mcp_inventory(s: State, resources: bool) -> str {
@@ -33,16 +48,7 @@ priv fn mcp_inventory(s: State, resources: bool) -> str {
                 entries.push("{\"uri\":\"vm://$id/screen\",\"name\":$title,\"mimeType\":\"image/png\"}")
             }
         } else {
-            let guest = m.guest.clone()
-            for profile in profiles {
-                let parts = profile.split("|")
-                if parts[0] == m.guest { guest = parts[1].clone(); break }
-            }
-            let commands = if m.tools_ready && m.power == .Running { "ready (EmuPilot Tools)" } else if m.power == .Running { "not ready (starting, or without EmuPilot Tools or agent)" } else { "not ready" }
-            let item = "{\"name\":$name,\"id\":\"$id\",\"guest\":${std.json.encode(guest)},\"power\":${std.json.encode(power_label(m.power))},\"commands\":${std.json.encode(commands)}"
-            if !m.description.is_empty() { item.push(",\"description\":${std.json.encode(m.description)}") }
-            item.push("}")
-            entries.push(move item)
+            entries.push(mcp_summary(m, profiles))
         }
     }
     let content = std.text.join(entries, ",")
@@ -53,7 +59,7 @@ fn mcp_child(obj: std.json.Cursor, key: str) -> std.json.Cursor {
     obj.field(key) ?? std.json.Cursor.new("{}")
 }
 
-priv fn mcp_dispatch(s: State, line: [u8]) -> str fails { std.json.Bad, std.Malformed } {
+fn mcp_dispatch(s: State, mut client: Conversation, line: [u8]) -> str fails { std.json.Bad, std.Malformed } {
     let root = std.json.Cursor.new(line)
     let check = root
     check.skip_value()?
@@ -80,6 +86,7 @@ priv fn mcp_dispatch(s: State, line: [u8]) -> str fails { std.json.Bad, std.Malf
     let versions = r#"["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"]"#
     let about = r#""capabilities":{"tools":{},"resources":{}},"instructions":"List available virtual machines with list_vms. This experimental build supports read-only inventory.""#
     if op == "initialize" {
+        introduce(mut client, mcp_child(params, "clientInfo"))
         let requested = params.str_or("protocolVersion", "") ?? ""
         let version = if earlier.contains(requested) { requested.clone() } else { earlier[0].clone() }
         return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$version\",\"serverInfo\":${mcp_info()},$about}}"
@@ -95,8 +102,13 @@ priv fn mcp_dispatch(s: State, line: [u8]) -> str fails { std.json.Bad, std.Malf
             let caps = meta.get_field(key)?
             if caps.is_none() || meta.field(key)?.raw()?[0] != 123 { return mcp_error(id, -32602, "_meta needs $key") }
         }
+        introduce(mut client, mcp_child(meta, "io.modelcontextprotocol/clientInfo"))
     }
     match op {
+        "resources/read" => {
+            let .Ok(uri) = try mcp_child(params, "uri").as_str() else { return mcp_error(id, -32602, "uri is missing") }
+            request_read(s, mut client, id, uri)
+        },
         "ping" => mcp_complete(id, ""),
         "server/discover" => mcp_complete(id, "\"supportedVersions\":$versions,$about,\"ttlMs\":3600000,\"cacheScope\":\"private\""),
         "resources/list" => mcp_complete(id, "\"resources\":${mcp_inventory(s, true)},\"ttlMs\":5000,\"cacheScope\":\"private\""),
@@ -113,8 +125,9 @@ priv fn mcp_dispatch(s: State, line: [u8]) -> str fails { std.json.Bad, std.Malf
     }
 }
 
-fn answer_agent(s: State, line: [u8]) -> str {
-    mcp_dispatch(s, line) ?? mcp_error("null", -32700, "This is not JSON.")
+priv fn answer_agent(s: State, line: [u8]) -> str {
+    let client = Conversation {}
+    mcp_dispatch(s, mut client, line) ?? mcp_error("null", -32700, "This is not JSON.")
 }
 
 
