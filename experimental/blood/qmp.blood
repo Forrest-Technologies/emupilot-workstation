@@ -134,3 +134,23 @@ fn memory_cycle(expected: str, take: bool) -> str
     let after = vm.command("query-status")?
     "$state|$after"
 }
+
+fn live_delete_cycle(fields: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if fields.len() != 3 || (fields[2] != "paused" && fields[2] != "running") { fail std.Malformed { at: 0 } }
+    let path = std.sys.Fs.resolve("saved.ftvm")?
+    let result = start_vm(path, fields[0], false, "none")
+    let vm = match move result {
+        .Err(reason) => { return reason },
+        .Ok(session) => move session,
+    }
+    defer vm.close()
+    let _ = vm.begin_execution()?
+    if fields[2] == "paused" { let _ = vm.command("stop")? }
+    let before = vm.command("query-status")?
+    let issue = vm.snapshot(.Delete, fields[1], "")
+    if !issue.is_empty() { return issue }
+    let after = vm.command("query-status")?
+    "$before|$after"
+}

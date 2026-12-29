@@ -21,7 +21,7 @@ from pathlib import Path
 results = json.loads(Path("target/experimental/results.json").read_text())
 print(f"Passed on this host for {results['guest_profiles']} guest profiles, diskless configuration creation and Rust loading, library discovery, media detection, hardware defaults, VM names, filenames, MAC validation, VM startup checks, "
       "ISO and Joliet files, Base64, keyboard input, firmware settings and home data.")
-for case in ["vm-arm64", "vm-x64", "saved-windows-xp", "saved-alpine-x64", "saved-alpine-arm64", "devices", "disk", "create-disks", "draft", "packed", "cloud-install", "storage", "snapshot", "snapshot-memory"]:
+for case in ["vm-arm64", "vm-x64", "saved-windows-xp", "saved-alpine-x64", "saved-alpine-arm64", "devices", "disk", "create-disks", "draft", "packed", "cloud-install", "storage", "snapshot", "snapshot-memory", "snapshot-live-delete"]:
     status = "passed" if case in results["live_qemu"] else "skipped, required tools, firmware or platform unavailable"
     print(f"- {case} {status}")
 print("Tools power frames and guest-agent requests matched Rust. Rejection, malformed reply and timeout cases passed.")

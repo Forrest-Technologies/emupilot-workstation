@@ -1034,6 +1034,166 @@ def compare_snapshots():
                              f"files {rust[2:]} vs {blood[2:]}")
 
 
+def check_live_delete():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        run(PROGRAMS[0], "create", b"", root)
+        config = next(c for c in (json.loads(p.read_bytes()) for p in root.glob("*.ftvm")) if c["guest"] == "windows-xp")
+        folder = root / "live-delete"
+        folder.mkdir()
+        saved = folder / "saved.ftvm"
+        disks = [dict(id=f"disk{i}", file=file, bus="ide") for i, file in enumerate(["Boot.qcow2", "Data.qcow2"])]
+        config.update(nics=[], drives=[], memory_mib=128, sound=False, disks=disks)
+        saved.write_text(json.dumps(config), encoding="utf-8")
+        key = uuid.UUID(config["id"]).hex
+        ids = {None: None}
+
+        def qemu(*args):
+            return subprocess.check_output(args, cwd=folder, timeout=30)
+
+        # CLI, HLT, jump back to HLT. The guest never modifies either disk.
+        raw = folder / "boot.raw"
+        raw.write_bytes(b"\xfa\xf4\xeb\xfd".ljust(510, b"\0") + b"\x55\xaa")
+        with raw.open("ab") as stream:
+            stream.truncate(16 << 20)
+        qemu("qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, disks[0]["file"])
+        qemu("qemu-img", "create", "-q", "-f", "qcow2", disks[1]["file"], "16M")
+
+        def active():
+            return {d["id"]: d["file"] for d in json.loads(saved.read_bytes())["disks"]}
+
+        def write(layer):
+            for i, disk in enumerate(disks):
+                command = f"write -P {layer * 10 + i} {layer << 16} 4096"
+                qemu("qemu-io", "-f", "qcow2", "-c", command, active()[disk["id"]])
+
+        def offline(action, label, interrupted=False):
+            target, name = ("", label) if action == "take" else (ids[label], "")
+            request = "\0".join([key, action, target, name]).encode()
+            (out, err), _ = run(PROGRAMS[1], "snapshot", request, folder)
+            if err or bool(out) != interrupted:
+                raise ValueError(f"Unexpected {action} {label} result: {out!r} {err!r}")
+            if action == "take":
+                item = json.loads(saved.read_bytes())["snapshots"]["items"][-1]
+                ids[label] = item["id"]
+                return item["disks"]
+
+        relay = snapshot_relay(folder)
+        writes = {"disk0": [], "disk1": []}
+
+        def with_writes(request, fault, generation):
+            result = subprocess.run([PROGRAMS[1], "live-delete"], input=request, capture_output=True, cwd=folder,
+                                    env=dict(os.environ, PATH=str(relay) + os.pathsep + os.environ["PATH"],
+                                             SNAP_FAULT=fault, GENERATION=str(generation)), timeout=45, check=True)
+            # Both disks receive writes on the live backend before commit, during copy,
+            # and at ready. Only a resumed guest gets a write after the switch.
+            for i in range(2):
+                count = 3 if i == 1 and fault != "writes" else 4
+                writes[f"disk{i}"].extend(range(generation, generation + count))
+            return result.stdout, result.stderr
+
+        def delete(label, status, current, parents, files):
+            request = "\0".join([key, ids[label], status]).encode()
+            if label == "right":
+                result = with_writes(request, "writes", 20)
+            else:
+                result, _ = run(PROGRAMS[1], "live-delete", request, folder)
+            if result != (f"{status}|{status}".encode(), b""):
+                raise ValueError(f"Live delete {label} in {status}: {result}")
+            tree = json.loads(saved.read_bytes())["snapshots"]
+            expected = {ids[name]: (ids[parent], files[name]) for name, parent in parents.items()}
+            actual = {s["id"]: (s["parent"], s["disks"]) for s in tree["items"]}
+            if tree["current"] != ids[current] or actual != expected or active() != files["active"]:
+                raise ValueError(f"Incorrect snapshot tree or disk mapping after deleting {label}")
+            if {p.name for p in folder.glob("*.qcow2")} != {f for pair in files.values() for f in pair.values()}:
+                raise ValueError(f"Missing or obsolete images after deleting {label}")
+            # Reopen every layer after QEMU exits, including the inactive branch.
+            for name, parent in {**parents, "active": current}.items():
+                for disk, image in files[name].items():
+                    qemu("qemu-img", "check", "-q", image)
+                    info = json.loads(qemu("qemu-img", "info", "--output=json", image))
+                    backing = files[parent][disk] if parent else None
+                    if info.get("backing-filename") != backing:
+                        raise ValueError(f"Wrong backing file for {image} after deleting {label}: {info}")
+
+        def verify(pair, layers):
+            for i, disk in enumerate(disks):
+                expected = bytearray(raw.read_bytes() if i == 0 else bytes(16 << 20))
+                for layer in layers:
+                    offset = layer << 16
+                    expected[offset:offset + 4096] = bytes([layer * 10 + i]) * 4096
+                if 6 in layers:
+                    for value in writes[disk["id"]]:
+                        offset = value << 16
+                        expected[offset:offset + 4096] = bytes([value]) * 4096
+                image = pair[disk["id"]]
+                qemu("qemu-img", "convert", "-O", "raw", image, "verify.raw")
+                if (folder / "verify.raw").read_bytes() != expected:
+                    raise ValueError(f"Wrong contents for {image}, expected layers {layers}")
+
+        write(1)
+        base = offline("take", "base")
+        write(2)
+        middle = offline("take", "middle")
+        write(3)
+        offline("take", "fork")
+        write(4)
+        # Commit the frozen child and repoint its running grandchild.
+        delete("middle", "running", "fork", {"base": None, "fork": "base"},
+               {"base": base, "fork": middle, "active": active()})
+        verify(active(), [1, 2, 3, 4])
+        left = offline("take", "left")
+        offline("restore", "fork")
+        write(5)
+        right = offline("take", "right")
+        write(6)
+        # Stream the live branch and rebase its offline sibling onto base.
+        delete("fork", "paused", "right", {"base": None, "left": "base", "right": "base"},
+               {"base": base, "left": left, "right": right, "active": active()})
+        verify(base, [1])
+        verify(left, [1, 2, 3, 4])
+        verify(right, [1, 2, 3, 5])
+        verify(active(), [1, 2, 3, 5, 6])
+        delete("right", "running", "base", {"base": None, "left": "base"},
+               {"base": base, "left": left, "active": right})
+        verify(right, [1, 2, 3, 5, 6])
+
+        # Leave only disk1 in the journal, then restart and finish the active commit live.
+        offline("take", "retry")
+        write(7)
+        data = folder / active()["disk1"]
+        hidden = data.rename(folder / "missing")
+        try:
+            offline("delete", "retry", interrupted=True)
+        finally:
+            hidden.rename(data)
+        partial = json.loads(saved.read_bytes())["snapshots"]["items"][-1]
+        if not partial["deleting"] or partial["disks"] != {"disk1": right["disk1"]}:
+            raise ValueError("Expected a pending disk1 deletion")
+        delete("retry", "paused", "base", {"base": None, "left": "base"},
+               {"base": base, "left": left, "active": right})
+        verify(right, [1, 2, 3, 5, 6, 7])
+        for layer, fault in enumerate(["pivot-reply", "pivot-save"], start=8):
+            offline("take", fault)
+            write(layer)
+            request = "\0".join([key, ids[fault], "running"]).encode()
+            out, err = with_writes(request, fault, layer * 4)
+            if (not (folder / "triggered").exists() or (folder / "resumed").exists()
+                    or err or not out.startswith(b"Merge unconfirmed.")):
+                raise ValueError(f"Unexpected {fault} result {out!r} {err!r}")
+            (folder / "triggered").unlink()
+            remaining = json.loads(saved.read_bytes())["snapshots"]["items"][-1]
+            if not remaining["deleting"] or remaining["disks"] != {"disk1": right["disk1"]}:
+                raise ValueError(f"Lost per-disk journal during {fault}")
+            layers = [1, 2, 3, 5, 6, *range(7, layer + 1)]
+            verify(active(), layers)
+            delete(fault, "running", "base", {"base": None, "left": "base"},
+                   {"base": base, "left": left, "active": right})
+            verify(active(), layers)
+        offline("restore", "left")
+        verify(active(), [1, 2, 3, 4])
+
+
 def check_memory():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1078,7 +1238,7 @@ def check_memory():
             subprocess.run(["qemu-img", "check", "-q", path], check=True, timeout=30)
 
 
-def check_snapshot_faults(folder, key, config, snapshot):
+def snapshot_relay(folder):
     """Relay real QMP traffic and interrupt just one step of the disk or RAM handoff."""
     binary = shutil.which("qemu-system-x86_64")
     shim_dir = folder / "relay"
@@ -1103,23 +1263,53 @@ def send(line):
     sys.stdout.buffer.flush()
 send(reply()[0])
 fault = os.environ["SNAP_FAULT"]
+dismissed = 0
+device = None
+generation = int(os.environ.get("GENERATION", "0"))
+def write_mark(stage):
+    value = generation + stage
+    command = 'qemu-io %s "write -q -P %d %d 4096"' % (device, value, value << 16)
+    operation = dict(execute="human-monitor-command", arguments={{"command-line": command}})
+    p.stdin.write(json.dumps(operation).encode() + b"\\n")
+    p.stdin.flush()
+    _, response = reply()
+    if response.get("return") != "":
+        raise RuntimeError(response)
 for line in sys.stdin.buffer:
     request = json.loads(line)
     op = request["execute"]
-    if fault == "resume-save" and op == "cont":
+    if (fault == "resume-save" or Path("triggered").exists()) and op == "cont":
         Path("resumed").touch()
     if fault == "startup" and op == "cont":
         send(json.dumps(dict(id=request["id"], error=dict(desc="injected"))).encode() + b"\\n")
         Path("triggered").touch()
         continue
+    if generation and op == "block-commit":
+        device = request["arguments"]["device"]
+        write_mark(0)
     p.stdin.write(line)
     p.stdin.flush()
     result, msg = reply()
+    if generation and device and "return" in msg:
+        if op == "block-commit":
+            write_mark(1)
+        if op == "query-jobs" and any(job["status"] == "ready" for job in msg["return"]):
+            write_mark(2)
+        if op == "cont":
+            write_mark(3)
+            device = None
     if (fault, op) in [("save", "migrate"), ("resume-save", "pmemsave")]:
         with open("saved.ftvm", "ab") as f:
             f.write(b" ")
         Path("triggered").touch()
-    if fault == "lost" and op == "transaction" and "return" in msg:
+    if op == "job-dismiss" and "return" in msg:
+        dismissed += 1
+    if fault == "pivot-save" and dismissed == 2 and op == "job-dismiss":
+        with open("saved.ftvm", "ab") as f:
+            f.write(b" ")
+        Path("triggered").touch()
+    if ((fault == "lost" and op == "transaction" and "return" in msg)
+            or (fault == "pivot-reply" and op == "job-dismiss" and dismissed == 2)):
         Path("triggered").touch()
         send(b"invalid reply\\n")
     else:
@@ -1129,6 +1319,12 @@ for line in sys.stdin.buffer:
 p.wait(timeout=5)
 """, encoding="utf-8")
     shim.chmod(0o700)
+    return shim_dir
+
+
+def check_snapshot_faults(folder, key, config, snapshot):
+    shim_dir = snapshot_relay(folder)
+
     def inject(fault):
         trigger = folder / "triggered"
         mode = "resume-memory" if fault in ("startup", "resume-save") else "capture-memory"
@@ -1399,6 +1595,8 @@ def main():
             live.extend(check_saved())
             check_memory()
             live.append("snapshot-memory")
+            check_live_delete()
+            live.append("snapshot-live-delete")
         compare_creation(ids, {row.split("|")[0]: int(row.split("|")[6]) << 30 for row in rows})
         live.append("create-disks")
         compare_drafts()

@@ -60,9 +60,12 @@ clipboard synchronization are pending.
 Snapshots can take, rename and restore points on local disks, including
 firmware variables and guest memory when QEMU permits migration. The preview
 uses QEMU file migration. Restore discards later changes and can power off
-a running guest. Delete requires power off. If a merge stops partway through,
-retry Delete to finish it. After an unconfirmed live disk switch, reopen
-the saved machine and verify the selected point before continuing.
+a running guest. Delete works while running, paused or powered off. The
+guest pauses briefly when switching the active disk after a live merge.
+If a merge stops partway through, retry Delete to finish it. If QEMU
+cannot confirm a disk switch, the workstation requests a guest stop to
+keep writes off the uncertain chain. Reopen the machine and verify the
+selected point before continuing.
 Use the same QEMU build and accelerator when resuming memory.
 
 Release captured input with Ctrl+Alt. Run in Background keeps the workstation
