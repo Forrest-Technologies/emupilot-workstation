@@ -1,0 +1,208 @@
+namespace emupilot
+
+pub struct IncomingDisk {
+    file: str,
+    bus: str,
+    offset: u64 = 0,
+    size: u64 = 0,
+}
+
+pub struct Appliance {
+    name: str,
+    profile: str,
+    firmware: str,
+    sockets: u64 = 1,
+    cores: u64 = 1,
+    memory: u64 = 1024,
+    disks: Vec<IncomingDisk> = [],
+    networks: Vec<str> = [],
+    notes: Vec<str> = [],
+    archive: str = "",
+    packaged: bool = false,
+}
+
+fn matched_profile(text: str) -> str {
+    let t = lower_ascii(text, false).replace("-", "").replace("_", "").replace(" ", "")
+    let arm = t.contains("arm") || t.contains("aarch64")
+    let suffix = if arm { "arm64" } else { "x64" }
+    let id = "other"
+    let known: Vec<str> = [
+        "windows11", "windows9|windows10", "windows10", "windows8", "windows7",
+        "winxp|windows-xp", "windowsxp|windows-xp", "win2000|windows-2000", "windows2000|windows-2000",
+        "win98|windows-98", "win95|windows-98", "winme|windows-98", "windows98|windows-98", "windows95|windows-98",
+        "dos", "solaris", "windows2022|windows-server-2022", "windows2019srvnext|windows-server-2022",
+        "windows2025|windows-server-2025", "windows|windows10", "ubuntu", "debian", "fedora", "rhel",
+        "redhat|rhel", "centos|rhel", "rocky|rhel", "alma|rhel", "opensuse", "freebsd", "openbsd",
+        "netbsd", "haiku", "reactos", "templeos", "linux",
+    ]
+    for row in known {
+        let pair = row.split("|")
+        if !t.contains(pair[0]) { continue }
+        let key = pair[pair.len() - 1]
+        id = "$key-$suffix"
+        if key == "windows7" && !t.contains("64") { id = "windows7-x86" }
+        else if guest_fields(key, arm)[0] == key { id = key.clone() }
+        break
+    }
+    let profile = guest_fields(id, arm)
+    if profile[0].starts_with("other") && t.contains("windows") {
+        return std.text.join(guest_fields(if arm { "windows11-arm64" } else { "windows10-x64" }, arm), "|")
+    }
+    std.text.join(profile, "|")
+}
+
+fn append_note(mut spec: Appliance, note: str) {
+    if spec.notes.is_empty() || spec.notes[spec.notes.len() - 1] != note { spec.notes.push(note.clone()) }
+}
+
+fn add_drive(mut spec: Appliance, disk: IncomingDisk) {
+    let guest = spec.profile.split("|")
+    let original = disk.bus
+    let target = original.clone()
+    if original == "scsi" || original == "virtio" {
+        if guest[13] == "true" { target = "ide" }
+        else if guest[2] == "Windows" { target = "sata" }
+    }
+    if original == "ide" && (guest[3] == "Aarch64" || spec.firmware == "uefi-secure") { target = "sata" }
+    if original != target {
+        let from = match original { "ide" => "IDE", "scsi" => "SCSI", _ => "VirtIO" }
+        let to = if target == "ide" { "IDE" } else { "SATA" }
+        append_note(mut spec, "$from disks were moved to $to, which the guest can start from.")
+    }
+    spec.disks.push(IncomingDisk { file: disk.file.clone(), bus: move target, offset: disk.offset, size: disk.size })
+}
+
+test "Imported VMware profiles and storage drivers" {
+    assert matched_profile("Windows 7").starts_with("windows7-x86|")
+    assert matched_profile("arm-windows11-64Guest").starts_with("windows11-arm64|")
+    let xp = Appliance { name: "XP", profile: matched_profile("winXPProGuest"), firmware: "bios" }
+    add_drive(mut xp, IncomingDisk { file: "x", bus: "scsi" })
+    assert xp.disks[0].bus == "ide" && xp.notes.len() == 1
+}
+
+pub fn appliance_path(path: str) -> bool {
+    let name = lower_ascii(path, false)
+    for ext in [".ova", ".ovf", ".vmx", ".qcow2", ".raw", ".img", ".vmdk", ".vdi", ".vhdx", ".vhd"] {
+        if name.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn read_appliance(source: str, host_arm: bool) -> Appliance needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let path = std.sys.Fs.resolve(source)?
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .File || !appliance_path(path) { fail std.Malformed { at: 0 } }
+    let lower = lower_ascii(path, false)
+    if lower.ends_with(".ova") {
+        let entries = ova_entries(path)?
+        return read_ovf(path, ova_descriptor(path, entries)?, entries)?
+    }
+    if lower.ends_with(".vmx") || lower.ends_with(".ovf") {
+        if info.len > 16777216 { fail std.Malformed { at: 0 } }
+        let text = std.sys.Fs.read_text(path)?
+        if lower.ends_with(".vmx") { return read_vmx(path, text)? }
+        return read_ovf(path, text, [])?
+    }
+    let guest = guest_fields("other", host_arm)
+    Appliance { name: snap_stem(path), profile: std.text.join(guest, "|"), firmware: lower_ascii(guest[8], false),
+        cores: 2, memory: 2048, disks: [IncomingDisk { file: path.clone(), bus: lower_ascii(guest[9], false) }],
+        networks: ["nat"], notes: ["Check the guest operating system and firmware type before powering on."] }
+}
+
+priv fn imported_disk(name: str, index: u64) -> str {
+    if index == 0 { "$name.qcow2" } else { "$name-disk$index.qcow2" }
+}
+
+priv fn imported_config(spec: Appliance, name: str) -> str needs { std.sys.Random }
+    fails { std.Malformed, std.os.Errno, std.json.Bad } {
+    let draft = recommended(spec.profile, spec.cores)
+    draft.name = name.clone()
+    draft.cores = spec.cores
+    draft.memory = spec.memory
+    draft.firmware = spec.firmware.clone()
+    draft.network = "none"
+    let base = machine_config(draft, "", false)?
+    let cpu = "{\"sockets\":${spec.sockets},\"cores\":${spec.cores}}"
+    let cfg = snap_set(base, "cpu", cpu)?
+    if !problems(cfg)?.is_empty() { fail std.Malformed { at: 0 } }
+    let disks = Vec.new<str>()
+    for i in 0..spec.disks.len() {
+        let file = std.json.encode(imported_disk(name, i))
+        let bus = std.json.encode(spec.disks[i].bus)
+        disks.push("{\"id\":\"disk$i\",\"file\":$file,\"bus\":$bus,\"independent\":false}")
+    }
+    let nics = Vec.new<str>()
+    for i in 0..spec.networks.len() {
+        let kind = std.json.encode(spec.networks[i])
+        let model = std.json.encode(draft.nic)
+        let mac = new_mac()?
+        nics.push("{\"id\":\"net$i\",\"network\":{\"kind\":$kind},\"model\":$model,\"mac\":\"$mac\",\"connect_at_power_on\":true,\"forwards\":[]}")
+    }
+    snap_set(snap_set(cfg, "disks", snap_array(disks))?, "nics", snap_array(nics))?
+}
+
+priv fn import_drive(source: str, target: str, packaged: bool) needs { std.sys.Fs, std.sys.Process }
+    fails { std.Malformed, std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let folder = parent_dir(source)
+    let parts = source.split("/")
+    let file = parts[parts.len() - 1]
+    let _ = copy_image(folder, file, target, false, packaged)?
+}
+
+priv fn ensure_location(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !folder.starts_with("/") { fail std.Malformed { at: 0 } }
+    let path = ""
+    for part in folder.split("/") {
+        if part.is_empty() || part == "." { continue }
+        path.push("/$part")
+        if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 448)? }
+    }
+}
+
+pub fn import_appliance(spec: Appliance, parent: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero, std.os.Errno } {
+    let trimmed = std.text.trim(spec.name)
+    let end: u64 = 0
+    let count: u64 = 0
+    while count < 80 && end < trimmed.len() { end += std.text.scalar_len(trimmed.byte(end)); count += 1 }
+    let base = std.text.trim(trimmed[0..end])
+    if !name_problem(base).is_empty() { fail std.Malformed { at: 0 } }
+    ensure_location(parent)?
+    let root = std.sys.Fs.resolve(parent)?
+    let name = base.clone()
+    let number: u64 = 2
+    while std.sys.Fs.exists("$root/$name")? {
+        name = "$base ($number)"
+        number += 1
+    }
+    let config = imported_config(spec, name)?
+    let folder = "$root/$name"
+    std.sys.Fs.create_dir_mode(folder, 448)?
+    let outputs = Vec.new<str>()
+    errdefer discard_export(folder, outputs)
+    for i in 0..spec.disks.len() {
+        let disk = spec.disks[i]
+        let target = "$folder/${imported_disk(name, i)}"
+        let temp = "$folder/.${new_uuid()?}.qcow2"
+        defer cleanup(temp)
+        if spec.archive.is_empty() {
+            import_drive(disk.file, temp, spec.packaged)?
+        } else {
+            let ext = std.text.rfind(disk.file, ".") ?? disk.file.len()
+            let source = "$folder/import-${new_uuid()?}${disk.file[ext..disk.file.len()]}"
+            extract_ova(spec.archive, disk.offset, disk.size, source)?
+            defer cleanup(source)
+            import_drive(source, temp, true)?
+        }
+        std.os.link(temp, target)?
+        outputs.push(target.clone())
+    }
+    let path = "$folder/$name.ftvm"
+    let staged = "$folder/.${new_uuid()?}.ftvm.tmp"
+    std.sys.Fs.write_atomic(staged, config)?
+    defer cleanup(staged)
+    std.os.link(staged, path)?
+    move path
+}

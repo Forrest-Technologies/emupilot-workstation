@@ -1,0 +1,116 @@
+namespace emupilot
+
+pub struct OvaEntry {
+    name: str,
+    offset: u64,
+    size: u64,
+}
+
+priv fn ova_size(field: [u8]) -> u64 fails { std.Malformed } {
+    let size: u64 = 0
+    if field[0] & 128 != 0 {
+        // Positive base-256 sizes must fit in the low eight bytes.
+        if field[0] != 128 || field[1] != 0 || field[2] != 0 || field[3] != 0 {
+            fail std.Malformed { at: 124 }
+        }
+        for i in 4..12 { size = (size << 8) | field[i].to_u64() }
+        return size
+    }
+    let end: u64 = 0
+    while end < field.len() && field[end] != 0 { end += 1 }
+    let digits = std.text.from_utf8_lossy(field[0..end]).trim()
+    if digits.is_empty() { fail std.Malformed { at: 124 } }
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < 48 || b > 55 { fail std.Malformed { at: 124 + i } }
+        size = size * 8 + b.to_u64() - 48
+    }
+    size
+}
+
+priv fn ova_range(fd: std.os.Fd, offset: u64, size: u64) needs { std.sys.Fs }
+    fails { std.Malformed, std.sys.IoError } {
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || offset > info.len || size > info.len - offset {
+        fail std.Malformed { at: offset }
+    }
+}
+
+pub fn ova_entries(path: str) -> Vec<OvaEntry> needs { std.sys.Fs }
+    fails { std.Malformed, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File { fail std.Malformed { at: 0 } }
+    let entries = Vec.new<OvaEntry>()
+    let bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < info.len {
+        bytes.clear()
+        if std.sys.Fs.read_at(fd, pos, 512, mut bytes)? != 512 { fail std.Malformed { at: pos } }
+        let header = bytes.view_of()
+        if header[0] == 0 { break }
+        let size = ova_size(header[124..136])?
+        let offset = pos + 512
+        let padding = (512 - size % 512) % 512
+        if offset > info.len || size > info.len - offset || padding > info.len - offset - size {
+            fail std.Malformed { at: pos }
+        }
+        if header[156] == 48 || header[156] == 0 {
+            let end: u64 = 0
+            while end < 100 && header[end] != 0 { end += 1 }
+            let name = std.text.from_utf8_lossy(header[0..end]).trim()
+            entries.push(OvaEntry { name: move name, offset, size })
+        }
+        pos = offset + size + padding
+    }
+    if entries.is_empty() { fail std.Malformed { at: 0 } }
+    move entries
+}
+
+pub fn ova_descriptor(path: str, entries: Vec<OvaEntry>) -> str needs { std.sys.Fs }
+    fails { std.Malformed, std.sys.IoError } {
+    for entry in entries {
+        if !std.text.lower(entry.name).ends_with(".ovf") { continue }
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        ova_range(fd, entry.offset, entry.size)?
+        let size = if entry.size > 16777216 { 16777216 } else { entry.size }
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd, entry.offset, size, mut bytes)? != size {
+            fail std.Malformed { at: entry.offset }
+        }
+        return std.text.from_utf8_slice(bytes.view_of())?
+    }
+    fail std.Malformed { at: 0 }
+}
+
+pub fn extract_ova(path: str, offset: u64, size: u64, target: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.Malformed, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    ova_range(fd, offset, size)?
+    let output = std.sys.Fs.open(target, .CreateNew)?
+    errdefer cleanup(target)
+    defer std.sys.Fs.close_quiet(move output)
+    let bytes = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    while copied < size {
+        bytes.clear()
+        let remaining = size - copied
+        let count = if remaining > 1048576 { 1048576 } else { remaining }
+        let n = std.sys.Fs.read_at(fd, offset + copied, count, mut bytes)?
+        if n == 0 { fail std.Malformed { at: offset + copied } }
+        std.sys.Fs.write_all(output, bytes.view_of())?
+        copied += n
+    }
+}
+
+test "OVA accepts octal and positive base-256 sizes without losing high bits" {
+    let large: Vec<u8> = [128, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1]
+    assert (try ova_size(large)) == .Ok(17179869185)
+    large[3] = 1
+    assert (try ova_size(large)).is_err()
+    assert (try ova_size(" 0000000755 ")) == .Ok(493)
+    assert (try ova_size("00000000008 ")).is_err()
+}

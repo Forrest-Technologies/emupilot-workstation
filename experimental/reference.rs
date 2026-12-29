@@ -89,6 +89,29 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "import-review" | "import-machine" => {
+            let spec = emupilot_core::ovf::Import::read(std::path::Path::new(text())).unwrap();
+            if mode == "import-machine" {
+                let qemu = emupilot_core::host::Qemu::locate(None).unwrap();
+                print!("{}", spec.create(&qemu, &std::env::current_dir().unwrap(), false, &|_| {}).unwrap().display());
+            } else {
+                let buses: Vec<_> = spec.disks.iter().map(|d| d.bus).collect();
+                print!(
+                    "{}",
+                    serde_json::json!([
+                        spec.name,
+                        spec.guest.id,
+                        spec.firmware,
+                        spec.cpu.sockets,
+                        spec.cpu.cores,
+                        spec.memory_mib,
+                        buses,
+                        spec.networks,
+                        spec.notes
+                    ])
+                );
+            }
+        }
         "export" => {
             use emupilot_core::{
                 host::Host,

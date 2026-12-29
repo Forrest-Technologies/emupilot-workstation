@@ -12,6 +12,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -1044,6 +1045,103 @@ def snapshot_trace(program, folder):
     return trace
 
 
+def compare_imports():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        raw = root / "Test café.raw"
+        raw.write_bytes(bytes(range(256)) * 4096)
+        disk = root / "boot.vmdk"
+        subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "vmdk", raw, disk], check=True, timeout=30)
+        raw.write_bytes(bytes(reversed(range(256))) * 4096)
+        vmx = root / "Test.vmx"
+        vmx.write_text("""displayName = "Old"
+displayName = "New"
+guestOS = "ubuntu-64"
+numvcpus = "6"
+cpuid.coresPerSocket = "2"
+memsize = "2048"
+scsi0:0.present = "TRUE"
+scsi0:0.fileName = "boot.vmdk"
+ethernet0.present = "TRUE"
+ethernet0.connectionType = "hostonly"
+ethernet1.present = "TRUE"
+ethernet1.connectionType = "bridged"
+""")
+        xml = root / "Test.ovf"
+        xml.write_text("""<Envelope xmlns:ovf="urn:ovf"><References>
+<File ovf:id="a" ovf:href="absent.raw"/><File ovf:id="a" ovf:href="boot.vmdk"/><File ovf:id="b" ovf:href="Test café.raw"/>
+</References><DiskSection><Disk ovf:diskId="disk" ovf:fileRef="b"/><Disk ovf:diskId="disk" ovf:fileRef="a"/></DiskSection>
+<VirtualSystem><Name>Rock &amp; Roll</Name><OperatingSystemSection><Description>Ubuntu</Description></OperatingSystemSection>
+<VirtualHardwareSection>
+<Item><ResourceType>3</ResourceType><VirtualQuantity>4</VirtualQuantity></Item>
+<Item><ResourceType>4</ResourceType><VirtualQuantity>2</VirtualQuantity><AllocationUnits>byte * 2^30</AllocationUnits></Item>
+<Item><ResourceType>10</ResourceType></Item>
+<Item><ResourceType>5</ResourceType><InstanceID>1</InstanceID></Item>
+<Item><ResourceType>6</ResourceType><InstanceID>1</InstanceID></Item>
+<Item><ResourceType>17</ResourceType><Parent>1</Parent><HostResource>ovf:/disk/disk</HostResource></Item>
+<StorageItem><ResourceType>17</ResourceType><HostResource>ovf:/file/b</HostResource></StorageItem>
+</VirtualHardwareSection></VirtualSystem></Envelope>""")
+        archive = root / "Test.ova"
+        with tarfile.open(archive, "w", format=tarfile.USTAR_FORMAT) as tar:
+            for item in [disk, xml, raw]:
+                tar.add(item, arcname=item.name)
+        loose = []
+        for fmt, suffix in [("qcow2", "qcow2"), ("vdi", "vdi"), ("vhdx", "vhdx"), ("vpc", "vhd"), ("qcow2", "img")]:
+            image = root / f"loose.{suffix}"
+            subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", fmt, raw, image], check=True, timeout=30)
+            loose.append(image)
+        originals = {p: p.read_bytes() for p in root.iterdir()}
+        for source in [raw, vmx, xml, archive, *loose]:
+            request = os.fsencode(source)
+            compare("import-review", request, cwd=root)
+            configs = []
+            for program in PROGRAMS:
+                target = root / program.name / source.suffix
+                target.mkdir(parents=True)
+                if source == raw:
+                    (target / raw.stem).mkdir()
+                (out, err), _ = run(program, "import-machine", request, target)
+                saved = Path(os.fsdecode(out))
+                if err or saved.parent.parent != target or not saved.is_file():
+                    raise ValueError(f"Unexpected import destination {saved} {err!r}")
+                shutil.copyfile(saved, target / "saved.ftvm")
+                config = json.loads(run(PROGRAMS[0], "snapshot-config", b"", target)[0][0])
+                uuid.UUID(config.pop("id"))
+                for nic in config["nics"]:
+                    del nic["mac"]
+                configs.append(config)
+                expected = {saved.name}
+                for image in config["disks"]:
+                    expected.add(image["file"])
+                    reference = raw if source == raw or source in loose or image["id"] == "disk1" else disk
+                    subprocess.run(["qemu-img", "compare", "-q", "-f", reference.suffix[1:], "-F", "qcow2",
+                                    reference, saved.parent / image["file"]], check=True, timeout=30)
+                if expected != {p.name for p in saved.parent.iterdir()}:
+                    raise ValueError("Unexpected temporary import files")
+            if configs[0] != configs[1]:
+                raise ValueError({k: [c.get(k) for c in configs] for k in configs[0].keys() | configs[1].keys()
+                                  if configs[0].get(k) != configs[1].get(k)})
+        if any(p.read_bytes() != data for p, data in originals.items()):
+            raise ValueError("Import changed the source")
+        target = root / "rejected"
+        target.mkdir()
+        layer = root / "layer.qcow2"
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", raw.name, "-F", "raw", layer],
+                       cwd=root, check=True, timeout=30)
+        (root / "alias.raw").symlink_to(raw)
+        vmx.write_text(originals[vmx].decode().replace("2048", "0"))
+        proc = subprocess.run([PROGRAMS[1], "import-machine"], input=os.fsencode(vmx), cwd=target,
+                              capture_output=True, timeout=30)
+        if proc.returncode <= 0 or any(target.iterdir()):
+            raise ValueError("Invalid memory was accepted")
+        for name in ["missing.raw", "../outside.raw", "alias.raw", layer.name]:
+            xml.write_text(originals[xml].decode().replace(raw.name, name))
+            proc = subprocess.run([PROGRAMS[1], "import-machine"], input=os.fsencode(xml), cwd=target,
+                                  capture_output=True, timeout=30)
+            if proc.returncode <= 0 or any(target.iterdir()):
+                raise ValueError(f"Import did not reject and clean up {name}")
+
+
 def compare_exports():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1774,6 +1872,8 @@ def main():
         live.extend(["draft", "packed"])
         live.append(compare_storage())
         live.append("storage")
+        compare_imports()
+        live.append("import")
         compare_exports()
         live.append("export")
         compare_snapshots()

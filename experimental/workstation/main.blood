@@ -1,6 +1,8 @@
 namespace workstation
 
 pub enum Msg {
+    Import, ImportName { value: str }, Location { value: str }, BrowseImport,
+    ImportGuest { profile: str }, Firmware { value: str }, Convert,
     Export { index: u64, disk: Option<str> },
     Dropdown { index: u64, rect: ui.Rect },
     Hardware { index: u64, edit: emupilot.HardwareEdit },
@@ -23,6 +25,8 @@ pub enum Msg {
 }
 @derive(Copy, Eq) pub enum Page { MachineSettings, Home, Create, Machine, Snapshots, Files, Agents, Settings }
 pub struct State {
+    review: Option<Review> = .None,
+    importing: Option<ImportJob> = .None,
     exporting: Option<ExportRequest> = .None,
     fullscreen: bool = false,
     menu_anchor: Option<ui.Rect> = .None,
@@ -200,7 +204,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     if !s.console.grab {
         v.key(.F { n: 9 }, ui.Mods {}, .Sidebar)
         v.key(.Enter, ui.Mods { ctrl: true, opt: true }, .Fullscreen)
-        v.key(.Escape, ui.Mods {}, if s.fullscreen && s.menu.is_none() && s.decision.is_none() && s.popup.is_none() { .Fullscreen } else { .Dismiss })
+        v.key(.Escape, ui.Mods {}, if s.fullscreen && s.review.is_none() && s.menu.is_none() && s.decision.is_none() && s.popup.is_none() { .Fullscreen } else { .Dismiss })
         v.key(.Char { ch: 110 }, ui.Mods { ctrl: true }, .Create)
         v.key(.Char { ch: 111 }, ui.Mods { ctrl: true }, .Choose { folder: false })
         v.key(.Char { ch: 112 }, ui.Mods { ctrl: true }, .Settings)
@@ -255,6 +259,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         }
         if s.menu is .Some(index) { menu(mut v, s, index) }
         if s.popup is .Some((index, x, y)) { device_popup(mut v, s, index, x, y) }
+        if s.review is .Some(r) { review_view(mut v, r) }
         if s.decision is .Some(decision) { confirmation(mut v, s, decision) }
     }
 }
@@ -270,6 +275,14 @@ fn select(mut s: State, next: Option<u64>) {
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if msg is .Tick { return }
+    if s.review.is_some() {
+        if msg is .Quit {
+            if !s.busy { s.review = .None; s.importing = .None }
+        } else {
+            if !s.busy { edit_review(mut s, move msg) }
+            return
+        }
+    }
     if msg is .Fullscreen {
         s.menu = .None
         s.fullscreen = !s.fullscreen
@@ -307,6 +320,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.page = .MachineSettings
             }
         },
+        .Import => s.importing = .Some(.Pick),
+        .ImportName { .. } | .Location { .. } | .BrowseImport | .ImportGuest { .. } | .Firmware { .. } | .Convert => {},
         .Export { index, disk } => request_export(mut s, index, disk),
         .Hardware { index, edit } => {
             if s.viewing == .Some(index) && (s.page == .MachineSettings || s.page == .Machine) &&
@@ -516,6 +531,13 @@ pub fn main() -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Ra
         defer sessions.drain_with { move session => session.close() }
         while next_frame(mut runner, mut state, small) {
             step_machines(mut runner, mut state, mut sessions)
+            if check_destination(mut state) { runner.invalidate(ui.app.MAIN) }
+            if state.importing.take() is .Some(action) {
+                provide { std.tasks.PoolTasks } {
+                    run_import(mut runner, mut state, mut sessions, small, action, folder)
+                }
+                runner.invalidate(ui.app.MAIN)
+            }
             if state.exporting.take() is .Some(request) {
                 provide { std.tasks.PoolTasks } {
                     run_export(mut runner, mut state, mut sessions, small, request)

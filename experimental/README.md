@@ -55,6 +55,17 @@ disk requires the older board. Suspended guests must resume and shut down
 before hardware changes. Reopen the machine if another editor changes its
 hardware.
 
+Choose **Import a machine** from Home or File to review a trusted VMX, OVF,
+OVA or loose disk. Check the name, location, guest and firmware before choosing
+**Import**. Escape dismisses the guest list first, then cancels the review.
+Conversion creates a new folder with QCOW2 disks and opens the machine.
+Keep the source unchanged until conversion finishes. The destination must
+support hard links. The desktop importer supports raw, QCOW2, standalone
+sparse VMDK, VDI, VHD and VHDX. OVF disk references must be plain names.
+The XML reader accepts a subset of XML and the archive reader expects plain
+tar entries. Descriptor reads are limited to 16 MiB. Compression, multipart
+disks, external data and packaged backing chains are unsupported.
+
 The powered-off machine view offers **Export** beside each disk and **Export
 to OVF** below the disks. Choose a new filename for a standalone QCOW2 copy
 or a parent folder for a new machine-named folder with an OVF descriptor and
@@ -167,7 +178,7 @@ folder, standalone raw and QCOW2 imports, expansion without shrinking, rejection
 of dependent images and collisions. It checks guest data with QEMU and verifies
 that the inputs stay unchanged. The preallocation check probes the host first.
 If QEMU rejects falloc, the report distinguishes cleanup from successful allocation.
-Use only trusted standalone images. The current importer treats non-QCOW2
+Use only trusted standalone images. The new-machine storage helper treats non-QCOW2
 `.raw` and `.img` inputs as raw data. Other disk formats, multipart images,
 external data files and packed storage still need separate support.
 
@@ -266,7 +277,7 @@ Each CI host publishes its own gap analysis in the job summary.
 1. Fetch the current integration branch and run the pre-PR check above with
    `--require-qemu`. Check the toolchain identities, the branch delta and
    skipped cases in the generated report before interpreting any timings.
-2. Extend imports to other image formats, multipart images and compressed storage.
+2. Extend appliance import to multipart images, packed storage and live progress.
    Verify name collisions and round trips with unknown JSON fields.
 3. Verify native chooser, cancellation, resizing and keyboard focus in a
    running window. Verify interactive guest login and implement editing. Verify native close and save failures.

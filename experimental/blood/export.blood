@@ -29,15 +29,16 @@ priv fn export_source(folder: str, file: str) -> str needs { std.sys.Fs }
         let path = "$folder/$layer"
         if std.sys.Fs.lstat(path)?.kind != .File { fail std.Malformed { at: 0 } }
         let lower = std.text.lower(layer)
-        if lower.ends_with(".raw") || lower.ends_with(".img") {
-            return if seen.is_empty() { "raw" } else { "qcow2" }
-        }
         let fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
         let bytes = std.bytes.Bytes.new()
         let n = std.sys.Fs.read_at(fd, 0, 104, mut bytes)?
         let data = bytes.view_of()
+        if (lower.ends_with(".raw") || lower.ends_with(".img")) && (n < 4 || le32(data, 0) != 0xfb494651) {
+            return if seen.is_empty() { "raw" } else { "qcow2" }
+        }
         if n >= 72 && seen.is_empty() {
+            if lower.ends_with(".vhd") { return "vpc" }
             // A nonzero VMDK capacity identifies a self-contained sparse image.
             // Descriptor-only extents need separate validation before opening.
             if le32(data, 0) == 0x564d444b {
@@ -63,13 +64,13 @@ priv fn export_source(folder: str, file: str) -> str needs { std.sys.Fs }
     }
 }
 
-priv fn copy_image(folder: str, file: str, target: str, appliance: bool) -> u64
+priv fn copy_image(folder: str, file: str, target: str, appliance: bool, packaged: bool = false) -> u64
     needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
     let format = export_source(folder, file)?
     let info = snap_image(folder, ["info", "-f", format.clone(), "--output=json", file.clone()])?
     let root = std.json.Cursor.new(info)
-    if format != "qcow2" && root.opt_field("backing-filename")?.is_some() { fail std.Malformed { at: 0 } }
+    if (packaged || format != "qcow2") && root.opt_field("backing-filename")?.is_some() { fail std.Malformed { at: 0 } }
     let capacity = root.field("virtual-size")?.as_u64()?
     let args: Vec<str> = ["convert", "-p", "-O", if appliance { "vmdk" } else { "qcow2" }]
     if appliance { args.push("-o"); args.push("subformat=streamOptimized") }

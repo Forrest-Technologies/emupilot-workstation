@@ -4,7 +4,7 @@ priv fn action(index: u64) -> Msg {
     match index {
         0 => .Create,
         1 => .Choose { folder: false },
-        2 => .Pending { name: "Import a machine" },
+        2 => .Import,
         _ => .Agents,
     }
 }
