@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/ci.yml/badge.svg)](https://github.com/Forrest-Technologies/emupilot-workstation/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache_2.0-57e5c1)](LICENSE)
+[![Roadmap](https://img.shields.io/badge/roadmap-public_board-57e5c1)](https://plan.forresttech.net/share/view/ce223a42-d38b-40ed-9e43-51e83853f507)
 
 EmuPilot Workstation is a cross-platform virtual machine manager, written in Rust on top of QEMU. It has a built-in MCP server, so Claude Code, Cursor, Codex and other MCP clients can use the same VMs you do.
 
@@ -23,6 +24,10 @@ It runs on Windows, Linux, macOS and Android. Linux and macOS have a desktop pre
 - Lists the programs that run in a guest, without installing anything in it, with a map of the memory of each and the functions of its libraries.
 - Finds things by name wherever the guest loaded them this time: `kernel32!CreateFileW` is an address everywhere an address is asked for.
 - Unpacks a packed program: it lets the program unpack itself, and saves the original as a file.
+
+## Roadmap
+
+The [public roadmap](https://plan.forresttech.net/share/view/ce223a42-d38b-40ed-9e43-51e83853f507) shows what is planned, what is being worked on and what is known to be broken. It is a read-only view of the planning board and needs no account. To report a bug or suggest something, [open an issue](https://github.com/Forrest-Technologies/emupilot-workstation/issues).
 
 ## Install on Windows
 
