@@ -1,0 +1,1327 @@
+namespace winapp
+
+// What the menus hold and how they are shown. Mirrors the portable parts of
+// crates/app/src/menus.rs: the titles, every entry, the enablement table of App::state_of, the
+// separator rule of Builder, mnemonic escaping, drive numbering, the identifier bookkeeping of
+// Popup and the pointer/arrow navigation of the menu bar.
+//
+// Left in Rust, because they are Win32 only: HMENU/HBITMAP ownership and Drop, CreatePopupMenu,
+// InsertMenuItemW/AppendMenuW, TrackPopupMenuEx with TPMPARAMS, SetWindowsHookExW(WH_MSGFILTER)
+// and the thread-local ROOT/BAR/NEXT/IN_SUBMENU cells that the hook reads.
+
+// Titles of the menu bar, File to Help.
+pub const TITLES: [str; 6] = ["File", "Edit", "View", "VM", "Tabs", "Help"]
+
+// A literal ampersand is written twice in menus.
+pub const AMPERSAND: str = "&&"
+
+// MF_POPUP, as WM_MENUSELECT reports it.
+pub const MF_POPUP: u32 = 0x10
+
+// GetDriveTypeW DRIVE_CDROM.
+pub const DRIVE_CDROM: u32 = 5
+
+// One of the icons of crates/app/src/icons.rs. The artwork stays there; a menu only names it so
+// that gfx::icon_bitmap can draw it at the size the monitor asks for.
+@derive(Copy, Eq)
+pub enum Icon {
+    Play,
+    Stop,
+    Suspend,
+    Reset,
+    SnapTake,
+    SnapRevert,
+    SnapManage,
+    Floppy,
+    Cd,
+    Network,
+    NewVm,
+    Open,
+    Import,
+    FullScreen,
+    Seamless,
+    Keys,
+    Folder,
+    Cpu,
+    Tools,
+    Settings,
+    Info,
+    Disk,
+    Pin,
+    Close,
+    RestoreDown,
+    Minimize,
+}
+
+// emupilot_core::prefs::Stretch. `Actual` is Stretch::None (one guest pixel per screen pixel) and
+// `Keep` is Stretch::KeepAspect; the name `None` itself belongs to Option.
+@derive(Copy, Eq)
+pub enum Stretch {
+    Actual,
+    Keep,
+    Free,
+}
+
+// What a drive holds, as emupilot_core::model::Media describes it.
+@derive(Eq)
+pub enum Media {
+    Empty,
+    Image(str),
+    HostDrive(str),
+}
+
+// emupilot_core::model::Network.
+@derive(Eq)
+pub enum Network {
+    Nat,
+    HostOnly,
+    Bridged(str),
+    LanSegment(str),
+}
+
+// emupilot_core::vm::Power.
+@derive(Copy, Eq)
+pub enum Power {
+    Off,
+    Suspended,
+    Starting,
+    Running,
+    Paused,
+    Suspending,
+    Restarting,
+}
+
+// The guest is on, or between two states that keep it running.
+pub fn Power.is_live(p: Power) -> bool {
+    match p {
+        .Running => true,
+        .Paused => true,
+        .Suspending => true,
+        .Restarting => true,
+        .Off => false,
+        .Suspended => false,
+        .Starting => false,
+    }
+}
+
+// app::Cmd, the commands behind the entries.
+@derive(Eq)
+pub enum Cmd {
+    Nothing,
+    NewVm,
+    OpenVm,
+    ScanFolder,
+    Import,
+    ExportOvf,
+    CloseTab,
+    Exit,
+    NetworkEditor,
+    Preferences,
+    FullScreen,
+    ToggleSeamless,
+    ConsoleView,
+    FitGuest,
+    FitWindow,
+    ToggleAutofit,
+    ToggleLibrary,
+    ToggleThumbnails,
+    ToggleStatusBar,
+    SetStretch(Stretch),
+    PowerOn,
+    PowerOff,
+    Suspend,
+    Reset,
+    ShutDownGuest,
+    RestartGuest,
+    PowerOnToFirmware,
+    TogglePause,
+    SendCad,
+    GrabInput,
+    ToggleGameMouse,
+    Ssh,
+    LaunchApp(str),
+    TakeSnapshot,
+    RevertToSnapshot,
+    GoToSnapshot(u64),
+    SnapshotManager,
+    CaptureScreen,
+    InspectHardware,
+    Clone,
+    Delete,
+    InstallTools,
+    TransferFiles,
+    Settings,
+    DeviceSettings(str),
+    ConnectMedia(str, bool),
+    ChooseMedia(str),
+    SetMedia(str, Media),
+    ConnectNic(str, bool),
+    OpenFolder,
+    ViewLog,
+    Rename,
+    RemoveFromLibrary,
+    ToggleFavorite,
+    ConnectAgent,
+    AgentPermissions,
+    Reveal,
+    ShowVm(u64),
+    Quit,
+    SelectTab(u64),
+    NextTab,
+    PreviousTab,
+    Shortcuts,
+    About,
+    CheckForUpdates,
+    InstallUpdate,
+}
+
+// An entry that only says what something holds, such as `Empty` for a drive.
+pub fn Cmd.informs(cmd: Cmd) -> bool {
+    match cmd {
+        .Nothing => true,
+        _ => false,
+    }
+}
+
+// emupilot_core::model::MediaDrive.
+@derive(Eq)
+pub struct MediaDrive {
+    pub id: str = "",
+    pub floppy: bool = false,
+    pub media: Media = .Empty,
+    pub connect_at_power_on: bool = true,
+}
+
+// One network adapter of a virtual machine.
+@derive(Eq)
+pub struct Nic {
+    pub id: str = "",
+    pub network: Network = .Nat,
+    pub connect_at_power_on: bool = true,
+}
+
+// A snapshot of a virtual machine. Those that are being deleted are not offered.
+@derive(Eq)
+pub struct Snapshot {
+    pub id: u64 = 0,
+    pub name: str = "",
+    pub deleting: bool = false,
+}
+
+// An open tab; no id is the home page.
+@derive(Eq)
+pub struct Tab {
+    pub id: Option<u64> = .None,
+    pub name: str = "",
+}
+
+// The parts of a virtual machine that its menus read.
+@derive(Eq)
+pub struct VmMenu {
+    pub power: Power = .Off,
+    pub drives: Vec<MediaDrive> = [],
+    pub nics: Vec<Nic> = [],
+    pub current_snapshot: Option<u64> = .None,
+    // In the order of the configuration, oldest first.
+    pub snapshots: Vec<Snapshot> = [],
+}
+
+// The parts of App that decide whether an entry is enabled or checked. Everything here comes from
+// a status, a preference or the window, never from a handle.
+@derive(Eq)
+pub struct View {
+    pub has_vm: bool = false,
+    pub power: Option<Power> = .None,
+    pub busy: bool = false,
+    // shows_console of the current virtual machine.
+    pub console_shown: bool = false,
+    pub full_screen: bool = false,
+    pub log_exists: bool = false,
+    // status.state_blocker is set, so suspending would lose something.
+    pub blocker: bool = false,
+    pub tools: bool = false,
+    pub agent: bool = false,
+    pub unity: bool = false,
+    pub unity_active: bool = false,
+    pub game_mouse: bool = false,
+    pub autofit: bool = false,
+    pub addresses: bool = false,
+    pub current: Option<u64> = .None,
+    pub reachable: bool = false,
+    pub windows_guest: bool = false,
+    pub favorites: bool = false,
+    pub show_library: bool = true,
+    pub show_thumbnails: bool = true,
+    pub show_status_bar: bool = true,
+    pub stretch: Stretch = .Keep,
+    pub tabs: Vec<Tab> = [],
+    pub active: u64 = 0,
+}
+
+// Everything a menu is built from, including the optical drives of this computer, which Rust asks
+// GetLogicalDrives and GetDriveTypeW for.
+@derive(Eq)
+pub struct Menu {
+    pub view: View = View {},
+    pub vm: Option<VmMenu> = .None,
+    pub discs: Vec<str> = [],
+}
+
+// One entry of a menu.
+@derive(Eq)
+pub struct Item {
+    pub text: str = "",
+    pub keys: str = "",
+    pub icon: Option<Icon> = .None,
+    pub cmd: Cmd = .Nothing,
+    pub enabled: bool = false,
+    pub checked: bool = false,
+}
+
+// A row of a menu: an entry, a submenu, or a separator. The separators in here are the ones the
+// menu asks for; Builder leaves out the doubles and the leading ones.
+@derive(Eq)
+pub enum Entry {
+    Item(Item),
+    Sub(str, Option<Icon>, Vec<Entry>),
+    Separator,
+}
+
+// Whether an entry is a separator, without looking at anything else.
+pub fn Entry.splits(entry: Entry) -> bool {
+    match entry {
+        .Separator => true,
+        .Item(_) => false,
+        .Sub(_, _, _) => false,
+    }
+}
+
+// App::state_of: whether a command can run, and whether it shows a check.
+pub fn state_of(cmd: Cmd, view: View) -> (bool, bool) {
+    let power = view.power
+    let live = match power {
+        .Some(p) => p.is_live() && !view.busy,
+        .None => false,
+    }
+    let off = match power {
+        .Some(p) => p == .Off && !view.busy,
+        .None => false,
+    }
+    let idle = power.is_some() && !view.busy
+    let stopped = match power {
+        .Some(p) => p == .Off || p == .Suspended,
+        .None => false,
+    }
+    let any_live = match power {
+        .Some(p) => p.is_live(),
+        .None => false,
+    }
+    let paused = match power {
+        .Some(p) => p == .Paused,
+        .None => false,
+    }
+    let running = match power {
+        .Some(p) => p == .Running,
+        .None => false,
+    }
+    let suspended = match power {
+        .Some(p) => p == .Suspended,
+        .None => false,
+    }
+    match cmd {
+        .Nothing => (false, false),
+        .CloseTab => (!view.tabs.is_empty(), false),
+        .ExportOvf => (off, false),
+        .Rename => (off, false),
+        .Delete => (stopped && !view.busy, false),
+        .Clone => (stopped && !view.busy, false),
+        .RemoveFromLibrary => (stopped && !view.busy, false),
+        .ToggleFavorite => (view.has_vm, view.favorites),
+        .Settings => (view.has_vm, false),
+        .DeviceSettings(_) => (view.has_vm, false),
+        .OpenFolder => (view.has_vm, false),
+        .ViewLog => (view.log_exists, false),
+        .PowerOn => ((stopped && !view.busy) || paused, false),
+        .PowerOnToFirmware => (off, false),
+        .PowerOff => (any_live, false),
+        .Suspend => (live && !view.blocker, false),
+        .Reset => (live, false),
+        .ShutDownGuest => (live, false),
+        .RestartGuest => (live && (view.tools || view.agent), false),
+        .TogglePause => (live, paused),
+        .SendCad => (live, false),
+        .CaptureScreen => (live, false),
+        .InspectHardware => (any_live, false),
+        .GrabInput => (view.console_shown && running, false),
+        .FullScreen => (view.console_shown, false),
+        .ToggleGameMouse => (live, view.game_mouse),
+        .FitGuest => (view.console_shown && !view.full_screen, false),
+        .FitWindow => (view.console_shown && !view.full_screen, false),
+        .ConsoleView => (any_live, view.console_shown),
+        .ToggleSeamless => (view.unity_active || (live && view.unity), view.unity_active),
+        .ToggleAutofit => (view.has_vm, view.autofit),
+        .ToggleLibrary => (true, view.show_library),
+        .ToggleThumbnails => (true, view.show_thumbnails),
+        .ToggleStatusBar => (true, view.show_status_bar),
+        .SetStretch(which) => (true, view.stretch == which),
+        .Ssh => (live && view.addresses, false),
+        .TakeSnapshot => (idle && !suspended, false),
+        .SnapshotManager => (view.has_vm, false),
+        .RevertToSnapshot => (idle && view.current.is_some(), false),
+        .GoToSnapshot(id) => (idle, view.current == .Some(id)),
+        .TransferFiles => (live && view.reachable, false),
+        .InstallTools => (live && view.windows_guest, false),
+        .ConnectMedia(_, _) => (idle, false),
+        .ChooseMedia(_) => (idle, false),
+        .SetMedia(_, _) => (idle, false),
+        .ConnectNic(_, _) => (idle, false),
+        _ => (true, false),
+    }
+}
+
+// What the last row of a Builder was, so that a separator is only written where it separates.
+@derive(Copy, Eq)
+pub enum Tail {
+    Nothing,
+    Row,
+    Separator,
+}
+
+// Collects entries, asking state_of for each. Mirrors menus::Builder.
+pub struct Builder {
+    pub view: View = View {},
+    pub entries: Vec<Entry> = [],
+    pub tail: Tail = .Nothing,
+}
+
+pub fn Builder.new(view: View) -> Builder {
+    Builder { view: view.clone() }
+}
+
+// An entry with text, shortcut, icon and command, enabled and checked as the app decides.
+pub fn Builder.full(mut b: Builder, move text: str, move keys: str, icon: Option<Icon>, cmd: Cmd) {
+    let (enabled, checked) = state_of(cmd, b.view)
+    let item = Item { text: text, keys: keys, icon: icon, cmd: cmd.clone(), enabled: enabled, checked: checked }
+    b.entries.push(Entry.Item(item))
+    b.tail = .Row
+}
+
+pub fn Builder.item(mut b: Builder, move text: str, cmd: Cmd) {
+    b.full(move text, "", .None, cmd)
+}
+
+pub fn Builder.icon(mut b: Builder, move text: str, icon: Icon, cmd: Cmd) {
+    b.full(move text, "", .Some(icon), cmd)
+}
+
+pub fn Builder.keys(mut b: Builder, move text: str, move keys: str, cmd: Cmd) {
+    b.full(move text, move keys, .None, cmd)
+}
+
+// A separator, unless the menu is empty or already ends with one.
+pub fn Builder.separator(mut b: Builder) {
+    if b.tail == .Separator || b.entries.is_empty() {
+        return
+    }
+    b.entries.push(Entry.Separator)
+    b.tail = .Separator
+}
+
+pub fn Builder.sub(mut b: Builder, move text: str, move entries: Vec<Entry>) {
+    b.entries.push(Entry.Sub(text, .None, move entries))
+    b.tail = .Row
+}
+
+pub fn Builder.done(mut b: Builder) -> Vec<Entry> {
+    std.mem.take(mut b.entries)
+}
+
+priv fn menu_power(menu: Menu) -> Option<Power> {
+    match menu.vm {
+        .Some(vm) => .Some(vm.power),
+        .None => .None,
+    }
+}
+
+// `&Resume Guest` while the guest is suspended or paused, otherwise `&Power On`.
+pub fn power_text(menu: Menu) -> str {
+    let suspended = match menu_power(menu) {
+        .Some(p) => p == .Suspended || p == .Paused,
+        .None => false,
+    }
+    if suspended { "&Resume Guest" } else { "&Power On" }
+}
+
+pub fn power_entries(menu: Menu) -> Vec<Entry> {
+    let b = Builder.new(menu.view)
+    b.full(power_text(menu), "Ctrl+B", .Some(.Play), .PowerOn)
+    b.icon("Power &Off", .Stop, .PowerOff)
+    b.icon("&Suspend Guest", .Suspend, .Suspend)
+    b.icon("R&eset", .Reset, .Reset)
+    b.separator()
+    b.item("Shut &Down Guest", .ShutDownGuest)
+    b.item("Res&tart Guest", .RestartGuest)
+    b.separator()
+    b.item("Power On to &Firmware", .PowerOnToFirmware)
+    b.done()
+}
+
+priv fn snapshot_name(vm: VmMenu, id: u64) -> Option<str> {
+    let at: u64 = 0
+    while at < vm.snapshots.len() {
+        if vm.snapshots[at].id == id {
+            return .Some(vm.snapshots[at].name.clone())
+        }
+        at += 1
+    }
+    .None
+}
+
+// The last twelve snapshots, newest first, without those that are being deleted.
+pub fn snapshot_entries(menu: Menu) -> Vec<Entry> {
+    let b = Builder.new(menu.view)
+    b.icon("&Take Snapshot...", .SnapTake, .TakeSnapshot)
+    let revert = match menu.vm {
+        .Some(vm) => match vm.current_snapshot {
+            .Some(id) => match snapshot_name(vm, id) {
+                .Some(name) => "&Revert to Snapshot: ${escape(name)}",
+                .None => "&Revert to Snapshot",
+            },
+            .None => "&Revert to Snapshot",
+        },
+        .None => "&Revert to Snapshot",
+    }
+    b.full(revert, "", .Some(.SnapRevert), .RevertToSnapshot)
+    b.separator()
+    match menu.vm {
+        .Some(vm) => {
+            let shown: u64 = 0
+            let at = vm.snapshots.len()
+            while at > 0 && shown < 12 {
+                at -= 1
+                let snapshot = vm.snapshots[at]
+                if !snapshot.deleting {
+                    b.item(escape(snapshot.name), .GoToSnapshot(snapshot.id))
+                    shown += 1
+                }
+            }
+        },
+        .None => {},
+    }
+    b.separator()
+    b.full("Snapshot &history", "Ctrl+M", .Some(.SnapManage), .SnapshotManager)
+    b.done()
+}
+
+// Every drive for discs and floppies with its icon and name, in configuration order, together with
+// the id the drive has in the configuration.
+pub fn drives(config: Vec<MediaDrive>) -> Vec<(Icon, str, str)> {
+    let discs: u64 = 0
+    let floppies: u64 = 0
+    let found = Vec.new<(Icon, str, str)>()
+    let at: u64 = 0
+    while at < config.len() {
+        let drive = config[at]
+        if drive.floppy {
+            found.push((.Floppy, numbered("Floppy", floppies), drive.id.clone()))
+            floppies += 1
+        } else {
+            found.push((.Cd, numbered("CD/DVD", discs), drive.id.clone()))
+            discs += 1
+        }
+        at += 1
+    }
+    found
+}
+
+priv fn find_drive(menu: Menu, id: str) -> Option<MediaDrive> {
+    match menu.vm {
+        .Some(vm) => {
+            let at: u64 = 0
+            while at < vm.drives.len() {
+                if vm.drives[at].id == id {
+                    return .Some(vm.drives[at].clone())
+                }
+                at += 1
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+// The menu entry of one drive, shared by the VM menu and the status bar. An empty result means the
+// drive is gone.
+pub fn media_drive(menu: Menu, id: str) -> Vec<Entry> {
+    let b = Builder.new(menu.view)
+    let drive = match find_drive(menu, id) {
+        .Some(drive) => drive,
+        .None => return Vec.new<Entry>(),
+    }
+    let connected = drive.connect_at_power_on && drive.media != .Empty
+    let media = drive.media.clone()
+    match media {
+        .Empty => b.item("Empty", .Nothing),
+        .Image(path) => b.item(escape(file_name(path)), .Nothing),
+        .HostDrive(letter) => b.item("Drive $letter", .Nothing),
+    }
+    b.separator()
+    if drive.media != .Empty {
+        let text = if connected { "&Disconnect" } else { "&Connect" }
+        b.item(text, .ConnectMedia(id.clone(), !connected))
+    }
+    if drive.floppy {
+        b.item("Use &Floppy Image...", .ChooseMedia(id.clone()))
+    } else {
+        b.item("Use &Disc Image...", .ChooseMedia(id.clone()))
+        let at: u64 = 0
+        while at < menu.discs.len() {
+            b.item("Use Drive ${menu.discs[at]}", .SetMedia(id.clone(), .HostDrive(menu.discs[at].clone())))
+            at += 1
+        }
+    }
+    if drive.media != .Empty {
+        b.item("&Eject and Forget", .SetMedia(id.clone(), .Empty))
+    }
+    b.separator()
+    b.item("&Settings...", .DeviceSettings(id.clone()))
+    b.done()
+}
+
+priv fn find_nic(menu: Menu, id: str) -> Option<Nic> {
+    match menu.vm {
+        .Some(vm) => {
+            let at: u64 = 0
+            while at < vm.nics.len() {
+                if vm.nics[at].id == id {
+                    return .Some(vm.nics[at].clone())
+                }
+                at += 1
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+pub fn network_adapter(menu: Menu, id: str) -> Vec<Entry> {
+    let b = Builder.new(menu.view)
+    let nic = match find_nic(menu, id) {
+        .Some(nic) => nic,
+        .None => return Vec.new<Entry>(),
+    }
+    b.item(escape(network_label(nic.network)), .Nothing)
+    b.separator()
+    let text = if nic.connect_at_power_on { "&Disconnect" } else { "&Connect" }
+    b.item(text, .ConnectNic(id.clone(), !nic.connect_at_power_on))
+    b.separator()
+    b.item("&Settings...", .DeviceSettings(id.clone()))
+    b.done()
+}
+
+// Every drive and adapter of the virtual machine, each with its own submenu.
+pub fn removable(menu: Menu) -> Vec<Entry> {
+    let entries = Vec.new<Entry>()
+    match menu.vm {
+        .Some(vm) => {
+            for (icon, name, id) in drives(vm.drives) {
+                entries.push(Entry.Sub(name.clone(), .Some(icon), media_drive(menu, id)))
+            }
+            let at: u64 = 0
+            while at < vm.nics.len() {
+                let id = vm.nics[at].id.clone()
+                entries.push(Entry.Sub(numbered("Network Adapter", at), .Some(.Network), network_adapter(menu, id)))
+                at += 1
+            }
+        },
+        .None => {},
+    }
+    entries
+}
+
+pub fn stretch_entries(menu: Menu) -> Vec<Entry> {
+    let b = Builder.new(menu.view)
+    b.item("&Keep Aspect Ratio", .SetStretch(.Keep))
+    b.item("&Free Stretch", .SetStretch(.Free))
+    b.item("&Actual Size or Smaller", .SetStretch(.Actual))
+    b.done()
+}
+
+// One of the six menus of the bar; anything past Help is the last one.
+pub fn top(menu: Menu, index: u64) -> Vec<Entry> {
+    let b = Builder.new(menu.view)
+    if index == 0 {
+        b.full("&Create machine...", "Ctrl+N", .Some(.NewVm), .NewVm)
+        b.full("&Open...", "Ctrl+O", .Some(.Open), .OpenVm)
+        b.item("S&can for Virtual Machines...", .ScanFolder)
+        b.separator()
+        b.icon("&Import...", .Import, .Import)
+        b.item("&Export to OVF...", .ExportOvf)
+        b.separator()
+        b.item("Connect an AI A&gent...", .ConnectAgent)
+        b.separator()
+        b.keys("Close &Tab", "Ctrl+W", .CloseTab)
+        b.separator()
+        b.item("E&xit", .Exit)
+    } else if index == 1 {
+        b.item("&Virtual Network Editor...", .NetworkEditor)
+        b.keys("&Preferences...", "Ctrl+P", .Preferences)
+    } else if index == 2 {
+        let customize = Builder.new(menu.view)
+        customize.keys("&Library", "F9", .ToggleLibrary)
+        customize.item("&Thumbnail Bar", .ToggleThumbnails)
+        customize.item("&Status Bar", .ToggleStatusBar)
+        b.full("&Full Screen", "Ctrl+Alt+Enter", .Some(.FullScreen), .FullScreen)
+        b.full("&Seamless", "", .Some(.Seamless), .ToggleSeamless)
+        b.item("&Console View", .ConsoleView)
+        b.separator()
+        b.item("Fit &Guest Now", .FitGuest)
+        b.item("Fit &Window Now", .FitWindow)
+        b.item("&Autofit Guest", .ToggleAutofit)
+        b.sub("&Stretch Guest", stretch_entries(menu))
+        b.separator()
+        b.sub("&Customize", customize.done())
+    } else if index == 3 {
+        return machine(menu, false)
+    } else if index == 4 {
+        let tabs = menu.view.tabs.clone()
+        let at: u64 = 0
+        while at < tabs.len() {
+            let text = tabs[at].name.clone()
+            let item = Item { text: text, keys: "", icon: .None, cmd: .SelectTab(at), enabled: true, checked: at == menu.view.active }
+            b.entries.push(Entry.Item(item))
+            b.tail = .Row
+            at += 1
+        }
+        b.separator()
+        b.keys("&Next Tab", "Ctrl+Tab", .NextTab)
+        b.keys("&Previous Tab", "Ctrl+Shift+Tab", .PreviousTab)
+    } else {
+        b.item("&Keyboard Shortcuts", .Shortcuts)
+        b.separator()
+        b.item("Check for &Updates...", .CheckForUpdates)
+        b.icon("&About EmuPilot Workstation", .Info, .About)
+    }
+    b.done()
+}
+
+// The VM menu, also used as the context menu of a library entry.
+pub fn machine(menu: Menu, context: bool) -> Vec<Entry> {
+    let b = Builder.new(menu.view)
+    let paused = match menu_power(menu) {
+        .Some(p) => p == .Paused,
+        .None => false,
+    }
+    b.sub("&Power", power_entries(menu))
+    b.sub("&Removable Devices", removable(menu))
+    b.keys(if paused { "Un&pause" } else { "&Pause" }, "Ctrl+Shift+P", .TogglePause)
+    b.separator()
+    b.full("Send Ctrl+Alt+&Del", "Ctrl+Alt+Ins", .Some(.Keys), .SendCad)
+    b.keys("&Grab Input", "Ctrl+G", .GrabInput)
+    b.item("Optimize &Mouse for Games", .ToggleGameMouse)
+    b.separator()
+    b.item("Connect with SS&H...", .Ssh)
+    b.icon("Transfer &Files...", .Folder, .TransferFiles)
+    b.sub("&Snapshot", snapshot_entries(menu))
+    b.item("&Capture Screen...", .CaptureScreen)
+    b.full("&Inspect Hardware...", "Ctrl+I", .Some(.Cpu), .InspectHardware)
+    b.separator()
+    let manage = Builder.new(menu.view)
+    manage.item("&Clone...", .Clone)
+    manage.item("&Export to OVF...", .ExportOvf)
+    manage.separator()
+    manage.item("Open &Folder", .OpenFolder)
+    manage.item("View &Log", .ViewLog)
+    manage.separator()
+    manage.item("&Delete from Disk...", .Delete)
+    b.sub("&Manage", manage.done())
+    b.icon("&Install EmuPilot Tools...", .Tools, .InstallTools)
+    if context {
+        b.separator()
+        b.item("Re&name...", .Rename)
+        b.item("Mark as &Favorite", .ToggleFavorite)
+        b.item("Remo&ve from Library", .RemoveFromLibrary)
+    }
+    b.separator()
+    b.full("Se&ttings...", "Ctrl+D", .Some(.Settings), .Settings)
+    b.done()
+}
+
+pub fn escape(text: str) -> str {
+    text.replace("&", AMPERSAND)
+}
+
+// The name at the end of a path, after either kind of separator.
+pub fn file_name(path: str) -> str {
+    let cut: u64 = 0
+    let at: u64 = 0
+    while at < path.len() {
+        let byte = path.byte(at)
+        if byte == 0x5C || byte == 0x2F {
+            cut = at + 1
+        }
+        at += 1
+    }
+    path[cut..path.len()].clone()
+}
+
+// `Hard Disk`, `Hard Disk 2`, `Hard Disk 3`.
+pub fn numbered(name: str, index: u64) -> str {
+    if index == 0 { name.clone() } else { "$name ${index + 1}" }
+}
+
+// The letters of the drives `GetLogicalDrives` reports that are optical. `present` is its bit mask
+// over A to Z and `kinds` holds what `GetDriveTypeW` said for each letter, zero where there is no
+// drive.
+pub fn host_disc_drives(present: u32, kinds: Vec<u32>) -> Vec<str> {
+    let discs = Vec.new<str>()
+    let index: u64 = 0
+    while index < 26 {
+        let bit = 1u32 << index.to_u32()
+        if (present & bit) != 0 {
+            let kind = if index < kinds.len() { kinds[index] } else { 0 }
+            if kind == DRIVE_CDROM {
+                discs.push("${std.text.from_scalar(65u32 + index.to_u32())}:")
+            }
+        }
+        index += 1
+    }
+    discs
+}
+
+// emupilot_core::model::Network::label.
+pub fn network_label(network: Network) -> str {
+    match network {
+        .Nat => "NAT",
+        .HostOnly => "Host-only",
+        .Bridged(_) => "Bridged",
+        .LanSegment(name) => "LAN Segment ($name)",
+    }
+}
+
+// Short description of a network for tooltips and lists.
+pub fn network_summary(network: Network) -> str {
+    match network {
+        .Bridged(tap) if tap.is_empty() => "Bridged (no adapter chosen)",
+        .Bridged(tap) => "Bridged ($tap)",
+        .Nat => "NAT",
+        .HostOnly => "Host-only",
+        .LanSegment(name) => "LAN Segment ($name)",
+    }
+}
+
+// A row as InsertMenuItemW takes it: the text with its shortcut behind a tab, the icon, whether it
+// is faded, whether it is disabled, whether it shows a check, the separator in front of it and the
+// submenu it opens.
+@derive(Eq)
+pub struct Row {
+    pub text: str = "",
+    pub icon: Option<Icon> = .None,
+    pub faded: bool = false,
+    pub disabled: bool = false,
+    pub checked: bool = false,
+    pub separator_before: bool = false,
+    pub submenu: Option<Vec<Row>> = .None,
+    pub cmd: Option<Cmd> = .None,
+}
+
+// The bookkeeping of a native popup: the rows as they appear and the commands behind the
+// identifiers Windows hands back, numbered from one in the order the rows are inserted.
+@derive(Eq)
+pub struct Popup {
+    pub rows: Vec<Row> = [],
+    pub commands: Vec<Cmd> = [],
+}
+
+// Fills the popup the way menus::Popup::fill does. The order of the identifiers is depth first, as
+// in InsertMenuItemW: the commands of a submenu come before those of the rows that follow it.
+pub fn Popup.fill(mut p: Popup, entries: Vec<Entry>) {
+    let separate = false
+    let at: u64 = 0
+    while at < entries.len() {
+        let entry = entries[at].clone()
+        at += 1
+        match entry {
+            .Separator => {
+                separate = true
+            },
+            .Item(item) => {
+                p.commands.push(item.cmd.clone())
+                let text = if item.keys.is_empty() { item.text.clone() } else { "${item.text}\t${item.keys}" }
+                let row = Row {
+                    text: text,
+                    icon: item.icon,
+                    faded: !item.enabled,
+                    disabled: !item.enabled,
+                    checked: item.checked,
+                    separator_before: separate,
+                    submenu: .None,
+                    cmd: .Some(item.cmd.clone()),
+                }
+                p.rows.push(move row)
+                separate = false
+            },
+            .Sub(text, icon, children) => {
+                let empty = children.is_empty()
+                let child = Popup {}
+                child.fill(children)
+                let kids = child.rows.clone()
+                let cmds = child.commands.clone()
+                for cmd in cmds {
+                    p.commands.push(cmd.clone())
+                }
+                let row = Row {
+                    text: text,
+                    icon: icon,
+                    faded: false,
+                    disabled: empty,
+                    checked: false,
+                    separator_before: separate,
+                    submenu: .Some(kids),
+                    cmd: .None,
+                }
+                p.rows.push(move row)
+                separate = false
+            },
+        }
+    }
+}
+
+// The command behind an identifier, or nothing when Windows reports one that is not ours.
+pub fn Popup.command(p: Popup, chosen: u32) -> Option<Cmd> {
+    if chosen == 0 {
+        return .None
+    }
+    let index = chosen.to_u64() - 1
+    if index >= p.commands.len() {
+        return .None
+    }
+    .Some(p.commands[index].clone())
+}
+
+// WM_MENUSELECT: the arrow keys only change menus while no submenu is involved.
+pub fn menu_selected(flags: u32, root: i64, l: i64) -> bool {
+    flags != 0xFFFF && ((flags & MF_POPUP) != 0 || l != root)
+}
+
+// The title the pointer is over, if it is not the open one.
+pub fn title_under(titles: [Area], x: i32, y: i32, open: u64) -> Option<u64> {
+    let at: u64 = 0
+    while at < titles.len() {
+        let r = titles[at]
+        if r.contains(x, y) {
+            if at != open {
+                return .Some(at)
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+// Left and right move to the neighbouring title, wrapping around the bar.
+pub fn title_moved(open: u64, count: u64, left: bool) -> u64 {
+    if count == 0 {
+        return open
+    }
+    if left { (open + count - 1) % count } else { (open + 1) % count }
+}
+
+// What the bar does after a menu has closed.
+@derive(Eq)
+pub enum BarStep {
+    Reopen(u64),
+    Closed(Option<Cmd>),
+}
+
+// Another title opens only when nothing was chosen.
+pub fn bar_step(chosen: Option<Cmd>, next: Option<u64>) -> BarStep {
+    let reopen = chosen.is_none()
+    match next {
+        .Some(index) if reopen => .Reopen(index),
+        _ => .Closed(chosen.clone()),
+    }
+}
+
+// A virtual machine whose entries are all enabled, for the CLI and the tests.
+pub fn sample_view() -> View {
+    View {
+        has_vm: true,
+        power: .Some(.Running),
+        console_shown: true,
+        log_exists: true,
+        tools: true,
+        agent: true,
+        unity: true,
+        unity_active: true,
+        game_mouse: true,
+        autofit: true,
+        addresses: true,
+        current: .Some(2),
+        reachable: true,
+        windows_guest: true,
+        favorites: true,
+        tabs: [Tab { name: "Home" }, Tab { id: .Some(7), name: "Windows & 11" }],
+        active: 1,
+    }
+}
+
+// The same virtual machine as its menus see it.
+pub fn sample_vm() -> VmMenu {
+    VmMenu {
+        power: .Running,
+        drives: [
+            MediaDrive { id: "cd0", media: .Image("C:\\isos\\install &.iso") },
+            MediaDrive { id: "cd1", media: .HostDrive("D:"), connect_at_power_on: false },
+            MediaDrive { id: "fd0", floppy: true },
+        ],
+        nics: [Nic { id: "nic0" }, Nic { id: "nic1", network: .Bridged("Realtek"), connect_at_power_on: false }],
+        current_snapshot: .Some(2),
+        snapshots: [
+            Snapshot { id: 1, name: "Fresh & clean" },
+            Snapshot { id: 2, name: "With tools" },
+            Snapshot { id: 3, name: "Broken", deleting: true },
+        ],
+    }
+}
+
+pub fn sample_menu() -> Menu {
+    Menu { view: sample_view(), vm: .Some(sample_vm()), discs: host_disc_drives(28, [0, 0, 3, 5, 5]) }
+}
+
+// Every row of a popup as lines, with the rows of a submenu indented below their own row.
+pub fn row_texts(rows: Vec<Row>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let at: u64 = 0
+    while at < rows.len() {
+        let row = rows[at]
+        let mark = if row.separator_before { "- " } else { "" }
+        let check = if row.checked { "*" } else { "" }
+        let faded = if row.faded { "~" } else { "" }
+        out.push("$mark$check$faded${row.text}")
+        match row.submenu.clone() {
+            .Some(children) => {
+                for line in row_texts(children) {
+                    out.push("  $line")
+                }
+            },
+            .None => {},
+        }
+        at += 1
+    }
+    out
+}
+
+// How many commands a popup holds, counting the rows of its submenus.
+pub fn item_count(rows: Vec<Row>) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < rows.len() {
+        let row = rows[at]
+        match row.cmd {
+            .Some(_) => count += 1,
+            .None => {},
+        }
+        match row.submenu.clone() {
+            .Some(kids) => count += item_count(kids),
+            .None => {},
+        }
+        at += 1
+    }
+    count
+}
+
+pub fn menus_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let which = std.num.parse_u64(std.text.trim(word ?? "")) ?? 3u64
+    let menu = sample_menu()
+    let counts = Vec.new<u64>()
+    let at: u64 = 0
+    while at < TITLES.len() {
+        counts.push(top(menu, at).len())
+        at += 1
+    }
+    let entries = top(menu, which)
+    let popup = Popup {}
+    popup.fill(entries)
+    let lines = row_texts(popup.rows)
+    let ids_ok = popup.commands.len() == item_count(popup.rows)
+    let first = match popup.command(1) {
+        .Some(cmd) => cmd.informs() == false,
+        .None => false,
+    }
+    let gone = popup.command(0).is_none() && popup.command(99_999).is_none()
+    let view = menu.view.clone()
+    let states = state_of(.PowerOff, view).0
+        && !state_of(.Nothing, view).0
+        && state_of(.SetStretch(.Free), view) == (true, false)
+        && state_of(.GoToSnapshot(2), view) == (true, true)
+        && state_of(.GoToSnapshot(1), view) == (true, false)
+    let names = drive_names(menu)
+    let removable_ok = removable(menu).len() == 5
+    let titles = [
+        Area { x: 0, y: 0, w: 40, h: 22 },
+        Area { x: 40, y: 0, w: 40, h: 22 },
+        Area { x: 80, y: 0, w: 40, h: 22 },
+    ]
+    let hover = title_under(titles, 45, 10, 0) == .Some(1) && title_under(titles, 45, 10, 1).is_none()
+    let moved = title_moved(0, 3, true) == 2 && title_moved(2, 3, false) == 0
+    let submenu = menu_selected(MF_POPUP, 4, 4) && !menu_selected(0xFFFF, 4, 4) && menu_selected(0, 4, 5)
+    let step = match bar_step(.None, .Some(2)) {
+        .Reopen(index) => index == 2,
+        .Closed(_) => false,
+    }
+    let closed = match bar_step(.Some(.Settings), .Some(2)) {
+        .Closed(.Some(.Settings)) => true,
+        _ => false,
+    }
+    let escapes = escape("Revert & run") == "Revert && run"
+        && file_name("C:\\Users\\me\\win.iso") == "win.iso"
+        && file_name("/home/me/win.iso") == "win.iso"
+        && file_name("win.iso") == "win.iso"
+        && numbered("Floppy", 0) == "Floppy"
+        && numbered("Floppy", 2) == "Floppy 3"
+    let nets = network_summary(.Bridged("")) == "Bridged (no adapter chosen)"
+        && network_label(.Bridged("x")) == "Bridged"
+        && network_label(.LanSegment("lab")) == "LAN Segment (lab)"
+    let power = power_entries(menu)
+    let power_ok = power.len() == 9 && !Entry.splits(power[0])
+    let snapshots = snapshot_entries(menu)
+    let snap_ok = snapshots.len() == 7
+    let stretch = stretch_entries(menu)
+    let stretch_ok = stretch.len() == 3
+    let head = "menus:titles=${TITLES.len()} file=${counts[0]} edit=${counts[1]} view=${counts[2]} vm=${counts[3]} tabs=${counts[4]} help=${counts[5]}"
+    let mid = "shown=$which rows=${popup.rows.len()} lines=${lines.len()} ids=${popup.commands.len()} first=${bit(first)} gone=${bit(gone)} ids_ok=${bit(ids_ok)}"
+    let tail = "states=${bit(states)} drives=$names removable=${bit(removable_ok)} power=${bit(power_ok)} snap=${bit(snap_ok)} stretch=${bit(stretch_ok)}"
+    let bar = "hover=${bit(hover)} moved=${bit(moved)} submenu=${bit(submenu)} reopen=${bit(step)} closed=${bit(closed)}"
+    std.sys.Stdio.write_out("$head $mid $tail $bar escapes=${bit(escapes)} nets=${bit(nets)} discs=${menu.discs.len()} first_line=${lines[0]}\n")?
+}
+
+// The names of the drives of a menu as one line, for the CLI.
+pub fn drive_names(menu: Menu) -> str {
+    let config = match menu.vm {
+        .Some(vm) => vm.drives.clone(),
+        .None => Vec.new<MediaDrive>(),
+    }
+    let names = Vec.new<str>()
+    for (_, name, _) in drives(config) {
+        names.push(name.clone())
+    }
+    std.text.join(names, ",")
+}
+
+test "the menu bar has the six titles of the app" {
+    assert TITLES.len() == 6
+    assert TITLES[0] == "File"
+    assert TITLES[3] == "VM"
+    assert TITLES[5] == "Help"
+}
+
+test "separators only appear between entries" {
+    let b = Builder.new(sample_view())
+    b.separator()
+    b.item("one", .Exit)
+    b.separator()
+    b.separator()
+    b.item("two", .Exit)
+    let entries = b.done()
+    assert entries.len() == 3
+    assert !Entry.splits(entries[0])
+    assert Entry.splits(entries[1])
+    assert !Entry.splits(entries[2])
+    // A submenu counts as a row, so a separator after it stays.
+    let b = Builder.new(sample_view())
+    b.sub("sub", Vec.new<Entry>())
+    b.separator()
+    b.item("after", .Exit)
+    assert b.done().len() == 3
+}
+
+test "state of a running guest matches the app" {
+    let view = sample_view()
+    assert state_of(.PowerOff, view) == (true, false)
+    assert state_of(.PowerOn, view) == (false, false)
+    assert state_of(.SendCad, view) == (true, false)
+    assert state_of(.Ssh, view) == (true, false)
+    assert state_of(.GrabInput, view) == (true, false)
+    assert state_of(.GoToSnapshot(2), view) == (true, true)
+    assert state_of(.GoToSnapshot(1), view) == (true, false)
+    assert state_of(.SetStretch(.Keep), view) == (true, true)
+    assert state_of(.SetStretch(.Free), view) == (true, false)
+    assert state_of(.Nothing, view) == (false, false)
+    // A busy app disables what would change the machine.
+    let busy = View { busy: true, ..view.clone() }
+    assert state_of(.Suspend, busy) == (false, false)
+    assert state_of(.Delete, busy) == (false, false)
+    assert state_of(.FullScreen, busy) == (true, false)
+    // Without a guest only what the window itself does stays enabled.
+    let none = View {}
+    assert state_of(.PowerOff, none) == (false, false)
+    assert state_of(.ToggleLibrary, none) == (true, true)
+    assert state_of(.FullScreen, none) == (false, false)
+    assert state_of(.TakeSnapshot, none) == (false, false)
+    assert state_of(.Settings, none) == (false, false)
+    // A paused guest can be resumed but not suspended.
+    let paused = View { power: .Some(.Paused), ..none.clone() }
+    assert state_of(.PowerOn, paused) == (true, false)
+    assert state_of(.TogglePause, paused) == (true, true)
+    assert state_of(.NewVm, paused) == (true, false)
+}
+
+test "the context menu adds the library entries" {
+    let menu = sample_menu()
+    let plain = machine(menu, false)
+    let context = machine(menu, true)
+    assert context.len() == plain.len() + 4
+    let last = context[context.len() - 1]
+    match last {
+        .Item(item) => assert item.text == "Se&ttings...",
+        _ => assert false,
+    }
+}
+
+test "drives are numbered per kind and snapshots newest first" {
+    let names = drive_names(sample_menu())
+    assert names == "CD/DVD,CD/DVD 2,Floppy"
+    let menu = sample_menu()
+    let entries = snapshot_entries(menu)
+    assert entries.len() == 7
+    match entries[0] {
+        .Item(item) => assert item.text == "&Take Snapshot...",
+        _ => assert false,
+    }
+    match entries[1] {
+        .Item(item) => assert item.text == "&Revert to Snapshot: With tools",
+        _ => assert false,
+    }
+    // A separator sits between the revert entry and the snapshots themselves.
+    match entries[3] {
+        .Item(item) => assert item.cmd == .GoToSnapshot(2),
+        _ => assert false,
+    }
+    match entries[4] {
+        .Item(item) => assert item.cmd == .GoToSnapshot(1),
+        _ => assert false,
+    }
+}
+
+test "a popup numbers its identifiers in insertion order" {
+    let popup = Popup {}
+    popup.fill(machine(sample_menu(), true))
+    // The rows of a submenu are counted before the rows that come after it.
+    assert popup.command(1) == .Some(.PowerOn)
+    assert popup.command(2) == .Some(.PowerOff)
+    assert popup.command(7) == .Some(.PowerOnToFirmware)
+    // Then the drives of the removable devices, newest submenu first.
+    assert popup.command(8) == .Some(.Nothing)
+    assert popup.command(0xFFFF).is_none()
+    let child = popup.rows[0]
+    assert child.disabled == false
+    let kids = child.submenu ?? Vec.new<Row>()
+    assert kids.len() == 7
+    assert kids[0].text == "&Power On\tCtrl+B"
+    assert kids[1].separator_before == false && kids[4].separator_before
+    // An empty submenu cannot be opened.
+    let empty = Popup {}
+    let entries = Vec.new<Entry>()
+    entries.push(Entry.Sub("nothing", .None, Vec.new<Entry>()))
+    empty.fill(entries)
+    assert empty.rows[0].disabled
+}
+
+test "menu texts escape ampersands and shortcut keys follow a tab" {
+    assert escape("a & b") == "a && b"
+    assert escape("plain") == "plain"
+    assert file_name("C:\\a\\b.iso") == "b.iso"
+    assert file_name("C:/a/b.iso") == "b.iso"
+    assert file_name("b.iso") == "b.iso"
+    assert numbered("Network Adapter", 0) == "Network Adapter"
+    assert numbered("Network Adapter", 1) == "Network Adapter 2"
+}
+
+test "the pointer and the arrow keys move along the menu bar" {
+    let titles = [
+        Area { x: 0, y: 0, w: 40, h: 22 },
+        Area { x: 40, y: 0, w: 40, h: 22 },
+        Area { x: 80, y: 0, w: 40, h: 22 },
+    ]
+    assert title_under(titles, 0, 0, 1) == .Some(0)
+    assert title_under(titles, 39, 21, 1) == .Some(0)
+    assert title_under(titles, 40, 0, 1).is_none()
+    assert title_under(titles, 200, 10, 0).is_none()
+    assert title_moved(0, 3, true) == 2
+    assert title_moved(2, 3, false) == 0
+    assert title_moved(1, 3, true) == 0
+    assert title_moved(1, 0, false) == 1
+    assert menu_selected(MF_POPUP, 1, 1)
+    assert menu_selected(0, 1, 2)
+    assert !menu_selected(0, 1, 1)
+    assert !menu_selected(0xFFFF, 1, 2)
+    match bar_step(.None, .Some(4)) {
+        .Reopen(index) => assert index == 4,
+        .Closed(_) => assert false,
+    }
+    match bar_step(.Some(.Exit), .Some(4)) {
+        .Closed(chosen) => assert chosen == .Some(.Exit),
+        .Reopen(_) => assert false,
+    }
+    match bar_step(.None, .None) {
+        .Closed(chosen) => assert chosen.is_none(),
+        .Reopen(_) => assert false,
+    }
+}
+
+test "optical drives are found by drive type" {
+    // C: is fixed, D: and E: are optical, F: is absent although it says it is optical.
+    let discs = host_disc_drives(28, [0, 0, 3, 5, 5])
+    assert discs.len() == 2
+    assert discs[0] == "D:"
+    assert discs[1] == "E:"
+    // A letter that has a drive of another kind is not offered.
+    assert host_disc_drives(60, [0, 0, 3, 5, 5, 4]).len() == 2
+    assert host_disc_drives(0, Vec.new<u32>()).is_empty()
+    assert network_summary(.Bridged("")).contains("no adapter")
+    assert network_summary(.Bridged("eth0")) == "Bridged (eth0)"
+    assert network_summary(.Nat) == "NAT"
+    assert network_label(.HostOnly) == "Host-only"
+}
+
+test "a drive entry says what it holds and offers the matching commands" {
+    let menu = sample_menu()
+    let entries = media_drive(menu, "cd0")
+    assert entries.len() == 9
+    match entries[0] {
+        .Item(item) => assert item.text == "install &&.iso",
+        _ => assert false,
+    }
+    match entries[2] {
+        .Item(item) => assert item.cmd == .ConnectMedia("cd0", false),
+        _ => assert false,
+    }
+    // A drive that does not exist has no menu.
+    assert media_drive(menu, "cd9").is_empty()
+    let floppy = media_drive(menu, "fd0")
+    assert floppy.len() == 5
+    match floppy[2] {
+        .Item(item) => assert item.text == "Use &Floppy Image...",
+        _ => assert false,
+    }
+    let nic = network_adapter(menu, "nic1")
+    match nic[2] {
+        .Item(item) => assert item.cmd == .ConnectNic("nic1", true),
+        _ => assert false,
+    }
+}
+
+test "labels of a suspended guest ask to resume it" {
+    let mut_menu = sample_vm()
+    let suspended = VmMenu { power: .Suspended, ..mut_menu.clone() }
+    let menu = Menu { view: sample_view(), vm: .Some(suspended), discs: Vec.new<str>() }
+    assert power_text(menu) == "&Resume Guest"
+    assert power_entries(menu).len() == 9
+    let paused = VmMenu { power: .Paused, ..mut_menu.clone() }
+    let menu = Menu { view: sample_view(), vm: .Some(paused), discs: Vec.new<str>() }
+    assert power_text(menu) == "&Resume Guest"
+    let off = VmMenu { power: .Off, ..mut_menu }
+    let menu = Menu { view: sample_view(), vm: .Some(off), discs: Vec.new<str>() }
+    assert power_text(menu) == "&Power On"
+}

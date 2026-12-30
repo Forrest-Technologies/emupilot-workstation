@@ -1,0 +1,83 @@
+namespace space
+
+// What the system calls of a space mean on the device.
+// Mirrors crates/space/src/calls.rs pure/portable helpers: path-argument flags, socket-name and
+// address classification, and shared constants. Kernel/ptrace FFI is left to the device.
+
+pub const PATH_MAX: u64 = 4096
+pub const TEXT_MAX: u64 = 1 << 17
+pub const SOCKET_NAME: u64 = 108
+pub const PORT_SHIFT: u16 = 8000
+
+/// Whether a flags word asks the kernel to follow a path.
+pub fn followed(flags: u64) -> bool {
+    flags.to_i64() & 0x100 == 0
+}
+
+/// Whether a path argument may be empty.
+pub fn may_be_empty(flags: u64) -> bool {
+    flags.to_i64() & 0x1000 != 0
+}
+
+/// The name of a socket from its address bytes (skipping the two-byte family).
+pub fn socket_name(address: [u8]) -> [u8] {
+    if address.len() <= 2 { return [] }
+    let name = address[2..address.len()]
+    let end = name.len()
+    let at: u64 = 0
+    while at < name.len() {
+        if name[at] == 0 { end = at; break }
+        at += 1
+    }
+    name[0..end]
+}
+
+/// Whether an address names this device (loopback / wildcard).
+pub fn is_here(address: [u8]) -> bool {
+    if address.is_empty() { return false }
+    match address[0] {
+        2 => {
+            if address.len() < 5 { return false }
+            address[4] == 0 || address[4] == 127
+        },
+        _ => {
+            if address.len() < 24 { return false }
+            let mapped_ok = true
+            let k = 8u64
+            while k < 23 { if address[k] != 0 { mapped_ok = false }; k += 1 }
+            let v4mapped = true
+            let k2 = 8u64
+            while k2 < 21 { if address[k2] != 0 { v4mapped = false }; k2 += 1 }
+            if address.len() >= 23 { v4mapped = v4mapped && address[21] == 255 && address[22] == 255 } else { v4mapped = false }
+            mapped_ok || v4mapped
+        },
+    }
+}
+
+/// Trim trailing slashes from a byte path.
+pub fn trim_trailing_slashes(path: [u8]) -> [u8] {
+    let end = path.len()
+    while end > 0 && path[end - 1] == 47 { end -= 1 }
+    path[0..end]
+}
+
+pub fn calls_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let f = followed(0)
+    let e = may_be_empty(0x1000)
+    let here = is_here([2u8, 0, 0, 0, 0, 0, 0, 0])
+    let _ = TEXT_MAX
+    let _ = SOCKET_NAME
+    let _ = trim_trailing_slashes([47u8])
+    std.sys.Stdio.write_out("calls:followed=$f empty=$e loopback=$here path_max=$PATH_MAX port_shift=$PORT_SHIFT text_max=$TEXT_MAX socket_name_len=${socket_name([2u8, 0, 97u8, 0]).len()}\n")?
+}
+
+test "calls helpers classify flags and addresses" {
+    assert followed(0)
+    assert !followed(0x100)
+    assert may_be_empty(0x1000)
+    assert !may_be_empty(0)
+    assert is_here([2u8, 0, 0, 0, 0, 0, 0, 0])
+    assert !is_here([2u8, 0, 0, 0, 10u8, 0, 0, 0])
+    let bytes: [u8] = [2u8, 0, 97u8, 98u8, 0]
+    assert socket_name(bytes) == [97u8, 98u8]
+}

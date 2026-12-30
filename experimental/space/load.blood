@@ -1,0 +1,124 @@
+namespace space
+
+// ELF auxiliary vector, stack, and segment layout planning.
+// Mirrors crates/space/src/load.rs pure planning helpers. Kernel mmap and FFI live in Rust.
+
+pub const DESK: u64 = 2 * 4096
+
+// Align an address down to a multiple of `align`.
+pub fn align_down(at: u64, align: u64) -> u64 {
+    if align == 0 { return at }
+    at - (at % align)
+}
+
+pub fn align_up(at: u64, align: u64) -> u64 {
+    if align == 0 { return at }
+    let rem = at % align
+    if rem == 0 { at } else { at + (align - rem) }
+}
+
+priv fn prot(read: bool, write: bool, execute: bool) -> i64 {
+    let r = if read { 1 } else { 0 }
+    let w = if write { 2 } else { 0 }
+    let x = if execute { 4 } else { 0 }
+    r | w | x
+}
+
+// Parse a hex number without prefix.
+priv fn parse_hex(text: str) -> u64 {
+    let value: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let digit: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+        else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+        else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+        else { break }
+        value = value * 16 + digit
+        at += 1
+    }
+    value
+}
+
+// Parse one /proc/<pid>/maps line into (start, end, owned-by-space).
+priv fn parse_map_line(line: str) -> Option<(u64, u64, bool)> {
+    let trimmed = std.text.trim(line)
+    if trimmed.is_empty() { return .None }
+    let fields = trimmed.split(" ")
+    let range = fields.get(0) ?? return .None
+    let dash = range.find("-") ?? return .None
+    let from = parse_hex(range[0..dash])
+    let to = parse_hex(range[dash + 1..range.len()])
+// Owned means no bracketed kernel/vdso name as the sixth field.
+    let name = {
+        let count: u64 = 0
+        let found: str = ""
+        for f in trimmed.split(" ") {
+            if f.is_empty() { continue }
+            count += 1
+            if count == 6 { found = f.clone() }
+        }
+        found
+    }
+    let own = !name.starts_with("[")
+    .Some((from, to, own))
+}
+
+pub fn parse_maps(text: str) -> Vec<(u64, u64, bool)> {
+    let found: Vec<(u64, u64, bool)> = Vec.new<(u64,u64,bool)>()
+    for line in text.lines() {
+        let item_opt = parse_map_line(line)
+        if item_opt is .Some(item) {
+            let coalesce = found.len() > 0 && {
+                let idx = found.len() - 1
+                found[idx].1 == item.0 && found[idx].2 == item.2
+            }
+            if coalesce {
+                let idx = found.len() - 1
+                found[idx].1 = item.1
+            } else {
+                found.push(item)
+            }
+        }
+    }
+    found
+}
+
+// Index of an aux key in a flat auxv array.
+pub fn aux_value(facts: [u64], key: u64) -> Option<u64> {
+    let at: u64 = 0
+    while at + 1 < facts.len() {
+        if facts[at] == key { return .Some(facts[at + 1]) }
+        if facts[at] == 0 { break }
+        at += 2
+    }
+    .None
+}
+
+pub fn load_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sample = "00400000-00410000 r-xp 00000000 08:01 100 /bin/sh\n7f0000000000-7f0000010000 r--p 00000000 00:00 0 [vvar]\n"
+    let maps = parse_maps(sample)
+    let n = maps.len()
+    let downv = align_down(0x1234, 16)
+    let aux = aux_value([9u64,42u64,0u64,0u64], 9)
+    let _ = aux
+    let _ = DESK
+    let _ = align_up(1, 2)
+    std.sys.Stdio.write_out("load:maps=$n align_down=$downv prot_rwx=${prot(true,true,true)}\n")?
+}
+
+test "load helpers align, parse maps and auxv" {
+    assert align_down(0x1234, 0x10) == 0x1230
+    assert align_up(0x1234, 0x10) == 0x1240
+    assert prot(true,false,true) == 5
+    let sample = "00400000-00410000 r-xp 00000000 08:01 100 /bin/sh\n7f0000000000-7f0000010000 r--p 00000000 00:00 0 [vvar]\n"
+    let maps = parse_maps(sample)
+    assert maps.len() == 2
+    let first = maps.get(0) ?? (0u64,0u64,false)
+    assert first == (0x400000u64,0x410000u64,true)
+    let second = maps.get(1) ?? (0u64,0u64,true)
+    assert second == (0x7f0000000000u64,0x7f0000010000u64,false)
+    let aux: [u64] = [9u64, 42u64, 0u64, 0u64]
+    assert aux_value(aux, 9) == .Some(42)
+    assert aux_value(aux, 1) == .None
+}

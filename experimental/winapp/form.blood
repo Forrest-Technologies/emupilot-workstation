@@ -1,0 +1,785 @@
+namespace winapp
+
+// Dialogs described in code. Mirrors the portable parts of crates/app/src/form.rs: the dialog unit
+// geometry of every control, the order of the words in the DLGTEMPLATE that Windows reads, the
+// event mapping of WM_COMMAND and WM_NOTIFY, and the rules that darken controls and colors.
+//
+// Left in Rust, because they are Win32 only: DialogBoxIndirectParamW/DlgProc, GetDlgItem,
+// MapDialogRect, SendMessage to the controls, HIMAGELIST/HBITMAP/HFONT ownership, SetWindowTheme,
+// DwmSetWindowAttribute and the control initialization of init_controls.
+//
+// bgr() lives in theme.blood; form.rs has the same function for COLORREF.
+
+// Ids that a dialog template reserves.
+pub const CAPTION: u16 = 0xFFFE
+pub const DISMISS: u16 = 0xFFFD
+pub const SECTION: u16 = 0xFFFC
+// Labels and other controls nobody refers to.
+pub const STATIC: u16 = 0xFFFF
+
+// The caption sits above the client area, which DialogBoxIndirectParamW counts with the layout.
+pub const HEADER: i16 = 21
+
+pub const OK: u16 = 1
+pub const CANCEL: u16 = 2
+
+// Window and control styles used while the template is written.
+pub const WS_CHILD: u32 = 0x4000_0000
+pub const WS_VISIBLE: u32 = 0x1000_0000
+pub const WS_TABSTOP: u32 = 0x0001_0000
+pub const WS_GROUP: u32 = 0x0002_0000
+pub const WS_VSCROLL: u32 = 0x0020_0000
+pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000
+pub const WS_POPUP: u32 = 0x8000_0000
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000
+pub const DS_SETFONT: u32 = 0x40
+pub const DS_FIXEDSYS: u32 = 0x8
+pub const DS_CENTER: u32 = 0x0800
+pub const SS_BITMAP: u32 = 0x0E
+pub const SS_NOPREFIX: u32 = 0x80
+pub const SS_CENTERIMAGE: u32 = 0x200
+pub const BS_PUSHBUTTON: u32 = 0
+pub const BS_DEFPUSHBUTTON: u32 = 1
+pub const BS_AUTOCHECKBOX: u32 = 3
+pub const BS_GROUPBOX: u32 = 7
+pub const BS_AUTORADIOBUTTON: u32 = 9
+pub const BS_TYPEMASK: u32 = 0xF
+pub const ES_AUTOHSCROLL: u32 = 0x80
+pub const ES_PASSWORD: u32 = 0x20
+pub const ES_NUMBER: u32 = 0x2000
+pub const ES_MULTILINE: u32 = 4
+pub const ES_AUTOVSCROLL: u32 = 0x40
+pub const ES_WANTRETURN: u32 = 0x1000
+pub const ES_READONLY: u32 = 0x800
+pub const CBS_DROPDOWN: u32 = 2
+pub const CBS_DROPDOWNLIST: u32 = 3
+pub const CBS_AUTOHSCROLL: u32 = 0x40
+pub const LVS_REPORT: u32 = 1
+pub const LVS_SINGLESEL: u32 = 4
+pub const LVS_SHOWSELALWAYS: u32 = 8
+pub const LVS_NOCOLUMNHEADER: u32 = 0x4000
+pub const TVS_HASBUTTONS: u32 = 1
+pub const TVS_HASLINES: u32 = 2
+pub const TVS_LINESATROOT: u32 = 4
+pub const TVS_SHOWSELALWAYS: u32 = 0x10
+pub const TBS_AUTOTICKS: u32 = 1
+pub const PBS_SMOOTH: u32 = 1
+pub const PBS_MARQUEE: u32 = 0x8
+
+// WM_CTLCOLOR* of the dialog procedure.
+pub const WM_CTLCOLOREDIT: u32 = 0x133
+pub const WM_CTLCOLORLISTBOX: u32 = 0x134
+pub const WM_CTLCOLORBTN: u32 = 0x135
+pub const WM_CTLCOLORDLG: u32 = 0x136
+pub const WM_CTLCOLORSTATIC: u32 = 0x138
+
+// The notifications the codes of WM_COMMAND stand for.
+pub const EN_CHANGE: u32 = 0x0300
+pub const CBN_SELCHANGE: u32 = 1
+pub const CBN_EDITCHANGE: u32 = 5
+pub const BN_CLICKED: u32 = 0
+
+// One control of a dialog, with its position in dialog units: a quarter of a character wide and an
+// eighth high.
+@derive(Eq)
+pub struct Field {
+    pub id: u16 = 0,
+    pub class: str = "",
+    pub text: str = "",
+    pub style: u32 = 0,
+    pub ex_style: u32 = 0,
+    pub rect: [i16; 4] = [0, 0, 0, 0],
+    pub page: Option<u16> = .None,
+}
+
+// A dialog as it is described before Windows makes it.
+@derive(Eq)
+pub struct Form {
+    pub passive: bool = false,
+    pub title: str = "",
+    pub size: [i16; 2] = [0, 0],
+    pub fields: Vec<Field> = [],
+    pub page: Option<u16> = .None,
+    pub icons: Vec<(u16, Icon, i32)> = [],
+}
+
+// Where the caption and the dismiss button go, above the size the dialog was asked to have.
+pub fn caption_rect(size: [i16; 2]) -> [i16; 4] {
+    [9, -HEADER, size[0] - 36, HEADER]
+}
+
+pub fn dismiss_rect(size: [i16; 2]) -> [i16; 4] {
+    [size[0] - 23, 3 - HEADER, 19, 15]
+}
+
+// A button that says more than a word needs room.
+pub fn button_width(label: str) -> i16 {
+    if label.len() > 10 { 64 } else { 50 }
+}
+
+pub fn ok_rect(size: [i16; 2], label: str) -> [i16; 4] {
+    [size[0] - 62 - button_width(label), size[1] - 20, button_width(label), 14]
+}
+
+pub fn cancel_rect(size: [i16; 2]) -> [i16; 4] {
+    [size[0] - 57, size[1] - 20, 50, 14]
+}
+
+pub fn Form.new(move title: str, w: i16, h: i16) -> Form {
+    let form = Form { title: title.clone(), size: [w, h] }
+    form.add(CAPTION, "Static", title, SS_NOPREFIX | SS_CENTERIMAGE, 0, caption_rect(form.size))
+    form.add(DISMISS, "Button", "\u{d7}", BS_PUSHBUTTON, 0, dismiss_rect(form.size))
+    form
+}
+
+// Controls added from here on are only visible while the dialog shows this page.
+pub fn Form.page(mut f: Form, page: u16) {
+    f.page = .Some(page)
+}
+
+// Back to the controls that are always visible.
+pub fn Form.unpage(mut f: Form) {
+    f.page = .None
+}
+
+priv fn Form.add(mut f: Form, id: u16, class: str, text: str, style: u32, ex_style: u32, rect: [i16; 4]) {
+    let visible = if f.page.is_none() { WS_VISIBLE } else { 0 }
+    let field = Field {
+        id: id,
+        class: class.clone(),
+        text: text.clone(),
+        style: style | WS_CHILD | visible,
+        ex_style: ex_style,
+        rect: rect,
+        page: f.page,
+    }
+    f.fields.push(move field)
+}
+
+pub fn Form.label(mut f: Form, text: str, x: i16, y: i16, w: i16, h: i16) {
+    f.text(STATIC, text, x, y, w, h)
+}
+
+// A label whose text changes: everything but STATIC is written without mnemonics.
+pub fn Form.text(mut f: Form, id: u16, text: str, x: i16, y: i16, w: i16, h: i16) {
+    let prefix = if id == STATIC { 0 } else { SS_NOPREFIX }
+    f.add(id, "Static", text, prefix, 0, [x, y, w, h])
+}
+
+pub fn Form.icon(mut f: Form, id: u16, icon: Icon, x: i16, y: i16, size: i16) {
+    f.icons.push((id, icon, size.to_i32()))
+    f.add(id, "Static", "", SS_BITMAP | SS_CENTERIMAGE, 0, [x, y, size, size])
+}
+
+pub fn Form.group(mut f: Form, text: str, x: i16, y: i16, w: i16) {
+    f.text(SECTION, text, x + 4, y, w - 4, 10)
+}
+
+priv fn Form.edit_with(mut f: Form, id: u16, style: u32, rect: [i16; 4]) {
+    f.add(id, "Edit", "", style | WS_TABSTOP, 0, rect)
+}
+
+pub fn Form.edit(mut f: Form, id: u16, x: i16, y: i16, w: i16) {
+    f.edit_with(id, ES_AUTOHSCROLL, [x, y, w, 13])
+}
+
+pub fn Form.password(mut f: Form, id: u16, x: i16, y: i16, w: i16) {
+    f.edit_with(id, ES_AUTOHSCROLL | ES_PASSWORD, [x, y, w, 13])
+}
+
+pub fn Form.number_field(mut f: Form, id: u16, x: i16, y: i16, w: i16) {
+    f.edit_with(id, ES_AUTOHSCROLL | ES_NUMBER, [x, y, w, 13])
+}
+
+pub fn Form.memo(mut f: Form, id: u16, x: i16, y: i16, w: i16, h: i16) {
+    f.edit_with(id, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL, [x, y, w, h])
+}
+
+// Several lines that can be selected and copied, but not changed.
+pub fn Form.read_only_memo(mut f: Form, id: u16, x: i16, y: i16, w: i16, h: i16) {
+    f.edit_with(id, ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, [x, y, w, h])
+}
+
+pub fn Form.read_only(mut f: Form, id: u16, x: i16, y: i16, w: i16) {
+    f.edit_with(id, ES_AUTOHSCROLL | ES_READONLY, [x, y, w, 13])
+}
+
+pub fn Form.button(mut f: Form, id: u16, text: str, x: i16, y: i16, w: i16) {
+    let style = if id == OK { BS_DEFPUSHBUTTON } else { BS_PUSHBUTTON }
+    f.add(id, "Button", text, style | WS_TABSTOP, 0, [x, y, w, 14])
+}
+
+pub fn Form.check(mut f: Form, id: u16, text: str, x: i16, y: i16, w: i16) {
+    f.add(id, "Button", text, BS_AUTOCHECKBOX | WS_TABSTOP, 0, [x, y, w, 10])
+}
+
+// `first` starts a new group; the buttons that follow belong to it.
+pub fn Form.radio(mut f: Form, id: u16, text: str, first: bool, x: i16, y: i16, w: i16) {
+    let group = if first { WS_GROUP | WS_TABSTOP } else { 0 }
+    f.add(id, "Button", text, BS_AUTORADIOBUTTON | group, 0, [x, y, w, 10])
+}
+
+pub fn Form.combo(mut f: Form, id: u16, x: i16, y: i16, w: i16) {
+    f.add(id, "ComboBox", "", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0, [x, y, w, 200])
+}
+
+// A combo box that also accepts typed text.
+pub fn Form.combo_edit(mut f: Form, id: u16, x: i16, y: i16, w: i16) {
+    f.add(id, "ComboBox", "", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP | WS_VSCROLL, 0, [x, y, w, 200])
+}
+
+pub fn Form.list(mut f: Form, id: u16, x: i16, y: i16, w: i16, h: i16) {
+    let style = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP
+    f.add(id, "SysListView32", "", style, 0, [x, y, w, h])
+}
+
+// A list that lets the user choose several rows.
+pub fn Form.files(mut f: Form, id: u16, x: i16, y: i16, w: i16, h: i16) {
+    let style = LVS_REPORT | LVS_SHOWSELALWAYS | WS_TABSTOP
+    f.add(id, "SysListView32", "", style, 0, [x, y, w, h])
+}
+
+// A list of names without a title.
+pub fn Form.names(mut f: Form, id: u16, x: i16, y: i16, w: i16, h: i16) {
+    let style = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | WS_TABSTOP
+    f.add(id, "SysListView32", "", style, 0, [x, y, w, h])
+}
+
+pub fn Form.tree(mut f: Form, id: u16, x: i16, y: i16, w: i16, h: i16) {
+    let style = TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | WS_TABSTOP
+    f.add(id, "SysTreeView32", "", style, 0, [x, y, w, h])
+}
+
+pub fn Form.slider(mut f: Form, id: u16, x: i16, y: i16, w: i16) {
+    f.add(id, "msctls_trackbar32", "", TBS_AUTOTICKS | WS_TABSTOP, 0, [x, y, w, 16])
+}
+
+pub fn Form.progress(mut f: Form, id: u16, x: i16, y: i16, w: i16) {
+    f.add(id, "msctls_progress32", "", PBS_SMOOTH, 0, [x, y, w, 10])
+}
+
+pub fn Form.tabs(mut f: Form, id: u16, x: i16, y: i16, w: i16, h: i16) {
+    f.add(id, "SysTabControl32", "", WS_TABSTOP | WS_CLIPSIBLINGS, 0, [x, y, w, h])
+}
+
+// `text` may contain <a>links</a>, which arrive as Event.Click.
+pub fn Form.link(mut f: Form, id: u16, text: str, x: i16, y: i16, w: i16, h: i16) {
+    f.add(id, "SysLink", text, WS_TABSTOP, 0, [x, y, w, h])
+}
+
+// OK and Cancel in the lower right corner.
+pub fn Form.ok_cancel(mut f: Form, ok: str) {
+    f.button(OK, ok, ok_rect(f.size, ok)[0], f.size[1] - 20, button_width(ok))
+    f.button(CANCEL, "Cancel", cancel_rect(f.size)[0], f.size[1] - 20, 50)
+}
+
+// A UTF-16 string with the zero at its end that a template word stream needs.
+pub fn wide(text: str) -> Vec<u16> {
+    let units = utf16_units(text)
+    units.push(0)
+    units
+}
+
+priv fn push_long(mut words: Vec<u16>, value: u32) {
+    words.push(value.to_u16())
+    words.push((value >> 16).to_u16())
+}
+
+priv fn push_wide(mut words: Vec<u16>, text: str) {
+    for unit in wide(text) {
+        words.push(unit)
+    }
+}
+
+priv fn align(mut words: Vec<u16>) {
+    if words.len() % 2 != 0 {
+        words.push(0)
+    }
+}
+
+// The DLGTEMPLATE as Windows reads it: a header, the font, then every control with its style and
+// rectangle. Rust packs these words into pairs for DialogBoxIndirectParamW; the order is the same.
+pub fn Form.template(f: Form) -> Vec<u16> {
+    let words = Vec.new<u16>()
+    words.push(1)
+    words.push(0xFFFF)
+    push_long(mut words, 0)
+    push_long(mut words, if f.passive { WS_EX_NOACTIVATE } else { 0 })
+    push_long(mut words, DS_SETFONT | DS_FIXEDSYS | DS_CENTER | WS_POPUP)
+    words.push(f.fields.len().to_u16())
+    words.push(0)
+    words.push(0)
+    words.push(f.size[0].to_u16())
+    words.push((f.size[1] + HEADER).to_u16())
+    words.push(0)
+    words.push(0)
+    push_wide(mut words, f.title)
+    words.push(9)
+    words.push(400)
+    words.push(0)
+    push_wide(mut words, "Segoe UI")
+    let at: u64 = 0
+    while at < f.fields.len() {
+        let field = f.fields[at]
+        align(mut words)
+        push_long(mut words, 0)
+        push_long(mut words, field.ex_style)
+        push_long(mut words, field.style)
+        words.push(field.rect[0].to_u16())
+        words.push((field.rect[1] + HEADER).to_u16())
+        words.push(field.rect[2].to_u16())
+        words.push(field.rect[3].to_u16())
+        push_long(mut words, field.id.to_u32())
+        push_wide(mut words, field.class)
+        push_wide(mut words, field.text)
+        words.push(0)
+        at += 1
+    }
+    align(mut words)
+    words
+}
+
+// What a dialog procedure hears.
+@derive(Copy, Eq)
+pub enum Event {
+    Init,
+    // A button, check box, radio button or link was used.
+    Click(u16),
+    // Text or selection changed.
+    Change(u16),
+    // A list or tree entry was double-clicked.
+    Open(u16),
+    Timer,
+    // The window is about to close without OK. Returning true keeps it open.
+    Cancel,
+}
+
+// The event behind a WM_COMMAND, or nothing when the dialog ignores it.
+pub fn command_event(class: str, code: u32, id: u16) -> Option<Event> {
+    if class == "Edit" && code == EN_CHANGE {
+        return .Some(.Change(id))
+    }
+    if class == "ComboBox" && (code == CBN_SELCHANGE || code == CBN_EDITCHANGE) {
+        return .Some(.Change(id))
+    }
+    if (class == "" || class == "Button") && code == BN_CLICKED {
+        return .Some(if id == CANCEL { .Cancel } else { .Click(id) })
+    }
+    .None
+}
+
+// Whether a notification that a list or tree reports is a change of the selection, which is the
+// only one the dialog listens to.
+priv fn selection_changed(state_changed: bool, before: bool, after: bool) -> bool {
+    state_changed && before != after
+}
+
+// The notifications the dialog listens to.
+@derive(Copy, Eq)
+pub enum Note {
+    ListChanged,
+    SelectionMoved,
+    Opened,
+    LinkClicked,
+    Other,
+}
+
+pub fn notify_event(note: Note, class: str, id: u16) -> Option<Event> {
+    match note {
+        .ListChanged => .Some(.Change(id)),
+        .SelectionMoved => .Some(.Change(id)),
+        .Opened => .Some(.Open(id)),
+        .LinkClicked => if class == "SysLink" { .Some(.Click(id)) } else { .None },
+        .Other => .None,
+    }
+}
+
+// The code EndDialog gets when the handler did not deal with the event: Cancel closes with 0, an
+// unhandled OK with 1, and nothing else closes the dialog at all.
+pub fn close_code(event: Event) -> Option<i16> {
+    match event {
+        .Cancel => .Some(0),
+        .Click(id) if id == OK => .Some(1),
+        _ => .None,
+    }
+}
+
+// Dlg::number: what is in a field, when it is a whole number.
+pub fn number(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(std.text.trim(text))?)
+    } catch {
+        std.Malformed => .None,
+        std.Overflow => .None,
+    }
+}
+
+// Filling a list again keeps the chosen row when there is still one.
+pub fn kept_selection(selected: Option<u64>, rows: u64) -> Option<u64> {
+    if rows == 0 {
+        return .None
+    }
+    match selected {
+        .Some(at) => .Some(std.num.min(at, rows - 1)),
+        .None => .None,
+    }
+}
+
+// Every chosen row of a list. Rust walks LVM_GETNEXTITEM one row after another; here the selection
+// flags the control would report are walked instead.
+pub fn selected_rows(rows: Vec<bool>) -> Vec<u64> {
+    let chosen = Vec.new<u64>()
+    let at: u64 = 0
+    while at < rows.len() {
+        if rows[at] {
+            chosen.push(at)
+        }
+        at += 1
+    }
+    chosen
+}
+
+// Dlg::radio: the button that is on, or the first one when none is.
+pub fn radio_pick(checked: Vec<bool>) -> u64 {
+    let at: u64 = 0
+    while at < checked.len() {
+        if checked[at] {
+            return at
+        }
+        at += 1
+    }
+    0
+}
+
+// A progress bar without a percentage runs a marquee instead, and goes back when there is one again.
+pub fn progress_style(style: u32, percent: Option<f32>) -> u32 {
+    let marquee = (style & PBS_MARQUEE) != 0
+    if percent.is_none() == marquee { style } else { style ^ PBS_MARQUEE }
+}
+
+// WM_NCHITTEST: the strip where the caption is drags the dialog, except over the dismiss button.
+pub fn caption_hit(client_y: i32, client_x: i32, dismiss_left: i32, header: i32) -> bool {
+    client_y < header && client_x < dismiss_left
+}
+
+// The background a control message asks for.
+@derive(Copy, Eq)
+pub enum Fill {
+    // Not a control color message.
+    Unhandled,
+    Page,
+    Bar,
+}
+
+pub fn dark_fill(message: u32) -> Fill {
+    if message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG || message == WM_CTLCOLORBTN {
+        return .Page
+    }
+    if message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX {
+        return .Bar
+    }
+    .Unhandled
+}
+
+// The caption and the sections are written in the accent color.
+pub fn caption_ink(id: u16) -> bool {
+    id == SECTION || id == CAPTION
+}
+
+// How a control is darkened.
+@derive(Copy, Eq)
+pub enum Skin {
+    // A button label, group, radio or check: the themed renderer is turned off so the text stays
+    // readable.
+    Plain,
+    // Buttons, combo boxes and tabs follow the dark explorer theme.
+    Dark,
+    // Lists and trees get their colors set directly.
+    Colored,
+    // Nothing to do.
+    None,
+}
+
+pub fn control_skin(class: str, style: u32) -> Skin {
+    let kind = style & BS_TYPEMASK
+    if class == "Button" {
+        if kind == BS_GROUPBOX || kind == BS_AUTOCHECKBOX || kind == BS_AUTORADIOBUTTON {
+            return .Plain
+        }
+        return .Dark
+    }
+    if class == "ComboBox" || class == "SysTabControl32" {
+        return .Dark
+    }
+    if class == "SysTreeView32" || class == "SysListView32" {
+        return .Colored
+    }
+    .None
+}
+
+// A dialog with one of everything, for the CLI and the tests.
+pub fn sample_form() -> Form {
+    let form = Form.new("Test", 200, 120)
+    form.label("&Name:", 5, 5, 40, 8)
+    form.edit(10, 50, 5, 100)
+    form.password(11, 50, 20, 100)
+    form.number_field(12, 50, 35, 100)
+    form.combo(13, 50, 50, 100)
+    form.combo_edit(14, 50, 65, 100)
+    form.read_only(15, 50, 80, 100)
+    form.memo(16, 5, 95, 100, 30)
+    form.read_only_memo(17, 110, 95, 80, 30)
+    form.icon(18, .Info, 5, 20, 16)
+    form.group("Options", 5, 40, 40)
+    form.check(19, "one", 5, 55, 40)
+    form.radio(20, "two", true, 5, 70, 40)
+    form.radio(21, "three", false, 5, 80, 40)
+    form.list(22, 5, 130, 90, 40)
+    form.files(23, 100, 130, 90, 40)
+    form.names(24, 5, 175, 90, 40)
+    form.tree(25, 100, 175, 90, 40)
+    form.slider(26, 5, 220, 90)
+    form.progress(27, 100, 220, 90)
+    form.tabs(28, 5, 235, 185, 40)
+    form.link(29, "See <a>the manual</a>", 5, 280, 185, 12)
+    form.button(30, "More", 5, 300, 50)
+    form.ok_cancel("Create machine")
+    form
+}
+
+pub fn form_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let form = sample_form()
+    let passive = std.num.parse_u64(std.text.trim(word ?? "")) ?? 0u64
+    if passive == 1 {
+        form.passive = true
+    }
+    let words = form.template()
+    let pages = Form.new("Paged", 100, 60)
+    pages.page(1)
+    pages.check(40, "one", 5, 5, 50)
+    pages.page(2)
+    pages.check(41, "two", 5, 5, 50)
+    pages.unpage()
+    pages.ok_cancel("OK")
+    let paged = pages.template()
+    let kinds = Form.new("Kinds", 120, 60)
+    kinds.ok_cancel("OK")
+    let ok = ok_rect(kinds.size, "OK")
+    let cancel = cancel_rect(kinds.size)
+    let wide_ok = ok_rect([200, 120], "Create the machine")
+    let edits = command_event("Edit", EN_CHANGE, 12) ?? .Timer
+    let clicked = command_event("Button", BN_CLICKED, OK) ?? .Timer
+    let cancelled = command_event("Button", BN_CLICKED, CANCEL) ?? .Timer
+    let ignored = command_event("Static", BN_CLICKED, 5).is_none()
+    let closes = close_code(.Cancel) == .Some(0)
+        && close_code(.Click(OK)) == .Some(1)
+        && close_code(.Click(5)).is_none()
+        && close_code(.Timer).is_none()
+    let notes = notify_event(.ListChanged, "SysListView32", 22) == .Some(.Change(22))
+        && notify_event(.Opened, "SysListView32", 22) == .Some(.Open(22))
+        && notify_event(.LinkClicked, "SysLink", 29) == .Some(.Click(29))
+        && notify_event(.LinkClicked, "Button", 29).is_none()
+        && notify_event(.Other, "Button", 29).is_none()
+    let numbers = number("  42 ") == .Some(42) && number("x").is_none() && number("").is_none()
+    let selection = selection_changed(true, false, true)
+        && !selection_changed(true, true, true)
+        && !selection_changed(false, false, true)
+        && selected_rows([true, false, true]) == [0u64, 2]
+        && radio_pick([false, true, false]) == 1
+        && radio_pick([false, false, false]) == 0
+        && kept_selection(.Some(9), 3) == .Some(2)
+        && kept_selection(.Some(1), 0).is_none()
+        && kept_selection(.None, 5).is_none()
+    let progress = progress_style(PBS_SMOOTH, .None) == PBS_SMOOTH | PBS_MARQUEE
+        && progress_style(PBS_SMOOTH | PBS_MARQUEE, .Some(50.0)) == PBS_SMOOTH
+        && progress_style(PBS_SMOOTH | PBS_MARQUEE, .None) == PBS_SMOOTH | PBS_MARQUEE
+    let hits = caption_hit(3, 10, 80, 21)
+        && !caption_hit(30, 10, 80, 21)
+        && !caption_hit(3, 90, 80, 21)
+    let skins = control_skin("Button", BS_AUTOCHECKBOX) == .Plain
+        && control_skin("Button", BS_PUSHBUTTON) == .Dark
+        && control_skin("ComboBox", 0) == .Dark
+        && control_skin("SysTabControl32", 0) == .Dark
+        && control_skin("SysListView32", 0) == .Colored
+        && control_skin("SysTreeView32", 0) == .Colored
+        && control_skin("Edit", 0) == .None
+    let fills = dark_fill(WM_CTLCOLORSTATIC) == .Page
+        && dark_fill(WM_CTLCOLORDLG) == .Page
+        && dark_fill(WM_CTLCOLORBTN) == .Page
+        && dark_fill(WM_CTLCOLOREDIT) == .Bar
+        && dark_fill(WM_CTLCOLORLISTBOX) == .Bar
+        && dark_fill(0) == .Unhandled
+    let ink = caption_ink(SECTION) && caption_ink(CAPTION) && !caption_ink(5)
+    let buttons = button_width("OK") == 50 && button_width("Create the machine") == 64
+    let head = "form:fields=${form.fields.len()} words=${words.len()} paged=${paged.len()} icons=${form.icons.len()}"
+    let mid = "ok=${ok[0]},${ok[1]},${ok[2]} cancel=${cancel[0]},${cancel[1]} wide=${wide_ok[0]} buttons=${bit(buttons)}"
+    let checks = "events=${bit(closes)} notes=${bit(notes)} numbers=${bit(numbers)} selection=${bit(selection)}"
+    let look = "progress=${bit(progress)} hits=${bit(hits)} skins=${bit(skins)} fills=${bit(fills)} ink=${bit(ink)} ignored=${bit(ignored)}"
+    std.sys.Stdio.write_out("$head $mid $checks $look edits=${edits == .Change(12) && clicked == .Click(1) && cancelled == .Cancel}\n")?
+}
+
+test "a form starts with a caption and a dismiss button" {
+    let form = Form.new("Test", 200, 120)
+    assert form.fields.len() == 2
+    assert form.fields[0].id == CAPTION
+    assert form.fields[0].class == "Static"
+    assert form.fields[0].text == "Test"
+    assert form.fields[0].rect == [9, -HEADER, 164, HEADER]
+    assert form.fields[0].style == SS_NOPREFIX | SS_CENTERIMAGE | WS_CHILD | WS_VISIBLE
+    assert form.fields[1].id == DISMISS
+    assert form.fields[1].text == "\u{d7}"
+    assert form.fields[1].rect == [177, 3 - HEADER, 19, 15]
+    assert form.fields[1].style == BS_PUSHBUTTON | WS_CHILD | WS_VISIBLE
+    assert form.icons.is_empty()
+}
+
+test "controls keep the geometry of the Rust form" {
+    let form = Form.new("Test", 200, 120)
+    form.edit(10, 50, 5, 100)
+    form.memo(11, 5, 95, 100, 30)
+    form.check(12, "on", 5, 55, 40)
+    form.radio(13, "one", true, 5, 70, 40)
+    form.radio(14, "two", false, 5, 80, 40)
+    form.combo(15, 50, 50, 100)
+    form.list(16, 5, 130, 90, 40)
+    form.progress(17, 100, 220, 90)
+    form.slider(18, 5, 220, 90)
+    let edit = form.fields[2]
+    assert edit.rect == [50, 5, 100, 13] && edit.style == ES_AUTOHSCROLL | WS_TABSTOP | WS_CHILD | WS_VISIBLE
+    assert form.fields[3].rect == [5, 95, 100, 30]
+    assert form.fields[4].style == BS_AUTOCHECKBOX | WS_TABSTOP | WS_CHILD | WS_VISIBLE
+    assert form.fields[4].rect[3] == 10
+    assert form.fields[5].style & WS_GROUP != 0 && form.fields[5].style & WS_TABSTOP != 0
+    assert form.fields[6].style & WS_GROUP == 0
+    assert form.fields[7].rect == [50, 50, 100, 200]
+    assert form.fields[7].style == CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL | WS_CHILD | WS_VISIBLE
+    assert form.fields[8].style & LVS_SINGLESEL != 0 && form.fields[8].rect[3] == 40
+    assert form.fields[9].rect[3] == 10 && form.fields[9].style == PBS_SMOOTH | WS_CHILD | WS_VISIBLE
+    assert form.fields[10].rect[3] == 16
+    // Controls of a page start hidden.
+    form.page(1)
+    form.check(20, "page", 5, 5, 40)
+    assert form.fields[11].style & WS_VISIBLE == 0
+    assert form.fields[11].page == .Some(1)
+    form.unpage()
+    form.check(21, "always", 5, 5, 40)
+    assert form.fields[12].style & WS_VISIBLE != 0
+}
+
+test "ok and cancel sit in the lower right corner" {
+    assert button_width("OK") == 50
+    assert button_width("1234567890") == 50
+    assert button_width("12345678901") == 64
+    assert ok_rect([200, 120], "OK") == [88, 100, 50, 14]
+    assert ok_rect([200, 120], "Create the machine") == [74, 100, 64, 14]
+    assert cancel_rect([200, 120]) == [143, 100, 50, 14]
+    let form = Form.new("Test", 200, 120)
+    form.ok_cancel("OK")
+    let ok = form.fields[2]
+    let cancel = form.fields[3]
+    assert ok.id == OK && ok.rect == [88, 100, 50, 14]
+    assert ok.style & BS_DEFPUSHBUTTON != 0
+    assert cancel.id == CANCEL && cancel.rect == [143, 100, 50, 14]
+    // A button other than OK is not the default one.
+    form.button(30, "More", 5, 100, 50)
+    assert form.fields[4].style & BS_DEFPUSHBUTTON == 0
+}
+
+test "the template has the layout windows reads" {
+    let form = Form.new("Test", 200, 120)
+    form.label("&Name:", 5, 5, 40, 8)
+    let words = form.template()
+    assert words[0] == 1 && words[1] == 0xFFFF
+    // Help id, extended style and style are each two words.
+    assert words[2] == 0 && words[3] == 0
+    assert words[4] == 0 && words[5] == 0
+    let style = words[6].to_u32() | (words[7].to_u32() << 16)
+    assert style == DS_SETFONT | DS_FIXEDSYS | DS_CENTER | WS_POPUP
+    // Three controls, then the rectangle of the whole dialog with the caption added.
+    assert words[8] == 3
+    assert words[11] == 200 && words[12] == 141
+    // The title comes after the menu and the class, each one zero word.
+    assert words[13] == 0 && words[14] == 0
+    assert words[15] == 0x54 && words[16] == 0x65 && words[19] == 0
+    // Point size, weight, italics, then the font name.
+    let font = 20
+    assert words[font] == 9 && words[font + 1] == 400 && words[font + 2] == 0
+    assert words[font + 3] == 0x53 && words[font + 4] == 0x65 && words[font + 5] == 0x67
+    // A passive dialog takes no focus.
+    let passive = Form { passive: true, ..form.clone() }
+    let words = passive.template()
+    let ex = words[4].to_u32() | (words[5].to_u32() << 16)
+    assert ex == WS_EX_NOACTIVATE
+    // The title and every class and text end with a zero.
+    let words = form.template()
+    let tail = words[words.len() - 1]
+    assert tail == 0
+}
+
+test "the template keeps every control word aligned" {
+    let form = Form.new("T", 100, 80)
+    form.check(10, "abcd", 5, 5, 40)
+    let words = form.template()
+    // Every control starts on an even word, which the template's DWORD fields need.
+    assert words.len() % 2 == 0
+    let empty = Form.new("Even", 100, 80)
+    let plain = empty.template()
+    assert plain.len() % 2 == 0
+}
+
+test "commands and notifications become events" {
+    assert command_event("Edit", EN_CHANGE, 12) == .Some(.Change(12))
+    assert command_event("ComboBox", CBN_SELCHANGE, 13) == .Some(.Change(13))
+    assert command_event("ComboBox", CBN_EDITCHANGE, 13) == .Some(.Change(13))
+    assert command_event("Button", BN_CLICKED, 20) == .Some(.Click(20))
+    assert command_event("Button", BN_CLICKED, CANCEL) == .Some(.Cancel)
+    assert command_event("", BN_CLICKED, OK) == .Some(.Click(OK))
+    assert command_event("Static", BN_CLICKED, 5).is_none()
+    assert command_event("Edit", 0x999, 5).is_none()
+    assert notify_event(.ListChanged, "SysListView32", 22) == .Some(.Change(22))
+    assert notify_event(.SelectionMoved, "SysTreeView32", 25) == .Some(.Change(25))
+    assert notify_event(.Opened, "SysListView32", 22) == .Some(.Open(22))
+    assert notify_event(.LinkClicked, "SysLink", 29) == .Some(.Click(29))
+    assert notify_event(.LinkClicked, "Button", 29).is_none()
+    assert notify_event(.Other, "SysLink", 29).is_none()
+    assert selection_changed(true, false, true)
+    assert !selection_changed(true, true, true)
+    assert !selection_changed(false, false, true)
+    assert close_code(.Cancel) == .Some(0)
+    assert close_code(.Click(OK)) == .Some(1)
+    assert close_code(.Click(3)).is_none()
+    assert close_code(.Init).is_none()
+    assert close_code(.Timer).is_none()
+}
+
+test "fields are validated and lists keep their selection" {
+    assert number(" 42 ") == .Some(42)
+    assert number("0") == .Some(0)
+    assert number("12a").is_none()
+    assert number("").is_none()
+    assert number("-3").is_none()
+    assert number("99999999999999999999999").is_none()
+    assert kept_selection(.Some(1), 5) == .Some(1)
+    assert kept_selection(.Some(9), 5) == .Some(4)
+    assert kept_selection(.Some(0), 0).is_none()
+    assert kept_selection(.None, 5).is_none()
+    assert selected_rows([true, false, true]) == [0u64, 2]
+    assert selected_rows([false, false]).is_empty()
+    assert radio_pick([false, true, false]) == 1
+    assert radio_pick([false, false]) == 0
+}
+
+test "the progress bar toggles its marquee" {
+    let marquee = progress_style(PBS_SMOOTH, .None)
+    assert marquee == PBS_SMOOTH | PBS_MARQUEE
+    assert progress_style(marquee, .Some(25.0)) == PBS_SMOOTH
+    assert progress_style(PBS_SMOOTH, .Some(25.0)) == PBS_SMOOTH
+    assert progress_style(marquee, .None) == marquee
+}
+
+test "the caption strip drags the dialog" {
+    assert caption_hit(0, 0, 80, 21)
+    assert caption_hit(20, 79, 80, 21)
+    assert !caption_hit(21, 0, 80, 21)
+    assert !caption_hit(0, 80, 80, 21)
+}

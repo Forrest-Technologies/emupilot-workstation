@@ -1,0 +1,101 @@
+namespace workstation
+
+// Desktop update lifecycle state machine (trial confirmation, rollback, manual/auto check).
+// Mirrors crates/desktop/src/updates.rs.
+
+pub const UPDATE_TRIAL_NS: u64 = 10_000_000_000
+pub const UPDATE_UNAVAILABLE_MSG: str = "Automatic updates require a user-owned release build. See Help for downloads."
+pub const UPDATE_CHECKING_MSG: str = "Checking for updates..."
+pub const UPDATE_CURRENT_MSG: str = "EmuPilot is up to date."
+
+@derive(Copy, Eq)
+pub enum UpdateStart {
+    Normal,
+    OnTrial,
+    Failed,
+}
+
+@derive(Copy, Eq)
+pub enum UpdateAction {
+    Disabled,
+    BeginTrial,
+    UndoAndRestart,
+    InstallStaged,
+    CheckBackground,
+    Idle,
+}
+
+@derive(Copy)
+pub struct UpdateEnv {
+    is_release: bool = false,
+    user_owned: bool = false,
+    auto_update: bool = false,
+    has_staged: bool = false,
+}
+
+@derive(Copy)
+pub struct UpdateCheck {
+    has_dir: bool = false,
+    manual: bool = false,
+    failed_before: bool = false,
+}
+
+pub fn update_plan_start(env: UpdateEnv, start: UpdateStart) -> UpdateAction {
+    if !env.is_release || !env.user_owned {
+        return .Disabled
+    }
+    match start {
+        .OnTrial => .BeginTrial,
+        .Failed => .UndoAndRestart,
+        .Normal => {
+            if env.auto_update && env.has_staged {
+                .InstallStaged
+            } else if env.auto_update {
+                .CheckBackground
+            } else {
+                .Idle
+            }
+        },
+    }
+}
+
+pub fn update_trial_ready(elapsed_ns: u64) -> bool {
+    elapsed_ns >= UPDATE_TRIAL_NS
+}
+
+pub fn update_ready_message(version: str) -> str {
+    "Version $version is ready. Enable automatic updates and reopen Workstation to install."
+}
+
+pub fn update_check_message(check: UpdateCheck, newer: Option<str>) -> str {
+    if !check.has_dir {
+        return UPDATE_UNAVAILABLE_MSG
+    }
+    match newer {
+        .None => if check.manual { UPDATE_CURRENT_MSG } else { "" },
+        .Some(ver) => {
+            if !check.manual && check.failed_before {
+                ""
+            } else {
+                update_ready_message(ver)
+            }
+        },
+    }
+}
+
+test "update_plan_start and messages match desktop/updates.rs" {
+    assert update_plan_start(UpdateEnv { user_owned: true, auto_update: true, has_staged: true }, .Normal) == .Disabled
+    assert update_plan_start(UpdateEnv { is_release: true, auto_update: true, has_staged: true }, .Normal) == .Disabled
+    assert update_plan_start(UpdateEnv { is_release: true, user_owned: true, auto_update: true }, .OnTrial) == .BeginTrial
+    assert update_plan_start(UpdateEnv { is_release: true, user_owned: true, auto_update: true }, .Failed) == .UndoAndRestart
+    assert update_plan_start(UpdateEnv { is_release: true, user_owned: true, auto_update: true, has_staged: true }, .Normal) == .InstallStaged
+    assert update_plan_start(UpdateEnv { is_release: true, user_owned: true, auto_update: true }, .Normal) == .CheckBackground
+    assert update_plan_start(UpdateEnv { is_release: true, user_owned: true, has_staged: true }, .Normal) == .Idle
+    assert !update_trial_ready(9_999_999_999)
+    assert update_trial_ready(UPDATE_TRIAL_NS)
+    assert update_check_message(UpdateCheck { manual: true }, .None) == UPDATE_UNAVAILABLE_MSG
+    assert update_check_message(UpdateCheck { has_dir: true, manual: true }, .None) == UPDATE_CURRENT_MSG
+    assert update_check_message(UpdateCheck { has_dir: true }, .None) == ""
+    assert update_check_message(UpdateCheck { has_dir: true, failed_before: true }, .Some("0.2.0")) == ""
+    assert update_check_message(UpdateCheck { has_dir: true, manual: true, failed_before: true }, .Some("0.2.0")) == "Version 0.2.0 is ready. Enable automatic updates and reopen Workstation to install."
+}

@@ -1,0 +1,1855 @@
+namespace android
+
+// The spaces, machines and installation media a device keeps, and what the app remembers
+// about each. Mirrors the portable data structures, validation, configuration round-trip
+// and display-fitting logic of crates/android/src/model.rs (with the small catalog model
+// it uses from crates/machine/src/catalog.rs).
+//
+// Android filesystem/Intents hooks (documented, not linked here):
+// - Library::open/save/adopt/downloads/delete_download/delete_media/size_of read or write
+//   library.json, media.json, settings.json and images over the app's private storage; this
+//   module keeps the same in-memory records and pure collision checks.
+// - Machine::exists/frozen and size_of_disk read configuration/disk headers from storage;
+//   `of` receives `file`/`known` and `detect_guest` receives `dir_has_disk`.
+// - Uuid::new_v4()/random_mac() from emupilot_machine are supplied by Android's secure random
+//   source; `blank` keeps a deterministic placeholder identity for pure tests.
+
+pub const ALPINE: str = "e3e990af-1007-4a09-984a-4d367a205812"
+pub const BUILT_IN: str = "alpine.iso"
+pub const PORT: u16 = 7337
+pub const PORTS: u16 = 10
+pub const IMAGE_START: u64 = 65536
+
+// How the machine starts.
+@derive(Copy, Eq)
+pub enum Boot {
+    Kernel,
+    Media,
+    Disk,
+}
+
+pub fn Boot.code(b: Boot) -> u8 {
+    match b {
+        .Kernel => 0u8,
+        .Media => 1u8,
+        .Disk => 2u8,
+    }
+}
+
+pub fn Boot.from_code(code: u8) -> Option<Boot> {
+    if code == 0 { .Some(.Kernel) }
+    else if code == 1 { .Some(.Media) }
+    else if code == 2 { .Some(.Disk) }
+    else { .None }
+}
+
+// A port of this device that leads to one of the guest.
+@derive(Copy, Eq)
+pub struct Forward {
+    pub host: u16 = 0,
+    pub guest: u16 = 0,
+    pub udp: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum ForwardError {
+    BadPort,
+    ZeroPort,
+    LowPort { host: u16 },
+}
+
+pub fn ForwardError.message(e: ForwardError) -> str {
+    match e {
+        .BadPort => "Enter two ports such as 2222:22.",
+        .ZeroPort => "Port 0 cannot be used.",
+        .LowPort { host } => "Android only lets apps listen on ports from 1024 on. Try ${host.to_u32() + 8000u32}.",
+    }
+}
+
+priv fn parse_port(text: str) -> Result<u16, ForwardError> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Err(.BadPort) }
+    let parsed = try {
+        std.text.parse_u64(trimmed)?
+    } catch {
+        _ => return .Err(.BadPort),
+    }
+    if parsed > 65535 { return .Err(.BadPort) }
+    if parsed == 0 { return .Err(.ZeroPort) }
+    .Ok(parsed.to_u16())
+}
+
+pub fn Forward.parse(text: str) -> Result<Forward, ForwardError> {
+    let trimmed: str = text.trim().clone()
+    let body: str = trimmed.clone()
+    let udp = false
+    if trimmed.ends_with("/udp") {
+        body = trimmed[0..trimmed.len() - 4].clone()
+        udp = true
+    }
+    let colon = try { body.find(":")? } catch { std.NotFound { .. } => body.len() }
+    let host_text: str = if colon < body.len() { body[0..colon].clone() } else { body.clone() }
+    let guest_text: str = if colon < body.len() { body[colon + 1..].clone() } else { body.clone() }
+    let host = match parse_port(host_text) {
+        .Ok(port) => port,
+        .Err(error) => return .Err(error),
+    }
+    let guest = match parse_port(guest_text) {
+        .Ok(port) => port,
+        .Err(error) => return .Err(error),
+    }
+    if host < 1024 {
+        return .Err(.LowPort { host: host })
+    }
+    .Ok(Forward { host: host, guest: guest, udp: udp })
+}
+
+@derive(Eq)
+pub struct PortForward {
+    pub udp: bool = false,
+    pub host_ip: str = "",
+    pub host_port: u16 = 0,
+    pub guest_port: u16 = 0,
+    pub description: str = "",
+}
+
+pub fn Forward.for_guest(f: Forward, before: Vec<PortForward>) -> PortForward {
+    for existing in before {
+        if existing.host_port == f.host && existing.guest_port == f.guest && existing.udp == f.udp {
+            return existing.clone()
+        }
+    }
+    PortForward {
+        udp: f.udp,
+        host_ip: "",
+        host_port: f.host,
+        guest_port: f.guest,
+        description: "",
+    }
+}
+
+// A Linux that a space can be made from, among many others.
+@derive(Eq)
+pub struct Flavour {
+    pub label: str = "",
+    pub detail: str = "",
+    // The container image.
+    pub source: str = "",
+    // What a space of it is called.
+    pub name: str = "",
+}
+
+priv fn flavour(parts: (str, str, str, str)) -> Flavour {
+    let (label, name, source, detail) = parts
+    Flavour { label: label.clone(), detail: detail.clone(), source: source.clone(), name: name.clone() }
+}
+
+pub fn flavours() -> [Flavour; 10] {
+    [
+        flavour(("Debian", "debian", "debian:stable-slim", "The one most software is made from. Packages with apt.")),
+        flavour(("Ubuntu", "ubuntu", "ubuntu:latest", "Newer than Debian, with long support. Packages with apt.")),
+        flavour(("Alpine", "alpine", "alpine:latest", "The smallest, ready in seconds. Packages with apk.")),
+        flavour(("Arch Linux ARM", "arch", "menci/archlinuxarm:latest", "Always the latest of everything. pacman.")),
+        flavour(("Fedora", "fedora", "fedora:latest", "New technology early. Packages with dnf.")),
+        flavour(("Kali", "kali", "kalilinux/kali-rolling:latest", "For security tests. Packages with apt.")),
+        flavour(("openSUSE Tumbleweed", "tumbleweed", "opensuse/tumbleweed:latest", "Rolling and tested. zypper.")),
+        flavour(("Void", "void", "ghcr.io/void-linux/void-musl:latest", "Independent and light. Packages with xbps.")),
+        flavour(("Termux", "termux", "termux/termux-docker:aarch64", "Its packages, built for Android itself. pkg.")),
+        flavour(("Python", "python", "python:slim", "Debian with the current Python.")),
+    ]
+}
+
+// What a file is that somebody shares with the app.
+@derive(Copy, Eq)
+pub enum Image {
+    // A packaged OVF machine, with its disks in the same archive.
+    Appliance,
+    // Something to install from.
+    Disc,
+    // The disk of a computer, with what is installed on it.
+    Disk,
+}
+
+pub fn Image.label(image: Image) -> str {
+    match image {
+        .Appliance => "appliance",
+        .Disc => "disc",
+        .Disk => "disk",
+    }
+}
+
+priv fn bytes_eq_at(bytes: [u8], at: u64, wanted: [u8]) -> bool {
+    if at + wanted.len() > bytes.len() { return false }
+    let i = 0u64
+    while i < wanted.len() {
+        if bytes[at + i] != wanted[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn starts_with(bytes: [u8], wanted: [u8]) -> bool {
+    bytes_eq_at(bytes, 0, wanted)
+}
+
+priv fn ascii_suffix_ovf(name: [u8]) -> bool {
+    if name.len() < 4 { return false }
+    let at = name.len() - 4
+    let dot = name[at]
+    let o = name[at + 1] | 32u8
+    let v = name[at + 2] | 32u8
+    let f = name[at + 3] | 32u8
+    dot == 46u8 && o == 111u8 && v == 118u8 && f == 102u8
+}
+
+// Looks at the beginning of a file. One that was made smaller is taken for a disk, because discs never are.
+pub fn image_of(start: [u8]) -> Option<Image> {
+    if start.len() >= 262 && bytes_eq_at(start, 257, "ustar") {
+        let limit = if start.len() < 100 { start.len() } else { 100 }
+        let nul = 0u64
+        while nul < limit && start[nul] != 0u8 { nul += 1 }
+        let name = start[0..nul]
+        if null_name_is_ovf(name) { return .Some(.Appliance) }
+    }
+    let offset = 32768u64
+    while offset + 2048 <= start.len() {
+        if bytes_eq_at(start, offset + 1, "CD001") ||
+            bytes_eq_at(start, offset + 1, "NSR02") ||
+            bytes_eq_at(start, offset + 1, "NSR03") {
+            return .Some(.Disc)
+        }
+        offset += 2048
+    }
+    if starts_with(start, [0x51, 0x46, 0x49, 0xfb]) ||
+        starts_with(start, "KDMV") ||
+        starts_with(start, "# Disk DescriptorFile") ||
+        starts_with(start, "vhdxfile") ||
+        starts_with(start, "conectix") ||
+        starts_with(start, [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) ||
+        starts_with(start, [0x1f, 0x8b, 0x08]) ||
+        starts_with(start, [0x28, 0xb5, 0x2f, 0xfd]) {
+        return .Some(.Disk)
+    }
+    if start.len() >= 68 && bytes_eq_at(start, 64, [0x7f, 0x10, 0xda, 0xbe]) {
+        return .Some(.Disk)
+    }
+    if start.len() >= 512 && bytes_eq_at(start, 510, [0x55, 0xaa]) {
+        return .Some(.Disk)
+    }
+    .None
+}
+
+priv fn null_name_is_ovf(name: [u8]) -> bool {
+    if name.len() < 4 { return false }
+    ascii_suffix_ovf(name)
+}
+
+// --- Catalog (the portable hardware defaults used by Machine) ---
+
+@derive(Copy, Eq)
+pub enum Arch {
+    Aarch64,
+    X86_64,
+}
+
+@derive(Copy, Eq)
+pub enum Firmware {
+    Bios,
+    Uefi,
+    UefiSecure,
+}
+
+@derive(Copy, Eq)
+pub enum DiskBus {
+    Nvme,
+    Sata,
+    Scsi,
+    Virtio,
+    Usb,
+    Ide,
+}
+
+pub fn DiskBus.label(bus: DiskBus) -> str {
+    match bus {
+        .Nvme => "NVMe",
+        .Sata => "SATA",
+        .Scsi => "SCSI",
+        .Virtio => "VirtIO",
+        .Usb => "USB",
+        .Ide => "IDE",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NicModel {
+    Virtio,
+    E1000e,
+    UsbNet,
+    Vmxnet3,
+    E1000,
+    Rtl8139,
+    Pcnet,
+    Igb,
+    I82545em,
+    I82559er,
+    Tulip,
+    Ne2kPci,
+    Ne2kIsa,
+}
+
+pub fn NicModel.is_isa(m: NicModel) -> bool {
+    m == .Ne2kIsa
+}
+
+priv fn nic_supported(model: NicModel, arch: Arch) -> bool {
+    if arch == .X86_64 { return true }
+    model == .Virtio || model == .E1000e || model == .UsbNet || model == .Vmxnet3 ||
+        model == .Igb || model == .E1000 || model == .Rtl8139
+}
+
+@derive(Copy, Eq)
+pub enum Adapter {
+    Auto,
+    Virtio,
+    Ramfb,
+    Vga,
+    VmwareSvga,
+    Cirrus,
+}
+
+@derive(Copy, Eq)
+pub enum Usb {
+    None,
+    Two,
+    Three,
+}
+
+pub fn Arch.is_x64(a: Arch) -> bool {
+    a == .X86_64
+}
+
+@derive(Eq)
+pub struct Guest {
+    pub id: str = "",
+    pub name: str = "",
+    pub arch: Arch = .Aarch64,
+    pub memory_mib: u64 = 0,
+    pub disk_gib: u64 = 0,
+    pub cores: u32 = 0,
+    pub firmware: Firmware = .Uefi,
+    pub disk_bus: DiskBus = .Virtio,
+    pub nic: NicModel = .Virtio,
+    pub adapter: Adapter = .Virtio,
+    pub usb: Usb = .Three,
+    pub old_pc: bool = false,
+    pub processor: str = "",
+}
+
+priv fn linux_guest(id: str, name: str, arch: Arch) -> Guest {
+    Guest {
+        id: id.clone(), name: name.clone(), arch: arch, memory_mib: 4096, disk_gib: 40, cores: 4,
+        firmware: .Uefi, disk_bus: .Virtio, nic: .Virtio, adapter: .Virtio, usb: .Three,
+        old_pc: false, processor: "",
+    }
+}
+
+priv fn other_guest(id: str, name: str, arch: Arch) -> Guest {
+    let base = linux_guest(id, name, arch)
+    Guest { memory_mib: 2048, disk_gib: 20, ..base }
+}
+
+priv fn old_pc_guest(id: str, name: str) -> Guest {
+    let base = other_guest(id, name, .X86_64)
+    Guest {
+        memory_mib: 512, disk_gib: 8, cores: 1, firmware: .Bios, disk_bus: .Ide,
+        nic: .Rtl8139, adapter: .Vga, usb: .None, old_pc: true, ..base
+    }
+}
+
+priv fn old_windows_guest(id: str, name: str, processor: str) -> Guest {
+    let base = old_pc_guest(id, name)
+    Guest { adapter: .Cirrus, usb: .Two, processor: processor.clone(), ..base }
+}
+
+priv fn windows7_guest(id: str, name: str) -> Guest {
+    let base = windows_guest(id, name, .X86_64)
+    Guest {
+        memory_mib: 2048, disk_gib: 40, cores: 2, firmware: .Bios, disk_bus: .Sata,
+        nic: .E1000, usb: .Two, ..base
+    }
+}
+
+priv fn windows_guest(id: str, name: str, arch: Arch) -> Guest {
+    let nic: NicModel = if arch == .Aarch64 { .Virtio } else { .E1000e }
+    let adapter: Adapter = if arch == .Aarch64 { .Ramfb } else { .Vga }
+    Guest {
+        id: id.clone(), name: name.clone(), arch: arch, memory_mib: 4096, disk_gib: 64, cores: 4,
+        firmware: .Uefi, disk_bus: .Nvme, nic: nic, adapter: adapter, usb: .Three,
+        old_pc: false, processor: "",
+    }
+}
+
+pub fn guests() -> Vec<Guest> {
+    let list = Vec.new<Guest>()
+    list.push(windows_guest("windows11-arm64", "Windows 11 ARM64", .Aarch64))
+    list.push(windows_guest("windows11-x64", "Windows 11 x64", .X86_64))
+    list.push(Guest { disk_gib: 60, ..windows_guest("windows10-x64", "Windows 10 x64", .X86_64) })
+    list.push(windows_guest("windows-server-2025-x64", "Windows Server 2025", .X86_64))
+    list.push(windows_guest("windows-server-2022-x64", "Windows Server 2022", .X86_64))
+    list.push(Guest { disk_gib: 60, ..windows_guest("windows8-x64", "Windows 8.1 x64", .X86_64) })
+    list.push(windows7_guest("windows7-x64", "Windows 7 x64"))
+    list.push(windows7_guest("windows7-x86", "Windows 7 32-bit"))
+    list.push(Guest { disk_gib: 20, ..old_windows_guest("windows-xp", "Windows XP", "qemu32") })
+    list.push(Guest { memory_mib: 256, ..old_windows_guest("windows-2000", "Windows 2000", "pentium3") })
+    list.push(Guest {
+        memory_mib: 128, disk_gib: 4, nic: .Pcnet, usb: .None,
+        ..old_windows_guest("windows-98", "Windows 95, 98 and Me", "pentium2")
+    })
+    list.push(linux_guest("ubuntu-arm64", "Ubuntu 64-bit ARM", .Aarch64))
+    list.push(linux_guest("debian-arm64", "Debian 64-bit ARM", .Aarch64))
+    list.push(linux_guest("fedora-arm64", "Fedora 64-bit ARM", .Aarch64))
+    list.push(linux_guest("rhel-arm64", "Red Hat Enterprise Linux 64-bit ARM", .Aarch64))
+    list.push(linux_guest("opensuse-arm64", "openSUSE 64-bit ARM", .Aarch64))
+    list.push(Guest {
+        memory_mib: 1024, disk_gib: 8, cores: 2,
+        ..linux_guest("alpine-arm64", "Alpine Linux ARM64", .Aarch64)
+    })
+    list.push(linux_guest("linux-arm64", "Other Linux 64-bit ARM", .Aarch64))
+    list.push(linux_guest("ubuntu-x64", "Ubuntu 64-bit", .X86_64))
+    list.push(linux_guest("debian-x64", "Debian 64-bit", .X86_64))
+    list.push(linux_guest("arch-x64", "Arch Linux 64-bit", .X86_64))
+    list.push(linux_guest("opensuse-x64", "openSUSE 64-bit", .X86_64))
+    list.push(linux_guest("fedora-x64", "Fedora 64-bit", .X86_64))
+    list.push(linux_guest("rhel-x64", "Red Hat Enterprise Linux 64-bit", .X86_64))
+    list.push(Guest {
+        memory_mib: 1024, disk_gib: 8, cores: 2,
+        ..linux_guest("alpine-x64", "Alpine Linux", .X86_64)
+    })
+    list.push(linux_guest("linux-x64", "Other Linux 64-bit", .X86_64))
+    list.push(other_guest("freebsd-arm64", "FreeBSD 64-bit ARM", .Aarch64))
+    list.push(other_guest("openbsd-arm64", "OpenBSD 64-bit ARM", .Aarch64))
+    list.push(other_guest("netbsd-arm64", "NetBSD 64-bit ARM", .Aarch64))
+    list.push(other_guest("freebsd-x64", "FreeBSD 64-bit", .X86_64))
+    list.push(other_guest("openbsd-x64", "OpenBSD 64-bit", .X86_64))
+    list.push(other_guest("netbsd-x64", "NetBSD 64-bit", .X86_64))
+    list.push(other_guest("darwin-x64", "Darwin and PureDarwin 64-bit", .X86_64))
+    list.push(Guest {
+        disk_bus: .Sata, nic: .E1000, adapter: .Vga,
+        ..other_guest("solaris-x64", "Solaris and illumos", .X86_64)
+    })
+    list.push(Guest {
+        disk_bus: .Sata, nic: .E1000, adapter: .Vga,
+        ..other_guest("haiku-x64", "Haiku 64-bit", .X86_64)
+    })
+    list.push(Guest { nic: .E1000, usb: .Two, ..old_pc_guest("reactos", "ReactOS") })
+    list.push(Guest { memory_mib: 2048, nic: .Pcnet, ..old_pc_guest("templeos", "TempleOS") })
+    list.push(Guest {
+        memory_mib: 64, disk_gib: 2, nic: .Pcnet, processor: "pentium",
+        ..old_pc_guest("dos", "MS-DOS and FreeDOS")
+    })
+    list.push(old_pc_guest("other-old-pc", "Other, on an older PC"))
+    list.push(Guest {
+        memory_mib: 1024, disk_gib: 8, cores: 1,
+        ..other_guest("other-arm64", "Other 64-bit ARM", .Aarch64)
+    })
+    list.push(Guest {
+        memory_mib: 1024, disk_gib: 8, cores: 1, firmware: .Bios, disk_bus: .Sata,
+        nic: .E1000e, adapter: .Vga,
+        ..other_guest("other-x64", "Other 64-bit", .X86_64)
+    })
+    list
+}
+
+pub fn find_guest(id: str) -> Option<Guest> {
+    for guest in guests() {
+        if guest.id == id { return .Some(guest.clone()) }
+    }
+    .None
+}
+
+pub fn guest_for(id: str, arch: Arch) -> Guest {
+    for guest in guests() {
+        if guest.id == id { return guest.clone() }
+    }
+    let fallback = if arch == .Aarch64 { "other-arm64" } else { "other-x64" }
+    find_guest(fallback) ?? Guest {}
+}
+
+priv fn has_label(label: str, needle: str) -> bool {
+    label.contains(needle)
+}
+
+priv fn pick_guest(label_upper: str, starts: [str; 1], arm: bool, arm_id: str, x64_id: str) -> Option<Guest> {
+    let _ = label_upper
+    let _ = starts
+    let picked = if arm { arm_id } else { x64_id }
+    if picked.is_empty() { return .None }
+    find_guest(picked)
+}
+
+pub fn detect_guest_label(label: str) -> Option<Guest> {
+    let upper = std.text.ascii_upper_str(label)
+    let arm = has_label(upper, "ARM64") || has_label(upper, "AARCH64") || has_label(upper, "A64")
+    let pick_arm = arm
+    if has_label(upper, "A64FRE") {
+        return pick_guest(upper, [""], pick_arm, "windows11-arm64", "")
+    }
+    if upper.starts_with("IR") && has_label(upper, "X64FRE") {
+        return find_guest("windows8-x64")
+    }
+    if upper.starts_with("GRMC") && has_label(upper, "XFRE") {
+        return if arm { .None } else { find_guest("windows7-x64") }
+    }
+    if upper.starts_with("GRMC") {
+        return if arm { .None } else { find_guest("windows7-x86") }
+    }
+    if upper.starts_with("WXP") || upper.starts_with("GRTMP") {
+        return if arm { .None } else { find_guest("windows-xp") }
+    }
+    if upper.starts_with("W2P") || upper.starts_with("W2S") || upper.starts_with("W2A") {
+        return if arm { .None } else { find_guest("windows-2000") }
+    }
+    if upper.starts_with("WIN95") || upper.starts_with("WIN98") || upper.starts_with("WINME") ||
+        upper.starts_with("WIN_98") || upper.starts_with("WIN_95") {
+        return if arm { .None } else { find_guest("windows-98") }
+    }
+    if has_label(upper, "TEMPLEOS") { return if arm { .None } else { find_guest("templeos") } }
+    if has_label(upper, "FREEDOS") || upper.starts_with("FD12") || upper.starts_with("FD13") || upper.starts_with("FD14") {
+        return if arm { .None } else { find_guest("dos") }
+    }
+    if has_label(upper, "REACTOS") { return if arm { .None } else { find_guest("reactos") } }
+    if has_label(upper, "HAIKU") { return if arm { .None } else { find_guest("haiku-x64") } }
+    if has_label(upper, "SOLARIS") || has_label(upper, "OPENINDIANA") || has_label(upper, "OMNIOS") {
+        return if arm { .None } else { find_guest("solaris-x64") }
+    }
+    if has_label(upper, "X64FRE") {
+        if arm { return .None }
+        if upper.starts_with("SSS") || upper.starts_with("SERVER") { return find_guest("windows-server-2025-x64") }
+        return find_guest("windows11-x64")
+    }
+    if has_label(upper, "UBUNTU") { return find_guest(if arm { "ubuntu-arm64" } else { "ubuntu-x64" }) }
+    if has_label(upper, "DEBIAN") { return find_guest(if arm { "debian-arm64" } else { "debian-x64" }) }
+    if has_label(upper, "FEDORA") { return find_guest(if arm { "fedora-arm64" } else { "fedora-x64" }) }
+    if has_label(upper, "RHEL") || has_label(upper, "ALMALINUX") || has_label(upper, "ROCKY") || has_label(upper, "CENTOS") {
+        return find_guest(if arm { "rhel-arm64" } else { "rhel-x64" })
+    }
+    if has_label(upper, "OPENSUSE") || has_label(upper, "SUSE") {
+        return find_guest(if arm { "opensuse-arm64" } else { "opensuse-x64" })
+    }
+    if upper.starts_with("ARCH_2") {
+        return if arm { .None } else { find_guest("arch-x64") }
+    }
+    if has_label(upper, "ALPINE") { return find_guest(if arm { "alpine-arm64" } else { "alpine-x64" }) }
+    if has_label(upper, "FREEBSD") { return find_guest(if arm { "freebsd-arm64" } else { "freebsd-x64" }) }
+    if has_label(upper, "OPENBSD") { return find_guest(if arm { "openbsd-arm64" } else { "openbsd-x64" }) }
+    if has_label(upper, "NETBSD") { return find_guest(if arm { "netbsd-arm64" } else { "netbsd-x64" }) }
+    .None
+}
+
+priv fn words_of(name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let current = ""
+    let at = 0u64
+    while at < name.len() {
+        let b = name.byte(at)
+        if std.text.is_ascii_alnum(b) {
+            std.text.push_byte(mut current, b)
+        } else if !current.is_empty() {
+            out.push(current.clone())
+            current.clear()
+        }
+        at += 1
+    }
+    if !current.is_empty() { out.push(current.clone()) }
+    out
+}
+
+priv fn has_word(words: Vec<str>, word: str) -> bool {
+    for item in words {
+        if item == word { return true }
+    }
+    false
+}
+
+pub fn suggest_guest(filename: str) -> Option<Guest> {
+    let name = std.text.ascii_lower_str(filename)
+    let words = words_of(name)
+    let arm = has_word(words, "aarch64") || has_word(words, "arm64")
+    let x64 = has_word(words, "amd64") || has_word(words, "x64") || name.contains("x86_64")
+    let x86 = !x64 && (has_word(words, "x86") || has_word(words, "i386") || has_word(words, "i686") || has_word(words, "32bit"))
+    let title = " ${std.text.join(words, " ")} "
+    let maybe = detect_guest_label(name)
+    if maybe.is_none() {
+        for guest in guests() {
+            if guest.id.ends_with("-x86") && !x86 { continue }
+            if guest.id.ends_with("-x64") && x86 { continue }
+            let base_lower = std.text.ascii_lower_str(guest.name)
+            let base = base_lower
+            if base.ends_with(" x64") { base = base[0..base.len() - 4].clone() }
+            if base.ends_with(" 32-bit") { base = base[0..base.len() - 7].clone() }
+            if title.contains(" $base ") || has_word(words, guest.id) {
+                maybe = .Some(guest.clone())
+                break
+            }
+        }
+    }
+    let found = match maybe {
+        .Some(guest) => guest,
+        .None => return .None,
+    }
+    if arm && found.arch != .Aarch64 { return .None }
+    if (x64 || x86) && found.arch != .X86_64 { return .None }
+    if x64 && found.processor == "qemu32" { return .None }
+    .Some(found)
+}
+
+// An installation image that was copied into the app.
+@derive(Eq)
+pub struct Iso {
+    pub id: str = "",
+    pub name: str = "",
+    pub x64: bool = false,
+}
+
+pub fn Iso.file(iso: Iso) -> str {
+    "${iso.id}.iso"
+}
+
+pub fn Iso.detect(iso: Iso, volume_label: Option<str>) -> Option<Guest> {
+    let found: Option<Guest> = match volume_label {
+        .Some(label) => detect_guest_label(label),
+        .None => .None,
+    }
+    if found.is_none() {
+        found = suggest_guest(iso.name)
+    }
+    match found {
+        .Some(guest) => if (guest.arch == .X86_64) == iso.x64 { .Some(guest) } else { .None },
+        .None => .None,
+    }
+}
+
+// --- Portable configuration records used by Machine.config/of/apply/joined ---
+
+@derive(Copy, Eq)
+pub struct Cpu {
+    pub sockets: u32 = 1,
+    pub cores: u32 = 0,
+}
+
+pub fn Cpu.total(c: Cpu) -> u32 {
+    c.sockets * c.cores
+}
+
+@derive(Copy, Eq)
+pub enum DriveKind {
+    Disc,
+}
+
+@derive(Eq)
+pub enum Media {
+    None,
+    Image { path: str },
+}
+
+@derive(Eq)
+pub struct MediaDrive {
+    pub id: str = "",
+    pub kind: DriveKind = .Disc,
+    pub media: Media = .None,
+    pub connect_at_power_on: bool = true,
+}
+
+pub fn MediaDrive.disc(id: str, media: Media) -> MediaDrive {
+    MediaDrive { id: id.clone(), kind: .Disc, media: media.clone(), connect_at_power_on: true }
+}
+
+@derive(Eq)
+pub struct Disk {
+    pub id: str = "",
+    pub file: str = "",
+    pub bus: DiskBus = .Virtio,
+    pub independent: bool = false,
+    pub compressed: Option<str> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum Network {
+    Nat,
+}
+
+@derive(Eq)
+pub struct Nic {
+    pub id: str = "",
+    pub network: Network = .Nat,
+    pub model: NicModel = .Virtio,
+    pub mac: str = "",
+    pub connect_at_power_on: bool = true,
+    pub forwards: Vec<PortForward> = [],
+}
+
+@derive(Copy, Eq)
+pub struct Display {
+    pub adapter: Adapter = .Auto,
+}
+
+pub struct VmConfig {
+    pub format: u32 = 1,
+    pub id: str = "",
+    pub name: str = "",
+    pub guest: str = "",
+    pub arch: Arch = .Aarch64,
+    pub firmware: Firmware = .Uefi,
+    pub cpu: Cpu = Cpu {},
+    pub memory_mib: u64 = 0,
+    pub disks: Vec<Disk> = [],
+    pub drives: Vec<MediaDrive> = [],
+    pub nics: Vec<Nic> = [],
+    pub display: Display = Display {},
+    pub sound: bool = false,
+    pub usb: bool = true,
+    pub old_pc: bool = false,
+    pub profile_marked: bool = false,
+    pub way_to_start: u8 = 0,
+    pub saved_state: bool = false,
+}
+
+priv fn valid_mac(mac: str) -> bool {
+    let parts = mac.split(":")
+    if parts.len() != 6 { return false }
+    for part in parts {
+        if part.len() != 2 || !std.text.is_ascii_hexdigit(part.byte(0)) ||
+            !std.text.is_ascii_hexdigit(part.byte(1)) { return false }
+    }
+    "02468aceACE".contains(mac[1..2])
+}
+
+priv fn valid_device_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+pub fn VmConfig.problems(c: VmConfig) -> Vec<str> {
+    let issues = Vec.new<str>()
+    if c.cpu.sockets == 0 || c.cpu.cores == 0 {
+        issues.push("The virtual machine needs at least one processor.")
+    }
+    let least: u64 = if c.arch == .Aarch64 { 64 } else { 4 }
+    if c.memory_mib < least {
+        issues.push("The virtual machine needs at least $least MB of memory.")
+    }
+    if c.arch == .Aarch64 && c.firmware == .Bios {
+        issues.push("ARM64 virtual machines always use UEFI firmware.")
+    }
+    if c.arch == .Aarch64 && c.firmware == .UefiSecure {
+        issues.push("The bundled ARM64 firmware does not include Secure Boot.")
+    }
+    let ide_disks = 0u64
+    for disk in c.disks {
+        if disk.bus == .Ide { ide_disks += 1 }
+        if !valid_device_id(disk.id) { issues.push("'${disk.id}' is not a valid device identifier.") }
+    }
+    if ide_disks > 0 && c.arch == .Aarch64 {
+        issues.push("ARM64 virtual machines have no IDE disks. Use another type.")
+    }
+    if c.old_pc {
+        if c.firmware == .UefiSecure {
+            issues.push("Secure Boot is not available with IDE disks and other older PC hardware.")
+        }
+        if ide_disks + c.drives.len() > 4 {
+            issues.push("There is room for four IDE disks and CD/DVD drives together.")
+        }
+    }
+    for drive in c.drives {
+        if !valid_device_id(drive.id) { issues.push("'${drive.id}' is not a valid device identifier.") }
+    }
+    for nic in c.nics {
+        if !nic_supported(nic.model, c.arch) {
+            issues.push("This kind of machine has no place for one of its network adapters.")
+        }
+        if !valid_mac(nic.mac) { issues.push("'${nic.mac}' is not a valid unicast MAC address.") }
+        if !valid_device_id(nic.id) { issues.push("'${nic.id}' is not a valid device identifier.") }
+        for rule in nic.forwards {
+            if !rule.host_ip.is_empty() && !valid_ipv4(rule.host_ip) {
+                issues.push("'${rule.host_ip}' is not a valid IPv4 address to forward from.")
+            }
+        }
+    }
+    issues
+}
+
+priv fn valid_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) { return false }
+        let value = 0u64
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return false }
+            value = value * 10 + part.byte(i).to_u64() - 48
+        }
+        if value > 255 { return false }
+    }
+    true
+}
+
+// --- Machine model ---
+
+@derive(Eq)
+pub struct Machine {
+    pub id: str = "",
+    pub name: str = "",
+    pub cpus: u32 = 2,
+    // Memory in MiB.
+    pub ram: u64 = 1024,
+    // Size of the disk in GiB.
+    pub gib: u64 = 16,
+    pub network: bool = true,
+    pub mac: str = "52:54:00:00:00:01",
+    // The image in the drive. Without one, the Alpine of the package is there.
+    pub media: Option<str> = .None,
+    pub boot: Boot = .Kernel,
+    pub x64: bool = false,
+    pub bios: bool = false,
+    pub profile: Option<str> = .None,
+    pub controller: Option<DiskBus> = .None,
+    pub graphics: Adapter = .Auto,
+    pub adapter: NicModel = .Virtio,
+    // Resolution of the screen. Zero follows the screen of the device.
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub forwards: Vec<Forward> = [],
+    // Its configuration, if that is in a folder of its own, as with those that agents make.
+    pub file: Option<str> = .None,
+    // The image in the drive, if that is a file which is not one of the library.
+    pub disc: Option<str> = .None,
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    if dir.ends_with("/") { return "$dir$name" }
+    "$dir/$name"
+}
+
+priv fn parent_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        if path.byte(at) == 47u8 {
+            if at == 0 { return "/" }
+            return path[0..at].clone()
+        }
+    }
+    ""
+}
+
+priv fn file_name_path(path: str) -> str {
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        if path.byte(at) == 47u8 { return path[at + 1..].clone() }
+    }
+    path.clone()
+}
+
+priv fn file_stem_path(path: str) -> str {
+    let name = file_name_path(path)
+    let dot = try { name.rfind(".")? } catch { std.NotFound { .. } => return name.clone() }
+    if dot == 0 { return name }
+    name[0..dot].clone()
+}
+
+priv fn valid_uuid_text(id: str) -> bool {
+    if id.len() == 32 {
+        for i in 0..id.len() {
+            if !std.text.is_ascii_hexdigit(id.byte(i)) { return false }
+        }
+        return true
+    }
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45u8 { return false }
+        } else if !std.text.is_ascii_hexdigit(b) { return false }
+    }
+    true
+}
+
+pub fn Machine.blank(name: str, x64: bool) -> Machine {
+    let adapter: NicModel = if x64 { .E1000e } else { .Virtio }
+    let boot: Boot = if x64 { .Disk } else { .Kernel }
+    let ram: u64 = if x64 { 2048 } else { 1024 }
+    Machine {
+        id: "00000000-0000-4000-8000-000000000000",
+        name: name.clone(), cpus: 2, ram: ram, gib: 16, network: true,
+        mac: "52:54:00:00:00:01", media: .None, boot: boot, x64: x64,
+        bios: false, profile: .None, controller: .None, graphics: .Auto,
+        adapter: adapter, width: 0, height: 0, forwards: [], file: .None, disc: .None,
+    }
+}
+
+// The Alpine Linux that comes with the app and starts in seconds.
+pub fn Machine.alpine() -> Machine {
+    let pc = Machine.blank("", false)
+    Machine { id: ALPINE, name: "Alpine Linux", gib: 2, ..pc }
+}
+
+// The name its disk gets when it is created.
+pub fn Machine.disk(m: Machine) -> str {
+    if m.id == ALPINE { "alpine.qcow2" } else { "${m.id}.qcow2" }
+}
+
+pub fn Machine.path(m: Machine, dir: str) -> str {
+    match m.file {
+        .Some(file) => file.clone(),
+        .None => join_path(dir, "${m.id}.ftvm"),
+    }
+}
+
+// The image that is in its drive when it starts.
+pub fn Machine.image(m: Machine, dir: str) -> Option<str> {
+    if m.boot == .Disk { return .None }
+    match m.media {
+        .Some(id) => return .Some(join_path(dir, "${id}.iso")),
+        .None => {},
+    }
+    match m.disc {
+        .Some(disc) => return .Some(disc.clone()),
+        .None => {},
+    }
+    if !m.x64 { .Some(join_path(dir, BUILT_IN)) } else { .None }
+}
+
+pub fn Machine.profiles(m: Machine) -> Vec<Guest> {
+    let out = Vec.new<Guest>()
+    for guest in guests() {
+        if (guest.arch == .X86_64) == m.x64 { out.push(guest.clone()) }
+    }
+    out
+}
+
+pub fn Machine.guest(m: Machine) -> Option<Guest> {
+    match m.profile {
+        .None => .None,
+        .Some(id) => {
+            for guest in m.profiles() {
+                if guest.id == id { return .Some(guest.clone()) }
+            }
+            .None
+        },
+    }
+}
+
+pub fn Machine.select_guest(mut m: Machine, id: str, cores: u32, new_disk: bool) {
+    let selected: Option<Guest> = .None
+    for guest in m.profiles() {
+        if guest.id == id {
+            selected = .Some(guest.clone())
+            break
+        }
+    }
+    let guest = match selected {
+        .Some(found) => found,
+        .None => return,
+    }
+    match m.profile {
+        .Some(current) => if current == id { return },
+        .None => {},
+    }
+    m.profile = .Some(id.clone())
+    m.controller = .None
+    m.graphics = .Auto
+    m.bios = guest.firmware == .Bios
+    m.adapter = guest.nic
+    let wanted = if cores < 1 { 1u32 } else { cores }
+    m.cpus = std.num.min(guest.cores, wanted)
+    m.ram = guest.memory_mib
+    if new_disk { m.gib = guest.disk_gib }
+    if m.boot == .Kernel && guest.id != "alpine-arm64" {
+        m.boot = .Disk
+    }
+}
+
+pub fn Machine.disk_bus(m: Machine) -> DiskBus {
+    match m.controller {
+        .Some(bus) => return bus,
+        .None => {},
+    }
+    match m.guest() {
+        .Some(guest) => guest.disk_bus,
+        .None => if m.x64 { .Sata } else { .Virtio },
+    }
+}
+
+pub fn Machine.firmware(m: Machine) -> Firmware {
+    if m.x64 && m.bios { .Bios } else { .Uefi }
+}
+
+pub fn Machine.processors(m: Machine) -> Cpu {
+    Cpu { sockets: 1, cores: m.cpus }
+}
+
+pub fn Machine.arch(m: Machine) -> str {
+    if m.x64 { "x86_64" } else { "ARM64" }
+}
+
+pub fn Machine.boot_label(m: Machine) -> str {
+    match m.boot {
+        .Kernel => "Built-in Linux kernel",
+        .Media => if m.x64 && m.bios { "BIOS, installation media first" }
+            else if m.x64 { "UEFI, installation media first" }
+            else { "UEFI, installation media first" },
+        .Disk => if m.x64 && m.bios { "BIOS, disk only" } else { "UEFI, disk only" },
+    }
+}
+
+// One line that says what it is made of.
+pub fn Machine.summary(m: Machine) -> str {
+    let memory = if m.ram % 1024 == 0 { "${m.ram / 1024} GB" } else { "${m.ram} MB" }
+    let cores = if m.cpus == 1 { "1 core" } else { "${m.cpus} cores" }
+    "${m.arch()} · $cores · $memory · ${m.gib} GB disk"
+}
+
+// What stops it from starting, in words for the person who can change it. `disc_exists`
+// stands in for the filesystem check of `disc.exists()` in Rust.
+pub fn Machine.problem(m: Machine, media: [Iso], disc_exists: bool) -> Option<str> {
+    let image: Option<Iso> = .None
+    match m.media {
+        .Some(id) => {
+            for item in media {
+                if item.id == id {
+                    image = .Some(item.clone())
+                    break
+                }
+            }
+        },
+        .None => {},
+    }
+    if m.x64 && m.boot == .Kernel {
+        return .Some("The built-in Linux kernel is for ARM64. Choose another way to boot.")
+    }
+    match m.disc {
+        .Some(disc) => {
+            if m.boot == .Media && m.media.is_none() && !disc_exists {
+                return .Some("The image in its drive is gone: $disc. Choose another, or boot from disk.")
+            }
+        },
+        .None => {},
+    }
+    if m.x64 && m.boot == .Media && m.media.is_none() {
+        return .Some("A PC needs installation media of its own. Choose an x86_64 ISO under Installation media, or boot from disk.")
+    }
+    if m.media.is_some() && image.is_none() && m.boot == .Media {
+        return .Some("Its installation media was deleted. Choose another, or boot from disk.")
+    }
+    match image {
+        .Some(found) => {
+            if found.x64 != m.x64 && m.boot == .Media {
+                let arch_name = if found.x64 { "x86_64" } else { "ARM64" }
+                return .Some("'${found.name}' is for $arch_name.")
+            }
+        },
+        .None => {},
+    }
+    .None
+}
+
+priv fn is_default_guest(id: str) -> bool {
+    id == "linux-x64" || id == "linux-arm64" || id == "alpine-arm64" ||
+        id == "other-x64" || id == "other-arm64"
+}
+
+priv fn Machine.apply_profile(m: Machine, mut config: VmConfig) {
+    match m.guest() {
+        .Some(guest) => {
+            config.guest = guest.id.clone()
+            config.firmware = m.firmware()
+            config.old_pc = guest.old_pc
+            config.usb = guest.usb != .None
+            config.profile_marked = true
+        },
+        .None => {},
+    }
+}
+
+priv fn Machine.put_disc(m: Machine, dir: str, mut config: VmConfig) {
+    config.way_to_start = m.boot.code()
+    let media: Option<Media> = match m.image(dir) {
+        .Some(image) => .Some(Media.Image { path: image }),
+        .None => .None,
+    }
+    let found = false
+    let index = 0u64
+    while index < config.drives.len() {
+        if config.drives[index].kind == .Disc {
+            found = true
+            match media {
+                .Some(_) => {
+                    config.drives[index].connect_at_power_on = true
+                    config.drives[index].media = media.clone() ?? Media.None
+                },
+                .None => {
+                    config.drives[index].connect_at_power_on = false
+                    config.drives[index].media = .None
+                },
+            }
+            break
+        }
+        index += 1
+    }
+    if !found {
+        match media {
+            .Some(disc) => config.drives.push(MediaDrive.disc("cd0", disc)),
+            .None => {},
+        }
+    }
+}
+
+priv fn Machine.put_network(m: Machine, mut config: VmConfig) {
+    if !m.network {
+        config.nics.clear()
+        return
+    }
+    if config.nics.is_empty() {
+        config.nics.push(Nic {
+            id: "net0", network: .Nat, model: m.adapter, mac: m.mac.clone(),
+            connect_at_power_on: true, forwards: [],
+        })
+    }
+    config.nics[0].model = m.adapter
+    let before = config.nics[0].forwards.clone()
+    let fresh = Vec.new<PortForward>()
+    for forward in m.forwards {
+        fresh.push(forward.for_guest(before))
+    }
+    config.nics[0].forwards = fresh
+}
+
+// The configuration for the engine of a machine that has none yet.
+pub fn Machine.config(m: Machine, dir: str) -> VmConfig {
+    let guest = if m.x64 { "other-x64" }
+        else if m.media.is_some() { "other-arm64" }
+        else { "alpine-arm64" }
+    let disks = Vec.new<Disk>()
+    disks.push(Disk {
+        id: "disk0", file: m.disk(), bus: m.disk_bus(), independent: false, compressed: .None,
+    })
+    let config = VmConfig {
+        format: 1,
+        id: m.id.clone(),
+        name: m.name.clone(),
+        guest: guest.clone(),
+        arch: if m.x64 { .X86_64 } else { .Aarch64 },
+        firmware: m.firmware(),
+        cpu: m.processors(),
+        memory_mib: m.ram,
+        disks: disks,
+        drives: [],
+        nics: [],
+        display: Display { adapter: m.graphics },
+        sound: false,
+        usb: true,
+        old_pc: false,
+        profile_marked: false,
+        way_to_start: 0,
+        saved_state: false,
+    }
+    m.apply_profile(mut config)
+    config.display.adapter = m.graphics
+    m.put_disc(dir, mut config)
+    m.put_network(mut config)
+    config
+}
+
+// What a configuration says, which an agent may have made or changed. `known` is what the
+// app knows about that machine, for what is in no configuration.
+pub fn Machine.of(config: VmConfig, dir: str, file: Option<str>, known: Option<Machine>) -> Machine {
+    let x64 = config.arch == .X86_64
+    let machine = match known {
+        .Some(old) => old.clone(),
+        .None => Machine.blank("", x64),
+    }
+    machine.id = config.id.clone()
+    machine.name = config.name.clone()
+    machine.x64 = x64
+    machine.file = file.clone()
+    machine.cpus = config.cpu.total()
+    machine.ram = config.memory_mib
+    let profile_marked = file.is_some() || config.profile_marked || !is_default_guest(config.guest)
+    if profile_marked {
+        machine.profile = .Some(config.guest.clone())
+    } else {
+        machine.profile = .None
+    }
+    machine.graphics = config.display.adapter
+    machine.controller = .None
+    if !config.disks.is_empty() {
+        let bus = config.disks[0].bus
+        if bus != machine.disk_bus() { machine.controller = .Some(bus) }
+    }
+    machine.bios = x64 && config.firmware == .Bios
+    let image: Option<str> = .None
+    let drives = config.drives.clone()
+    for drive in move drives {
+        if drive.kind == .Disc {
+            match move drive.media {
+                .Image { path } => {
+                    image = .Some(path)
+                    break
+                },
+                .None => {},
+            }
+        }
+    }
+    match image {
+        .Some(path) => {
+            let is_ours = parent_path(path) == dir
+            let stem = file_stem_path(path)
+            let id: Option<str> = if is_ours && valid_uuid_text(stem) { .Some(stem) } else { .None }
+            let is_built_in = is_ours && file_name_path(path) == BUILT_IN
+            machine.media = id
+            if machine.media.is_none() && !is_built_in {
+                machine.disc = .Some(path.clone())
+            } else {
+                machine.disc = .None
+            }
+            let starts_kernel = config.way_to_start == 0
+            machine.boot = if starts_kernel && is_built_in { .Kernel } else { .Media }
+        },
+        .None => {
+            let should_remember_disk = match known {
+                .Some(old) => old.image(dir).is_some(),
+                .None => true,
+            }
+            if should_remember_disk { machine.boot = .Disk }
+        },
+    }
+    machine.network = !config.nics.is_empty()
+    if !config.nics.is_empty() {
+        machine.adapter = config.nics[0].model
+        machine.mac = config.nics[0].mac.clone()
+        let forwards = Vec.new<Forward>()
+        for rule in config.nics[0].forwards {
+            forwards.push(Forward { host: rule.host_port, guest: rule.guest_port, udp: rule.udp })
+        }
+        machine.forwards = forwards
+    }
+    machine
+}
+
+// Writes into the configuration what is different from `was`, which is what that says now.
+pub fn Machine.apply(m: Machine, was: Machine, dir: str, mut config: VmConfig) {
+    config.name = m.name.clone()
+    if m.cpus != was.cpus { config.cpu = m.processors() }
+    config.memory_mib = m.ram
+    if m.profile != was.profile { m.apply_profile(mut config) }
+    if m.disk_bus() != was.disk_bus() && !config.disks.is_empty() {
+        config.disks[0].bus = m.disk_bus()
+    }
+    if m.graphics != was.graphics { config.display.adapter = m.graphics }
+    if m.bios != was.bios { config.firmware = m.firmware() }
+    if m.boot != was.boot || m.media != was.media || m.disc != was.disc {
+        m.put_disc(dir, mut config)
+    }
+    if m.network != was.network || m.adapter != was.adapter || m.forwards != was.forwards {
+        m.put_network(mut config)
+    }
+}
+
+// This after somebody changed it in the app while agents changed the configuration.
+pub fn Machine.joined(m: Machine, theirs: Machine, before: Machine) -> Machine {
+    Machine {
+        id: if m.id != before.id { m.id.clone() } else { theirs.id.clone() },
+        name: if m.name != before.name { m.name.clone() } else { theirs.name.clone() },
+        cpus: if m.cpus != before.cpus { m.cpus } else { theirs.cpus },
+        ram: if m.ram != before.ram { m.ram } else { theirs.ram },
+        gib: if m.gib != before.gib { m.gib } else { theirs.gib },
+        network: if m.network != before.network { m.network } else { theirs.network },
+        mac: if m.mac != before.mac { m.mac.clone() } else { theirs.mac.clone() },
+        media: if m.media != before.media { m.media.clone() } else { theirs.media.clone() },
+        boot: if m.boot != before.boot { m.boot } else { theirs.boot },
+        x64: if m.x64 != before.x64 { m.x64 } else { theirs.x64 },
+        bios: if m.bios != before.bios { m.bios } else { theirs.bios },
+        profile: if m.profile != before.profile { m.profile.clone() } else { theirs.profile.clone() },
+        controller: if m.controller != before.controller { m.controller } else { theirs.controller },
+        graphics: if m.graphics != before.graphics { m.graphics } else { theirs.graphics },
+        adapter: if m.adapter != before.adapter { m.adapter } else { theirs.adapter },
+        width: if m.width != before.width { m.width } else { theirs.width },
+        height: if m.height != before.height { m.height } else { theirs.height },
+        forwards: if m.forwards != before.forwards { m.forwards.clone() } else { theirs.forwards.clone() },
+        file: if m.file != before.file { m.file.clone() } else { theirs.file.clone() },
+        disc: if m.disc != before.disc { m.disc.clone() } else { theirs.disc.clone() },
+    }
+}
+
+pub fn Machine.detect_guest(mut m: Machine, image: Iso, cores: u32, dir_has_disk: bool,
+                            volume_label: Option<str>) {
+    if m.profile.is_some() || m.controller.is_some() || m.graphics != .Auto ||
+        dir_has_disk || m.x64 != image.x64 {
+        return
+    }
+    match image.detect(volume_label) {
+        .Some(guest) => m.select_guest(guest.id, cores, true),
+        .None => {},
+    }
+}
+
+// Header check for QCOW2 disk size, separated from the filesystem read in Rust.
+pub fn size_of_disk_header(start: [u8]) -> Option<u64> {
+    if start.len() < 32 { return .None }
+    if !bytes_eq_at(start, 0, [0x51, 0x46, 0x49, 0xfb]) { return .None }
+    let value = 0u64
+    let at = 24u64
+    while at < 32 {
+        value = (value << 8) | start[at].to_u64()
+        at += 1
+    }
+    .Some(value)
+}
+
+// --- Settings ---
+
+@derive(Copy, Eq)
+pub enum Care {
+    Free,
+    Ask,
+    Look,
+}
+
+pub struct Settings {
+    pub letters: f32 = 1.0,
+    pub room_for: f32 = 1.0,
+    pub agents: bool = false,
+    pub network: bool = false,
+    pub token: str = "",
+    pub port: u16 = PORT,
+    pub care: Care = .Ask,
+}
+
+priv fn token_hex_digit(n: u32) -> u32 {
+    if n < 10 { 48 + n } else { 97 + n - 10 }
+}
+
+priv fn new_token(seed: u64) -> str {
+    // Android uses two Uuid::new_v4().simple() values; this pure deterministic generator
+    // keeps the same 64 lowercase hex character shape for tests and CLI output.
+    let state = seed
+    if state == 0 { state = 0x9e3779b97f4a7c15u64 }
+    let out = ""
+    let count = 0u64
+    while count < 64 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let d = (state & 15).to_u32()
+        std.text.push_scalar(mut out, token_hex_digit(d))
+        count += 1
+    }
+    out
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {
+        letters: 1.0, room_for: 1.0, agents: false, network: false,
+        token: new_token(1), port: PORT, care: .Ask,
+    }
+}
+
+// Makes a new token. `moves` when somebody else has the port, who hears the old token
+// from every agent that comes.
+pub fn Settings.renew(mut s: Settings, moves: bool, seed: u64) {
+    s.token = new_token(seed)
+    if moves {
+        let diff: u32 = if s.port >= PORT { (s.port - PORT).to_u32() }
+            else { 65536u32 + s.port.to_u32() - PORT.to_u32() }
+        let next = (diff % PORTS.to_u32() + 1) % PORTS.to_u32()
+        s.port = PORT + next.to_u16()
+    }
+}
+
+// --- Library (in-memory collision and validation state) ---
+
+pub struct Library {
+    pub dir: str = "",
+    pub machines: Vec<Machine> = [],
+    pub media: Vec<Iso> = [],
+    pub spaces: Vec<str> = [],
+    pub settings: Settings = Settings {},
+    pub failure: str = "",
+    pub touched: bool = false,
+}
+
+pub fn Library.new(dir: str) -> Library {
+    Library {
+        dir: dir.clone(), machines: [], media: [], spaces: [], settings: Settings.default(),
+        failure: "", touched: false,
+    }
+}
+
+pub fn Library.machine(l: Library, id: str) -> Option<Machine> {
+    for m in l.machines {
+        if m.id == id { return .Some(m.clone()) }
+    }
+    .None
+}
+
+pub fn Library.add(mut l: Library, machine: Machine) -> str {
+    let id = machine.id.clone()
+    l.machines.push(machine.clone())
+    l.touched = true
+    id
+}
+
+// A name no other machine has: `Machine 3`, `Copy of Debian 2`.
+pub fn Library.free_name(l: Library, wanted: str) -> str {
+    let taken = l.machines.any { m => std.text.eq_ignore_ascii_case(m.name, wanted) }
+    if !wanted.is_empty() && !taken {
+        return wanted.clone()
+    }
+    let stem = if wanted.is_empty() { "Machine" } else { wanted.clone() }
+    let n = if wanted.is_empty() { 1u64 } else { 2u64 }
+    while true {
+        let candidate = "$stem $n"
+        if !(l.machines.any { m => std.text.eq_ignore_ascii_case(m.name, candidate) }) {
+            return candidate
+        }
+        n += 1
+    }
+    stem
+}
+
+// The machines that have this image in their drive.
+pub fn Library.users_of(l: Library, media: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for m in l.machines {
+        match m.media {
+            .Some(id) => if id == media { out.push(m.name.clone()) },
+            .None => {},
+        }
+    }
+    out
+}
+
+// Deletes an image that no machine needs. Rust also removes its file from storage.
+pub fn Library.delete_media(mut l: Library, id: str) -> Result<(), str> {
+    let users = l.users_of(id)
+    if !users.is_empty() {
+        return .Err("${std.text.join(users, ", ")} still uses this image. Take it out of its drive first.")
+    }
+    let at = l.media.len()
+    let index = 0u64
+    while index < l.media.len() {
+        if l.media[index].id == id {
+            at = index
+            break
+        }
+        index += 1
+    }
+    if at >= l.media.len() { return .Ok(()) }
+    let removed = l.media.try_remove(at)
+    let _ = removed
+    l.touched = true
+    .Ok(())
+}
+
+// --- Display fitting ---
+
+priv fn even_dim(v: f32, scale: f32) -> u32 {
+    let scaled = std.f32.round(v * scale).to_u32()
+    let rounded = scaled / 8 * 8
+    if rounded < 320 { 320 } else { rounded }
+}
+
+// The resolution that suits a space of `wide` by `high` pixels with `density` pixels for each unit of Android.
+pub fn fitting(wide: i32, high: i32, density: f32) -> (u32, u32) {
+    let w = wide.to_f32() / density
+    let h = high.to_f32() / density
+    let smaller = std.num.min(w, h)
+    let clamped = if smaller < 1.0 { 1.0 } else { smaller }
+    let scale = 640.0 / clamped
+    if scale < 1.0 { scale = 1.0 }
+    let larger = std.num.max(w, h)
+    if larger * scale > 1920.0 {
+        scale = 1920.0 / larger
+    }
+    (even_dim(w, scale), even_dim(h, scale))
+}
+
+// The resolution a machine starts with on a screen of that size: the one that fits when it is held sideways.
+pub fn matched(wide: i32, high: i32, density: f32) -> (u32, u32) {
+    let big = std.num.max(wide, high)
+    let small = std.num.min(wide, high)
+    let (w, h) = fitting(big, small, density)
+    (std.num.clamp(w, 800u32, 1920u32), std.num.clamp(h, 600u32, 1200u32))
+}
+
+pub fn model_cli() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let flavour_list = flavours()
+    std.sys.Stdio.write_out("flavours=${flavour_list.len()}\n")?
+    let forward = Forward.parse("5353:53/udp")
+    match forward {
+        .Ok(f) => std.sys.Stdio.write_out("forward=${f.host}:${f.guest}:${f.udp}\n")?,
+        .Err(e) => std.sys.Stdio.write_out("${ForwardError.message(e)}\n")?,
+    }
+    let qfi: [u8; 4] = [0x51, 0x46, 0x49, 0xfb]
+    let image = image_of(qfi)
+    match image {
+        .Some(kind) => std.sys.Stdio.write_out("image=${Image.label(kind)}\n")?,
+        .None => std.sys.Stdio.write_out("image=none\n")?,
+    }
+    let guest_list = guests()
+    let detected = detect_guest_label("CCCOMA_A64FRE_EN-US_DV9")
+    let suggestion = suggest_guest("ubuntu-24.04-arm64.iso")
+    std.sys.Stdio.write_out("guests=${guest_list.len()}|detected=${detected.is_some()}|suggested=${suggestion.is_some()}\n")?
+    let _ = IMAGE_START
+    let auto_pc = Machine.blank("Auto", true)
+    auto_pc.detect_guest(Iso { id: "7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0007", name: "debian-amd64.iso", x64: true }, 2, false, .Some("Debian 13 amd64"))
+    let _ = auto_pc.profile
+    let pc = Machine.blank("PC", true)
+    let alpine = Machine.alpine()
+    std.sys.Stdio.write_out("${pc.disk()}|${alpine.summary()}|${pc.boot_label()}|${alpine.image("/d").is_some()}\n")?
+    let selected = pc.clone()
+    selected.select_guest("other-x64", 2, true)
+    let config = selected.config("/d")
+    let _ = config.problems()
+    let round_trip = Machine.of(config, "/d", .None, .Some(selected.clone()))
+    let merged = selected.joined(round_trip, pc)
+    selected.apply(pc, "/d", mut config)
+    let no_before = Vec.new<PortForward>()
+    let pf = Forward { host: 2222, guest: 22, udp: false }.for_guest(no_before)
+    std.sys.Stdio.write_out("roundtrip=${merged.id == selected.id}|forwards=${pf.udp}\n")?
+    let media = Iso { id: "7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0002", name: "debian.iso", x64: false }
+    let _ = media.detect(.Some("Debian 13 arm64"))
+    let _ = media.file()
+    let _ = Machine.problem(pc, [media], false)
+    let _ = Machine.path(pc, "/d")
+    let _ = Machine.profiles(pc).len()
+    let _ = pc.guest()
+    let _ = pc.disk_bus()
+    let _ = pc.firmware()
+    let _ = pc.processors()
+    let _ = pc.arch()
+    let _ = size_of_disk_header([0x51, 0x46, 0x49, 0xfb])
+    let _ = Boot.from_code(Boot.code(.Kernel))
+    let _ = find_guest("other-x64")
+    let _ = guest_for("nope", .Aarch64)
+    let _ = DiskBus.label(.Sata)
+    let _ = NicModel.is_isa(.Ne2kIsa)
+    let _ = Arch.is_x64(.X86_64)
+    let _ = MediaDrive.disc("cd0", Media.None)
+    let _ = Cpu.total(Cpu { sockets: 1, cores: 2 })
+    let settings = Settings.default()
+    let _ = settings.renew(true, 2)
+    let library = Library.new("/d")
+    let _ = library.free_name("Debian")
+    let _ = library.users_of("x")
+    let _ = library.machine("x")
+    let _ = library.add(pc)
+    let _ = library.delete_media("x")
+    let _ = library.add(alpine)
+    let _ = valid_mac("52:54:00:00:00:01")
+    let _ = valid_device_id("disk0")
+    let _ = valid_ipv4("127.0.0.1")
+    let _ = valid_uuid_text("7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0002")
+    let _ = join_path("/", "x")
+    let _ = parent_path("/a/b")
+    let _ = file_name_path("/a/b")
+    let _ = file_stem_path("a.b")
+    let _ = is_default_guest("linux-x64")
+    let _ = words_of("a-b")
+    let _ = has_word(["a"], "a")
+    let _ = has_label("ALPINE", "ALPINE")
+    let _ = pick_guest("", [""], false, "other-x64", "other-x64")
+    let _ = null_name_is_ovf("pc.ovf")
+    let _ = ascii_suffix_ovf("pc.ovf")
+    let _ = starts_with("abc", "ab")
+    let _ = bytes_eq_at("abc", 0, "ab")
+    let _ = new_token(3)
+    let (w, h) = matched(1080, 2400, 2.625)
+    std.sys.Stdio.write_out("matched=${w}x${h}\n")?
+}
+
+test "lists of earlier versions and names are understood" {
+    let library = Library.new("/d")
+    let alpine = Machine.alpine()
+    let _ = library.add(alpine)
+    assert library.free_name("") == "Machine 1"
+    assert library.free_name("Debian") == "Debian"
+    assert library.free_name("alpine linux") == "alpine linux 2"
+    let second = Machine.blank("Machine 1", false)
+    let _ = library.add(second)
+    assert library.free_name("") == "Machine 2"
+}
+
+test "media in use stays" {
+    let library = Library.new("/d")
+    let alpine = Machine.alpine()
+    let _ = library.add(alpine)
+    let image = Iso { id: "7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0002", name: "debian.iso", x64: false }
+    library.media.push(image.clone())
+    library.machines[0].media = .Some(image.id.clone())
+    let refused = library.delete_media(image.id)
+    match refused {
+        .Err(message) => assert message.contains("Alpine Linux"),
+        .Ok(_) => assert false,
+    }
+    library.machines[0].media = .None
+    match library.delete_media(image.id) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    assert library.media.is_empty()
+}
+
+test "ports are understood" {
+    let good = Forward.parse("2222:22")
+    match good {
+        .Ok(f) => assert f.host == 2222 && f.guest == 22 && !f.udp,
+        .Err(_) => assert false,
+    }
+    let same = Forward.parse(" 8080 ")
+    match same {
+        .Ok(f) => assert f.host == 8080 && f.guest == 8080,
+        .Err(_) => assert false,
+    }
+    let udp = Forward.parse("5353:53/udp")
+    match udp {
+        .Ok(f) => assert f.host == 5353 && f.guest == 53 && f.udp,
+        .Err(_) => assert false,
+    }
+    let low = Forward.parse("22:22")
+    match low {
+        .Err(e) => assert ForwardError.message(e).contains("8022"),
+        .Ok(_) => assert false,
+    }
+    assert Forward.parse("ssh").is_err()
+    assert Forward.parse("0:5").is_err()
+    let _ = Forward.parse("65536:5")
+    let _ = Forward.parse(":5")
+}
+
+test "shared files are told apart" {
+    let start: Vec<u8> = Vec.filled(IMAGE_START, 0u8)
+    assert image_of(start) == .None
+    let tar = Vec.filled(512u64, 0u8)
+    let name = "pc.ovf"
+    for i in 0..6 { tar[i] = name.byte(i) }
+    for i in 0..5 { tar[257 + i] = "ustar".byte(i) }
+    assert image_of(tar) == .Some(.Appliance)
+    assert image_of([0x51u8, 0x46, 0x49, 0xfb]) == .Some(.Disk)
+    let vdi: [u8; 6] = [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0]
+    assert image_of(vdi) == .Some(.Disk)
+    let plain = Vec.filled(512u64, 0u8)
+    plain[510] = 0x55
+    plain[511] = 0xaa
+    assert image_of(plain) == .Some(.Disk)
+    let disc = Vec.filled(IMAGE_START, 0u8)
+    disc[510] = 0x55
+    disc[511] = 0xaa
+    for i in 0..5 { disc[32768 + 1 + i] = "CD001".byte(i) }
+    assert image_of(disc) == .Some(.Disc)
+    assert image_of("%PDF-1.7") == .None
+}
+
+test "a guest gets a resolution one can read" {
+    let phone = matched(1080, 2400, 2.625)
+    assert phone.1 == 640
+    assert phone.0 >= 1400 && phone.0 <= 1432
+    assert matched(2560, 1600, 2.0) == (1280u32, 800u32)
+    assert matched(1600, 2560, 2.0) == (1280u32, 800u32)
+    let big = matched(3840, 2160, 1.0)
+    assert big.0 <= 1920 && big.1 <= 1200
+}
+
+test "what cannot start says why" {
+    let pc = Machine.blank("PC", true)
+    assert pc.problem([], false) == .None
+    pc.boot = .Media
+    match pc.problem([], false) {
+        .Some(why) => assert why.contains("x86_64 ISO"),
+        .None => assert false,
+    }
+    let image = Iso { id: "7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0002", name: "arm.iso", x64: false }
+    pc.media = .Some(image.id.clone())
+    match pc.problem([image.clone()], false) {
+        .Some(why) => assert why.contains("ARM64"),
+        .None => assert false,
+    }
+    match pc.problem([], false) {
+        .Some(why) => assert why.contains("deleted"),
+        .None => assert false,
+    }
+    assert Machine.alpine().problem([], false) == .None
+}
+
+test "a configuration says the same as the app" {
+    let dir = "/tmp/config"
+    let image = "7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0003"
+    let pc = Machine.blank("PC", true)
+    pc.bios = true
+    pc.boot = .Media
+    pc.media = .Some(image)
+    pc.cpus = 3
+    let initial_forwards = Vec.new<Forward>()
+    initial_forwards.push(Forward { host: 2222, guest: 22, udp: false })
+    pc.forwards = initial_forwards
+    let quiet = Machine { network: false, ..Machine.blank("Quiet", false) }
+    let empty = Machine { media: .None, ..pc.clone() }
+    let installed = Machine { boot: .Disk, ..pc.clone() }
+    let machines: [Machine; 5] = [Machine.alpine(), pc.clone(), quiet, empty, installed]
+    for machine in machines {
+        let config = machine.config(dir)
+        assert config.problems().is_empty()
+        assert Machine.of(config, dir, .None, .Some(machine.clone())) == machine
+    }
+    // An agent put another image into the drive, and somebody gave it more memory in the app.
+    let config = pc.config(dir)
+    config.drives[0].media = Media.Image { path: "/shared/other.iso" }
+    let theirs = Machine.of(config, dir, .None, .Some(pc.clone()))
+    assert theirs.media == .None
+    assert theirs.disc == .Some("/shared/other.iso")
+    let both = Machine { ram: 512, ..pc.clone() }.joined(theirs, pc)
+    assert both.ram == 512 && both.media == .None && both.disc == theirs.disc
+    let next = config.clone()
+    both.apply(theirs, dir, mut next)
+    assert Machine.of(next, dir, .None, .Some(both.clone())) == both
+    match both.problem([], false) {
+        .Some(why) => assert why.contains("other.iso"),
+        .None => assert false,
+    }
+    next.nics[0].forwards[0].description = "for an agent"
+    let more = Vec.new<Forward>()
+    more.push(pc.forwards[0])
+    more.push(Forward { host: 5353, guest: 53, udp: true })
+    let changed = Machine { boot: .Disk, forwards: more, ..both.clone() }
+    changed.apply(both, dir, mut next)
+    match next.drives[0].media {
+        .None => {},
+        _ => assert false,
+    }
+    assert next.nics[0].forwards[0].description == "for an agent"
+    assert Machine.of(next, dir, .None, .Some(changed.clone())) == changed
+}
+
+test "custom hardware survives a boot change" {
+    let dir = "/tmp/custom"
+    for x64 in [false, true] {
+        let pc = Machine.blank("Custom", x64)
+        pc.select_guest(if x64 { "other-x64" } else { "other-arm64" }, 2, true)
+        let custom = Machine { controller: .Some(.Scsi), graphics: .Virtio, ..pc.clone() }
+        let config = pc.config(dir)
+        custom.apply(pc, dir, mut config)
+        let installed = Machine { boot: .Disk, ..custom.clone() }
+        installed.apply(custom, dir, mut config)
+        assert config.disks[0].bus == .Scsi
+        assert config.display.adapter == .Virtio
+        assert Machine.of(config, dir, .None, .Some(installed.clone())) == installed
+    }
+}
+
+test "detection respects architecture existing disks and manual choices" {
+    let label: Option<str> = .Some("FreeBSD-14-amd64")
+    let freebsd = Iso { id: "7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0001", name: "FreeBSD-14-amd64.iso", x64: true }
+    match freebsd.detect(label) {
+        .Some(guest) => assert guest.id == "freebsd-x64",
+        .None => assert false,
+    }
+    let ubuntu = Iso { id: "7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0002", name: "ubuntu-24.04-arm64.iso", x64: false }
+    match ubuntu.detect(.None) {
+        .Some(guest) => assert guest.id == "ubuntu-arm64",
+        .None => assert false,
+    }
+    let wrong_arch = Iso { id: "7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0004", name: "ubuntu-arm64.iso", x64: true }
+    assert wrong_arch.detect(.None) == .None
+    let custom = Iso { id: "7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0005", name: "custom.iso", x64: false }
+    assert custom.detect(.None) == .None
+    let pc = Machine.blank("test", true)
+    let rescue = Iso { id: "7f6c1a3e-8f0b-4b53-9d0c-0f3f6a3f0006", name: "debian-amd64.iso", x64: true }
+    pc.controller = .Some(.Scsi)
+    pc.detect_guest(rescue, 2, false, .None)
+    assert pc.controller == .Some(.Scsi)
+    pc.controller = .None
+    pc.graphics = .Virtio
+    pc.detect_guest(rescue, 2, false, .None)
+    assert pc.graphics == .Virtio
+    pc.graphics = .Auto
+    pc.detect_guest(rescue, 2, true, .None)
+    assert pc.profile.is_none()
+    pc.select_guest("freebsd-arm64", 2, false)
+    assert pc.profile.is_none()
+    pc.select_guest("windows7-x64", 2, false)
+    assert pc.profile == .Some("windows7-x64")
+    let catalog = guests()
+    for guest in catalog {
+        let base = Machine.blank(guest.name, guest.arch == .X86_64)
+        let chosen = base.clone()
+        chosen.select_guest(guest.id, 8, true)
+        let config = chosen.config("/tmp/profiles")
+        assert config.guest == guest.id
+        assert config.firmware == guest.firmware
+        assert config.disks[0].bus == guest.disk_bus
+        assert config.nics[0].model == guest.nic
+        assert config.old_pc == guest.old_pc
+        assert config.usb == (guest.usb != .None)
+    }
+}
+
+test "spaces are found and settings renew" {
+    let settings = Settings.default()
+    assert settings.token.len() == 64
+    let before_port = settings.port
+    let before_token = settings.token.clone()
+    settings.renew(false, 2)
+    assert settings.token != before_token && settings.port == before_port
+    let ports = Vec.new<u16>()
+    let seed = 10u64
+    for _ in 0..11 {
+        settings.renew(true, seed)
+        seed += 1
+        ports.push(settings.port)
+    }
+    assert ports[0] == before_port + 1
+    assert ports[8] == before_port + 9
+    assert ports[9] == before_port
+    assert ports[10] == before_port + 1
+    let list = flavours()
+    assert list.len() == 10
+    assert list[0].name == "debian" && list[9].source == "python:slim"
+    assert size_of_disk_header([0x51, 0x46, 0x49, 0xfb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0]) == .Some(4096u64)
+}
+
+test "catalog detects and suggests guest profiles" {
+    let windows = detect_guest_label("CCCOMA_A64FRE_EN-US_DV9")
+    match windows {
+        .Some(guest) => assert guest.id == "windows11-arm64",
+        .None => assert false,
+    }
+    assert detect_guest_label("SSS_X64FREE_EN-US_DV9") is .Some(guest) && guest.id == "windows-server-2025-x64"
+    assert detect_guest_label("Ubuntu 24.04.1 LTS amd64") is .Some(guest) && guest.id == "ubuntu-x64"
+    assert detect_guest_label("ARCH_202612") is .Some(guest) && guest.id == "arch-x64"
+    assert detect_guest_label("MY_BACKUP") == .None
+    assert suggest_guest("windows_7_x86.iso") is .Some(guest) && guest.id == "windows7-x86"
+    assert suggest_guest("Windows XP Professional x64.iso") == .None
+    assert suggest_guest("en_windows_xp_professional_sp3.iso") is .Some(guest) && guest.id == "windows-xp"
+    assert suggest_guest("debian-13-arm64.iso") is .Some(guest) && guest.id == "debian-arm64"
+    assert guests().len() == 41
+    assert guest_for("nope", .Aarch64).id == "other-arm64"
+    assert guest_for("nope", .X86_64).id == "other-x64"
+}
+
+test "port forwards keep agent descriptions" {
+    let before = Vec.new<PortForward>()
+    before.push(PortForward { udp: false, host_ip: "127.0.0.1", host_port: 2222, guest_port: 22, description: "for an agent" })
+    let kept = Forward { host: 2222, guest: 22, udp: false }.for_guest(before)
+    assert kept.host_ip == "127.0.0.1" && kept.description == "for an agent"
+    let fresh = Forward { host: 5353, guest: 53, udp: true }.for_guest(before)
+    assert fresh.host_port == 5353 && fresh.guest_port == 53 && fresh.udp
+    assert fresh.host_ip.is_empty() && fresh.description.is_empty()
+}

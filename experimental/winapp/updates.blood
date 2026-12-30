@@ -1,0 +1,638 @@
+namespace winapp
+
+// Looks for updates, gets them in the background, and starts the app again to install them. Mirrors
+// the portable parts of crates/app/src/updates.rs and the update policy of crates/core/src/update.rs:
+// when to look, what the home page says, which questions are asked with which buttons, when the new
+// version counts as started, and how often a version may fail before it is given up.
+//
+// Left in Rust, because they are Win32 only: the token query behind can_be_misled, WaitForSingleObject
+// and TerminateProcess around the new process, DestroyWindow, the progress dialog and every message
+// box. Downloading, unpacking and the trial file stay in emupilot_core::update; only its decisions
+// are mirrored here.
+
+// Once a day is enough for a look.
+pub const INTERVAL_MS: u64 = 86_400_000
+
+// Where the releases are and what this build is.
+pub const UPDATE_PAGE: str = "https://github.com/Forrest-Technologies/emupilot-workstation/releases"
+
+// A version that fails this often does not run here.
+pub const ATTEMPTS: u64 = 3
+
+// The loop around the new process: check every 100 ms, count it as started after three seconds, and
+// give up on it after thirty.
+pub const POLL_MS: u64 = 100
+pub const SETTLE_MS: u64 = 3000
+pub const LIMIT_MS: u64 = 30_000
+
+// Where the update waits, and where a version that did not work is remembered.
+pub const WAITING_ROOM: str = "update"
+pub const FAILED_FILE: str = "failed-update"
+
+// What the app has to say about updates.
+@derive(Eq)
+pub enum News {
+    // Downloaded, and installed by the next start.
+    Ready(str),
+    // The user has to install this, because the app may not change its own folder.
+    Available(str),
+}
+
+// Where a choice of the home page goes.
+@derive(Eq)
+pub enum Target {
+    Cmd(Cmd),
+    Link(str),
+}
+
+// The line on the home page, with the action next to it.
+@derive(Eq)
+pub struct Notice {
+    pub icon: Icon = .Info,
+    pub text: str = "",
+    pub action: Option<(str, Target)> = .None,
+}
+
+// The two things the home page says about updates.
+pub fn news_notice(news: News) -> Notice {
+    match news {
+        .Ready(version) => Notice {
+            icon: .Info,
+            text: "Version $version is ready and will be used the next time the app starts.",
+            action: .Some(("Restart now", .Cmd(.InstallUpdate))),
+        },
+        .Available(version) => Notice {
+            icon: .Info,
+            text: "Version $version is available.",
+            action: .Some(("Download", .Link(UPDATE_PAGE))),
+        },
+    }
+}
+
+// The update state of the app.
+@derive(Eq)
+pub struct Updates {
+    pub last_look: Option<u64> = .None,
+    pub news: Option<News> = .None,
+}
+
+pub fn Updates.new() -> Updates {
+    Updates {}
+}
+
+pub fn Updates.notice(u: Updates) -> Option<Notice> {
+    match u.news.clone() {
+        .Some(news) => .Some(news_notice(news)),
+        .None => .None,
+    }
+}
+
+pub fn Updates.tell(mut u: Updates, move news: News) {
+    u.news = .Some(move news)
+}
+
+// Throws away what waits and what was said about it.
+pub fn Updates.forget(mut u: Updates) {
+    u.news = .None
+    u.last_look = .None
+}
+
+// What the app knows about itself and its user when it decides about updates.
+@derive(Copy, Eq)
+pub struct Policy {
+    // This build was made by a release, so it updates itself.
+    pub is_release: bool = false,
+    // The preference that says whether to look at all.
+    pub update: bool = false,
+    // The preference that says whether previews are wanted.
+    pub previews: bool = false,
+    // The files next to the app can be replaced.
+    pub installable: bool = false,
+}
+
+// Whether the last look is less than a day ago.
+pub fn Updates.recent(u: Updates, now: u64) -> bool {
+    match u.last_look {
+        .Some(last) => std.u64.saturating_sub(now, last) < INTERVAL_MS,
+        .None => false,
+    }
+}
+
+// App::look_for_updates asks every minute; this says whether this minute is the one.
+pub fn Updates.due(u: Updates, now: u64, policy: Policy) -> bool {
+    should_look(policy, u.recent(now))
+}
+
+pub fn should_look(policy: Policy, recent: bool) -> bool {
+    policy.is_release && !recent && policy.update
+}
+
+// Whether the user wants previews. Without a decision, those who use one get the next.
+pub fn wants_previews(decision: Option<bool>, is_preview: bool) -> bool {
+    decision ?? is_preview
+}
+
+// Whether a look from the worker still fits the preferences: the user may have changed them, or
+// turned previews on or off, while it ran.
+priv fn preferences_hold(update: bool, previews_now: bool, previews_wanted: bool) -> bool {
+    update && previews_now == previews_wanted
+}
+
+// What starting the app after an update found.
+@derive(Eq)
+pub enum Trial {
+    Normal,
+    // This version has to prove itself.
+    OnTrial,
+    // This version did not get that far before.
+    Failed(str),
+}
+
+// What install() does next.
+@derive(Eq)
+pub enum Install {
+    // Not a release, or the version that runs is on trial already.
+    Nothing,
+    // The version before comes back and has to start again.
+    Undo(str),
+    // This process may do more than others of its user, so it must not install anything.
+    Refuse,
+    // Nothing waits to be installed.
+    Waiting,
+    // The files were put in place; they have to start before the version counts as there.
+    Start(str),
+}
+
+pub fn install_step(policy: Policy, trial: Trial, misled: bool, staged: Option<str>) -> Install {
+    if !policy.is_release {
+        return .Nothing
+    }
+    match trial {
+        .OnTrial => return .Nothing,
+        .Failed(version) => return .Undo(version.clone()),
+        .Normal => {},
+    }
+    if misled {
+        return .Refuse
+    }
+    match staged {
+        .Some(version) => .Start(version.clone()),
+        .None => .Waiting,
+    }
+}
+
+// What goes into the file that remembers a version that could not be put in place.
+pub fn failure_record(earlier: str, version: str) -> str {
+    let count = attempt_count(earlier, version) + 1
+    if count < ATTEMPTS { "$version $count" } else { version.clone() }
+}
+
+priv fn attempt_count(earlier: str, version: str) -> u64 {
+    if !earlier.starts_with(version) {
+        return 0
+    }
+    let rest = std.text.trim(earlier[version.len()..earlier.len()])
+    try {
+        std.num.parse_u64(rest)?
+    } catch {
+        std.Malformed => 0u64,
+        std.Overflow => 0u64,
+    }
+}
+
+// Whether files next to the app can be replaced, which for example takes an administrator in
+// Program Files, and whether this process may try at all.
+pub fn Policy.installs(p: Policy, misled: bool) -> bool {
+    !misled && p.installable
+}
+
+// Confirming the trial of a version happens once, and only for a release.
+pub fn should_confirm(policy: Policy, confirmed: bool) -> bool {
+    policy.is_release && !confirmed
+}
+
+pub fn waiting_room(data: str) -> str {
+    std.path.join(data, WAITING_ROOM)
+}
+
+pub fn failure_file(data: str) -> str {
+    std.path.join(data, FAILED_FILE)
+}
+
+// What the loop around the new process does next.
+@derive(Copy, Eq)
+pub enum Watch {
+    // Another 100 ms.
+    Wait,
+    // The new version runs.
+    Started,
+    // The new version ended with a code that is not zero.
+    Ended(i32),
+    // The new version did not start at all.
+    GaveUp,
+}
+
+// What the app has found out about the process it started from the update.
+@derive(Copy, Eq)
+pub struct Process {
+    // The new version announced itself, or it runs.
+    pub started: bool = false,
+    // The process the app started is gone.
+    pub ended: bool = false,
+    pub code: i32 = 0,
+}
+
+// One round of the loop after `elapsed_ms`.
+pub fn watch(elapsed_ms: u64, process: Process) -> Watch {
+    if process.ended && process.code != 0 {
+        return .Ended(process.code)
+    }
+    if process.started && (process.ended || elapsed_ms > SETTLE_MS) {
+        return .Started
+    }
+    if !process.started && elapsed_ms > LIMIT_MS {
+        return .GaveUp
+    }
+    .Wait
+}
+
+// A question with its buttons; `default` is the one that Enter takes.
+@derive(Eq)
+pub struct Ask {
+    pub title: str = "",
+    pub detail: str = "",
+    pub buttons: Vec<str> = [],
+    pub default: u64 = 0,
+}
+
+// What a look for updates asks or says.
+@derive(Eq)
+pub enum Verdict {
+    // This build does not update itself.
+    Dev(Ask),
+    // Already current.
+    Current(Ask),
+    // A newer version that cannot be installed from here.
+    Manual(Ask, str),
+    // A newer version that installs itself.
+    Ready(Ask, str),
+    // The user closed the progress window.
+    Cancelled,
+}
+
+pub fn dev_ask(version: str) -> Ask {
+    Ask {
+        title: "This build has no updates",
+        detail: "This is version $version. It was not made by a release, so it does not update itself.",
+        buttons: ["Show Releases", "Close"],
+        default: 1,
+    }
+}
+
+pub fn current_ask(version: str) -> Ask {
+    Ask {
+        title: "EmuPilot Workstation is up to date",
+        detail: "This is version $version.",
+        buttons: ["OK"],
+        default: 0,
+    }
+}
+
+pub fn manual_ask(version: str, found: str) -> Ask {
+    Ask {
+        title: "Version $found is available",
+        detail: "This is version $version. The app may not change the folder it is in, so download the new one there.",
+        buttons: ["Show Releases", "Not Now"],
+        default: 0,
+    }
+}
+
+pub fn update_ask(version: str, found: str) -> Ask {
+    Ask {
+        title: "Version $found is available",
+        detail: "This is version $version. The app starts again to install the new one.",
+        buttons: ["Update", "Release Notes", "Not Now"],
+        default: 0,
+    }
+}
+
+pub fn check_flow(policy: Policy, version: str, found: Option<str>) -> Verdict {
+    if !policy.is_release {
+        return .Dev(dev_ask(version))
+    }
+    let newer = match found {
+        .Some(newer) => newer.clone(),
+        .None => return .Cancelled,
+    }
+    if policy.installable {
+        .Ready(update_ask(version, newer), newer)
+    } else {
+        .Manual(manual_ask(version, newer), newer)
+    }
+}
+
+// Nothing newer was found.
+pub fn up_to_date(version: str) -> Verdict {
+    .Current(current_ask(version))
+}
+
+// What the user chose in one of the questions.
+@derive(Copy, Eq)
+pub enum Choice {
+    Update,
+    Releases,
+    Later,
+    Nothing,
+}
+
+// "Update", "Release Notes", "Not Now".
+pub fn update_choice(chosen: Option<u64>) -> Choice {
+    match chosen {
+        .Some(0) => .Update,
+        .Some(1) => .Releases,
+        .Some(2) => .Later,
+        _ => .Nothing,
+    }
+}
+
+// "Show Releases", "Close".
+pub fn dev_choice(chosen: Option<u64>) -> Choice {
+    match chosen {
+        .Some(0) => .Releases,
+        _ => .Nothing,
+    }
+}
+
+// "Show Releases", "Not Now".
+pub fn manual_choice(chosen: Option<u64>) -> Choice {
+    match chosen {
+        .Some(0) => .Releases,
+        _ => .Later,
+    }
+}
+
+// What is still going on while the app would restart.
+@derive(Copy, Eq)
+pub struct Work {
+    pub busy_before: bool = false,
+    pub busy_after: bool = false,
+    pub running: u64 = 0,
+}
+
+pub const BUSY_DETAIL: str = "Something is still being done for a virtual machine or an agent. The update is installed the next time the app starts, or choose Restart now on the home page later."
+pub const RUNNING_DETAIL: str = "They keep running while the app starts again, and appear in it afterwards. A virtual machine that restarts itself in that moment turns off instead."
+pub const RESTART_BUTTONS: [str; 2] = ["Restart the App", "Cancel"]
+
+// Whether the app may restart: nothing may be in the middle of work, and the user has to agree while
+// guests run. The work is checked again after the question, because it can begin while it is open.
+pub fn may_restart(work: Work, chosen: Option<u64>) -> bool {
+    if work.busy_before || work.busy_after {
+        return false
+    }
+    work.running == 0 || chosen == .Some(0)
+}
+
+// A release that looks for updates and may install them here, for the CLI and the tests.
+pub fn release_policy() -> Policy {
+    Policy { is_release: true, update: true, previews: false, installable: true }
+}
+
+pub fn updates_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let now = std.num.parse_u64(std.text.trim(word ?? "")) ?? 1_000_000u64
+    let policy = release_policy()
+    let dev = Policy { is_release: false, ..policy }
+    let quiet = Policy { update: false, ..policy }
+    let manual = Policy { installable: false, ..policy }
+    let u = Updates.new()
+    let waiting = u.notice().is_none()
+    let due = u.due(now, policy)
+    u.tell(.Ready("0.0.29"))
+    let ready = u.notice() ?? Notice {}
+    let ready_ok = ready.text == "Version 0.0.29 is ready and will be used the next time the app starts."
+        && ready.action == .Some(("Restart now", .Cmd(.InstallUpdate)))
+    u.last_look = .Some(now)
+    let recent = u.recent(now + INTERVAL_MS - 1) && !u.recent(now + INTERVAL_MS)
+    let quiet_ok = !u.due(now, policy) && !u.due(now, dev) && !u.due(now, quiet)
+    u.forget()
+    let forgotten = u.notice().is_none() && u.last_look.is_none()
+    let available = news_notice(.Available("0.0.30"))
+    let avail_ok = available.text == "Version 0.0.30 is available."
+        && available.action == .Some(("Download", .Link(UPDATE_PAGE)))
+    let previews = wants_previews(.None, true)
+        && !wants_previews(.None, false)
+        && wants_previews(.Some(true), false)
+        && !wants_previews(.Some(false), true)
+        && !wants_previews(.Some(false), false)
+    let steps = install_step(dev, .Normal, false, .Some("1")) == .Nothing
+        && install_step(policy, .OnTrial, false, .Some("1")) == .Nothing
+        && install_step(policy, .Failed("0.0.28"), false, .None) == .Undo("0.0.28")
+        && install_step(policy, .Normal, true, .Some("1")) == .Refuse
+        && install_step(policy, .Normal, false, .None) == .Waiting
+        && install_step(policy, .Normal, false, .Some("0.0.29")) == .Start("0.0.29")
+    let records = failure_record("", "0.0.29") == "0.0.29 1"
+        && failure_record("0.0.29 1", "0.0.29") == "0.0.29 2"
+        && failure_record("0.0.29 2", "0.0.29") == "0.0.29"
+        && failure_record("0.0.28 2", "0.0.29") == "0.0.29 1"
+    let watching = watch(100, Process { started: false, ended: false, code: 0 }) == .Wait
+        && watch(3100, Process { started: true, ended: false, code: 0 }) == .Started
+        && watch(100, Process { started: true, ended: true, code: 0 }) == .Started
+        && watch(100, Process { started: true, ended: true, code: 2 }) == .Ended(2)
+        && watch(30_001, Process { started: false, ended: false, code: 0 }) == .GaveUp
+    let dev_ok = match check_flow(dev, "0.0.28", .Some("0.0.29")) {
+        .Dev(ask) => ask.title == "This build has no updates" && ask.default == 1 && ask.buttons.len() == 2,
+        _ => false,
+    }
+    let manual_ok = match check_flow(manual, "0.0.28", .Some("0.0.29")) {
+        .Manual(ask, found) => found == "0.0.29"
+            && ask.title == "Version 0.0.29 is available"
+            && ask.buttons == ["Show Releases", "Not Now"],
+        _ => false,
+    }
+    let ready_flow = match check_flow(policy, "0.0.28", .Some("0.0.29")) {
+        .Ready(ask, _) => ask.buttons == ["Update", "Release Notes", "Not Now"],
+        _ => false,
+    }
+    let current_ok = match check_flow(policy, "0.0.28", .None) {
+        .Cancelled => true,
+        _ => false,
+    }
+    let newest = match up_to_date("0.0.28") {
+        .Current(ask) => ask.title == "EmuPilot Workstation is up to date" && ask.buttons == ["OK"],
+        _ => false,
+    }
+    let restarts = BUSY_DETAIL.contains("still being done")
+        && RUNNING_DETAIL.contains("keep running")
+        && RESTART_BUTTONS == ["Restart the App", "Cancel"]
+    let choices = update_choice(.Some(0)) == .Update
+        && update_choice(.Some(1)) == .Releases
+        && update_choice(.Some(2)) == .Later
+        && update_choice(.None) == .Nothing
+        && dev_choice(.Some(0)) == .Releases
+        && dev_choice(.Some(1)) == .Nothing
+        && manual_choice(.Some(0)) == .Releases
+        && manual_choice(.None) == .Later
+    let restart = may_restart(Work {}, .None)
+        && may_restart(Work { running: 2 }, .Some(0))
+        && !may_restart(Work { running: 2 }, .Some(1))
+        && !may_restart(Work { busy_before: true }, .Some(0))
+        && !may_restart(Work { busy_after: true }, .Some(0))
+    let confirm = should_confirm(policy, false)
+        && !should_confirm(policy, true)
+        && !should_confirm(dev, false)
+    let installs = policy.installs(false) && !policy.installs(true) && !manual.installs(false)
+    let paths = waiting_room("data").ends_with(WAITING_ROOM)
+        && failure_file("data").ends_with(FAILED_FILE)
+        && waiting_room("data").starts_with("data")
+    let holds = preferences_hold(true, true, true)
+        && !preferences_hold(false, true, true)
+        && !preferences_hold(true, false, true)
+    let head = "updates:waiting=${bit(waiting)} due=${bit(due)} ready=${bit(ready_ok)} recent=${bit(recent)} quiet=${bit(quiet_ok)} forgotten=${bit(forgotten)}"
+    let mid = "available=${bit(avail_ok)} previews=${bit(previews)} steps=${bit(steps)} records=${bit(records)} watch=${bit(watching)}"
+    let tail = "dev=${bit(dev_ok)} manual=${bit(manual_ok)} ready=${bit(ready_flow)} cancelled=${bit(current_ok)} newest=${bit(newest)} choices=${bit(choices)} restarts=${bit(restarts)}"
+    let end = "restart=${bit(restart)} confirm=${bit(confirm)} installs=${bit(installs)} paths=${bit(paths)} holds=${bit(holds)}"
+    let timing = "interval=$INTERVAL_MS attempts=$ATTEMPTS poll=$POLL_MS settle=$SETTLE_MS limit=$LIMIT_MS"
+    std.sys.Stdio.write_out("$head $mid $tail $end $timing\n")?
+}
+
+test "the home page says what the update is doing" {
+    let u = Updates.new()
+    assert u.notice().is_none()
+    u.tell(.Ready("0.0.29"))
+    let notice = u.notice() ?? Notice {}
+    assert notice.icon == .Info
+    assert notice.text == "Version 0.0.29 is ready and will be used the next time the app starts."
+    assert notice.action == .Some(("Restart now", .Cmd(.InstallUpdate)))
+    u.tell(.Available("0.0.30"))
+    let notice = u.notice() ?? Notice {}
+    assert notice.text == "Version 0.0.30 is available."
+    assert notice.action == .Some(("Download", .Link(UPDATE_PAGE)))
+    u.forget()
+    assert u.notice().is_none() && u.last_look.is_none()
+}
+
+test "a look happens once a day and only for releases" {
+    let u = Updates.new()
+    let policy = release_policy()
+    assert !u.recent(0)
+    assert u.due(0, policy)
+    assert !u.due(0, Policy { is_release: false, ..policy })
+    assert !u.due(0, Policy { update: false, ..policy })
+    u.last_look = .Some(1000)
+    assert u.recent(1000)
+    assert u.recent(1000 + INTERVAL_MS - 1)
+    assert !u.recent(1000 + INTERVAL_MS)
+    assert !u.due(1000 + INTERVAL_MS - 1, policy)
+    assert u.due(1000 + INTERVAL_MS, policy)
+    assert INTERVAL_MS == 24 * 60 * 60 * 1000
+    assert !should_look(policy, true)
+    assert should_look(policy, false)
+}
+
+test "previews are only for those who want them" {
+    assert wants_previews(.None, true)
+    assert !wants_previews(.None, false)
+    assert wants_previews(.Some(true), false)
+    assert !wants_previews(.Some(false), true)
+    assert !wants_previews(.Some(false), false)
+}
+
+test "installing follows the trial of the version before" {
+    let policy = release_policy()
+    let dev = Policy { is_release: false, ..policy }
+    assert install_step(dev, .Normal, false, .Some("1")) == .Nothing
+    assert install_step(policy, .OnTrial, false, .Some("1")) == .Nothing
+    let failed = install_step(policy, .Failed("0.0.28"), true, .Some("1"))
+    assert failed == .Undo("0.0.28")
+    assert install_step(policy, .Normal, true, .Some("1")) == .Refuse
+    assert install_step(policy, .Normal, false, .None) == .Waiting
+    assert install_step(policy, .Normal, false, .Some("0.0.29")) == .Start("0.0.29")
+    assert failure_record("", "0.0.29") == "0.0.29 1"
+    assert failure_record("0.0.29 1", "0.0.29") == "0.0.29 2"
+    // After the last attempt the version is remembered on its own, so it is never tried again.
+    assert failure_record("0.0.29 2", "0.0.29") == "0.0.29"
+    assert ATTEMPTS == 3
+}
+
+test "the new version has to say that it runs" {
+    assert watch(0, Process { started: false, ended: false, code: 0 }) == .Wait
+    assert watch(SETTLE_MS, Process { started: true, ended: false, code: 0 }) == .Wait
+    assert watch(SETTLE_MS + 1, Process { started: true, ended: false, code: 0 }) == .Started
+    // A version that leaves at once is fine when it said it started first.
+    assert watch(0, Process { started: true, ended: true, code: 0 }) == .Started
+    // One that leaves without a word has not started yet.
+    assert watch(0, Process { started: false, ended: true, code: 0 }) == .Wait
+    assert watch(0, Process { started: true, ended: true, code: 7 }) == .Ended(7)
+    assert watch(LIMIT_MS, Process { started: false, ended: false, code: 0 }) == .Wait
+    assert watch(LIMIT_MS + 1, Process { started: false, ended: false, code: 0 }) == .GaveUp
+    assert POLL_MS == 100 && SETTLE_MS == 3000 && LIMIT_MS == 30_000
+}
+
+test "the update questions have the buttons of the app" {
+    let dev = dev_ask("0.0.28")
+    assert dev.title == "This build has no updates"
+    assert dev.detail == "This is version 0.0.28. It was not made by a release, so it does not update itself."
+    assert dev.buttons == ["Show Releases", "Close"]
+    assert dev.default == 1
+    let current = current_ask("0.0.28")
+    assert current.title == "EmuPilot Workstation is up to date"
+    assert current.detail == "This is version 0.0.28."
+    assert current.buttons == ["OK"]
+    let manual = manual_ask("0.0.28", "0.0.29")
+    assert manual.title == "Version 0.0.29 is available"
+    assert manual.detail == "This is version 0.0.28. The app may not change the folder it is in, so download the new one there."
+    assert manual.buttons == ["Show Releases", "Not Now"]
+    let update = update_ask("0.0.28", "0.0.29")
+    assert update.detail == "This is version 0.0.28. The app starts again to install the new one."
+    assert update.buttons == ["Update", "Release Notes", "Not Now"]
+    assert update.default == 0
+    let policy = release_policy()
+    assert check_flow(policy, "0.0.28", .None) == .Cancelled
+    assert check_flow(Policy { is_release: false, ..policy }, "0.0.28", .Some("0.0.29")) == .Dev(dev_ask("0.0.28"))
+    match check_flow(policy, "0.0.28", .Some("0.0.29")) {
+        .Ready(ask, found) => {
+            assert found == "0.0.29"
+            assert ask.title == "Version 0.0.29 is available"
+        },
+        _ => assert false,
+    }
+}
+
+test "restarting waits for work to end and asks while guests run" {
+    assert may_restart(Work {}, .None)
+    assert may_restart(Work { running: 3 }, .Some(0))
+    assert !may_restart(Work { running: 3 }, .Some(1))
+    assert !may_restart(Work { running: 3 }, .None)
+    assert !may_restart(Work { busy_before: true }, .Some(0))
+    assert !may_restart(Work { busy_after: true }, .Some(0))
+    // Work that begins while the question is open stops the restart as well.
+    assert !may_restart(Work { running: 1, busy_after: true }, .Some(0))
+    let policy = release_policy()
+    assert should_confirm(policy, false)
+    assert !should_confirm(policy, true)
+    assert !should_confirm(Policy { is_release: false, ..policy }, false)
+    assert BUSY_DETAIL.contains("still being done")
+    assert RUNNING_DETAIL.contains("keep running")
+    assert RESTART_BUTTONS == ["Restart the App", "Cancel"]
+}
+
+test "the choices of each question map to what the app does" {
+    assert update_choice(.Some(0)) == .Update
+    assert update_choice(.Some(1)) == .Releases
+    assert update_choice(.Some(2)) == .Later
+    assert update_choice(.None) == .Nothing
+    assert update_choice(.Some(9)) == .Nothing
+    assert dev_choice(.Some(0)) == .Releases
+    assert dev_choice(.Some(1)) == .Nothing
+    assert manual_choice(.Some(0)) == .Releases
+    assert manual_choice(.Some(1)) == .Later
+    let policy = release_policy()
+    let manual = Policy { installable: false, ..policy }
+    assert policy.installs(false)
+    assert !policy.installs(true)
+    assert !manual.installs(false)
+    assert preferences_hold(true, true, true)
+    assert !preferences_hold(true, false, true)
+    assert !preferences_hold(false, true, true)
+    assert waiting_room("data").ends_with(WAITING_ROOM)
+    assert failure_file("data").ends_with(FAILED_FILE)
+}

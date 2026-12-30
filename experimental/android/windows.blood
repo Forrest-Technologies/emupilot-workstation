@@ -1,0 +1,728 @@
+namespace android
+
+// The windows on a display of programs: which there are, and a manager for displays without
+// a desktop, on which every program fills the whole display like an Android app.
+// Mirrors the portable protocol/layout/state-machine core of crates/android/src/windows.rs.
+//
+// X11 hooks (documented, not linked in this portable module):
+// - Windows::connect(): UnixStream / x11rb RustConnection to the X server socket.
+// - Windows::set_dots(), all(), area(), stretch(), activate(), maximize(), close(): X11
+//   requests and replies, with the same logic as xresources(), property_text(), Pane
+//   construction, stretch_plan(), activate_request(), maximize_request() and CloseAction.
+// - Manager::new()/run(): creates the override-redirect root window, sets _NET_SUPPORTED,
+//   receives MapRequest/ConfigureRequest/UnmapNotify/DestroyNotify/ConfigureNotify/
+//   EnterNotify/ClientMessage events and writes X properties. Manager below is the exact
+//   pure state machine those handlers drive.
+
+// Atom identifiers in the order they are interned by x11rb.
+priv const UTF8_STRING: u32 = 0
+priv const WM_DELETE_WINDOW: u32 = 1
+priv const WM_PROTOCOLS: u32 = 2
+priv const WM_STATE: u32 = 3
+priv const WM_TAKE_FOCUS: u32 = 4
+priv const NET_ACTIVE_WINDOW: u32 = 5
+priv const NET_CLIENT_LIST: u32 = 6
+priv const NET_CLOSE_WINDOW: u32 = 7
+priv const NET_CURRENT_DESKTOP: u32 = 8
+priv const NET_DESKTOP_GEOMETRY: u32 = 9
+priv const NET_FRAME_EXTENTS: u32 = 10
+priv const NET_NUMBER_OF_DESKTOPS: u32 = 11
+priv const NET_REQUEST_FRAME_EXTENTS: u32 = 12
+priv const NET_SUPPORTED: u32 = 13
+priv const NET_SUPPORTING_WM_CHECK: u32 = 14
+priv const NET_WM_NAME: u32 = 15
+priv const NET_WM_STATE: u32 = 16
+priv const NET_WM_STATE_FULLSCREEN: u32 = 17
+priv const NET_WM_STATE_HIDDEN: u32 = 18
+priv const NET_WM_STATE_MAXIMIZED_HORZ: u32 = 19
+priv const NET_WM_STATE_MAXIMIZED_VERT: u32 = 20
+priv const NET_WM_WINDOW_TYPE: u32 = 21
+priv const NET_WM_WINDOW_TYPE_DESKTOP: u32 = 22
+priv const NET_WM_WINDOW_TYPE_DIALOG: u32 = 23
+priv const NET_WM_WINDOW_TYPE_DOCK: u32 = 24
+priv const NET_WM_WINDOW_TYPE_SPLASH: u32 = 25
+priv const NET_WM_WINDOW_TYPE_TOOLBAR: u32 = 26
+priv const NET_WM_WINDOW_TYPE_UTILITY: u32 = 27
+priv const NET_WORKAREA: u32 = 28
+
+pub fn atom_names() -> Vec<str> {
+    let names = Vec.new<str>()
+    names.push("UTF8_STRING")
+    names.push("WM_DELETE_WINDOW")
+    names.push("WM_PROTOCOLS")
+    names.push("WM_STATE")
+    names.push("WM_TAKE_FOCUS")
+    names.push("_NET_ACTIVE_WINDOW")
+    names.push("_NET_CLIENT_LIST")
+    names.push("_NET_CLOSE_WINDOW")
+    names.push("_NET_CURRENT_DESKTOP")
+    names.push("_NET_DESKTOP_GEOMETRY")
+    names.push("_NET_FRAME_EXTENTS")
+    names.push("_NET_NUMBER_OF_DESKTOPS")
+    names.push("_NET_REQUEST_FRAME_EXTENTS")
+    names.push("_NET_SUPPORTED")
+    names.push("_NET_SUPPORTING_WM_CHECK")
+    names.push("_NET_WM_NAME")
+    names.push("_NET_WM_STATE")
+    names.push("_NET_WM_STATE_FULLSCREEN")
+    names.push("_NET_WM_STATE_HIDDEN")
+    names.push("_NET_WM_STATE_MAXIMIZED_HORZ")
+    names.push("_NET_WM_STATE_MAXIMIZED_VERT")
+    names.push("_NET_WM_WINDOW_TYPE")
+    names.push("_NET_WM_WINDOW_TYPE_DESKTOP")
+    names.push("_NET_WM_WINDOW_TYPE_DIALOG")
+    names.push("_NET_WM_WINDOW_TYPE_DOCK")
+    names.push("_NET_WM_WINDOW_TYPE_SPLASH")
+    names.push("_NET_WM_WINDOW_TYPE_TOOLBAR")
+    names.push("_NET_WM_WINDOW_TYPE_UTILITY")
+    names.push("_NET_WORKAREA")
+    names
+}
+
+// Says how large letters are, for the programs that start from now on.
+pub fn xresources(dots: u32) -> str {
+    let text = "Xft.dpi:\t$dots\n"
+    let classes: [str; 2] = ["XTerm", "UXTerm"]
+    for class in classes {
+        text.push("$class*faceName:\tmonospace\n")
+        text.push("$class*faceSize:\t11\n")
+        text.push("$class*background:\t#0c1018\n")
+        text.push("$class*foreground:\t#ecf2fc\n")
+        text.push("$class*saveLines:\t5000\n")
+        text.push("$class*selectToClipboard:\ttrue\n")
+    }
+    text
+}
+
+// What is not Unicode has Latin letters. A property with no bytes means no value.
+pub fn property_text(value: [u8]) -> Option<str> {
+    if value.is_empty() { return .None }
+    let valid = try {
+        std.text.from_utf8_slice(value)?
+    } catch {
+        std.Malformed { .. } => {
+            let latin = ""
+            let at = 0u64
+            while at < value.len() {
+                std.text.push_scalar(mut latin, value[at].to_u32())
+                at += 1
+            }
+            return .Some(latin)
+        },
+    }
+    .Some(valid)
+}
+
+// The name of the program itself, from the second NUL-separated field of WM_CLASS.
+pub fn class_program(class: [u8]) -> str {
+    let first = class.find_byte(0, class.len(), 0u8)
+    if first >= class.len() { return "" }
+    let start = first + 1
+    let end = class.find_byte(start, class.len(), 0u8)
+    property_text(class[start..end]) ?? ""
+}
+
+@derive(Copy, Eq)
+pub enum WindowKind {
+    Normal,
+    Dialog,
+    Dock,
+    Splash,
+    Toolbar,
+    Utility,
+}
+
+pub fn WindowKind.is_small(kind: WindowKind) -> bool {
+    match kind {
+        .Normal => false,
+        .Dialog | .Dock | .Splash | .Toolbar | .Utility => true,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct WindowInfo {
+    pub id: u32 = 0,
+    pub override_redirect: bool = false,
+    pub mapped: bool = false,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    // WM_TRANSIENT_FOR has a real owner, not NONE.
+    pub transient: bool = false,
+    // WM_SIZE_HINTS max_size is present and equals min_size.
+    pub fixed: bool = false,
+    pub kind: WindowKind = .Normal,
+    pub accepts_input: bool = true,
+    pub supports_delete: bool = true,
+    pub supports_take_focus: bool = false,
+}
+
+pub fn WindowInfo.is_small(info: WindowInfo) -> bool {
+    info.transient || info.fixed || info.kind.is_small()
+}
+
+// A window that is gone, which may happen at any time, is no reason to give up.
+pub fn there_error(kind: u32) -> bool {
+    // X11 error kinds Window=3, Drawable=9 are ignored by Rust's `there` helper.
+    kind == 3 || kind == 9
+}
+
+@derive(Eq)
+pub struct Pane {
+    pub id: u32 = 0,
+    pub title: str = "",
+    pub program: str = "",
+    // Where it is on the display: left, top, width, height.
+    pub place: [i32; 4] = [0, 0, 0, 0],
+    pub is_active: bool = false,
+    pub is_hidden: bool = false,
+}
+
+// Builds Pane from the values read from X properties.
+pub fn window_pane(id: u32, title: Option<str>, class: [u8], place: [i32; 4],
+                   is_active: bool, states: Vec<u32>) -> Pane {
+    let title_text = match title {
+        .Some(text) => text.clone(),
+        .None => "",
+    }
+    Pane {
+        id: id,
+        title: title_text,
+        program: class_program(class),
+        place: place,
+        is_active: is_active,
+        is_hidden: states.contains(NET_WM_STATE_HIDDEN),
+    }
+}
+
+pub fn activate_request() -> [u32; 5] {
+    // 2 is for those who do what a person asks for; CURRENT_TIME is zero.
+    [2, 0, 0, 0, 0]
+}
+
+pub fn maximize_request() -> [u32; 5] {
+    [1, NET_WM_STATE_MAXIMIZED_HORZ, NET_WM_STATE_MAXIMIZED_VERT, 2, 0]
+}
+
+pub fn close_window_data() -> [u32; 5] {
+    [NET_WM_STATE_MAXIMIZED_HORZ, 0, 0, 0, 0]
+}
+
+// How much a maximized window is short of the display edge; borders and tiny lines are
+// ignored, as in Windows::stretch.
+pub fn missing(end: i32, at: i16, length: u16) -> u32 {
+    let shortfall = end - at.to_i32() - length.to_i32()
+    if shortfall < 0 { return 0 }
+    if shortfall > 48 { shortfall.to_u32() } else { 0 }
+}
+
+@derive(Copy, Eq)
+pub struct StretchWindow {
+    pub id: u32 = 0,
+    pub x: i16 = 0,
+    pub y: i16 = 0,
+    pub width: u16 = 0,
+    pub height: u16 = 0,
+    pub maximized_horz: bool = false,
+    pub maximized_vert: bool = false,
+}
+
+@derive(Copy, Eq)
+pub struct Resize {
+    pub id: u32 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+}
+
+// Lets maximized windows fill a display that has become larger.
+pub fn stretch_plan(area: [u32; 4], windows: Vec<StretchWindow>) -> Vec<Resize> {
+    let left = area[0]
+    let top = area[1]
+    let width = area[2]
+    let height = area[3]
+    let out = Vec.new<Resize>()
+    for window in windows {
+        if !window.maximized_horz || !window.maximized_vert { continue }
+        let wider = missing((left + width).to_i32(), window.x, window.width)
+        let higher = missing((top + height).to_i32(), window.y, window.height)
+        if wider + higher > 0 {
+            out.push(Resize {
+                id: window.id,
+                width: window.width.to_u32() + wider,
+                height: window.height.to_u32() + higher,
+            })
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum CloseAction {
+    DeleteWindow,
+    KillClient,
+    NotFound,
+}
+
+@derive(Copy, Eq)
+pub enum AskedResult {
+    None,
+    FrameExtents,
+    Activated,
+    Closed,
+    StateChanged,
+}
+
+fn zero_pair() -> (u32, u32) {
+    (0u32, 0u32)
+}
+
+@derive(Eq)
+pub struct Managed {
+    pub id: u32 = 0,
+    // It has the whole display. Others are in the middle, above those.
+    pub is_main: bool = false,
+    // How large it wants to be.
+    pub size: (u32, u32) = zero_pair(),
+    pub states: Vec<u32> = [],
+    pub accepts_input: bool = true,
+    pub supports_delete: bool = true,
+    pub supports_take_focus: bool = false,
+}
+
+// State of the window manager on a display where nobody else manages windows.
+pub struct Manager {
+    pub size: (u32, u32) = zero_pair(),
+    // The last one has the keys.
+    pub all: Vec<Managed> = [],
+    pub active: Option<u32> = .None,
+    pub input_focus: Option<u32> = .None,
+    pub took_focus: Option<u32> = .None,
+    pub client_list: Vec<u32> = [],
+    pub workarea: [u32; 4] = [0, 0, 0, 0],
+    pub desktop_geometry: [u32; 2] = [0, 0],
+    pub frame_extents: Vec<(u32, [u32; 4])> = [],
+    pub supported: Vec<u32> = [],
+}
+
+pub fn Manager.new(width: u32, height: u32) -> Manager {
+    let supported = Vec.new<u32>()
+    supported.push(NET_ACTIVE_WINDOW)
+    supported.push(NET_CLIENT_LIST)
+    supported.push(NET_CLOSE_WINDOW)
+    supported.push(NET_FRAME_EXTENTS)
+    supported.push(NET_REQUEST_FRAME_EXTENTS)
+    supported.push(NET_SUPPORTING_WM_CHECK)
+    supported.push(NET_WM_NAME)
+    supported.push(NET_WM_STATE)
+    supported.push(NET_WM_STATE_FULLSCREEN)
+    supported.push(NET_WM_STATE_MAXIMIZED_HORZ)
+    supported.push(NET_WM_STATE_MAXIMIZED_VERT)
+    supported.push(NET_WM_WINDOW_TYPE)
+    supported.push(NET_WORKAREA)
+    let manager = Manager { size: (width, height), supported: supported, ..Manager {} }
+    manager.resized(width, height)
+    manager
+}
+
+pub fn Manager.at(m: Manager, id: u32) -> Option<u64> {
+    let index = 0u64
+    while index < m.all.len() {
+        if m.all[index].id == id { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+// Where a window goes: left, top, width, height.
+pub fn Manager.place(m: Manager, window: Managed) -> [i32; 4] {
+    let wide = m.size.0.to_i32()
+    let high = m.size.1.to_i32()
+    if window.is_main {
+        return [0, 0, wide, high]
+    }
+    let w = window.size.0.to_i32()
+    let h = window.size.1.to_i32()
+    let x = (wide - w) / 2
+    let y = (high - h) / 2
+    [if x < 0 { 0 } else { x }, if y < 0 { 0 } else { y }, w, h]
+}
+
+pub fn Manager.fit(m: Manager, at: u64) -> [i32; 4] {
+    if at >= m.all.len() { return [0, 0, 0, 0] }
+    let place = m.place(m.all[at])
+    // A ConfigureWindowAux with width/height max(1) is sent to X; the pure model returns
+    // the exact rectangle Rust sends.
+    place
+}
+
+pub fn Manager.layout(m: Manager) -> Vec<(u32, [i32; 4])> {
+    let out = Vec.new<(u32, [i32; 4])>()
+    let at = 0u64
+    while at < m.all.len() {
+        let id = m.all[at].id
+        let place = m.place(m.all[at])
+        out.push((id, place))
+        at += 1
+    }
+    out
+}
+
+priv fn key_of(before: Vec<u32>, id: u32) -> u64 {
+    let at = 0u64
+    while at < before.len() {
+        if before[at] == id { return at }
+        at += 1
+    }
+    18446744073709551615u64
+}
+
+// Tells everybody which windows there are, in the order in which they were opened.
+pub fn Manager.list(mut m: Manager) -> Vec<u32> {
+    let ids = Vec.new<u32>()
+    for window in m.all {
+        ids.push(window.id)
+    }
+    let before = m.client_list.clone()
+    // Stable insertion sort by previous position, then original order for new ones.
+    let sorted = Vec.new<u32>()
+    for id in ids {
+        let key = key_of(before, id)
+        let spot = sorted.len()
+        let at = 0u64
+        while at < sorted.len() {
+            if key_of(before, sorted[at]) > key {
+                spot = at
+                break
+            }
+            at += 1
+        }
+        sorted.push(id)
+        let at = sorted.len() - 1
+        while at > spot {
+            sorted.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    m.client_list = sorted.clone()
+    sorted
+}
+
+// Gives a window the keys, and with `above` puts it above the others.
+pub fn Manager.raise(mut m: Manager, at: u64, above: bool) -> bool {
+    if at >= m.all.len() { return false }
+    let window = match m.all.try_remove(at) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let id = window.id
+    m.all.push(window)
+    if above {
+        // X's StackMode::ABOVE calls put the raised main window above the large ones,
+        // then every small window above it so they are not lost behind a full-screen app.
+        // The pure model records the focus and the resulting placement order in `all`.
+        let _ = NET_WM_STATE_MAXIMIZED_VERT
+    }
+    m.focus(.Some(id))
+    true
+}
+
+pub fn Manager.focus(mut m: Manager, id: Option<u32>) {
+    m.active = id
+    m.took_focus = .None
+    match id {
+        .None => {
+            m.input_focus = .None
+        },
+        .Some(target) => {
+            if m.at(target) is .Some(at) {
+                let accepts = m.all[at].accepts_input
+                let takes = m.all[at].supports_take_focus
+                if accepts { m.input_focus = .Some(target) }
+                if takes { m.took_focus = .Some(target) }
+            }
+        },
+    }
+}
+
+pub fn Manager.open(mut m: Manager, info: WindowInfo) -> bool {
+    if m.at(info.id) is .Some(at) {
+        let _ = m.raise(at, true)
+        return true
+    }
+    if info.override_redirect || info.mapped {
+        // Rust maps it directly and does not manage it.
+        return false
+    }
+    let is_small = info.is_small()
+    let states = Vec.new<u32>()
+    if !is_small {
+        states.push(NET_WM_STATE_MAXIMIZED_VERT)
+        states.push(NET_WM_STATE_MAXIMIZED_HORZ)
+    }
+    let window = Managed {
+        id: info.id,
+        is_main: !is_small,
+        size: (info.width, info.height),
+        states: states,
+        accepts_input: info.accepts_input,
+        supports_delete: info.supports_delete,
+        supports_take_focus: info.supports_take_focus,
+    }
+    m.all.push(window)
+    let _ = m.list()
+    let last = m.all.len() - 1
+    let _ = m.raise(last, true)
+    true
+}
+
+// A window wants to be somewhere else, or of another size.
+pub fn Manager.move_as(mut m: Manager, id: u32, width: u32, height: u32) -> bool {
+    let at = match m.at(id) {
+        .Some(at) => at,
+        .None => return false,
+    }
+    if !m.all[at].is_main {
+        m.all[at].size = (width, height)
+    }
+    let _ = m.fit(at)
+    true
+}
+
+pub fn Manager.gone(mut m: Manager, id: u32) -> bool {
+    let at = match m.at(id) {
+        .Some(at) => at,
+        .None => return false,
+    }
+    let _ = m.all.try_remove(at)
+    let _ = m.list()
+    if m.all.is_empty() {
+        m.focus(.None)
+    } else {
+        let count = m.all.len()
+        let _ = m.raise(count - 1, true)
+    }
+    true
+}
+
+// The display is larger or smaller than before.
+pub fn Manager.resized(mut m: Manager, width: u32, height: u32) -> bool {
+    if m.size == (width, height) { return false }
+    m.size = (width, height)
+    m.workarea = [0, 0, width, height]
+    m.desktop_geometry = [width, height]
+    let at = 0u64
+    while at < m.all.len() {
+        let _ = m.fit(at)
+        at += 1
+    }
+    true
+}
+
+pub fn Manager.close(m: Manager, id: u32) -> CloseAction {
+    match m.at(id) {
+        .Some(at) => if m.all[at].supports_delete { .DeleteWindow } else { .KillClient },
+        .None => .KillClient,
+    }
+}
+
+// What programs, and the app, ask of a manager.
+pub fn Manager.asked(mut m: Manager, what: u32, id: u32, data: [u32; 5]) -> AskedResult {
+    if what == NET_REQUEST_FRAME_EXTENTS {
+        m.frame_extents.push((id, [0, 0, 0, 0]))
+        return .FrameExtents
+    }
+    let at = match m.at(id) {
+        .Some(at) => at,
+        .None => return .None,
+    }
+    if what == NET_ACTIVE_WINDOW {
+        let _ = m.raise(at, true)
+        return .Activated
+    }
+    if what == NET_CLOSE_WINDOW {
+        // The window manager sends WM_DELETE_WINDOW to the program.
+        return .Closed
+    }
+    if what != NET_WM_STATE {
+        return .None
+    }
+    let how = data[0]
+    let first = data[1]
+    let second = data[2]
+    let states = m.all[at].states.clone()
+    let changes: [u32; 2] = [first, second]
+    for state in changes {
+        if state == 0 { continue }
+        let is_on = states.contains(state)
+        let kept = Vec.new<u32>()
+        for other in move states {
+            if other != state { kept.push(other) }
+        }
+        states = kept
+        if how == 1 || (how == 2 && !is_on) {
+            states.push(state)
+        }
+    }
+    let is_full = states.contains(NET_WM_STATE_FULLSCREEN)
+    m.all[at].states = states
+    if is_full && !m.all[at].is_main {
+        m.all[at].is_main = true
+        let _ = m.fit(at)
+    }
+    .StateChanged
+}
+
+pub fn windows_cli() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let names = atom_names()
+    std.sys.Stdio.write_out("${names.len()}|${xresources(192)}\n")?
+    let class = std.bytes.Bytes.new()
+    class.push_str("xterm")
+    class.push_byte(0u8)
+    class.push_str("XTerm")
+    let title = property_text("notes")
+    let pane = window_pane(7, title, class.view_of(), [10, 20, 300, 200], true, [NET_WM_STATE_HIDDEN])
+    std.sys.Stdio.write_out("${pane.id}|${pane.title}|${pane.program}|${pane.place[0]}|${pane.is_hidden}\n")?
+    let _ = there_error(3) && there_error(9) && !there_error(1)
+    let area = [0u32, 0, 800, 600]
+    let windows = Vec.new<StretchWindow>()
+    windows.push(StretchWindow { id: 1, x: 0, y: 0, width: 700, height: 500, maximized_horz: true, maximized_vert: true })
+    let resized = stretch_plan(area, windows)
+    std.sys.Stdio.write_out("${Resize.width(resized[0])}\n")?
+    let manager = Manager.new(800, 600)
+    let main = manager.open(WindowInfo { id: 1, width: 640, height: 480, supports_delete: true, supports_take_focus: true })
+    let small = manager.open(WindowInfo { id: 2, width: 300, height: 200, kind: .Dialog })
+    let _ = main && small
+    let layout = Manager.layout(manager)
+    std.sys.Stdio.write_out("${layout.len()}|${manager.client_list.len()}\n")?
+    let _ = manager.asked(NET_ACTIVE_WINDOW, 2, activate_request())
+    let _ = manager.asked(NET_WM_STATE, 2, maximize_request())
+    let _ = manager.asked(NET_REQUEST_FRAME_EXTENTS, 9, [0, 0, 0, 0, 0])
+    let _ = manager.asked(NET_CLOSE_WINDOW, 2, close_window_data())
+    let action = manager.close(1)
+    std.sys.Stdio.write_out("${CloseAction.label(action)}\n")?
+    let _ = manager.move_as(2, 320, 240)
+    let _ = manager.resized(1024, 768)
+    let _ = manager.gone(2)
+    let _ = manager.gone(1)
+    std.sys.Stdio.write_out("${manager.workarea[2]}|${manager.active.is_some()}\n")?
+    let _ = anchor_ids()
+}
+
+pub fn CloseAction.label(action: CloseAction) -> str {
+    match action {
+        .DeleteWindow => "delete",
+        .KillClient => "kill",
+        .NotFound => "none",
+    }
+}
+
+pub fn Resize.width(r: Resize) -> u32 {
+    r.width
+}
+
+priv fn anchor_ids() -> u32 {
+    // Keeps all protocol constants referenced from non-test code as documentation anchors.
+    NET_CURRENT_DESKTOP + NET_DESKTOP_GEOMETRY + NET_NUMBER_OF_DESKTOPS + NET_SUPPORTED +
+        NET_SUPPORTING_WM_CHECK + NET_WM_NAME + NET_WM_WINDOW_TYPE + NET_WM_WINDOW_TYPE_DESKTOP +
+        NET_WM_WINDOW_TYPE_DOCK + NET_WM_WINDOW_TYPE_SPLASH + NET_WM_WINDOW_TYPE_TOOLBAR +
+        NET_WM_WINDOW_TYPE_DIALOG + NET_WM_WINDOW_TYPE_UTILITY + WM_DELETE_WINDOW + WM_PROTOCOLS + WM_STATE + WM_TAKE_FOCUS +
+        UTF8_STRING
+}
+
+test "main windows fill the display and small ones stay in the middle" {
+    let main = WindowInfo { id: 1, width: 500, height: 300 }
+    assert !main.is_small()
+    let dialog = WindowInfo { id: 2, width: 300, height: 200, kind: .Dialog }
+    assert dialog.is_small()
+    let fixed = WindowInfo { id: 3, width: 100, height: 80, fixed: true }
+    assert fixed.is_small()
+    let transient = WindowInfo { id: 4, width: 200, height: 100, transient: true }
+    assert transient.is_small()
+    let m = Manager.new(800, 600)
+    assert m.open(main)
+    assert m.open(dialog)
+    assert m.open(fixed)
+    assert !m.open(WindowInfo { id: 5, width: 50, height: 50, override_redirect: true })
+    assert m.all.len() == 3
+    assert m.all[0].is_main && !m.all[1].is_main && !m.all[2].is_main
+    let layout = Manager.layout(m)
+    assert layout[0].1[0] == 0 && layout[0].1[1] == 0 && layout[0].1[2] == 800 && layout[0].1[3] == 600
+    assert layout[1].1[0] == 250 && layout[1].1[1] == 200 && layout[1].1[2] == 300 && layout[1].1[3] == 200
+    // The newest window has the keys and the client list preserves first-seen order.
+    assert m.active == .Some(3)
+    assert m.client_list == [1u32, 2u32, 3u32]
+    assert m.took_focus == .None
+}
+
+test "activation, resizing and removal keep focus consistent" {
+    let m = Manager.new(800, 600)
+    let _ = m.open(WindowInfo { id: 1, width: 100, height: 100, kind: .Dialog, supports_take_focus: true })
+    let _ = m.open(WindowInfo { id: 2, width: 100, height: 100, kind: .Dialog, accepts_input: false })
+    assert m.active == .Some(2)
+    assert m.input_focus == .Some(1)
+    let _ = m.asked(NET_ACTIVE_WINDOW, 1, activate_request())
+    assert m.active == .Some(1) && m.took_focus == .Some(1)
+    assert m.input_focus == .Some(1)
+    assert m.asked(NET_REQUEST_FRAME_EXTENTS, 9, [0, 0, 0, 0, 0]) == .FrameExtents
+    assert m.frame_extents.len() == 1 && m.frame_extents[0].0 == 9
+    assert m.asked(NET_CLOSE_WINDOW, 1, close_window_data()) == .Closed
+    let maximized = Manager.new(800, 600)
+    let _ = maximized.open(WindowInfo { id: 1, width: 200, height: 150, kind: .Dialog })
+    let _ = maximized.open(WindowInfo { id: 2, width: 200, height: 150, kind: .Dialog })
+    let _ = maximized.asked(NET_WM_STATE, 1, [1, NET_WM_STATE_FULLSCREEN, 0, 2, 0])
+    assert maximized.all[0].is_main
+    let _ = maximized.asked(NET_WM_STATE, 1, [0, NET_WM_STATE_FULLSCREEN, 0, 2, 0])
+    assert !maximized.all[0].states.contains(NET_WM_STATE_FULLSCREEN)
+    let _ = maximized.asked(NET_WM_STATE, 1, [2, NET_WM_STATE_MAXIMIZED_HORZ, 0, 2, 0])
+    assert maximized.all[0].states.contains(NET_WM_STATE_MAXIMIZED_HORZ)
+    assert maximized.move_as(2, 500, 400)
+    assert maximized.all[1].size == (500u32, 400u32)
+    assert maximized.move_as(1, 500, 400)
+    assert maximized.all[0].size == (200u32, 150u32)
+    assert !maximized.move_as(99, 10, 10)
+    assert maximized.resized(1024, 768)
+    assert !maximized.resized(1024, 768)
+    assert maximized.workarea == [0, 0, 1024, 768]
+    assert maximized.desktop_geometry == [1024, 768]
+    assert maximized.close(2) == .DeleteWindow
+    assert maximized.close(99) == .KillClient
+    assert maximized.gone(2)
+    assert maximized.active == .Some(1)
+    assert maximized.gone(1)
+    assert maximized.active == .None
+    assert !maximized.gone(1)
+}
+
+test "stretch only grows maximized windows that fall short" {
+    assert missing(800, 0, 750) == 50
+    assert missing(800, 0, 700) == 100
+    assert missing(800, 0, 760) == 0
+    assert missing(760, 0, 700) == 60
+    assert missing(780, 0, 750) == 0
+    assert missing(800, 0, 790) == 0
+    let windows = Vec.new<StretchWindow>()
+    windows.push(StretchWindow { id: 1, x: 0, y: 0, width: 700, height: 500, maximized_horz: true, maximized_vert: true })
+    windows.push(StretchWindow { id: 2, x: 0, y: 0, width: 700, height: 500, maximized_horz: true, maximized_vert: false })
+    let plan = stretch_plan([0, 0, 800, 600], windows)
+    assert plan.len() == 1
+    assert plan[0].id == 1 && plan[0].width == 800 && plan[0].height == 600
+}
+
+test "property text falls back to Latin letters and windows keep their class" {
+    let class = std.bytes.Bytes.new()
+    class.push_str("xterm")
+    class.push_byte(0u8)
+    class.push_str("XTerm")
+    assert class_program(class.view_of()) == "XTerm"
+    assert property_text("vim") == .Some("vim")
+    let bytes: [u8; 2] = [0x41, 0xe9]
+    let latin = property_text(bytes) ?? ""
+    assert latin.len() == 3 && latin.byte(0) == 0x41u8 && latin.byte(1) == 0xc3u8 && latin.byte(2) == 0xa9u8
+    let pane = window_pane(7, .Some("Notes"), class.view_of(), [10, 20, 300, 200], true, [NET_WM_STATE_HIDDEN])
+    assert pane.id == 7 && pane.title == "Notes" && pane.program == "XTerm"
+    assert pane.place[2] == 300 && pane.is_active && pane.is_hidden
+    assert xresources(192).starts_with("Xft.dpi:\t192\nXTerm*faceName:\tmonospace\n")
+    assert atom_names().len() == 29
+    assert activate_request()[0] == 2
+    assert maximize_request()[0] == 1
+    assert CloseAction.label(.DeleteWindow) == "delete"
+}

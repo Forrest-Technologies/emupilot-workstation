@@ -1,0 +1,444 @@
+namespace android
+
+// The rights of adb or root: how somebody gives them to the app, and what it does with
+// them for itself. Mirrors the portable permission planning of crates/android/src/rights.rs
+// and the Rights/Allowed/RightsWork/Way records from crates/android/src/app/spaces.rs.
+//
+// Android-only hooks (documented, not linked in this portable module):
+// - Desk.app: android_activity::AndroidApp, used for AndroidApp::sdk_version and java::wish.
+// - Desk.shelf: emupilot_space::space::Shelf, used to persist Power::how in space shelves.
+// - java::outside(): app external files folder where power.sh is written on Android 11+.
+// - java::allowed(): reads the app's granted background/files/screen/admin state over JNI.
+// - java::open(), java::wish(), java::ask_for_admin(): launch Android Settings/Intent or
+//   permission requests through the Activity/JNI layer.
+// - Power::connect()/run()/stop(): talks to the privileged helper process over its Binder or
+//   loopback service; this module only computes the commands and resulting plans.
+
+pub const ADMIN: str = "android.app.admin.DeviceAdminReceiver"
+pub const PHANTOMS: str = "settings_enable_monitor_phantom_procs"
+pub const BATTERY_PAGE: str = "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+pub const ALL_FILES_PAGE: str = "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION"
+pub const ACCESSIBILITY_PAGE: str = "android.settings.ACCESSIBILITY_SETTINGS"
+
+// What the programs of the app may do.
+@derive(Copy, Eq)
+pub enum Rights {
+    // What every app may.
+    App,
+    // What a computer on a cable may.
+    Adb,
+    Root,
+}
+
+pub fn Rights.label(r: Rights) -> str {
+    match r {
+        .App => "app",
+        .Adb => "adb",
+        .Root => "root",
+    }
+}
+
+// What was allowed for the app itself, whatever its programs may do.
+@derive(Copy, Eq)
+pub struct Allowed {
+    pub background: bool = false,
+    pub files: bool = false,
+    pub screen: bool = false,
+    pub admin: bool = false,
+}
+
+pub fn Allowed.none() -> Allowed {
+    Allowed { background: false, files: false, screen: false, admin: false }
+}
+
+pub fn Allowed.summary(a: Allowed) -> str {
+    let out = ""
+    if a.background { out.push("background,") }
+    if a.files { out.push("files,") }
+    if a.screen { out.push("screen,") }
+    if a.admin { out.push("admin,") }
+    if out.is_empty() { return "none" }
+    out
+}
+
+// What to do about the rights.
+@derive(Copy, Eq)
+pub enum RightsWork {
+    Root,
+    Background,
+    Files,
+    Screen,
+    Admin,
+    Stop,
+}
+
+pub fn RightsWork.label(w: RightsWork) -> str {
+    match w {
+        .Root => "root",
+        .Background => "background",
+        .Files => "files",
+        .Screen => "screen",
+        .Admin => "admin",
+        .Stop => "stop",
+    }
+}
+
+// A way to more rights that somebody else has to go.
+@derive(Eq)
+pub struct AccessWay {
+    pub title: str = "",
+    pub detail: str = "",
+    pub command: str = "",
+    // Whoever sees the command could use the rights too.
+    pub secret: bool = false,
+}
+
+// The observable state of the privileged helper service and its process.
+@derive(Copy, Eq)
+pub struct ServiceState {
+    pub present: bool = false,
+    pub program_is_helper: bool = false,
+    pub root: bool = false,
+}
+
+// What the app can do right now when a RightsWork is requested.
+@derive(Copy, Eq)
+pub struct PowerState {
+    pub has_power: bool = false,
+    pub root_available: bool = false,
+}
+
+// What an observation of the service and app state says.
+@derive(Copy, Eq)
+pub struct Observation {
+    pub rights: Rights = .App,
+    pub allowed: Allowed = Allowed {},
+    pub restart: bool = false,
+}
+
+// What a request to change rights turns into: commands to run, an Android page to open,
+// permissions to ask for, or an admin request.
+@derive(Eq)
+pub enum WorkPlan {
+    Root { command: str, failure: str, message: str },
+    Stop { message: str },
+    Background { commands: Vec<str>, optional: Vec<str>, message: str },
+    Open { page: str, link: str },
+    Files { commands: Vec<str>, message: str },
+    Permissions { names: Vec<str> },
+    Screen { page: str, message: str },
+    Admin { commands: Vec<str>, message: str },
+    AskAdmin,
+}
+
+pub fn WorkPlan.kind(p: WorkPlan) -> str {
+    match p {
+        .Root { .. } => "root",
+        .Stop { .. } => "stop",
+        .Background { .. } => "background",
+        .Open { .. } => "open",
+        .Files { .. } => "files",
+        .Permissions { .. } => "permissions",
+        .Screen { .. } => "screen",
+        .Admin { .. } => "admin",
+        .AskAdmin => "ask-admin",
+    }
+}
+
+pub fn WorkPlan.message(p: WorkPlan) -> str {
+    match p {
+        .Root { failure, message, .. } => if failure.is_empty() { message.clone() } else { failure.clone() },
+        .Stop { message } => message.clone(),
+        .Background { message, .. } => message.clone(),
+        .Open { .. } => "",
+        .Files { message, .. } => message.clone(),
+        .Permissions { .. } => "",
+        .Screen { message, .. } => message.clone(),
+        .Admin { message, .. } => message.clone(),
+        .AskAdmin => "",
+    }
+}
+
+// What it takes to ask for rights and to use them. On Android the app and shelf fields
+// of the Rust Desk wrap these portable facts.
+pub struct Desk {
+    pub helper: str = "",
+    pub power_word: str = "",
+    pub sdk: u32 = 0,
+    pub package: str = "",
+}
+
+pub fn Desk.start(d: Desk) -> str {
+    "${d.helper} power ${d.power_word}"
+}
+
+// The contents written to power.sh before Android 11 could let other apps read it.
+pub fn power_script(start: str) -> str {
+    "exec $start\n"
+}
+
+pub fn Desk.ways(d: Desk, outside: Option<str>) -> Vec<AccessWay> {
+    let start = d.start()
+    let short = start.clone()
+    // On Android 11+ the secret command is hidden behind an executable script in the app's
+    // private external folder. `outside` is Some when java::outside() succeeded and the
+    // script was written; otherwise the command carries the secret itself.
+    if d.sdk >= 30 {
+        if outside is .Some(folder) {
+            short = "sh $folder/power.sh"
+        }
+    }
+    let command = "adb shell $short"
+    let secret = short == start
+    let ways = Vec.new<AccessWay>()
+    ways.push(AccessWay {
+        title: "With a computer",
+        detail: "Turn on USB debugging in the Developer options of Android, connect a cable, and run this on the computer.",
+        command: command,
+        secret: secret,
+    })
+    ways.push(AccessWay {
+        title: "With Shizuku",
+        detail: "In any terminal that has rish, the shell of Shizuku.",
+        command: "rish -c '$short'",
+        secret: secret,
+    })
+    ways
+}
+
+// Which rights there are now, and what the app was allowed besides. `program_is_helper`
+// is whether the running privileged service matches the current helper binary. If it does
+// not, Rust starts the new helper and waits up to three seconds for it to connect;
+// `restarted_root` is that new service's root flag (None if it never answered, in which
+// case the old service's flag stands).
+pub fn Desk.look(d: Desk, service: ServiceState,
+                 restarted_root: Option<bool>, allowed: Allowed) -> Observation {
+    if !service.present {
+        return Observation { rights: .App, allowed: allowed, restart: false }
+    }
+    let restart = !service.program_is_helper
+    let root = service.root
+    if restart {
+        if restarted_root is .Some(fresh) { root = fresh }
+    }
+    Observation { rights: if root { .Root } else { .Adb }, allowed: allowed, restart: restart }
+}
+
+// Pure form of the SDK > 31 phantom check in Desk::look. Kept separate so the check can
+// be tested without an environment or service.
+pub fn background_allowed(was: bool, sdk: u32, phantom_setting: Option<str>) -> bool {
+    if sdk <= 31 { return was }
+    let watched = match phantom_setting {
+        .Some(text) => text == "false",
+        .None => false,
+    }
+    was && watched
+}
+
+pub fn Desk.look_with_setting(d: Desk, service: ServiceState,
+                              restarted_root: Option<bool>, allowed: Allowed,
+                              phantom_setting: Option<str>) -> Observation {
+    let observed = d.look(service, restarted_root, allowed)
+    if service.present && d.sdk > 31 {
+        observed.allowed.background = background_allowed(allowed.background, d.sdk, phantom_setting)
+    }
+    observed
+}
+
+// Does what somebody asked for, and says what came of it, if that is not to be seen
+// anyway. Android's JNI/Activity calls are represented by the Open/Screen/AskAdmin/Permissions
+// plans; this function only decides which one applies and builds the command lines.
+pub fn Desk.work(d: Desk, work: RightsWork, power: PowerState,
+                 refused: Option<str>) -> WorkPlan {
+    let start = d.start()
+    let link = "package:${d.package}"
+    match work {
+        .Root => {
+            let failure = if !power.root_available {
+                "This device has no su. Root is only there after somebody unlocked the device and installed it, for example with Magisk."
+            } else {
+                match refused {
+                    .Some(why) => "Root was refused. $why",
+                    .None => "",
+                }
+            }
+            WorkPlan.Root {
+                command: "su -c $start",
+                failure: failure,
+                message: "Programs in spaces can use root now.",
+            }
+        },
+        .Stop => WorkPlan.Stop { message: "Given up." },
+        .Background => {
+            if power.has_power {
+                let commands = Vec.new<str>()
+                commands.push("cmd deviceidle whitelist +${d.package}")
+                let optional = Vec.new<str>()
+                optional.push("cmd appops set ${d.package} RUN_ANY_IN_BACKGROUND allow")
+                optional.push("settings put global $PHANTOMS false")
+                optional.push("device_config set_sync_disabled_for_tests persistent")
+                optional.push("device_config put activity_manager max_phantom_processes 2147483647")
+                WorkPlan.Background {
+                    commands: commands,
+                    optional: optional,
+                    message: "Android leaves programs alone now.",
+                }
+            } else {
+                WorkPlan.Open { page: BATTERY_PAGE, link: link }
+            }
+        },
+        .Files => {
+            if power.has_power && d.sdk >= 30 {
+                let commands = Vec.new<str>()
+                commands.push("appops set --uid ${d.package} MANAGE_EXTERNAL_STORAGE allow")
+                WorkPlan.Files { commands: commands, message: "They are in /sdcard in every space." }
+            } else if d.sdk >= 30 {
+                WorkPlan.Open { page: ALL_FILES_PAGE, link: link }
+            } else {
+                let names = Vec.new<str>()
+                names.push("android.permission.READ_EXTERNAL_STORAGE")
+                names.push("android.permission.WRITE_EXTERNAL_STORAGE")
+                WorkPlan.Permissions { names: names }
+            }
+        },
+        .Screen => WorkPlan.Screen {
+            page: ACCESSIBILITY_PAGE,
+            message: "Turn on EmuPilot there. If Android refuses, first allow restricted settings in the app info.",
+        },
+        .Admin => {
+            if power.has_power {
+                let commands = Vec.new<str>()
+                commands.push("dpm set-active-admin --user current ${d.package}/$ADMIN")
+                WorkPlan.Admin { commands: commands, message: "The app can lock the screen now." }
+            } else {
+                WorkPlan.AskAdmin
+            }
+        },
+    }
+}
+
+pub fn rights_cli() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let desk = Desk { helper: "/data/local/tmp/emupilot", power_word: "secret", sdk: 34, package: "com.example.emupilot" }
+    let ways = desk.ways(.Some("/storage/emulated/0/Android/data/com.example.emupilot/files"))
+    for way in ways {
+        std.sys.Stdio.write_out("${way.title}|${way.command}|${way.secret}\n")?
+    }
+    let allowed = Allowed.none()
+    let service = ServiceState { present: true, program_is_helper: true, root: true }
+    let observation = desk.look_with_setting(service, .None, allowed, .Some("false"))
+    let _ = desk.look(service, .None, allowed)
+    std.sys.Stdio.write_out("${Rights.label(observation.rights)}|${Allowed.summary(observation.allowed)}|${observation.restart}\n")?
+    let works: [RightsWork; 6] = [.Root, .Background, .Files, .Screen, .Admin, .Stop]
+    let power = PowerState { has_power: true, root_available: true }
+    for work in works {
+        let plan = desk.work(work, power, .None)
+        let msg = WorkPlan.message(plan)
+        std.sys.Stdio.write_out("${RightsWork.label(work)}|${WorkPlan.kind(plan)}|$msg\n")?
+    }
+    let script = power_script(desk.start())
+    std.sys.Stdio.write_out("$script")?
+    std.sys.Stdio.write_out("${Desk.start(desk)}\n")?
+    let _ = background_allowed(true, 31, .Some("false"))
+    let _ = BATTERY_PAGE
+    let _ = ALL_FILES_PAGE
+    let _ = ACCESSIBILITY_PAGE
+}
+
+test "ways hide the secret behind a script on new Android" {
+    let desk = Desk { helper: "/h/power", power_word: "abc", sdk: 30, package: "app" }
+    let old = desk.ways(.None)
+    assert old.len() == 2
+    assert old[0].title == "With a computer"
+    assert old[0].command == "adb shell /h/power power abc"
+    assert old[0].secret
+    assert old[1].command == "rish -c '/h/power power abc'"
+    assert old[1].secret
+    let new = desk.ways(.Some("/outside"))
+    assert new[0].command == "adb shell sh /outside/power.sh"
+    assert !new[0].secret
+    assert new[1].command == "rish -c 'sh /outside/power.sh'"
+    assert !new[1].secret
+    let older = Desk { helper: "/h/power", power_word: "abc", sdk: 29, package: "app" }
+    let unchanged = older.ways(.Some("/outside"))
+    assert unchanged[0].command == "adb shell /h/power power abc"
+    assert unchanged[0].secret
+    assert power_script("/h/power power abc") == "exec /h/power power abc\n"
+}
+
+test "look reports app adb and root with restart and phantom rules" {
+    let desk = Desk { helper: "/h", power_word: "x", sdk: 34, package: "p" }
+    let base = Allowed { background: true, files: true, screen: false, admin: true }
+    let absent_state = ServiceState { present: false, program_is_helper: false, root: false }
+    let absent = desk.look_with_setting(absent_state, .None, base, .None)
+    assert absent.rights == .App && !absent.restart && absent.allowed == base
+    let stale_state = ServiceState { present: true, program_is_helper: false, root: false }
+    let stale = desk.look_with_setting(stale_state, .Some(true), base, .Some("false"))
+    assert stale.rights == .Root && stale.restart
+    assert stale.allowed.background
+    let stale_old = desk.look_with_setting(stale_state, .None, base, .Some("true"))
+    assert stale_old.rights == .Adb && stale_old.restart && !stale_old.allowed.background
+    assert background_allowed(true, 31, .Some("true"))
+    assert !background_allowed(true, 32, .Some("true"))
+    assert !background_allowed(true, 32, .None)
+    assert background_allowed(true, 32, .Some("false"))
+    assert !background_allowed(false, 32, .Some("false"))
+}
+
+test "work builds every rights plan" {
+    let desk = Desk { helper: "/h", power_word: "w", sdk: 34, package: "pkg" }
+    let full = PowerState { has_power: true, root_available: true }
+    let no_root = PowerState { has_power: true, root_available: false }
+    let no_power = PowerState { has_power: false, root_available: true }
+    let root = desk.work(.Root, no_root, .None)
+    assert WorkPlan.kind(root) == "root"
+    assert WorkPlan.message(root).contains("no su")
+    let denied = desk.work(.Root, full, .Some("nope"))
+    assert WorkPlan.message(denied) == "Root was refused. nope"
+    let root_ok = desk.work(.Root, full, .None)
+    assert WorkPlan.kind(root_ok) == "root" && WorkPlan.message(root_ok) == "Programs in spaces can use root now."
+    let stop = desk.work(.Stop, full, .None)
+    assert WorkPlan.message(stop) == "Given up."
+    let background = desk.work(.Background, full, .None)
+    match background {
+        .Background { commands, optional, message } => {
+            assert commands.len() == 1
+            assert commands[0] == "cmd deviceidle whitelist +pkg"
+            assert optional.len() == 4
+            assert optional[1] == "settings put global settings_enable_monitor_phantom_procs false"
+            assert message == "Android leaves programs alone now."
+        },
+        _ => assert false,
+    }
+    let open_bg = desk.work(.Background, no_power, .None)
+    match open_bg {
+        .Open { page, link } => {
+            assert page == BATTERY_PAGE && link == "package:pkg"
+        },
+        _ => assert false,
+    }
+    let files = desk.work(.Files, full, .None)
+    assert WorkPlan.kind(files) == "files" && WorkPlan.message(files) == "They are in /sdcard in every space."
+    let files_open = desk.work(.Files, no_power, .None)
+    match files_open {
+        .Open { page, link } => assert page == ALL_FILES_PAGE && link == "package:pkg",
+        _ => assert false,
+    }
+    let old = Desk { helper: "/h", power_word: "w", sdk: 29, package: "pkg" }
+    let perms = old.work(.Files, no_power, .None)
+    match perms {
+        .Permissions { names } => {
+            assert names.len() == 2
+            assert names[0] == "android.permission.READ_EXTERNAL_STORAGE"
+            assert names[1] == "android.permission.WRITE_EXTERNAL_STORAGE"
+        },
+        _ => assert false,
+    }
+    let old_files = old.work(.Files, full, .None)
+    assert WorkPlan.kind(old_files) == "permissions"
+    let screen = desk.work(.Screen, full, .None)
+    assert WorkPlan.kind(screen) == "screen" && WorkPlan.message(screen).contains("restricted settings")
+    let admin = desk.work(.Admin, full, .None)
+    assert WorkPlan.kind(admin) == "admin" && WorkPlan.message(admin) == "The app can lock the screen now."
+    let ask = desk.work(.Admin, no_power, .None)
+    assert WorkPlan.kind(ask) == "ask-admin"
+}

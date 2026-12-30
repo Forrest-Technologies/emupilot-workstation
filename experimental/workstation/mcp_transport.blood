@@ -1,0 +1,67 @@
+namespace workstation
+
+// Line-delimited JSON-RPC transport framing, concurrency limits, and parse-error replies.
+// Mirrors crates/mcp/src/transport.rs.
+
+pub const TRANSPORT_LONGEST_LINE: u64 = 100_663_296
+pub const TRANSPORT_MOST_REQUESTS: u64 = 64
+
+@derive(Copy, Eq)
+pub enum TransportLineKind {
+    Empty,
+    TooLong,
+    Notification,
+    Request,
+    InvalidJson,
+}
+
+pub fn transport_parse_error_json() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"This is not JSON.\"}}"
+}
+
+pub fn transport_frame_reply(message: str) -> str {
+    "$message\n"
+}
+
+pub fn transport_should_inline(is_notification: bool, active_requests: u64) -> bool {
+    is_notification || active_requests >= TRANSPORT_MOST_REQUESTS
+}
+
+pub fn transport_classify_line(raw: str, has_newline: bool) -> TransportLineKind {
+    if !has_newline && raw.len() >= TRANSPORT_LONGEST_LINE {
+        return .TooLong
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Empty
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let ok = try {
+        let check = cur
+        check.skip_value()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        return .InvalidJson
+    }
+    if (try { let _ = cur.field("id")?; true } catch { std.json.Bad { .. } => false }) {
+        .Request
+    } else {
+        .Notification
+    }
+}
+
+test "transport framing and concurrency rules match mcp/transport.rs" {
+    assert TRANSPORT_LONGEST_LINE == 96 * 1024 * 1024
+    assert TRANSPORT_MOST_REQUESTS == 64
+    assert transport_classify_line("   \r\n", true) == .Empty
+    assert transport_classify_line("not json", true) == .InvalidJson
+    assert transport_classify_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n", true) == .Notification
+    assert transport_classify_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n", true) == .Request
+    assert transport_should_inline(true, 0)
+    assert !transport_should_inline(false, 63)
+    assert transport_should_inline(false, 64)
+    assert transport_frame_reply(transport_parse_error_json()).ends_with("\n")
+}

@@ -1,0 +1,71 @@
+namespace workstation
+
+// Fixed toolbar icon geometry (font-independent vector shapes).
+// Mirrors crates/desktop/src/icons.rs.
+
+pub const ICON_BUTTON_SIZE: f32 = 28.0
+
+@derive(Copy, Eq)
+pub enum ToolbarIcon {
+    Plane,
+    New,
+    Folder,
+    Import,
+    Agent,
+    Machines,
+    Tabs,
+    Settings,
+    Home,
+    Dot,
+}
+
+@derive(Copy)
+pub struct IconShapeCount {
+    rects: u64 = 0,
+    polys: u64 = 0,
+    circles: u64 = 0,
+}
+
+pub fn icon_shape_count(icon: ToolbarIcon) -> IconShapeCount {
+    match icon {
+        .Plane => IconShapeCount { rects: 0, polys: 3, circles: 0 },
+        .New => IconShapeCount { rects: 6, polys: 0, circles: 0 },
+        .Folder => IconShapeCount { rects: 2, polys: 1, circles: 0 },
+        .Import => IconShapeCount { rects: 4, polys: 1, circles: 0 },
+        .Agent => IconShapeCount { rects: 5, polys: 0, circles: 2 },
+        .Machines => IconShapeCount { rects: 3, polys: 0, circles: 0 },
+        .Tabs => IconShapeCount { rects: 5, polys: 0, circles: 0 },
+        .Settings => IconShapeCount { rects: 3, polys: 0, circles: 3 },
+        .Home => IconShapeCount { rects: 2, polys: 1, circles: 0 },
+        .Dot => IconShapeCount { rects: 0, polys: 0, circles: 1 },
+    }
+}
+
+pub fn icon_parse(name: str) -> Option<ToolbarIcon> {
+    match name {
+        "plane" => .Some(.Plane),
+        "new" => .Some(.New),
+        "folder" => .Some(.Folder),
+        "import" => .Some(.Import),
+        "agent" => .Some(.Agent),
+        "machines" => .Some(.Machines),
+        "tabs" => .Some(.Tabs),
+        "settings" => .Some(.Settings),
+        "home" => .Some(.Home),
+        "dot" => .Some(.Dot),
+        _ => .None,
+    }
+}
+
+test "icon_shape_count matches desktop/icons.rs primitives" {
+    let plane = icon_shape_count(.Plane)
+    assert plane.rects == 0 && plane.polys == 3 && plane.circles == 0
+    let agent = icon_shape_count(.Agent)
+    assert agent.rects == 5 && agent.circles == 2
+    let settings = icon_shape_count(.Settings)
+    assert settings.rects == 3 && settings.circles == 3
+    let dot = icon_shape_count(.Dot)
+    assert dot.circles == 1 && ICON_BUTTON_SIZE == 28.0
+    assert icon_parse("tabs") == .Some(.Tabs)
+    assert icon_parse("unknown").is_none()
+}

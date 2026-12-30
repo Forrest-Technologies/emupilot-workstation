@@ -1,0 +1,520 @@
+namespace winapp
+
+// The bar that slides in at the top of the screen in full-screen mode. Mirrors the portable parts of
+// crates/app/src/bar.rs: where the bar and its hint sit, the seven steps of the slide, when a bar
+// that the user pinned comes back, when the pointer keeps it waiting, and what a click on it does.
+//
+// Left in Rust, because they are Win32 only: RegisterClassExW/CreateWindowExW, the Surface and its
+// Direct2D canvas, SetTimer/KillTimer, WM_PAINT/WM_MOUSELEAVE dispatch, SetCapture, GetCursorPos,
+// ShowWindow and PostMessageW for the window buttons.
+
+// The bar slides in and out in this many steps of about 15 ms.
+pub const STEPS: i32 = 7
+
+// Where it stops: a little narrower than a monitor, centered.
+pub const WIDTH: f32 = 860.0
+pub const HEIGHT: f32 = 34.0
+
+// The banner that says how to leave the full screen.
+pub const HINT_WIDTH: f32 = 320.0
+pub const HINT_HEIGHT: f32 = 32.0
+pub const HINT_GAP: f32 = 10.0
+pub const HINT_TEXT: str = "Press Ctrl+Alt+Enter to exit full screen"
+// color::TEXT as the fill, with this frame and this ink.
+pub const HINT_EDGE: u32 = 0x4A5560
+pub const HINT_INK: u32 = 0xFFFFFF
+
+// How long the bar waits after the pointer has left it.
+pub const LINGER_MS: u64 = 1200
+// How long the banner stays.
+pub const HINT_MS: u32 = 2000
+// The bar asks again every 250 ms.
+pub const HIDE_TICK_MS: u32 = 250
+
+pub const TIMER_HIDE: u64 = 1
+pub const TIMER_SLIDE: u64 = 2
+pub const TIMER_HINT: u64 = 3
+
+// The bar grows from the edge of the monitor; anything above that edge could be another monitor.
+pub fn bar_rect(window: Area, scale: f32, step: i32) -> Area {
+    let wide = std.num.min((WIDTH * scale).to_i32(), window.w)
+    let x = window.x + (window.w - wide) / 2
+    let high = (HEIGHT * scale).to_i32() * step / STEPS
+    Area { x: x, y: window.y, w: wide, h: high }
+}
+
+// The banner hangs under the bar, in the middle of the window.
+pub fn hint_rect(window: Area, scale: f32) -> Area {
+    let wide = std.num.min((HINT_WIDTH * scale).to_i32(), window.w)
+    let high = (HINT_HEIGHT * scale).to_i32()
+    let x = window.x + (window.w - wide) / 2
+    let y = window.y + ((HEIGHT + HINT_GAP) * scale).to_i32()
+    Area { x: x, y: y, w: wide, h: high }
+}
+
+// While the bar slides, its lower part is what shows.
+pub fn strip(width: i32, height: i32, scale: f32) -> Area {
+    let high = std.f32.floor(HEIGHT * scale).to_i32()
+    Area { x: 0, y: height - high, w: width, h: high }
+}
+
+// A square button of the bar, 26 units across and a little below the top of the strip.
+pub fn bar_button(x: i32, top: i32, scale: f32) -> Area {
+    let side = std.f32.round(26.0 * scale).to_i32()
+    Area { x: x, y: top + std.f32.round(4.0 * scale).to_i32(), w: side, h: side }
+}
+
+// The pin is the first button; a divider and the tools follow it.
+pub fn pin_left(scale: f32) -> i32 {
+    std.f32.round(6.0 * scale).to_i32()
+}
+
+pub fn after_pin(left: i32, scale: f32) -> i32 {
+    left + std.f32.round(28.0 * scale).to_i32()
+}
+
+// The window buttons are laid out from the right edge: close, leave full screen, minimize.
+pub fn window_buttons(width: i32, top: i32, scale: f32) -> Vec<(Icon, str, Area)> {
+    let out = Vec.new<(Icon, str, Area)>()
+    let right = width - std.f32.round(6.0 * scale).to_i32()
+    let step = std.f32.round(28.0 * scale).to_i32()
+    let entries: [(Icon, str); 3] =
+        [(.Close, "Close"), (.RestoreDown, "Leave full screen (Ctrl+Alt+Enter)"), (.Minimize, "Minimize")]
+    for (icon, tip) in entries {
+        right -= step
+        out.push((icon, tip.clone(), bar_button(right, top, scale)))
+    }
+    out
+}
+
+// The tabs of the guests share what is left between the pin and the window buttons, up to 220 units
+// each.
+pub fn tab_width(left: i32, right: i32, count: u64, scale: f32) -> i32 {
+    let gap = std.f32.round(8.0 * scale).to_i32()
+    let most = std.f32.round(220.0 * scale).to_i32()
+    let share = std.num.max(count, 1).to_f32()
+    let width = (right - left - gap).to_f32() / share
+    std.num.min(std.f32.floor(width).to_i32(), most)
+}
+
+pub fn tab_rect(x: i32, top: i32, width: i32, scale: f32) -> Area {
+    let high = std.f32.round(26.0 * scale).to_i32()
+    let apart = std.f32.round(3.0 * scale).to_i32()
+    Area { x: x, y: top + std.f32.round(4.0 * scale).to_i32(), w: width - apart, h: high }
+}
+
+// The tab of the guest that is shown stands out, one under the pointer follows it, the others rest.
+priv fn tab_fill(active: bool, hot: bool) -> u32 {
+    if active {
+        PAGE
+    } else if hot {
+        HOVER
+    } else {
+        TAB
+    }
+}
+
+// The state of the bar between its messages.
+@derive(Copy, Eq)
+pub struct Bar {
+    pub pinned: bool = false,
+    // A menu opened from the bar keeps it in place.
+    pub busy: bool = false,
+    pub used: Option<u64> = .None,
+    // How far it has come out, and the direction it moves in.
+    pub step: i32 = 0,
+    pub leaving: bool = false,
+    pub visible: bool = false,
+    pub hint_visible: bool = false,
+}
+
+pub fn Bar.new() -> Bar {
+    Bar {}
+}
+
+// Shows the bar and the exit banner when entering full screen.
+pub fn Bar.announce(mut b: Bar, now: u64) {
+    b.show(now)
+    b.hint()
+}
+
+// Whether the bar had to appear; it is placed again only then.
+pub fn Bar.show(mut b: Bar, now: u64) -> bool {
+    b.used = .Some(now)
+    b.leaving = false
+    if b.visible {
+        return false
+    }
+    b.step = 1
+    b.visible = true
+    true
+}
+
+pub fn Bar.hint(mut b: Bar) {
+    b.hint_visible = true
+}
+
+pub fn Bar.hide_hint(mut b: Bar) {
+    b.hint_visible = false
+}
+
+pub fn Bar.hide_bar(mut b: Bar) {
+    b.step = 0
+    b.visible = false
+}
+
+pub fn Bar.hide(mut b: Bar) {
+    b.hide_hint()
+    b.hide_bar()
+}
+
+// A bar the user has pinned comes back together with the app, and after a menu.
+pub fn Bar.returned(mut b: Bar, now: u64) -> bool {
+    // Only a pinned bar comes back.
+    if b.pinned {
+        return b.show(now)
+    }
+    false
+}
+
+pub fn Bar.toggle_pin(mut b: Bar) {
+    b.pinned = !b.pinned
+}
+
+// What a step of the slide did.
+@derive(Copy, Eq)
+pub enum Slide {
+    // The bar has left the screen.
+    Hidden,
+    // It moved, so it is placed again.
+    Moved,
+    // It is as far out as it goes.
+    Still,
+}
+
+// One step of the slide. The last step is where Rust stops the timer.
+pub fn Bar.slide(mut b: Bar) -> Slide {
+    let next = b.step + if b.leaving { -1 } else { 1 }
+    if next <= 0 {
+        b.hide_bar()
+        return .Hidden
+    }
+    let reached = std.num.min(next, STEPS)
+    if reached == b.step {
+        return .Still
+    }
+    b.step = reached
+    .Moved
+}
+
+// What the hide timer decides.
+@derive(Copy, Eq)
+pub enum Idle {
+    // Another program is in front, or the app is minimized: the bar goes at once.
+    Hide,
+    // The pointer is on the bar, or the bar is pinned or busy, so the wait starts again.
+    Touch,
+    // The wait is over and the bar leaves.
+    Leave,
+    // Still within the wait.
+    Wait,
+}
+
+// The bar asks every 250 ms whether it should stay. Work can begin while a question is open, so the
+// caller passes what it sees.
+priv fn Bar.idle(mut b: Bar, now: u64, inside: bool, iconic: bool, in_front: bool) -> Idle {
+    if iconic || !in_front {
+        b.hide()
+        return .Hide
+    }
+    if inside || b.pinned || b.busy {
+        b.used = .Some(now)
+        return .Touch
+    }
+    match b.used {
+        .Some(last) => {
+            if std.u64.saturating_sub(now, last) > LINGER_MS {
+                b.leaving = true
+                return .Leave
+            }
+            .Wait
+        },
+        .None => {
+            b.leaving = true
+            .Leave
+        },
+    }
+}
+
+// What a click on the bar was on.
+@derive(Copy, Eq)
+pub enum Click {
+    Pin,
+    Minimize,
+    Close,
+    Thumbnail(u64),
+    // Anything else is a command of the app.
+    Command,
+}
+
+// What the window has to do about a click that is not the bar's own business.
+@derive(Copy, Eq)
+pub enum Effect {
+    Nothing,
+    Minimize,
+    Close,
+    Show(u64),
+    Run,
+}
+
+pub fn Bar.click(mut b: Bar, target: Click, now: u64) -> Effect {
+    match target {
+        .Pin => {
+            b.toggle_pin()
+            .Nothing
+        },
+        .Minimize => .Minimize,
+        .Close => .Close,
+        .Thumbnail(id) => .Show(id),
+        .Command => {
+            b.busy = true
+            b.used = .Some(now)
+            .Run
+        },
+    }
+}
+
+// After the command that a click started, the bar waits again before it leaves.
+pub fn Bar.ran(mut b: Bar, now: u64) {
+    b.busy = false
+    b.used = .Some(now)
+}
+
+// What one of the bar's timers asks for.
+@derive(Copy, Eq)
+pub enum Timer {
+    Hide,
+    Slide,
+    Hint,
+    Other,
+}
+
+pub fn timer_of(w: u64) -> Timer {
+    if w == TIMER_HIDE {
+        return .Hide
+    }
+    if w == TIMER_SLIDE {
+        return .Slide
+    }
+    if w == TIMER_HINT {
+        return .Hint
+    }
+    .Other
+}
+
+pub fn bar_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let scale = std.num.parse_u64(std.text.trim(word ?? "")) ?? 1u64
+    let factor = if scale == 2 { 1.5 } else { 1.0 }
+    let window = Area { x: 0, y: 0, w: 1920, h: 1080 }
+    let out = bar_rect(window, factor, 7)
+    let half = bar_rect(window, factor, 4)
+    let hint = hint_rect(window, factor)
+    let row = strip(1920, 1080, factor)
+    let pin = bar_button(pin_left(factor), row.y, factor)
+    let buttons = window_buttons(1920, row.y, factor)
+    let buttons_ok = buttons.len() == 3
+        && buttons[0].2.x == 1920 - std.f32.round(6.0 * factor).to_i32() - std.f32.round(28.0 * factor).to_i32()
+        && buttons[0].2.w == std.f32.round(26.0 * factor).to_i32()
+    let tabs = tab_width(after_pin(pin.x, factor), buttons[2].2.x, 4, factor)
+    let tab = tab_rect(40, row.y, tabs, factor)
+    let fills = tab_fill(true, false) == PAGE && tab_fill(false, true) == HOVER && tab_fill(false, false) == TAB
+
+    let b = Bar.new()
+    b.announce(0)
+    let appeared = b.visible && b.hint_visible && b.step == 1 && b.used == .Some(0)
+    let steps = Vec.new<i32>()
+    let at: u64 = 0
+    while at < 8 {
+        b.slide()
+        steps.push(b.step)
+        at += 1
+    }
+    let climbed = steps[0] == 2 && steps[5] == 7 && steps[6] == 7 && steps[7] == 7
+    let waiting = b.idle(100, false, false, true) == .Wait
+    let touched = b.idle(600, true, false, true) == .Touch && b.used == .Some(600)
+    let lingering = b.idle(700, false, false, true) == .Wait
+    let left = b.idle(2000, false, false, true) == .Leave && b.leaving
+    let out_steps = Vec.new<i32>()
+    let down: u64 = 0
+    while down < 8 {
+        b.slide()
+        out_steps.push(b.step)
+        down += 1
+    }
+    let left_ok = out_steps[0] == 6 && out_steps[6] == 0 && !b.visible && b.step == 0
+    let hidden = b.idle(2100, true, false, true) == .Touch
+    let b = Bar.new()
+    b.announce(0)
+    let pinned = b.click(.Pin, 0) == .Nothing && b.pinned
+    let shown = b.click(.Thumbnail(7), 0) == .Show(7)
+    let command = b.click(.Command, 10) == .Run && b.busy
+    b.ran(20)
+    let ran = !b.busy && b.used == .Some(20)
+    let other = b.click(.Minimize, 20) == .Minimize && b.click(.Close, 20) == .Close
+    let timers = timer_of(TIMER_HIDE) == .Hide
+        && timer_of(TIMER_SLIDE) == .Slide
+        && timer_of(TIMER_HINT) == .Hint
+        && timer_of(9) == .Other
+    let kept = {
+        let c = Bar.new()
+        c.toggle_pin()
+        c.returned(30) && c.visible && c.used == .Some(30)
+    }
+    let dropped = b.idle(4000, false, true, true) == .Hide && !b.visible && !b.hint_visible
+    let look = HINT_EDGE == 0x4A5560 && HINT_INK == 0xFFFFFF
+    let head = "bar:rect=${out.x},${out.y},${out.w},${out.h} half=${half.h} hint=${hint.x},${hint.y},${hint.w},${hint.h} row=${row.y},${row.h}"
+    let mid = "pin=${pin.x} buttons=${bit(buttons_ok)} tabs=$tabs tab=${tab.w} fills=${bit(fills)} appeared=${bit(appeared)} climbed=${bit(climbed)}"
+    let tail = "wait=${bit(waiting)} touch=${bit(touched)} linger=${bit(lingering)} leave=${bit(left)} out=${bit(left_ok)} hidden=${bit(hidden)}"
+    let clicks = "pin=${bit(pinned)} show=${bit(shown)} command=${bit(command)} ran=${bit(ran)} other=${bit(other)} timers=${bit(timers)} kept=${bit(kept)} dropped=${bit(dropped)} look=${bit(look)}"
+    let timings = "step=$STEPS linger=$LINGER_MS hint=$HINT_MS tick=$HIDE_TICK_MS edge=$HINT_EDGE ink=$HINT_INK"
+    std.sys.Stdio.write_out("$head $mid $tail $clicks $timings text=$HINT_TEXT\n")?
+}
+
+test "the bar grows from the top edge and stays centered" {
+    let window = Area { x: 0, y: 0, w: 1920, h: 1080 }
+    let full = bar_rect(window, 1.0, 7)
+    assert full == Area { x: 530, y: 0, w: 860, h: 34 }
+    let half = bar_rect(window, 1.0, 4)
+    assert half.h == 19
+    assert half.w == 860
+    // On a monitor narrower than the bar, the bar takes the whole width.
+    let narrow = bar_rect(Area { x: 10, y: 20, w: 700, h: 500 }, 1.0, 7)
+    assert narrow == Area { x: 10, y: 20, w: 700, h: 34 }
+    // At 150 percent everything is one and a half times as large.
+    let scaled = bar_rect(window, 1.5, 7)
+    assert scaled.w == 1290 && scaled.h == 51 && scaled.x == 315
+}
+
+test "the hint hangs under the bar" {
+    let window = Area { x: 0, y: 0, w: 1920, h: 1080 }
+    assert hint_rect(window, 1.0) == Area { x: 800, y: 44, w: 320, h: 32 }
+    assert hint_rect(window, 1.5) == Area { x: 720, y: 66, w: 480, h: 48 }
+    // It never grows wider than the window.
+    let narrow = hint_rect(Area { w: 300, h: 200 }, 1.0)
+    assert narrow.w == 300 && narrow.x == 0
+    assert HINT_TEXT == "Press Ctrl+Alt+Enter to exit full screen"
+    assert HINT_MS == 2000
+}
+
+test "the buttons and tabs share the strip" {
+    let row = strip(1920, 1080, 1.0)
+    assert row == Area { x: 0, y: 1046, w: 1920, h: 34 }
+    let pin = bar_button(pin_left(1.0), row.y, 1.0)
+    assert pin == Area { x: 6, y: 1050, w: 26, h: 26 }
+    let buttons = window_buttons(1920, row.y, 1.0)
+    assert buttons.len() == 3
+    assert buttons[0].2 == Area { x: 1886, y: 1050, w: 26, h: 26 }
+    assert buttons[1].2.x == 1858
+    assert buttons[2].2.x == 1830
+    assert buttons[0].1 == "Close"
+    assert buttons[1].1 == "Leave full screen (Ctrl+Alt+Enter)"
+    // Four tabs fit side by side; a few guests get the widest tab the bar allows.
+    let left = after_pin(pin.x, 1.0)
+    assert tab_width(left, 1830, 4, 1.0) == 220
+    assert tab_width(left, 594, 4, 1.0) == 138
+    assert tab_width(left, 700, 0, 1.0) == 220
+    let tab = tab_rect(left, row.y, 220, 1.0)
+    assert tab == Area { x: 34, y: 1050, w: 217, h: 26 }
+    assert tab_fill(true, false) == PAGE
+    assert tab_fill(false, true) == HOVER
+    assert tab_fill(false, false) == TAB
+}
+
+test "the bar slides out in seven steps and back in" {
+    let b = Bar.new()
+    assert !b.visible
+    assert b.show(0)
+    assert b.visible && b.step == 1 && b.used == .Some(0)
+    assert !b.show(100)
+    let climbed = Vec.new<i32>()
+    let at: u64 = 0
+    while at < 8 {
+        b.slide()
+        climbed.push(b.step)
+        at += 1
+    }
+    assert climbed == [2, 3, 4, 5, 6, 7, 7, 7]
+    assert b.slide() == .Still
+    // Leaving takes the same seven steps and then hides the window.
+    b.leaving = true
+    assert b.slide() == .Moved && b.step == 6
+    let down = Vec.new<i32>()
+    let at: u64 = 0
+    while at < 6 {
+        b.slide()
+        down.push(b.step)
+        at += 1
+    }
+    assert down == [5, 4, 3, 2, 1, 0]
+    assert !b.visible && b.step == 0
+    assert b.slide() == .Hidden
+}
+
+test "the bar waits while the pointer is on it and while it is pinned" {
+    let b = Bar.new()
+    b.show(1000)
+    assert b.idle(1100, true, false, true) == .Touch
+    assert b.used == .Some(1100)
+    assert b.idle(1200, false, false, true) == .Wait
+    assert b.idle(2300, false, false, true) == .Wait
+    assert b.idle(2301, false, false, true) == .Leave
+    assert b.leaving
+    // A pinned bar never leaves on its own.
+    let c = Bar.new()
+    c.show(0)
+    c.toggle_pin()
+    assert c.idle(10_000, false, false, true) == .Touch
+    assert !c.leaving
+    // Another program in front, or a minimized app, takes the bar away at once.
+    let d = Bar.new()
+    d.show(0)
+    assert d.idle(10, false, false, false) == .Hide
+    assert !d.visible
+    let e = Bar.new()
+    e.announce(0)
+    assert e.hint_visible
+    assert e.idle(10, false, true, true) == .Hide
+    assert !e.hint_visible && !e.visible
+}
+
+test "clicks on the bar do what they say" {
+    let b = Bar.new()
+    b.show(0)
+    assert b.click(.Pin, 0) == .Nothing
+    assert b.pinned
+    assert b.click(.Pin, 0) == .Nothing
+    assert !b.pinned
+    assert b.click(.Thumbnail(4), 0) == .Show(4)
+    assert b.click(.Minimize, 0) == .Minimize
+    assert b.click(.Close, 0) == .Close
+    assert b.click(.Command, 50) == .Run
+    assert b.busy && b.used == .Some(50)
+    b.ran(60)
+    assert !b.busy && b.used == .Some(60)
+    assert timer_of(TIMER_HIDE) == .Hide
+    assert timer_of(TIMER_SLIDE) == .Slide
+    assert timer_of(TIMER_HINT) == .Hint
+    assert timer_of(0) == .Other
+    // A pinned bar comes back; one that is not stays away.
+    let c = Bar.new()
+    assert !c.returned(10)
+    assert !c.visible
+    c.toggle_pin()
+    assert c.returned(10)
+    assert c.visible && c.used == .Some(10)
+    // Hiding takes the banner with it.
+    c.hint()
+    assert c.hint_visible
+    c.hide()
+    assert !c.hint_visible && !c.visible && c.step == 0
+}

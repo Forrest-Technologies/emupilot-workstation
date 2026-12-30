@@ -1,0 +1,845 @@
+namespace winapp
+
+// Lets AI agents use the virtual machines, as far as the user wants that. Mirrors
+// crates/app/src/agents.rs and the rules of crates/core/src/agents.rs: which right a request needs,
+// what the user has allowed, the question that is asked for the first time, how long an agent waits
+// for an answer, what happens when the user takes a machine over, and the record that is kept next
+// to it.
+//
+// Left in Rust, because they are Win32 and process bound: the listening socket, the MCP transport,
+// the window thread that shows the question, and the download of the VirtIO disc. The rules and the
+// prompts themselves are portable and live here.
+//
+// Shared with earlier modules: folded() (theme.blood), usage_visible() and agent_acting()
+// (pace.blood), log_rollover() (pace.blood), AGENT_* timings (pace.blood).
+
+// The record next to a virtual machine, and the one before it.
+pub const LOG: str = "agents.log"
+pub const OLD_LOG: str = "agents-previous.log"
+
+// Where agents find the app.
+pub const SOCKET_FOLDER: str = "run"
+pub const SOCKET_NAME: str = "agents.sock"
+
+// An agent that starts the app waits this long for the socket, trying every 100 ms.
+pub const SOCKET_WAIT_MS: u64 = 30_000
+pub const SOCKET_POLL_MS: u64 = 100
+
+// What an agent gets when the machine is not on this computer any more.
+pub const DENIED: str = "The user has decided that agents may not do that. Only they can change it, in the preferences of EmuPilot Workstation."
+pub const REFUSED_ALREADY: str = "The user was asked and does not allow this. Do not try again unless they tell you to."
+pub const UNANSWERED: str = "EmuPilot Workstation is asking the user for permission, and they have not answered yet. Tell them what this is for, then call this again."
+pub const DRIVERS_MISSING: str = "This needs the VirtIO driver disc for Windows guests, which is not on this computer yet. EmuPilot Workstation is asking the user whether to download it (850 MB). Tell them, and try again when it is there."
+
+// What the user has allowed.
+@derive(Copy, Eq)
+pub enum Permission {
+    Deny,
+    // The user decides when it comes up.
+    Ask,
+    Allow,
+}
+
+pub fn Permission.label(p: Permission) -> str {
+    match p {
+        .Deny => "Do not allow",
+        .Ask => "Ask me",
+        .Allow => "Allow",
+    }
+}
+
+// Something an agent wants to do.
+@derive(Eq)
+pub enum Right {
+    // See and use a virtual machine, and change its settings.
+    Operate(u64),
+    // Reach below its operating system: processors, memory, devices, firmware.
+    Hardware(u64),
+    Delete(u64),
+    Create,
+    // Use files of this computer, by the full path of the file or folder.
+    Files { path: str, write: bool, folder: bool },
+}
+
+// What has been decided about one virtual machine. The general decisions apply where there is none.
+@derive(Copy, Eq)
+pub struct Grant {
+    pub operate: Option<Permission> = .None,
+    pub hardware: Option<Permission> = .None,
+    pub delete: Option<Permission> = .None,
+}
+
+// A folder an agent may use, and whether it may write there.
+@derive(Eq)
+pub struct Folder {
+    pub path: str = "",
+    pub write: bool = false,
+}
+
+// The preferences about agents, as emupilot_core::agents::Agents holds them.
+@derive(Eq)
+pub struct Rules {
+    pub enabled: bool = true,
+    pub operate: Permission = .Ask,
+    pub hardware: Permission = .Ask,
+    pub create: Permission = .Ask,
+    pub delete: Permission = .Ask,
+    // Keyed by the id of a virtual machine.
+    pub machines: Vec<(u64, Grant)> = [],
+    pub folders: Vec<Folder> = [],
+}
+
+pub fn Rules.new() -> Rules {
+    Rules {}
+}
+
+priv fn Rules.grant(mut r: Rules, id: u64) -> u64 {
+    let at: u64 = 0
+    while at < r.machines.len() {
+        if r.machines[at].0 == id {
+            return at
+        }
+        at += 1
+    }
+    r.machines.push((id, Grant {}))
+    r.machines.len() - 1
+}
+
+priv fn Rules.granted(r: Rules, id: u64) -> Grant {
+    let at: u64 = 0
+    while at < r.machines.len() {
+        if r.machines[at].0 == id {
+            return r.machines[at].1
+        }
+        at += 1
+    }
+    Grant {}
+}
+
+pub fn Rules.operate_of(r: Rules, id: u64) -> Permission {
+    r.granted(id).operate ?? r.operate
+}
+
+pub fn Rules.hardware_of(r: Rules, id: u64) -> Permission {
+    r.granted(id).hardware ?? r.hardware
+}
+
+pub fn Rules.delete_of(r: Rules, id: u64) -> Permission {
+    r.granted(id).delete ?? r.delete
+}
+
+// What agents may do with this right.
+pub fn Rules.decide(r: Rules, right: Right) -> Permission {
+    if !r.enabled {
+        return .Deny
+    }
+    match right {
+        .Operate(id) => r.operate_of(id),
+        // Nobody gets below a system they may not even look at.
+        .Hardware(id) => if r.operate_of(id) == .Deny { .Deny } else { r.hardware_of(id) },
+        .Delete(id) => if r.operate_of(id) == .Deny { .Deny } else { r.delete_of(id) },
+        .Create => r.create,
+        .Files { path, write, folder: _ } => {
+            let at: u64 = 0
+            while at < r.folders.len() {
+                let folder = r.folders[at]
+                if (folder.write || !write) && contains(folder.path, path) {
+                    return .Allow
+                }
+                at += 1
+            }
+            .Ask
+        },
+    }
+}
+
+// Remembers a decision of the user.
+pub fn Rules.remember(mut r: Rules, right: Right, permission: Permission) {
+    match right {
+        .Operate(id) => {
+            let at = r.grant(id)
+            r.machines[at].1.operate = .Some(permission)
+        },
+        .Hardware(id) => {
+            let at = r.grant(id)
+            r.machines[at].1.hardware = .Some(permission)
+            if permission == .Allow {
+                r.machines[at].1.operate = .Some(permission)
+            }
+        },
+        .Delete(id) => {
+            let at = r.grant(id)
+            r.machines[at].1.delete = .Some(permission)
+        },
+        .Create => r.create = permission,
+        .Files { path, write, folder: _ } => {
+            if permission != .Allow {
+                return
+            }
+            // A folder that this file now covers is given up, unless it could be written to before.
+            let kept = Vec.new<Folder>()
+            let at: u64 = 0
+            while at < r.folders.len() {
+                let granted = r.folders[at]
+                if !contains(path, granted.path) || (granted.write && !write) {
+                    kept.push(granted.clone())
+                }
+                at += 1
+            }
+            r.folders = kept
+            r.folders.push(Folder { path: path.clone(), write: write })
+        },
+    }
+}
+
+// What an agent has made is its own, except for what lies below the operating system.
+pub fn Rules.adopt(mut r: Rules, id: u64) {
+    let at = r.grant(id)
+    r.machines[at] = (id, Grant { operate: .Some(.Allow), hardware: .None, delete: .Some(.Allow) })
+}
+
+priv fn without_tail(path: str) -> str {
+    if path.len() > 1 {
+        let last = path.byte(path.len() - 1)
+        if last == 0x5C || last == 0x2F {
+            return path[0..path.len() - 1].clone()
+        }
+    }
+    path.clone()
+}
+
+// Whether `path` is `folder` or in it, compared the way Windows compares paths: word by word and
+// without case. Both are complete and without `..`.
+pub fn contains(folder: str, path: str) -> bool {
+    let of = std.text.ascii_lower_str(without_tail(folder))
+    let whole = std.text.ascii_lower_str(without_tail(path))
+    if of.is_empty() || whole.len() <= of.len() {
+        return whole == of
+    }
+    if whole[0..of.len()] != of {
+        return false
+    }
+    let next = whole.byte(of.len())
+    next == 0x5C || next == 0x2F
+}
+
+// What an agent does with a virtual machine.
+@derive(Eq)
+pub struct Usage {
+    pub name: str = "",
+    pub what: str = "",
+    // When it was last seen.
+    pub at: u64 = 0,
+    // When it last changed something or used the mouse.
+    pub acted: Option<u64> = .None,
+    // The user wants to be alone with it.
+    pub taken: bool = false,
+}
+
+// What the app knows while it runs: what the user allowed until it closes, which questions are open,
+// which were refused, and who is using which machine.
+@derive(Eq)
+pub struct Agents {
+    pub session: Rules = Rules {},
+    pub open: Vec<Right> = [],
+    pub refused: Vec<(Right, u64)> = [],
+    pub usage: Vec<(u64, Usage)> = [],
+}
+
+pub fn Agents.new() -> Agents {
+    Agents {}
+}
+
+priv fn Agents.find(a: Agents, id: u64) -> Option<Usage> {
+    let at: u64 = 0
+    while at < a.usage.len() {
+        if a.usage[at].0 == id {
+            return .Some(a.usage[at].1.clone())
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn Agents.slot(mut a: Agents, id: u64) -> u64 {
+    let at: u64 = 0
+    while at < a.usage.len() {
+        if a.usage[at].0 == id {
+            return at
+        }
+        at += 1
+    }
+    a.usage.push((id, Usage {}))
+    a.usage.len() - 1
+}
+
+// The agent that is at work in a virtual machine, or that waits for the user to give it back.
+pub fn Agents.usage_of(a: Agents, id: u64, now: u64) -> Option<Usage> {
+    match a.find(id) {
+        .Some(usage) => {
+            let age = std.u64.saturating_sub(now, usage.at)
+            if usage_visible(usage.taken, age) { .Some(usage) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+// Whether an agent is using mouse and keyboard, so that a pointer that merely passes by would
+// disturb it.
+pub fn Agents.acting(a: Agents, id: u64, now: u64) -> bool {
+    match a.find(id) {
+        .Some(usage) => {
+            let age: Option<u64> = match usage.acted {
+                .Some(acted) => .Some(std.u64.saturating_sub(now, acted)),
+                .None => .None,
+            }
+            agent_acting(usage.taken, age)
+        },
+        .None => false,
+    }
+}
+
+// When an agent last did something.
+pub fn Agents.last_use(a: Agents) -> Option<u64> {
+    let newest: Option<u64> = .None
+    let at: u64 = 0
+    while at < a.usage.len() {
+        let seen = a.usage[at].1.at
+        newest = match newest {
+            .Some(before) => .Some(std.num.max(before, seen)),
+            .None => .Some(seen),
+        }
+        at += 1
+    }
+    newest
+}
+
+// Keeps agents from touching a virtual machine, or lets them continue.
+pub fn Agents.take(mut a: Agents, id: u64, taken: bool, now: u64) {
+    let at = a.slot(id)
+    a.usage[at].1.taken = taken
+    a.usage[at].1.at = now
+}
+
+// The user has changed the rules, which makes earlier answers void.
+pub fn Agents.start_over(mut a: Agents) {
+    a.session = Rules {}
+    a.refused.clear()
+    a.open.clear()
+}
+
+// Keeps a record next to the virtual machine: one line for what an agent says it did, without any
+// of its control characters.
+pub fn log_line(when: str, caller: str, what: str) -> str {
+    let entry = "$caller: $what"
+    let clean = ""
+    let at: u64 = 0
+    while at < entry.len() {
+        let cp = std.text.scalar_at(entry, at)
+        at += std.text.scalar_len(entry.byte(at))
+        if cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) {
+            clean.push(" ")
+        } else {
+            clean.push(std.text.from_scalar(cp))
+        }
+    }
+    "$when  $clean\n"
+}
+
+// What an agent gets when the user has taken the machine over.
+pub fn taken_detail(vm_name: str) -> str {
+    let shown = if vm_name.is_empty() { "a virtual machine" } else { vm_name }
+    "The user has taken control of '$shown' for now. You can look at it, but not change anything until they hand it back. Ask them, or try again later."
+}
+
+pub fn socket(data_dir: str) -> str {
+    std.path.join(std.path.join(data_dir, SOCKET_FOLDER), SOCKET_NAME)
+}
+
+// Whether waiting for the socket is still worth it.
+pub fn may_retry(elapsed_ms: u64) -> bool {
+    elapsed_ms <= SOCKET_WAIT_MS
+}
+
+// The question that is asked before something is allowed for the first time. A delete is only ever
+// allowed once.
+@derive(Eq)
+pub struct Question {
+    pub title: str = "",
+    pub detail: str = "",
+    pub buttons: Vec<str> = [],
+    pub default: u64 = 0,
+    pub once: bool = false,
+}
+
+pub fn question(right: Right, name: str, vm_name: str) -> Question {
+    let shown = if vm_name.is_empty() { "this virtual machine" } else { vm_name.clone() }
+    let (title, detail) = match right.clone() {
+        .Operate(_) => (
+            "Let $name use '$shown'?",
+            "It can see the screen, use mouse and keyboard, run programs, exchange files with the guest, and change the settings, power and snapshots of this virtual machine.",
+        ),
+        .Hardware(_) => (
+            "Let $name reach below the operating system of '$shown'?",
+            "It can also read and change the processors, the memory, the devices and the firmware of this virtual machine, which nothing in the guest can prevent or notice. This computer itself stays out of its reach.",
+        ),
+        .Delete(_) => (
+            "Let $name delete '$shown'?",
+            "The virtual machine is deleted with its disks and snapshots, and cannot be recovered.",
+        ),
+        .Create => (
+            "Let $name create virtual machines?",
+            "They take up space on this computer. An agent may use what it has created without asking again.",
+        ),
+        .Files { path, write, folder } => {
+            let verb = if write { "write" } else { "read" }
+            let title = "Let $name $verb files on this computer?"
+            (title.clone(), file_detail(path, write, folder))
+        },
+    }
+    let once = match right {
+        .Delete(_) => true,
+        _ => false,
+    }
+    let buttons = if once {
+        ["Delete", "Don't Allow"].to_vec()
+    } else {
+        ["Always Allow", "Until EmuPilot Workstation Closes", "Don't Allow"].to_vec()
+    }
+    let default = buttons.len() - 1
+    let detail = "$detail\n\nAn AI agent asks for this through the control interface of EmuPilot Workstation."
+    Question { title: title, detail: detail, buttons: buttons, default: default, once: once }
+}
+
+priv fn file_detail(path: str, write: bool, folder: bool) -> str {
+    let shown = folded(path)
+    let what = match (write, folder) {
+        (true, true) => "It can create, change and replace everything in this folder:",
+        (true, false) => "It can create, change and replace this:",
+        (false, true) => "It can read everything in this folder:",
+        (false, false) => "It can read this file:",
+    }
+    "$what\n\n$shown"
+}
+
+// What the user answered.
+@derive(Copy, Eq)
+pub enum Answer {
+    Always,
+    ForNow,
+    No,
+    // Nobody was asked because an earlier answer already covered this.
+    Decided,
+}
+
+pub fn answer(q: Question, chosen: Option<u64>) -> Answer {
+    match chosen {
+        .Some(0) if q.once => .ForNow,
+        .Some(0) => .Always,
+        .Some(1) if !q.once => .ForNow,
+        _ => .No,
+    }
+}
+
+// How far a request for permission got.
+@derive(Copy, Eq)
+pub enum Waiting {
+    // The agent may go on.
+    Allowed,
+    // The user has decided that agents may not do this at all.
+    Denied,
+    // The user said no a moment ago.
+    Refused,
+    // The question is open now.
+    Asking,
+    // The question is still open and the agent may wait.
+    Holding,
+    // Nobody answered in time.
+    Impatient,
+}
+
+// One round of allow(): where a request for permission stands. Rust waits on a condition variable
+// until the user answers or the patience is over; this returns what that wait would find.
+pub fn Agents.allow(mut a: Agents, right: Right, rules: Rules, now: u64, deadline: u64) -> Waiting {
+    match rules.decide(right) {
+        .Allow => return .Allowed,
+        .Deny => return .Denied,
+        .Ask => {},
+    }
+    if a.session.decide(right) == .Allow {
+        return .Allowed
+    }
+    // What came in while the user was refusing something does not lead to another question.
+    let kept = Vec.new<(Right, u64)>()
+    let at: u64 = 0
+    while at < a.refused.len() {
+        let entry = a.refused[at].clone()
+        if std.u64.saturating_sub(now, entry.1) < AGENT_REFUSAL_MS {
+            kept.push(move entry)
+        }
+        at += 1
+    }
+    a.refused = kept
+    let at: u64 = 0
+    while at < a.refused.len() {
+        if a.refused[at].0 == right {
+            return .Refused
+        }
+        at += 1
+    }
+    if !a.open.contains(right.clone()) {
+        a.open.push(right.clone())
+        return .Asking
+    }
+    if std.u64.saturating_sub(deadline, now) == 0 {
+        return .Impatient
+    }
+    .Holding
+}
+
+// What the answer does to the state. A remembered answer is written to the preferences by the
+// caller; this keeps the answers of this run in step.
+pub fn Agents.answered(mut a: Agents, right: Right, answer: Answer, permission: Permission, now: u64) {
+    match answer {
+        .Always => a.session.remember(right, permission),
+        .ForNow => a.session.remember(right, .Allow),
+        .No => a.refused.push((right.clone(), now)),
+        .Decided => {},
+    }
+    let kept = Vec.new<Right>()
+    let at: u64 = 0
+    while at < a.open.len() {
+        let entry = a.open[at].clone()
+        if entry != right {
+            kept.push(move entry)
+        }
+        at += 1
+    }
+    a.open = kept
+}
+
+// Shows what an agent is doing with a virtual machine and records it. Returns the message the agent
+// gets instead when the user has taken the machine over.
+pub fn Agents.notice(mut a: Agents, id: u64, vm_name: str, caller: str, what: str, acts: bool, now: u64) -> Option<str> {
+    let known = a.find(id)
+    let taken = match known.clone() {
+        .Some(usage) => usage.taken,
+        .None => false,
+    }
+    if acts && taken {
+        return .Some(taken_detail(vm_name))
+    }
+    let acted: Option<u64> = if acts {
+        .Some(now)
+    } else {
+        match known {
+            .Some(usage) => usage.acted,
+            .None => .None,
+        }
+    }
+    let at = a.slot(id)
+    a.usage[at].1 = Usage { name: caller.clone(), what: what.clone(), at: now, acted: acted, taken: taken }
+    .None
+}
+
+// A machine where everything is allowed, for the CLI and the tests.
+pub fn sample_rules() -> Rules {
+    Rules {
+        enabled: true,
+        operate: .Allow,
+        hardware: .Ask,
+        create: .Ask,
+        delete: .Deny,
+        machines: [(4, Grant { operate: .Some(.Allow), hardware: .Some(.Allow), delete: .None })],
+        folders: [Folder { path: "C:\\Users\\me\\Documents", write: true }],
+    }
+}
+
+pub fn sample_agents() -> Agents {
+    Agents.new()
+}
+
+pub fn agents_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let now = std.num.parse_u64(std.text.trim(word ?? "")) ?? 5_000u64
+    let rules = sample_rules()
+    let decide = rules.decide(.Operate(4)) == .Allow
+        && rules.decide(.Operate(9)) == .Allow
+        && rules.decide(.Hardware(4)) == .Allow
+        && rules.decide(.Hardware(9)) == .Ask
+        && rules.decide(.Delete(4)) == .Deny
+        && rules.decide(.Create) == .Ask
+        && rules.decide(.Files { path: "C:\\Users\\me\\Documents\\a.txt", write: true, folder: false }) == .Allow
+        && rules.decide(.Files { path: "C:\\Windows\\a.txt", write: false, folder: false }) == .Ask
+    let off = Rules { enabled: false, ..rules.clone() }
+    let hidden = off.decide(.Operate(4)) == .Deny
+    let mut_rules = Rules.new()
+    mut_rules.remember(.Create, .Allow)
+    mut_rules.remember(.Operate(7), .Allow)
+    mut_rules.remember(.Hardware(7), .Allow)
+    mut_rules.remember(.Delete(7), .Deny)
+    mut_rules.remember(.Files { path: "C:\\data", write: true, folder: true }, .Allow)
+    let remembered = mut_rules.decide(.Create) == .Allow
+        && mut_rules.operate_of(7) == .Allow
+        && mut_rules.hardware_of(7) == .Allow
+        && mut_rules.delete_of(7) == .Deny
+        && mut_rules.decide(.Files { path: "C:\\data\\a\\b.txt", write: true, folder: false }) == .Allow
+        && mut_rules.decide(.Files { path: "C:\\data2\\b.txt", write: true, folder: false }) == .Ask
+    mut_rules.adopt(8)
+    let adopted = mut_rules.operate_of(8) == .Allow && mut_rules.delete_of(8) == .Allow
+    let paths = contains("C:\\Users\\Me", "c:\\users\\me\\a.txt")
+        && contains("C:\\Users\\Me\\", "C:\\Users\\Me")
+        && !contains("C:\\Users\\Me", "C:\\Users\\Me2\\a.txt")
+        && !contains("C:\\Users\\Me", "C:\\Users")
+    let question_ask = question(.Operate(4), "Claude", "Windows 11")
+    let question_ok = question_ask.title == "Let Claude use 'Windows 11'?"
+        && question_ask.buttons.len() == 3
+        && question_ask.default == 2
+        && !question_ask.once
+    let question_delete = question(.Delete(4), "Claude", "Windows 11")
+    let delete_ok = question_delete.once
+        && question_delete.buttons == ["Delete", "Don't Allow"]
+        && question_delete.default == 1
+    let answers = answer(question_ask, .Some(0)) == .Always
+        && answer(question_ask, .Some(1)) == .ForNow
+        && answer(question_ask, .Some(2)) == .No
+        && answer(question_ask, .None) == .No
+        && answer(question_delete, .Some(0)) == .ForNow
+        && answer(question_delete, .Some(1)) == .No
+    let files = question(.Files { path: "C:\\a\\b.txt", write: false, folder: false }, "Claude", "Windows 11")
+    let files_ok = files.title == "Let Claude read files on this computer?"
+        && files.detail.contains("It can read this file:")
+
+    let agents = Agents.new()
+    let labels = Permission.label(.Allow) == "Allow"
+        && Permission.label(.Ask) == "Ask me"
+        && Permission.label(.Deny) == "Do not allow"
+    agents.take(4, true, now)
+    let visible = match agents.usage_of(4, now) {
+        .Some(usage) => usage.taken,
+        .None => false,
+    }
+    // A machine the user has taken stays visible however long ago it was seen.
+    let quiet = agents.usage_of(4, now + AGENT_PRESENCE_MS).is_some()
+    agents.take(4, false, now)
+    let gone = agents.usage_of(4, now + AGENT_PRESENCE_MS).is_none()
+    agents.take(4, true, now)
+    let blocking = agents.notice(4, "Windows 11", "Claude", "typing", true, now) == .Some(taken_detail("Windows 11"))
+    let looking = agents.notice(4, "Windows 11", "Claude", "looking", false, now) == .None
+    agents.take(4, false, now)
+    let acting = agents.notice(4, "Windows 11", "Claude", "clicking", true, now) == .None && agents.acting(4, now)
+    let rested = !agents.acting(4, now + AGENT_ACTING_MS)
+    let newest = agents.last_use() == .Some(now)
+    let logged = log_line("2026-12-30 10:00:00", "Claude", "typed\x07 a line\nsecond")
+    let log_ok = logged == "2026-12-30 10:00:00  Claude: typed  a line second\n"
+        && !log_rollover(LONGEST_LOG) && log_rollover(LONGEST_LOG + 1)
+
+    let rules = Rules { create: .Ask, ..Rules.new() }
+    let allow = sample_agents()
+    let first = allow.allow(.Create, rules, now, now + AGENT_PATIENCE_MS)
+    let held = allow.allow(.Create, rules, now, now + AGENT_PATIENCE_MS)
+    let late = allow.allow(.Create, rules, now + AGENT_PATIENCE_MS, now + AGENT_PATIENCE_MS)
+    allow.answered(.Create, .No, .Allow, now)
+    let refused = allow.allow(.Create, rules, now + 1000, now + AGENT_PATIENCE_MS)
+    let expired = allow.allow(.Create, rules, now + AGENT_REFUSAL_MS + 1000, now + AGENT_PATIENCE_MS)
+    allow.answered(.Create, .Always, .Allow, now)
+    let allowed = allow.allow(.Create, rules, now + AGENT_REFUSAL_MS + 2000, now + AGENT_PATIENCE_MS)
+    let denying = Rules { create: .Deny, ..Rules.new() }
+    let denied = allow.allow(.Create, denying, now, now + AGENT_PATIENCE_MS) == .Denied
+    let flow = first == .Asking
+        && held == .Holding
+        && late == .Impatient
+        && refused == .Refused
+        && expired == .Asking
+        && allowed == .Allowed
+        && denied
+    allow.start_over()
+    let cleared = allow.refused.is_empty() && allow.open.is_empty()
+
+    let messages = DENIED.contains("may not do that")
+        && REFUSED_ALREADY.contains("Do not try again")
+        && UNANSWERED.contains("not answered yet")
+        && DRIVERS_MISSING.contains("850 MB")
+    let taken = taken_detail("Windows 11")
+    let taken_ok = taken.contains("Windows 11") && taken.contains("hand it back")
+    let socket_ok = socket("C:\\data").ends_with("agents.sock") && may_retry(30_000) && !may_retry(30_001)
+    let head = "agents:decide=${bit(decide)} hidden=${bit(hidden)} remembered=${bit(remembered)} adopted=${bit(adopted)} paths=${bit(paths)}"
+    let mid = "question=${bit(question_ok)} delete=${bit(delete_ok)} answers=${bit(answers)} files=${bit(files_ok)}"
+    let state = "labels=${bit(labels)} visible=${bit(visible)} quiet=${bit(quiet)} gone=${bit(gone)} blocking=${bit(blocking)} looking=${bit(looking)} acting=${bit(acting)} rested=${bit(rested)} newest=${bit(newest)}"
+    let log = "log=${bit(log_ok)} flow=${bit(flow)} cleared=${bit(cleared)} taken=${bit(taken_ok)} socket=${bit(socket_ok)} messages=${bit(messages)}"
+    let files = "$LOG $OLD_LOG poll=$SOCKET_POLL_MS wait=$SOCKET_WAIT_MS patience=$AGENT_PATIENCE_MS refusal=$AGENT_REFUSAL_MS"
+    std.sys.Stdio.write_out("$head $mid $state $log records=$files\n")?
+}
+
+test "the enabled flag and the machine grants decide a right" {
+    let rules = sample_rules()
+    assert rules.decide(.Operate(4)) == .Allow
+    assert rules.decide(.Operate(9)) == .Allow
+    assert rules.decide(.Hardware(4)) == .Allow
+    assert rules.decide(.Hardware(9)) == .Ask
+    assert rules.decide(.Delete(4)) == .Deny
+    assert rules.decide(.Create) == .Ask
+    assert rules.decide(.Files { path: "C:\\Users\\me\\Documents\\a.txt", write: false, folder: false }) == .Allow
+    assert rules.decide(.Files { path: "C:\\Windows\\a.txt", write: false, folder: false }) == .Ask
+    // Nobody gets below a system they may not even look at.
+    let denied = Rules { operate: .Deny, ..rules.clone() }
+    assert denied.decide(.Hardware(9)) == .Deny
+    assert denied.decide(.Delete(9)) == .Deny
+    let off = Rules { enabled: false, ..rules.clone() }
+    assert off.decide(.Create) == .Deny
+    assert off.decide(.Operate(4)) == .Deny
+}
+
+test "a decision about one machine does not change the others" {
+    let rules = Rules.new()
+    assert rules.operate_of(1) == .Ask
+    rules.remember(.Operate(1), .Allow)
+    assert rules.operate_of(1) == .Allow
+    assert rules.operate_of(2) == .Ask
+    // Allowing the hardware of a machine allows looking at it as well.
+    rules.remember(.Hardware(2), .Allow)
+    assert rules.operate_of(2) == .Allow && rules.hardware_of(2) == .Allow
+    rules.remember(.Delete(1), .Deny)
+    assert rules.delete_of(1) == .Deny
+    rules.remember(.Create, .Allow)
+    assert rules.decide(.Create) == .Allow
+    rules.adopt(3)
+    assert rules.operate_of(3) == .Allow && rules.delete_of(3) == .Allow && rules.hardware_of(3) == .Ask
+    assert Permission.label(.Deny) == "Do not allow"
+    assert Permission.label(.Ask) == "Ask me"
+    assert Permission.label(.Allow) == "Allow"
+}
+
+test "a folder covers what lies in it" {
+    assert contains("C:\\Users\\Me", "C:\\Users\\Me\\a.txt")
+    assert contains("C:\\Users\\Me", "C:\\Users\\Me")
+    assert contains("C:\\Users\\Me\\", "C:\\Users\\Me")
+    assert contains("C:\\Users\\Me", "c:\\users\\me\\a.txt")
+    assert contains("/home/me", "/home/me/a.txt")
+    assert !contains("C:\\Users\\Me", "C:\\Users\\Me2\\a.txt")
+    assert !contains("C:\\Users\\Me", "C:\\Users")
+    assert !contains("C:\\Users\\Me", "D:\\Users\\Me\\a.txt")
+    assert !contains("", "C:\\a")
+}
+
+test "a folder is given up when a narrower one covers it" {
+    let rules = Rules.new()
+    rules.remember(.Files { path: "C:\\a", write: true, folder: true }, .Allow)
+    assert rules.decide(.Files { path: "C:\\a\\b\\c.txt", write: true, folder: false }) == .Allow
+    // A folder that may be written to is not covered by a file in it.
+    rules.remember(.Files { path: "C:\\a\\b.txt", write: false, folder: false }, .Allow)
+    assert rules.folders.len() == 2
+    // A folder that may only be read is taken away by the same folder with writing.
+    let rules = Rules.new()
+    rules.remember(.Files { path: "C:\\a", write: false, folder: true }, .Allow)
+    assert rules.decide(.Files { path: "C:\\a\\b.txt", write: true, folder: false }) == .Ask
+    rules.remember(.Files { path: "C:\\a", write: true, folder: true }, .Allow)
+    assert rules.folders.len() == 1
+    assert rules.folders[0].write
+}
+
+test "the question names the machine and offers the buttons of the app" {
+    let operate = question(.Operate(4), "Claude", "Windows 11")
+    assert operate.title == "Let Claude use 'Windows 11'?"
+    assert operate.buttons == ["Always Allow", "Until EmuPilot Workstation Closes", "Don't Allow"]
+    assert operate.default == 2
+    assert !operate.once
+    assert operate.detail.contains("AI agent asks for this")
+    let hardware = question(.Hardware(4), "Claude", "Windows 11")
+    assert hardware.title == "Let Claude reach below the operating system of 'Windows 11'?"
+    assert hardware.detail.contains("nothing in the guest can prevent")
+    let delete = question(.Delete(4), "Claude", "Windows 11")
+    assert delete.title == "Let Claude delete 'Windows 11'?"
+    assert delete.buttons == ["Delete", "Don't Allow"]
+    assert delete.default == 1
+    assert delete.once
+    let create = question(.Create, "Claude", "")
+    assert create.title == "Let Claude create virtual machines?"
+    assert answer(operate, .Some(0)) == .Always
+    assert answer(operate, .Some(1)) == .ForNow
+    assert answer(operate, .Some(2)) == .No
+    assert answer(operate, .None) == .No
+    // A delete is never allowed for good.
+    assert answer(delete, .Some(0)) == .ForNow
+    assert answer(delete, .Some(1)) == .No
+}
+
+test "a request waits, is refused and times out the way the app does" {
+    let rules = Rules { create: .Ask, ..Rules.new() }
+    let agents = Agents.new()
+    assert agents.allow(.Create, rules, 0, AGENT_PATIENCE_MS) == .Asking
+    assert agents.open.len() == 1
+    assert agents.allow(.Create, rules, 10, AGENT_PATIENCE_MS) == .Holding
+    assert agents.allow(.Create, rules, AGENT_PATIENCE_MS, AGENT_PATIENCE_MS) == .Impatient
+    agents.answered(.Create, .No, .Allow, 100)
+    assert agents.refused.len() == 1
+    assert agents.open.is_empty()
+    // A refusal counts for twenty seconds.
+    assert agents.allow(.Create, rules, 100 + AGENT_REFUSAL_MS - 1, AGENT_PATIENCE_MS) == .Refused
+    // Afterwards it is forgotten and the question can be asked again.
+    assert agents.allow(.Create, rules, 100 + AGENT_REFUSAL_MS, AGENT_PATIENCE_MS) == .Asking
+    agents.answered(.Create, .ForNow, .Allow, 200)
+    assert agents.session.decide(.Create) == .Allow
+    assert agents.allow(.Create, rules, 200, AGENT_PATIENCE_MS) == .Allowed
+    // A decision in the preferences is answered without a question.
+    let allowed = Rules { create: .Allow, ..Rules.new() }
+    let agents = Agents.new()
+    assert agents.allow(.Create, allowed, 0, AGENT_PATIENCE_MS) == .Allowed
+    let denying = Rules { create: .Deny, ..Rules.new() }
+    assert agents.allow(.Create, denying, 0, AGENT_PATIENCE_MS) == .Denied
+}
+
+test "changing the rules throws earlier answers away" {
+    let rules = Rules { create: .Ask, ..Rules.new() }
+    let agents = Agents.new()
+    agents.allow(.Create, rules, 0, AGENT_PATIENCE_MS)
+    agents.answered(.Create, .No, .Allow, 0)
+    assert !agents.refused.is_empty()
+    agents.start_over()
+    assert agents.refused.is_empty() && agents.open.is_empty()
+    assert agents.session.decide(.Create) == .Ask
+    // An answer of Always is kept in the session as well, until the app closes.
+    agents.answered(.Create, .Always, .Allow, 0)
+    assert agents.session.decide(.Create) == .Allow
+}
+
+test "a machine that is taken over may be looked at but not changed" {
+    let agents = Agents.new()
+    assert agents.notice(4, "Windows 11", "Claude", "typing", true, 1000).is_none()
+    assert agents.last_use() == .Some(1000)
+    assert agents.usage_of(4, 1000) is .Some(u) && u.taken == false
+    assert agents.acting(4, 1000)
+    agents.take(4, true, 1000)
+    let taken = agents.usage_of(4, 1000) is .Some(u) && u.taken
+    assert taken
+    // Changing something is refused while the user has it, looking is not.
+    assert agents.notice(4, "Windows 11", "Claude", "typing", true, 2000) == .Some(taken_detail("Windows 11"))
+    assert agents.notice(4, "Windows 11", "Claude", "looking", false, 2000).is_none()
+    // While the user has the machine it stays visible however long ago it was seen.
+    assert agents.usage_of(4, 1000 + AGENT_PRESENCE_MS + 1).is_some()
+    agents.take(4, false, 1000)
+    assert agents.usage_of(4, 1000 + AGENT_PRESENCE_MS - 1).is_some()
+    assert agents.usage_of(4, 1000 + AGENT_PRESENCE_MS).is_none()
+    assert taken_detail("Windows 11").contains("Windows 11")
+    assert taken_detail("").contains("a virtual machine")
+}
+
+test "the log has one line per action without control characters" {
+    let line = log_line("[time]", "Claude", "typed\x07 a line")
+    assert line == "[time]  Claude: typed  a line\n"
+    let line = log_line("[time]", "Claude", "a\nb\tc\r")
+    assert line == "[time]  Claude: a b c \n"
+    let line = log_line("[time]", "Claude", "plain")
+    assert line == "[time]  Claude: plain\n"
+    // The record rolls over once it is longer than a megabyte.
+    assert !log_rollover(LONGEST_LOG)
+    assert log_rollover(LONGEST_LOG + 1)
+    assert LOG == "agents.log" && OLD_LOG == "agents-previous.log"
+}
+
+test "the socket is where the app listens" {
+    assert socket("C:\\data").ends_with("agents.sock")
+    assert socket("data").starts_with("data")
+    assert may_retry(0) && may_retry(SOCKET_WAIT_MS)
+    assert !may_retry(SOCKET_WAIT_MS + 1)
+    assert SOCKET_POLL_MS == 100
+}

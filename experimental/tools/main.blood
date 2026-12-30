@@ -7,4 +7,17 @@ pub fn main() {
     outbox.send(GuestMessage.Windows { active: 1 }, Vec.new<u8>())
     let _ = outbox.next()
     let _ = windows(1)
+    let transfers = Transfers {}
+    let _ = transfer_start(mut transfers, 1, "note.txt", 4)
+    let _ = transfer_write(mut transfers, 1, 4)
+    let _ = transfer_end(mut transfers, 1)
+    let _ = unique_candidate("note.txt", 2)
+    let fetches = Fetches {}
+    let req = fetch_begin(mut fetches, 1, 0, 0, 64)
+    let _ = fetch_finish(mut fetches, req)
+    fetch_abandon(mut fetches)
+    let _ = app_is_packaged(PACKAGED_PREFIX)
+    let _ = app_list_normalize([GuestApp { name: "Notepad", folder: "", path: "notepad.lnk" }])
+    let _ = PASTE_PATIENCE_NS
+    let _ = APP_ICON_SIZE
 }

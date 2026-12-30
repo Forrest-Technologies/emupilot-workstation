@@ -25,23 +25,39 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.I
         return
     }
     if mode == "--filter" {
-        // The seccomp program of the space: whom it reports, and what stays unseen.
         filter_cli(std.sys.Env.arg(1))?
         return
     }
     if mode == "--images" {
-        // Where the root file system comes from: an image, a link or an archive on the device.
         images_cli(std.sys.Env.arg(1))?
         return
     }
     if mode == "--pace" {
-        // The processors that follow the space, and the moments of the duty cycle.
         pace_cli(std.sys.Env.arg(1))?
         return
     }
     if mode == "--power" {
-        // The word and the proofs between the app and the service with the rights of adb.
         power_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--calls" {
+        calls_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--unpack" {
+        unpack_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--load" {
+        load_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--trace" {
+        trace_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--space" {
+        space_cli(std.sys.Env.arg(1))?
         return
     }
     let ids = Ids.all(0)

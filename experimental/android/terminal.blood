@@ -1,0 +1,1600 @@
+namespace android
+
+// A terminal: what programs wrote to it, as it looks, and what somebody types for them.
+// Mirrors the portable VT100/ANSI state machine and selection/render model of
+// crates/android/src/terminal.rs. Rust delegates the parser/grid to alacritty_terminal and
+// the event loop to threads/channels; this module implements the same observable behavior
+// in pure Blood with a small synchronized-screen emulator.
+//
+// Android/Surface hooks (documented, not linked here):
+// - Terminal::connect(): spawns reader/writer threads over the PTY/serial file descriptors;
+//   callers feed bytes from that socket into `feed` and drain `take_typed` to write back.
+// - Terminal.draw(): Rust calls a callback for every visible cell so the Android canvas can
+//   paint it; this port keeps the same Cell/Spot callback contract.
+// - changes() / sync_timeout(): Rust tracks a render generation and a parser synchronous
+//   update timeout; this port bumps `changes` on every mutation and ignores the timer.
+// - Terminal::take_copied(): the Android clipboard is written from the decoded OSC 52 text.
+
+// The sixteen colours of a terminal.
+priv const PALETTE: [u32; 16] = [
+    0x1d2230, 0xe5626f, 0x7ad69a, 0xe6c56f, 0x6ea8f2, 0xc38df0, 0x5ed3d1, 0xc9d3e2,
+    0x56617a, 0xff8a94, 0x9df0b7, 0xffe08f, 0x94c2ff, 0xdcb1ff, 0x8beeea, 0xffffff,
+]
+pub const PAPER: u32 = 0x0b0e14
+priv const INK: u32 = 0xc9d3e2
+priv const CURSOR: u32 = 0x68e6c0
+priv const CHOSEN: u32 = 0x2f4a6d
+// How many earlier lines are kept.
+priv const HISTORY: u64 = 10000
+// Where a word ends. A colon does not end one, so that a link is chosen as a whole.
+priv const ENDS: str = ",│`|\"' ()[]{}<>\t"
+
+// Cell flags.
+priv const FLAG_BOLD: u32 = 1
+priv const FLAG_DIM: u32 = 2
+priv const FLAG_UNDERLINE: u32 = 4
+priv const FLAG_INVERSE: u32 = 8
+priv const FLAG_STRIKE: u32 = 16
+priv const FLAG_HIDDEN: u32 = 32
+priv const FLAG_WIDE: u32 = 64
+priv const FLAG_SPACER: u32 = 128
+
+// Mode bits.
+priv const MODE_APP_CURSOR: u32 = 1
+priv const MODE_MOUSE_CLICK: u32 = 2
+priv const MODE_MOUSE_DRAG: u32 = 4
+priv const MODE_MOUSE_MOTION: u32 = 8
+priv const MODE_MOUSE_MASK: u32 = 2 | 4 | 8
+priv const MODE_SGR_MOUSE: u32 = 16
+priv const MODE_BRACKETED_PASTE: u32 = 32
+priv const MODE_ALT_SCREEN: u32 = 64
+priv const MODE_CURSOR_HIDDEN: u32 = 128
+
+// Parser states.
+priv const S_GROUND: u32 = 0
+priv const S_ESC: u32 = 1
+priv const S_CSI: u32 = 2
+priv const S_OSC: u32 = 3
+priv const S_OSC_ESC: u32 = 4
+priv const S_CHARSET_G0: u32 = 5
+priv const S_CHARSET_SKIP: u32 = 6
+
+// A place in what is shown, from the corner at the top left.
+@derive(Copy, Eq)
+pub struct Spot {
+    pub row: u64 = 0,
+    pub column: u64 = 0,
+}
+
+// One character as it is drawn.
+@derive(Copy, Eq)
+pub struct Cell {
+    pub at: Spot = Spot {},
+    pub sign: u32 = 32,
+    pub ink: u32 = 0,
+    pub paper: u32 = 0,
+    pub underline: bool = false,
+    pub strike: bool = false,
+    // It takes the place of two.
+    pub wide: bool = false,
+}
+
+// What programs want to know about keys, fingers and pasted text.
+@derive(Copy, Eq)
+pub struct Mode {
+    bits: u32 = 0,
+}
+
+pub fn Mode.has_own_arrows(m: Mode) -> bool {
+    (m.bits & MODE_APP_CURSOR) != 0
+}
+
+pub fn Mode.wants_clicks(m: Mode) -> bool {
+    (m.bits & MODE_MOUSE_MASK) != 0
+}
+
+pub fn Mode.is_full_screen(m: Mode) -> bool {
+    (m.bits & MODE_ALT_SCREEN) != 0
+}
+
+pub fn Mode.bracketed_paste(m: Mode) -> bool {
+    (m.bits & MODE_BRACKETED_PASTE) != 0
+}
+
+// Which way something moves.
+@derive(Copy, Eq)
+pub enum Way {
+    Up,
+    Down,
+}
+
+@derive(Copy, Eq)
+priv enum Color {
+    Default,
+    Indexed { index: u32 },
+    Rgb { rgb: u32 },
+}
+
+@derive(Copy, Eq)
+priv struct Slot {
+    ch: u32 = 32,
+    fg: Color = .Default,
+    bg: Color = .Default,
+    flags: u32 = 0,
+}
+
+priv struct Line {
+    cells: Vec<Slot> = [],
+    wrapped: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum SelectKind {
+    Semantic,
+    Lines,
+}
+
+@derive(Copy, Eq)
+priv struct Selection {
+    kind: SelectKind = .Semantic,
+    start: Spot = Spot {},
+    end: Spot = Spot {},
+}
+
+pub struct Terminal {
+    rows: u64 = 1,
+    columns: u64 = 2,
+    history: Vec<Line> = [],
+    screen: Vec<Line> = [],
+    saved_screen: Vec<Line> = [],
+    saved_cursor_row: u64 = 0,
+    saved_cursor_col: u64 = 0,
+    cursor_row: u64 = 0,
+    cursor_col: u64 = 0,
+    pending_wrap: bool = false,
+    display_offset: u64 = 0,
+    bits: u32 = 0,
+    title: str = "",
+    copied: Option<str> = .None,
+    typed: Vec<u8> = [],
+    changes: u32 = 0,
+    state: u32 = S_GROUND,
+    csi_params: Vec<u32> = [],
+    csi_number: u64 = 0,
+    csi_have: bool = false,
+    csi_private: u8 = 0,
+    osc: Vec<u8> = [],
+    dec_special: bool = false,
+    last_printed: u32 = 0,
+    attr_fg: Color = .Default,
+    attr_bg: Color = .Default,
+    attr_flags: u32 = 0,
+    selection: Option<Selection> = .None,
+}
+
+// The colour with this number, as long as no program changed it.
+priv fn cube_level(v: u64) -> u32 {
+    if v == 0 { 0 } else { (55 + v * 40).to_u32() }
+}
+
+priv fn usual_color(index: u64) -> u32 {
+    if index < 16 {
+        return PALETTE[index]
+    }
+    if index <= 231 {
+        let idx = index - 16
+        return (cube_level(idx / 36) << 16) | (cube_level(idx / 6 % 6) << 8) | cube_level(idx % 6)
+    }
+    let capped = if index > 255 { 255 } else { index }
+    (8 + (capped - 232) * 10).to_u32() * 0x010101
+}
+
+priv fn faded_part(color: u32, shift: u32) -> u32 {
+    let value = (color >> shift) & 0xff
+    (value * 2 / 3) << shift
+}
+
+priv fn faded(color: u32) -> u32 {
+    // Two thirds of each part.
+    faded_part(color, 16) | faded_part(color, 8) | faded_part(color, 0)
+}
+
+priv fn default_slot() -> Slot {
+    Slot { ch: 32, fg: .Default, bg: .Default, flags: 0 }
+}
+
+priv fn blank_line(columns: u64) -> Line {
+    let cells = Vec.with_capacity<Slot>(columns)
+    for _ in 0..columns { cells.push(default_slot()) }
+    Line { cells: cells, wrapped: false }
+}
+
+priv fn scalar_width(c: u32) -> u64 {
+    // CJK, Hangul, full-width forms, and wide emoji take two cells. This covers the
+    // representative wide signs in the terminal's behavior tests.
+    if c >= 0x1100 && (c <= 0x115f || c == 0x2329 || c == 0x232a ||
+        (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) ||
+        (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe6f) ||
+        (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) ||
+        (c >= 0x1f300 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd)) {
+        return 2
+    }
+    1
+}
+
+priv fn is_end(c: u32) -> bool {
+    if c == 32 || c == 9 { return true }
+    let text = std.text.from_scalar(c)
+    if text.len() != 1 { return true }
+    let b = text.byte(0)
+    match b {
+        44 => true, // ,
+        124 => true, // |
+        96 => true, // `
+        34 => true, // "
+        39 => true, // '
+        40 | 41 | 91 | 93 | 123 | 125 | 60 | 62 => true, // ()[]{}<>
+        _ => ENDS.contains(text),
+    }
+}
+
+// Decodes one UTF-8 scalar from [u8] at `at`. Invalid bytes become U+FFFD and consume one.
+priv fn decode_utf8(bytes: [u8], at: u64) -> (u32, u64) {
+    let lead = bytes[at]
+    if lead < 0x80 { return (lead.to_u32(), 1) }
+    let need: u64 = if lead >= 0xc2 && lead <= 0xdf { 2 }
+        else if lead >= 0xe0 && lead <= 0xef { 3 }
+        else if lead >= 0xf0 && lead <= 0xf4 { 4 }
+        else { return (0xfffd, 1) }
+    if at + need > bytes.len() { return (0xfffd, bytes.len() - at) }
+    let scalar: u32 = 0
+    if need == 2 {
+        let b1 = bytes[at + 1]
+        if (b1 & 0xc0) != 0x80 { return (0xfffd, 1) }
+        scalar = ((lead & 0x1f).to_u32() << 6) | (b1 & 0x3f).to_u32()
+    } else if need == 3 {
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 { return (0xfffd, 1) }
+        scalar = ((lead & 0x0f).to_u32() << 12) | ((b1 & 0x3f).to_u32() << 6) | (b2 & 0x3f).to_u32()
+    } else {
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        let b3 = bytes[at + 3]
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 { return (0xfffd, 1) }
+        scalar = ((lead & 0x07).to_u32() << 18) | ((b1 & 0x3f).to_u32() << 12) |
+            ((b2 & 0x3f).to_u32() << 6) | (b3 & 0x3f).to_u32()
+    }
+    (scalar, need)
+}
+
+// DEC Special Graphics character set (ESC ( 0), used for box drawing in curses apps.
+priv fn dec_graphic(c: u32) -> u32 {
+    match c {
+        0x6a => 0x2518, // j -> lower right corner
+        0x6b => 0x2510, // k -> upper right corner
+        0x6c => 0x250c, // l -> upper left corner
+        0x6d => 0x2514, // m -> lower left corner
+        0x6e => 0x253c, // n -> crossing
+        0x71 => 0x2500, // q -> horizontal
+        0x74 => 0x251c, // t -> left tee
+        0x75 => 0x2524, // u -> right tee
+        0x76 => 0x2534, // v -> bottom tee
+        0x77 => 0x252c, // w -> top tee
+        0x78 => 0x2502, // x -> vertical
+        0x61 => 0x2592, // a -> checkerboard
+        0x66 => 0x00b0, // f -> degree
+        0x67 => 0x00b1, // g -> plus/minus
+        0x68 => 0x2424, // h -> newline
+        0x69 => 0x240b, // i -> vertical tab
+        0x6f => 0x23ba, // o -> scan line 1
+        0x70 => 0x23bb, // p -> scan line 3
+        0x72 => 0x23bc, // r -> scan line 7
+        0x73 => 0x23bd, // s -> scan line 9
+        0x79 => 0x2264, // y -> less or equal
+        0x7a => 0x2265, // z -> greater or equal
+        0x7b => 0x03c0, // { -> pi
+        0x7c => 0x2260, // | -> not equal
+        0x7d => 0x00a3, // } -> pound
+        0x7e => 0x00b7, // ~ -> middle dot
+        _ => c,
+    }
+}
+
+priv fn hex_digit(n: u32) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (97 + n - 10).to_u8() }
+}
+
+priv fn hex_byte(b: u8) -> str {
+    let out = ""
+    std.text.push_scalar(mut out, hex_digit((b >> 4).to_u32()).to_u32())
+    std.text.push_scalar(mut out, hex_digit((b & 15).to_u32()).to_u32())
+    out
+}
+
+priv fn color_reply(color: u32) -> str {
+    let r = (color >> 16) & 0xff
+    let g = (color >> 8) & 0xff
+    let b = color & 0xff
+    "rgb:${hex_byte(r.to_u8())}${hex_byte(r.to_u8())}/${hex_byte(g.to_u8())}${hex_byte(g.to_u8())}/${hex_byte(b.to_u8())}${hex_byte(b.to_u8())}"
+}
+
+priv fn take_chars(text: str, limit: u64) -> str {
+    let out = ""
+    let count = 0u64
+    let at = 0u64
+    while at < text.len() && count < limit {
+        let step = std.text.scalar_len(text.byte(at))
+        let c = std.text.scalar_at(text, at)
+        std.text.push_scalar(mut out, c)
+        at += step
+        count += 1
+    }
+    out
+}
+
+priv fn decode_base64(text: str) -> Option<str> {
+    let bytes = try {
+        std.enc.base64_decode_vec(text, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let decoded = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(bytes),
+    }
+    .Some(decoded)
+}
+
+// Gives a terminal. Rust returns an Arc and a channel receiver for typed bytes; here the
+// caller drains `take_typed` after each feed/input operation.
+pub fn Terminal.new(rows: u16, columns: u16) -> Terminal {
+    let r = if rows < 1 { 1u64 } else { rows.to_u64() }
+    let c = if columns < 2 { 2u64 } else { columns.to_u64() }
+    let screen = Vec.with_capacity<Line>(r)
+    for _ in 0..r { screen.push(blank_line(c)) }
+    Terminal { rows: r, columns: c, screen: screen, ..Terminal {} }
+}
+
+priv fn Terminal.changed(mut t: Terminal) {
+    t.changes += 1
+}
+
+// Grows whenever something looks different.
+pub fn Terminal.changes(t: Terminal) -> u32 {
+    t.changes
+}
+
+// Rows and columns.
+pub fn Terminal.size(t: Terminal) -> (u64, u64) {
+    (t.rows, t.columns)
+}
+
+pub fn Terminal.mode(t: Terminal) -> Mode {
+    Mode { bits: t.bits }
+}
+
+// What the program in it calls itself.
+pub fn Terminal.title(t: Terminal) -> str {
+    t.title.clone()
+}
+
+// What a program wants to have on the clipboard, once.
+pub fn Terminal.take_copied(mut t: Terminal) -> Option<str> {
+    let out = t.copied.clone()
+    t.copied = .None
+    out
+}
+
+// Drains bytes destined for the program (replies to queries and typed/pasted input).
+pub fn Terminal.take_typed(mut t: Terminal) -> Vec<u8> {
+    std.mem.take(mut t.typed)
+}
+
+// Hands something to the program as if it was typed.
+pub fn Terminal.send(mut t: Terminal, bytes: [u8]) {
+    let at = 0u64
+    while at < bytes.len() {
+        t.typed.push(bytes[at])
+        at += 1
+    }
+}
+
+priv fn Terminal.reply(mut t: Terminal, text: str) {
+    t.send(text)
+}
+
+priv fn Terminal.total_lines(t: Terminal) -> u64 {
+    t.history.len() + t.screen.len()
+}
+
+priv fn Terminal.display_base(t: Terminal) -> u64 {
+    let history_len = t.history.len()
+    if t.display_offset >= history_len { 0 } else { history_len - t.display_offset }
+}
+
+priv fn Terminal.line_at(t: Terminal, index: u64) -> Line {
+    if index < t.history.len() {
+        return t.history[index].clone()
+    }
+    let at = index - t.history.len()
+    if at < t.screen.len() {
+        return t.screen[at].clone()
+    }
+    blank_line(t.columns)
+}
+
+priv fn Terminal.slot_at(t: Terminal, absolute_row: u64, column: u64) -> Slot {
+    let line = t.line_at(absolute_row)
+    if column >= line.cells.len() { return default_slot() }
+    line.cells[column]
+}
+
+priv fn Terminal.line_text(t: Terminal, index: u64) -> str {
+    let line = t.line_at(index)
+    let out = ""
+    for slot in line.cells {
+        if (slot.flags & FLAG_SPACER) != 0 { continue }
+        if slot.ch == 0 {
+            std.text.push_scalar(mut out, 32)
+        } else {
+            std.text.push_scalar(mut out, slot.ch)
+        }
+    }
+    out.trim_end().clone()
+}
+
+priv fn Terminal.scroll_up(mut t: Terminal) {
+    let removed = t.screen.try_remove(0)
+    match removed {
+        .Some(line) => {
+            if (t.bits & MODE_ALT_SCREEN) == 0 {
+                t.history.push(line)
+                if t.history.len() > HISTORY {
+                    let excess = t.history.len() - HISTORY
+                    t.history.drop_front(excess)
+                }
+            }
+        },
+        .None => {},
+    }
+    t.screen.push(blank_line(t.columns))
+}
+
+priv fn Terminal.scroll_down(mut t: Terminal) {
+    let last = t.screen.len() - 1
+    let removed = t.screen.try_remove(last)
+    let _ = removed
+    let fresh = Vec.with_capacity<Line>(t.screen.len() + 1)
+    fresh.push(blank_line(t.columns))
+    let at = 0u64
+    while at < t.screen.len() {
+        fresh.push(t.screen[at].clone())
+        at += 1
+    }
+    t.screen = fresh
+}
+
+priv fn Terminal.linefeed(mut t: Terminal) {
+    t.pending_wrap = false
+    if t.cursor_row + 1 >= t.rows {
+        t.scroll_up()
+    } else {
+        t.cursor_row += 1
+    }
+}
+
+priv fn Terminal.reverse_index(mut t: Terminal) {
+    t.pending_wrap = false
+    if t.cursor_row == 0 {
+        t.scroll_down()
+    } else {
+        t.cursor_row -= 1
+    }
+}
+
+priv fn Terminal.print_scalar(mut t: Terminal, scalar_in: u32) {
+    let scalar = scalar_in
+    if scalar == 0 { scalar = 32 }
+    let width = scalar_width(scalar)
+    if t.pending_wrap {
+        if t.cursor_row < t.screen.len() {
+            t.screen[t.cursor_row].wrapped = true
+        }
+        t.cursor_col = 0
+        t.linefeed()
+    }
+    if width == 2 && t.cursor_col + 2 > t.columns {
+        if t.cursor_row < t.screen.len() {
+            t.screen[t.cursor_row].wrapped = true
+        }
+        t.cursor_col = 0
+        t.linefeed()
+    }
+    let ch = if t.dec_special && scalar < 128 { dec_graphic(scalar) } else { scalar }
+    let flags = t.attr_flags
+    if width == 2 { flags |= FLAG_WIDE }
+    let slot = Slot { ch: ch, fg: t.attr_fg, bg: t.attr_bg, flags: flags }
+    let row = t.cursor_row
+    let col = t.cursor_col
+    if row < t.screen.len() && col < t.columns {
+        t.screen[row].cells[col] = slot
+        if width == 2 && col + 1 < t.columns {
+            let spacer = Slot { ch: 32, fg: t.attr_fg, bg: t.attr_bg, flags: t.attr_flags | FLAG_SPACER }
+            t.screen[row].cells[col + 1] = spacer
+        }
+    }
+    t.last_printed = scalar
+    if width == 2 {
+        if col + 2 >= t.columns {
+            t.cursor_col = t.columns - 1
+            t.pending_wrap = true
+        } else {
+            t.cursor_col = col + 2
+        }
+    } else {
+        if col + 1 >= t.columns {
+            t.cursor_col = t.columns - 1
+            t.pending_wrap = true
+        } else {
+            t.cursor_col = col + 1
+        }
+    }
+}
+
+priv fn Terminal.erase_line_range(mut t: Terminal, from: u64, to: u64) {
+    let row = t.cursor_row
+    if row >= t.screen.len() { return }
+    let end = if to > t.columns { t.columns } else { to }
+    let col = from
+    while col < end {
+        t.screen[row].cells[col] = default_slot()
+        col += 1
+    }
+    t.pending_wrap = false
+}
+
+priv fn Terminal.erase_display(mut t: Terminal, how: u32) {
+    if how == 0 {
+        t.erase_line_range(t.cursor_col, t.columns)
+        let row = t.cursor_row + 1
+        while row < t.screen.len() {
+            t.screen[row] = blank_line(t.columns)
+            row += 1
+        }
+    } else if how == 1 {
+        t.erase_line_range(0, t.cursor_col + 1)
+        let row = 0u64
+        while row < t.cursor_row {
+            t.screen[row] = blank_line(t.columns)
+            row += 1
+        }
+    } else {
+        let row = 0u64
+        while row < t.screen.len() {
+            t.screen[row] = blank_line(t.columns)
+            row += 1
+        }
+        if how == 3 {
+            t.history.clear()
+        }
+    }
+}
+
+priv fn Terminal.raw_param(t: Terminal, index: u64) -> u32 {
+    if index >= t.csi_params.len() { return 0 }
+    t.csi_params[index]
+}
+
+priv fn Terminal.param(t: Terminal, index: u64, fallback: u64) -> u64 {
+    let value = t.raw_param(index)
+    if value == 0 { fallback } else { value.to_u64() }
+}
+
+priv fn Terminal.sgr(mut t: Terminal) {
+    if t.csi_params.is_empty() {
+        t.attr_fg = .Default
+        t.attr_bg = .Default
+        t.attr_flags = 0
+        return
+    }
+    let i = 0u64
+    while i < t.csi_params.len() {
+        let code = t.csi_params[i]
+        if code == 0 {
+            t.attr_fg = .Default
+            t.attr_bg = .Default
+            t.attr_flags = 0
+        } else if code == 1 {
+            t.attr_flags |= FLAG_BOLD
+        } else if code == 2 {
+            t.attr_flags |= FLAG_DIM
+        } else if code == 4 {
+            t.attr_flags |= FLAG_UNDERLINE
+        } else if code == 7 {
+            t.attr_flags |= FLAG_INVERSE
+        } else if code == 8 {
+            t.attr_flags |= FLAG_HIDDEN
+        } else if code == 9 {
+            t.attr_flags |= FLAG_STRIKE
+        } else if code == 22 {
+            t.attr_flags &= ~(FLAG_BOLD | FLAG_DIM)
+        } else if code == 24 {
+            t.attr_flags &= ~FLAG_UNDERLINE
+        } else if code == 27 {
+            t.attr_flags &= ~FLAG_INVERSE
+        } else if code == 28 {
+            t.attr_flags &= ~FLAG_HIDDEN
+        } else if code == 29 {
+            t.attr_flags &= ~FLAG_STRIKE
+        } else if code >= 30 && code <= 37 {
+            t.attr_fg = .Indexed { index: code - 30 }
+        } else if code == 39 {
+            t.attr_fg = .Default
+        } else if code >= 40 && code <= 47 {
+            t.attr_bg = .Indexed { index: code - 40 }
+        } else if code == 49 {
+            t.attr_bg = .Default
+        } else if code >= 90 && code <= 97 {
+            t.attr_fg = .Indexed { index: code - 90 + 8 }
+        } else if code >= 100 && code <= 107 {
+            t.attr_bg = .Indexed { index: code - 100 + 8 }
+        } else if code == 38 || code == 48 {
+            let mode = t.raw_param(i + 1)
+            let chosen: Color = .Default
+            if mode == 5 {
+                chosen = .Indexed { index: t.raw_param(i + 2) }
+                i += 2
+            } else if mode == 2 {
+                let r = t.raw_param(i + 2)
+                let g = t.raw_param(i + 3)
+                let b = t.raw_param(i + 4)
+                chosen = .Rgb { rgb: (r << 16) | (g << 8) | b }
+                i += 4
+            }
+            if code == 38 { t.attr_fg = chosen } else { t.attr_bg = chosen }
+        }
+        i += 1
+    }
+}
+
+priv fn Terminal.save_cursor(mut t: Terminal) {
+    t.saved_cursor_row = t.cursor_row
+    t.saved_cursor_col = t.cursor_col
+}
+
+priv fn Terminal.restore_cursor(mut t: Terminal) {
+    t.cursor_row = std.num.min(t.saved_cursor_row, t.rows - 1)
+    t.cursor_col = std.num.min(t.saved_cursor_col, t.columns - 1)
+    t.pending_wrap = false
+}
+
+priv fn Terminal.enable_alt_screen(mut t: Terminal) {
+    if (t.bits & MODE_ALT_SCREEN) != 0 { return }
+    t.saved_screen = t.screen.clone()
+    t.saved_cursor_row = t.cursor_row
+    t.saved_cursor_col = t.cursor_col
+    let fresh = Vec.with_capacity<Line>(t.rows)
+    for _ in 0..t.rows { fresh.push(blank_line(t.columns)) }
+    t.screen = fresh
+    t.cursor_row = 0
+    t.cursor_col = 0
+    t.pending_wrap = false
+    t.bits |= MODE_ALT_SCREEN
+    t.display_offset = 0
+}
+
+priv fn Terminal.disable_alt_screen(mut t: Terminal) {
+    if (t.bits & MODE_ALT_SCREEN) == 0 { return }
+    if t.saved_screen.len() == t.rows {
+        t.screen = t.saved_screen.clone()
+    } else {
+        let fresh = Vec.with_capacity<Line>(t.rows)
+        let at = 0u64
+        while at < t.rows {
+            if at < t.saved_screen.len() { fresh.push(t.saved_screen[at].clone()) }
+            else { fresh.push(blank_line(t.columns)) }
+            at += 1
+        }
+        t.screen = fresh
+    }
+    t.cursor_row = std.num.min(t.saved_cursor_row, t.rows - 1)
+    t.cursor_col = std.num.min(t.saved_cursor_col, t.columns - 1)
+    t.pending_wrap = false
+    t.bits &= ~MODE_ALT_SCREEN
+    t.display_offset = 0
+}
+
+priv fn Terminal.private_mode(mut t: Terminal, mode: u32, on: bool) {
+    if mode == 1 {
+        if on { t.bits |= MODE_APP_CURSOR } else { t.bits &= ~MODE_APP_CURSOR }
+    } else if mode == 25 {
+        if on { t.bits &= ~MODE_CURSOR_HIDDEN } else { t.bits |= MODE_CURSOR_HIDDEN }
+    } else if mode == 1000 {
+        if on { t.bits |= MODE_MOUSE_CLICK } else { t.bits &= ~MODE_MOUSE_CLICK }
+    } else if mode == 1002 {
+        if on { t.bits |= MODE_MOUSE_DRAG } else { t.bits &= ~MODE_MOUSE_DRAG }
+    } else if mode == 1003 {
+        if on { t.bits |= MODE_MOUSE_MOTION } else { t.bits &= ~MODE_MOUSE_MOTION }
+    } else if mode == 1006 {
+        if on { t.bits |= MODE_SGR_MOUSE } else { t.bits &= ~MODE_SGR_MOUSE }
+    } else if mode == 1015 {
+        if on { t.bits |= MODE_MOUSE_CLICK } else { t.bits &= ~MODE_MOUSE_CLICK }
+    } else if mode == 2004 {
+        if on { t.bits |= MODE_BRACKETED_PASTE } else { t.bits &= ~MODE_BRACKETED_PASTE }
+    } else if mode == 1049 || mode == 1047 || mode == 47 {
+        if on { t.enable_alt_screen() } else { t.disable_alt_screen() }
+    }
+}
+
+priv fn Terminal.handle_csi(mut t: Terminal, final: u8, private: u8) {
+    if private == 0 {
+        if final == 0x41 { // A: cursor up
+            let n = t.param(0, 1)
+            t.cursor_row = if n >= t.cursor_row { 0 } else { t.cursor_row - n }
+            t.pending_wrap = false
+        } else if final == 0x42 { // B: cursor down
+            let n = t.param(0, 1)
+            t.cursor_row = std.num.min(t.rows - 1, t.cursor_row + n)
+            t.pending_wrap = false
+        } else if final == 0x43 { // C: forward
+            let n = t.param(0, 1)
+            t.cursor_col = std.num.min(t.columns - 1, t.cursor_col + n)
+            t.pending_wrap = false
+        } else if final == 0x44 { // D: back
+            let n = t.param(0, 1)
+            t.cursor_col = if n >= t.cursor_col { 0 } else { t.cursor_col - n }
+            t.pending_wrap = false
+        } else if final == 0x45 { // E: next line
+            let n = t.param(0, 1)
+            t.cursor_row = std.num.min(t.rows - 1, t.cursor_row + n)
+            t.cursor_col = 0
+            t.pending_wrap = false
+        } else if final == 0x46 { // F: previous line
+            let n = t.param(0, 1)
+            t.cursor_row = if n >= t.cursor_row { 0 } else { t.cursor_row - n }
+            t.cursor_col = 0
+            t.pending_wrap = false
+        } else if final == 0x47 || final == 0x60 { // G or `: column
+            let n = t.param(0, 1) - 1
+            t.cursor_col = std.num.min(t.columns - 1, n)
+            t.pending_wrap = false
+        } else if final == 0x64 { // d: row
+            let n = t.param(0, 1) - 1
+            t.cursor_row = std.num.min(t.rows - 1, n)
+            t.pending_wrap = false
+        } else if final == 0x48 || final == 0x66 { // H or f: position
+            let row = t.param(0, 1) - 1
+            let col = t.param(1, 1) - 1
+            t.cursor_row = std.num.min(t.rows - 1, row)
+            t.cursor_col = std.num.min(t.columns - 1, col)
+            t.pending_wrap = false
+        } else if final == 0x4a { // J: erase display
+            t.erase_display(t.raw_param(0))
+        } else if final == 0x4b { // K: erase line
+            let how = t.raw_param(0)
+            if how == 0 {
+                t.erase_line_range(t.cursor_col, t.columns)
+            } else if how == 1 {
+                t.erase_line_range(0, t.cursor_col + 1)
+            } else {
+                t.erase_line_range(0, t.columns)
+            }
+        } else if final == 0x6d { // m: SGR
+            t.sgr()
+        } else if final == 0x6e { // n: device status report
+            let which = t.raw_param(0)
+            if which == 6 {
+                let row = t.cursor_row + 1
+                let col = t.cursor_col + 1
+                t.reply("\u{1b}[${row};${col}R")
+            } else if which == 5 {
+                t.reply("\u{1b}[0n")
+            }
+        } else if final == 0x63 { // c: device attributes
+            t.reply("\u{1b}[?6c")
+        } else if final == 0x62 { // b: repeat last character
+            let n = t.param(0, 1)
+            if t.last_printed != 0 {
+                let last = t.last_printed
+                let count = 0u64
+                while count < n {
+                    t.print_scalar(last)
+                    count += 1
+                }
+            }
+        } else if final == 0x73 { // s: save cursor
+            t.save_cursor()
+        } else if final == 0x75 { // u: restore cursor
+            t.restore_cursor()
+        } else if final == 0x70 { // p: soft reset (DECSTR)
+            t.attr_fg = .Default
+            t.attr_bg = .Default
+            t.attr_flags = 0
+            t.bits &= ~(MODE_APP_CURSOR | MODE_CURSOR_HIDDEN)
+            t.pending_wrap = false
+        } else if final == 0x53 { // S: scroll up
+            let n = t.param(0, 1)
+            let count = 0u64
+            while count < n { t.scroll_up(); count += 1 }
+        } else if final == 0x54 { // T: scroll down
+            let n = t.param(0, 1)
+            let count = 0u64
+            while count < n { t.scroll_down(); count += 1 }
+        } else if final == 0x4c { // L: insert lines
+            let n = t.param(0, 1)
+            let row = t.cursor_row
+            let inserted = 0u64
+            while inserted < n && row < t.screen.len() {
+                let fresh = blank_line(t.columns)
+                let last = t.screen.len() - 1
+                let _ = t.screen.try_remove(last)
+                t.screen.push(fresh)
+                let spot = t.screen.len() - 1
+                while spot > row {
+                    t.screen.swap(spot, spot - 1)
+                    spot -= 1
+                }
+                inserted += 1
+            }
+        } else if final == 0x4d { // M: delete lines
+            let n = t.param(0, 1)
+            let row = t.cursor_row
+            let deleted = 0u64
+            while deleted < n && row < t.screen.len() {
+                let _ = t.screen.try_remove(row)
+                t.screen.push(blank_line(t.columns))
+                deleted += 1
+            }
+        } else if final == 0x50 { // P: delete characters
+            let n = t.param(0, 1)
+            let row = t.cursor_row
+            if row < t.screen.len() {
+                let count = 0u64
+                while count < n && t.cursor_col < t.columns {
+                    let col = t.cursor_col
+                    while col + 1 < t.columns {
+                        t.screen[row].cells[col] = t.screen[row].cells[col + 1]
+                        col += 1
+                    }
+                    t.screen[row].cells[t.columns - 1] = default_slot()
+                    count += 1
+                }
+            }
+        } else if final == 0x58 { // X: erase characters
+            let n = t.param(0, 1)
+            let end = std.num.min(t.columns, t.cursor_col + n)
+            t.erase_line_range(t.cursor_col, end)
+        }
+    } else if private == 0x3f { // '?'
+        if final == 0x68 || final == 0x6c { // h or l: private modes
+            let on = final == 0x68
+            let params = t.csi_params.clone()
+            for mode in params {
+                t.private_mode(mode, on)
+            }
+        }
+    } else if private == 0x3e { // '>'
+        if final == 0x63 { // secondary device attributes
+            t.reply("\u{1b}[>0;0;0c")
+        }
+    }
+}
+
+priv fn Terminal.finish_osc(mut t: Terminal) {
+    let text = std.text.from_utf8_lossy(t.osc)
+    t.osc.clear()
+    let sep = try { text.find(";")? } catch { std.NotFound { .. } => text.len() }
+    let cmd = text[0..sep].clone()
+    let rest = if sep < text.len() { text[sep + 1..].clone() } else { "" }
+    if cmd == "0" || cmd == "2" {
+        t.title = take_chars(rest, 80)
+    } else if cmd == "11" && rest == "?" {
+        t.reply("\u{1b}]11;${color_reply(PAPER)}\u{7}")
+    } else if cmd == "10" && rest == "?" {
+        t.reply("\u{1b}]10;${color_reply(INK)}\u{7}")
+    } else if cmd == "12" && rest == "?" {
+        t.reply("\u{1b}]12;${color_reply(CURSOR)}\u{7}")
+    } else if cmd == "52" {
+        let split = try { rest.find(";")? } catch { std.NotFound { .. } => rest.len() }
+        if split < rest.len() {
+            let payload = rest[split + 1..].clone()
+            let decoded = decode_base64(payload)
+            if decoded is .Some(value) {
+                t.copied = .Some(value)
+            }
+        }
+    }
+}
+
+priv fn Terminal.handle_esc(mut t: Terminal, b: u8) {
+    if b == 0x5b { // [
+        t.state = S_CSI
+        t.csi_params.clear()
+        t.csi_number = 0
+        t.csi_have = false
+        t.csi_private = 0
+    } else if b == 0x5d { // ]
+        t.state = S_OSC
+        t.osc.clear()
+    } else if b == 0x28 { // ( G0 charset
+        t.state = S_CHARSET_G0
+    } else if b == 0x29 { // ) G1 charset (ignored)
+        t.state = S_CHARSET_SKIP
+    } else if b == 0x37 { // 7 save cursor
+        t.save_cursor()
+        t.state = S_GROUND
+    } else if b == 0x38 { // 8 restore cursor
+        t.restore_cursor()
+        t.state = S_GROUND
+    } else if b == 0x4d { // M reverse index
+        t.reverse_index()
+        t.state = S_GROUND
+    } else if b == 0x44 { // D index
+        t.linefeed()
+        t.state = S_GROUND
+    } else if b == 0x45 { // E next line
+        t.cursor_col = 0
+        t.linefeed()
+        t.state = S_GROUND
+    } else if b == 0x63 { // c full reset
+        t.state = S_GROUND
+        t.attr_fg = .Default
+        t.attr_bg = .Default
+        t.attr_flags = 0
+        t.bits = 0
+        t.cursor_row = 0
+        t.cursor_col = 0
+        t.display_offset = 0
+        t.dec_special = false
+    } else {
+        t.state = S_GROUND
+    }
+}
+
+// Shows what programs wrote.
+pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if t.state == S_GROUND {
+            if b == 0x1b {
+                t.state = S_ESC
+                i += 1
+                continue
+            }
+            if b == 0x07 { i += 1; continue }
+            if b == 0x08 {
+                if t.cursor_col > 0 { t.cursor_col -= 1 }
+                t.pending_wrap = false
+                i += 1
+                continue
+            }
+            if b == 0x09 {
+                let next = (t.cursor_col / 8 + 1) * 8
+                t.cursor_col = std.num.min(t.columns - 1, next)
+                t.pending_wrap = false
+                i += 1
+                continue
+            }
+            if b == 0x0a || b == 0x0b || b == 0x0c {
+                t.linefeed()
+                i += 1
+                continue
+            }
+            if b == 0x0d {
+                t.cursor_col = 0
+                t.pending_wrap = false
+                i += 1
+                continue
+            }
+            if b < 0x20 { i += 1; continue }
+            let (scalar, used) = decode_utf8(bytes, i)
+            t.print_scalar(scalar)
+            i += used
+            continue
+        }
+        if t.state == S_ESC {
+            t.handle_esc(b)
+            i += 1
+            continue
+        }
+        if t.state == S_CHARSET_G0 {
+            if b == 0x30 { t.dec_special = true }
+            else if b == 0x42 { t.dec_special = false }
+            t.state = S_GROUND
+            i += 1
+            continue
+        }
+        if t.state == S_CHARSET_SKIP {
+            t.state = S_GROUND
+            i += 1
+            continue
+        }
+        if t.state == S_CSI {
+            if b >= 0x30 && b <= 0x39 {
+                t.csi_number = t.csi_number * 10 + (b - 0x30).to_u64()
+                t.csi_have = true
+                i += 1
+                continue
+            }
+            if b == 0x3b {
+                let n = if t.csi_have { t.csi_number.to_u32() } else { 0u32 }
+                t.csi_params.push(n)
+                t.csi_number = 0
+                t.csi_have = false
+                i += 1
+                continue
+            }
+            if b == 0x3f || b == 0x3e || b == 0x21 {
+                t.csi_private = b
+                i += 1
+                continue
+            }
+            if b >= 0x20 && b <= 0x2f { i += 1; continue }
+            if b >= 0x40 && b <= 0x7e {
+                if t.csi_have {
+                    t.csi_params.push(t.csi_number.to_u32())
+                    t.csi_number = 0
+                    t.csi_have = false
+                }
+                let private = t.csi_private
+                t.handle_csi(b, private)
+                t.state = S_GROUND
+                i += 1
+                continue
+            }
+            t.state = S_GROUND
+            i += 1
+            continue
+        }
+        if t.state == S_OSC {
+            if b == 0x07 {
+                t.finish_osc()
+                t.state = S_GROUND
+                i += 1
+                continue
+            }
+            if b == 0x1b {
+                t.state = S_OSC_ESC
+                i += 1
+                continue
+            }
+            t.osc.push(b)
+            i += 1
+            continue
+        }
+        if t.state == S_OSC_ESC {
+            if b == 0x5c {
+                t.finish_osc()
+                t.state = S_GROUND
+                i += 1
+                continue
+            }
+            t.osc.push(0x1b)
+            t.state = S_OSC
+            continue
+        }
+        i += 1
+    }
+    t.changed()
+}
+
+// Changes how much fits. Lines that were broken because they were too long are broken anew.
+pub fn Terminal.resize(mut t: Terminal, rows: u16, columns: u16) {
+    let new_rows = if rows < 1 { 1u64 } else { rows.to_u64() }
+    let new_cols = if columns < 2 { 2u64 } else { columns.to_u64() }
+    if new_rows == t.rows && new_cols == t.columns { return }
+    if new_cols != t.columns {
+        let combined = Vec.with_capacity<Line>(t.history.len() + t.screen.len())
+        for i in 0..t.history.len() { combined.push(t.history[i].clone()) }
+        for i in 0..t.screen.len() { combined.push(t.screen[i].clone()) }
+        let logical = Vec.new<Vec<Slot>>()
+        let current = Vec.new<Slot>()
+        for line in combined {
+            for slot in line.cells { current.push(slot) }
+            if !line.wrapped {
+                logical.push(std.mem.take(mut current))
+            }
+        }
+        if !current.is_empty() { logical.push(current) }
+        let rewrapped = Vec.new<Line>()
+        for logical_line in logical {
+            if logical_line.is_empty() {
+                rewrapped.push(blank_line(new_cols))
+            } else {
+                let total = logical_line.len()
+                let start = 0u64
+                while start < total {
+                    let cells = Vec.with_capacity<Slot>(new_cols)
+                    let end = std.num.min(start + new_cols, total)
+                    let at = start
+                    while at < end {
+                        cells.push(logical_line[at])
+                        at += 1
+                    }
+                    while cells.len() < new_cols { cells.push(default_slot()) }
+                    rewrapped.push(Line { cells: cells, wrapped: end < total })
+                    start = end
+                }
+            }
+        }
+        let total = rewrapped.len()
+        let keep = std.num.min(new_rows, total)
+        let history_count = total - keep
+        let fresh_history = Vec.with_capacity<Line>(history_count)
+        for i in 0..history_count { fresh_history.push(rewrapped[i].clone()) }
+        if fresh_history.len() > HISTORY {
+            fresh_history.drop_front(fresh_history.len() - HISTORY)
+        }
+        let fresh_screen = Vec.with_capacity<Line>(new_rows)
+        for i in history_count..total { fresh_screen.push(rewrapped[i].clone()) }
+        while fresh_screen.len() < new_rows { fresh_screen.push(blank_line(new_cols)) }
+        t.history = fresh_history
+        t.screen = fresh_screen
+    } else if new_rows != t.rows {
+        if new_rows > t.rows {
+            while t.screen.len() < new_rows { t.screen.push(blank_line(new_cols)) }
+        } else {
+            while t.screen.len() > new_rows {
+                match t.screen.try_remove(0) {
+                    .Some(line) => {
+                        if (t.bits & MODE_ALT_SCREEN) == 0 { t.history.push(line) }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    t.rows = new_rows
+    t.columns = new_cols
+    if t.cursor_row >= new_rows { t.cursor_row = new_rows - 1 }
+    if t.cursor_col >= new_cols { t.cursor_col = new_cols - 1 }
+    t.display_offset = 0
+    t.pending_wrap = false
+    t.changed()
+}
+
+// Hands over a text in one piece, so that a shell does not run every line at once.
+pub fn Terminal.paste(mut t: Terminal, text: str) {
+    let marked = (t.bits & MODE_BRACKETED_PASTE) != 0
+    let normalized = text.replace("\r\n", "\n")
+    let clean = ""
+    for ch in normalized.chars() {
+        let c: u32 = ch
+        if c != 27 && c != 3 { std.text.push_scalar(mut clean, c) }
+    }
+    if marked {
+        let payload = "\u{1b}[200~"
+        payload.push(clean)
+        payload.push("\u{1b}[201~")
+        t.send(payload)
+    } else {
+        let payload = clean.replace("\n", "\r")
+        t.send(payload)
+    }
+}
+
+priv fn Terminal.button(mut t: Terminal, button: u8, at: Spot, down: bool) {
+    if (t.bits & MODE_SGR_MOUSE) != 0 {
+        let end = if down { "M" } else { "m" }
+        let col = at.column + 1
+        let row = at.row + 1
+        t.send("\u{1b}[<$button;$col;$row$end")
+    } else if at.row < 223 && at.column < 223 {
+        let code: u8 = if down { button } else { 3u8 }
+        let bytes = Vec.with_capacity<u8>(6)
+        bytes.push(27)
+        bytes.push(91)
+        bytes.push(77)
+        bytes.push(32 + code)
+        bytes.push((33 + at.column).to_u8())
+        bytes.push((33 + at.row).to_u8())
+        t.send(bytes)
+    }
+}
+
+// Tells a program that wants to know where a finger was.
+pub fn Terminal.click(mut t: Terminal, at: Spot) {
+    t.button(0, at, true)
+    t.button(0, at, false)
+}
+
+// Turns the wheel, or presses the arrow keys for programs that know no wheel.
+pub fn Terminal.wheel(mut t: Terminal, at: Spot, way: Way, steps: u64) {
+    let mode = t.mode()
+    let step = 0u64
+    while step < steps {
+        if mode.wants_clicks() {
+            t.button(if way == .Up { 64u8 } else { 65u8 }, at, true)
+        } else {
+            let lead = if mode.has_own_arrows() {
+                if way == .Up { "\u{1b}OA" } else { "\u{1b}OB" }
+            } else {
+                if way == .Up { "\u{1b}[A" } else { "\u{1b}[B" }
+            }
+            t.send(lead)
+        }
+        step += 1
+    }
+}
+
+// Shows earlier lines for a positive number, and later ones for a negative number.
+pub fn Terminal.scroll(mut t: Terminal, lines: i32) {
+    let history_len = t.history.len()
+    if lines >= 0 {
+        t.display_offset = std.num.min(history_len, t.display_offset + lines.to_u64())
+    } else {
+        let amount = (-lines).to_u64()
+        t.display_offset = if amount >= t.display_offset { 0 } else { t.display_offset - amount }
+    }
+    t.changed()
+}
+
+// Shows the end again.
+pub fn Terminal.follow(mut t: Terminal) {
+    if t.display_offset != 0 {
+        t.display_offset = 0
+        t.changed()
+    }
+}
+
+// How many lines it was moved back.
+pub fn Terminal.back(t: Terminal) -> u64 {
+    t.display_offset
+}
+
+// Where the next character goes, whether that can be seen or not.
+pub fn Terminal.cursor(t: Terminal) -> Spot {
+    Spot { row: t.cursor_row, column: t.cursor_col }
+}
+
+// Chooses the word at a place.
+pub fn Terminal.choose(mut t: Terminal, at: Spot) {
+    t.selection = .Some(Selection { kind: .Semantic, start: at, end: at })
+    t.changed()
+}
+
+// Chooses everything from there to here.
+pub fn Terminal.choose_to(mut t: Terminal, at: Spot) {
+    match t.selection {
+        .Some(chosen) => {
+            let updated = Selection { kind: chosen.kind, start: chosen.start, end: at }
+            t.selection = .Some(updated)
+        },
+        .None => {},
+    }
+    t.changed()
+}
+
+pub fn Terminal.choose_all(mut t: Terminal) {
+    let total = t.total_lines()
+    let last_row = if total == 0 { 0 } else { total - 1 }
+    t.selection = .Some(Selection {
+        kind: .Lines,
+        start: Spot { row: 0, column: 0 },
+        end: Spot { row: last_row, column: t.columns },
+    })
+    t.changed()
+}
+
+pub fn Terminal.choose_nothing(mut t: Terminal) {
+    t.selection = .None
+    t.changed()
+}
+
+priv fn Terminal.choose_word_bounds(t: Terminal, start: Spot, end: Spot) -> Option<str> {
+    // Semantic selections sit on absolute lines after converting from the viewport.
+    let base = t.display_base()
+    let start_abs = base + start.row
+    let end_abs = base + end.row
+    let start_col = start.column
+    let end_col = end.column
+    while start_col > 0 {
+        let prev = t.slot_at(start_abs, start_col - 1)
+        if (prev.flags & FLAG_SPACER) != 0 {
+            start_col -= 1
+            continue
+        }
+        if is_end(prev.ch) { break }
+        start_col -= 1
+    }
+    while end_col + 1 < t.columns {
+        let next = t.slot_at(end_abs, end_col + 1)
+        if (next.flags & FLAG_SPACER) != 0 {
+            end_col += 1
+            continue
+        }
+        if is_end(next.ch) { break }
+        end_col += 1
+    }
+    let end_exclusive = std.num.min(t.columns, end_col + 1)
+    let out = ""
+    let abs = start_abs
+    while abs <= end_abs {
+        let line = t.line_at(abs)
+        let from = if abs == start_abs { start_col } else { 0 }
+        let to = if abs == end_abs { end_exclusive } else { t.columns }
+        let segment = ""
+        let col = from
+        while col < to && col < line.cells.len() {
+            let slot = line.cells[col]
+            if (slot.flags & FLAG_SPACER) == 0 {
+                std.text.push_scalar(mut segment, if slot.ch == 0 { 32 } else { slot.ch })
+            }
+            col += 1
+        }
+        out.push(segment.trim_end().clone())
+        if abs < end_abs { out.push("\n") }
+        abs += 1
+    }
+    while out.ends_with("\n") {
+        let keep = out.len() - 1
+        let cut = out[0..keep].clone()
+        out = cut
+    }
+    if out.trim().is_empty() { return .None }
+    .Some(out)
+}
+
+pub fn Terminal.chosen(t: Terminal) -> Option<str> {
+    match t.selection {
+        .None => .None,
+        .Some(chosen) => {
+            if chosen.kind == .Lines {
+                let text = t.text()
+                if text.trim().is_empty() { return .None }
+                return .Some(text)
+            }
+            t.choose_word_bounds(chosen.start, chosen.end)
+        },
+    }
+}
+
+// Everything that is there, with the lines that have left the screen.
+pub fn Terminal.text(t: Terminal) -> str {
+    let total = t.total_lines()
+    let out = ""
+    let index = 0u64
+    while index < total {
+        out.push(t.line_text(index))
+        if index + 1 < total { out.push("\n") }
+        index += 1
+    }
+    out.trim_end().clone()
+}
+
+priv fn Terminal.selection_contains(t: Terminal, absolute_row: u64, column: u64) -> bool {
+    match t.selection {
+        .None => false,
+        .Some(chosen) => {
+            if chosen.kind == .Lines { return true }
+            let base = t.display_base()
+            let start_abs = base + chosen.start.row
+            let end_abs = base + chosen.end.row
+            if absolute_row < start_abs || absolute_row > end_abs { return false }
+            if absolute_row == start_abs && column < chosen.start.column { return false }
+            if absolute_row == end_abs && column > chosen.end.column { return false }
+            true
+        },
+    }
+}
+
+// Shows all characters to somebody who draws them, line by line. Gives the place of the
+// cursor when it can be seen.
+pub fn Terminal.draw(t: Terminal, each: Cell -> ()) -> Option<Spot> {
+    let base = t.display_base()
+    let cursor_spot: Option<Spot> =
+        if (t.bits & MODE_CURSOR_HIDDEN) == 0 && t.cursor_row + t.display_offset < t.rows {
+            .Some(Spot { row: t.cursor_row + t.display_offset, column: t.cursor_col })
+        } else {
+            .None
+        }
+    let row = 0u64
+    while row < t.rows {
+        let abs = base + row
+        let line = t.line_at(abs)
+        let col = 0u64
+        while col < t.columns {
+            let slot = if col < line.cells.len() { line.cells[col] } else { default_slot() }
+            if (slot.flags & FLAG_SPACER) != 0 {
+                col += 1
+                continue
+            }
+            let at = Spot { row: row, column: col }
+            let bold = (slot.flags & FLAG_BOLD) != 0
+            let ink = match slot.fg {
+                .Default => INK,
+                .Indexed { index } => {
+                    let chosen = if bold && index < 8 { index + 8 } else { index }
+                    usual_color(chosen.to_u64())
+                },
+                .Rgb { rgb } => rgb,
+            }
+            let paper = match slot.bg {
+                .Default => PAPER,
+                .Indexed { index } => usual_color(index.to_u64()),
+                .Rgb { rgb } => rgb,
+            }
+            if (slot.flags & FLAG_DIM) != 0 { ink = faded(ink) }
+            if (slot.flags & FLAG_INVERSE) != 0 {
+                let temp = ink
+                ink = paper
+                paper = temp
+            }
+            if t.selection_contains(abs, col) { paper = CHOSEN }
+            match cursor_spot {
+                .Some(spot) => {
+                    if spot == at {
+                        ink = PAPER
+                        paper = CURSOR
+                    }
+                },
+                .None => {},
+            }
+            let sign = if (slot.flags & FLAG_HIDDEN) != 0 { 32 } else { slot.ch }
+            each(Cell {
+                at: at,
+                sign: sign,
+                ink: ink,
+                paper: paper,
+                underline: (slot.flags & FLAG_UNDERLINE) != 0,
+                strike: (slot.flags & FLAG_STRIKE) != 0,
+                wide: (slot.flags & FLAG_WIDE) != 0,
+            })
+            col += 1
+        }
+        row += 1
+    }
+    cursor_spot
+}
+
+// The line of the cursor on the screen as text, for tests and for those who cannot see it.
+pub fn Terminal.line(t: Terminal, row: u64) -> str {
+    let base = t.display_base()
+    let abs = base + row
+    if abs >= t.total_lines() { return "" }
+    t.line_text(abs)
+}
+
+
+pub fn terminal_cli() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let terminal = Terminal.new(3, 20)
+    terminal.feed("hello\u{1b}]0;shell\u{7}\u{1b}[1;31m!\u{1b}[0m")
+    let title = terminal.title()
+    let spot = terminal.cursor()
+    let size = terminal.size()
+    let mode = terminal.mode()
+    let _ = mode.is_full_screen()
+    let _ = mode.bracketed_paste()
+    std.sys.Stdio.write_out("${title}|${spot.row}|${spot.column}|${size.0}x${size.1}|${mode.has_own_arrows()}\n")?
+    let cells = Vec.new<Cell>()
+    let cursor = terminal.draw { cell => cells.push(cell) }
+    match cursor {
+        .Some(at) => std.sys.Stdio.write_out("cursor=${at.row},${at.column}|cells=${cells.len()}\n")?,
+        .None => std.sys.Stdio.write_out("cursor=none|cells=${cells.len()}\n")?,
+    }
+    terminal.feed("\u{1b}[?1h\u{1b}[?1000h\u{1b}[?2004h\u{1b}[?1049h")
+    terminal.wheel(Spot { row: 0, column: 0 }, .Down, 1)
+    terminal.click(Spot { row: 1, column: 2 })
+    terminal.paste("a\nb")
+    terminal.send([0x0a])
+    let _ = terminal.take_typed()
+    terminal.scroll(1)
+    terminal.follow()
+    let _ = terminal.back()
+    terminal.choose(Spot { row: 0, column: 0 })
+    terminal.choose_to(Spot { row: 0, column: 2 })
+    terminal.choose_all()
+    let picked = terminal.chosen()
+    terminal.choose_nothing()
+    let _ = picked
+    terminal.resize(4, 10)
+    let _ = terminal.changes()
+    let _ = terminal.text()
+    let _ = terminal.line(0)
+    let _ = terminal.take_copied()
+    std.sys.Stdio.write_out("${PAPER}\n")?
+    let _ = INK
+    let _ = CURSOR
+    let _ = CHOSEN
+    let _ = ENDS
+    let _ = HISTORY
+    let _ = usual_color(16)
+    let _ = faded(0xff00ff)
+    let _ = decode_base64("aGVsbG8=")
+}
+
+test "programs get answers to their questions" {
+    let terminal = Terminal.new(24, 80)
+    terminal.feed("ab\u{1b}[6n")
+    assert std.text.from_utf8_lossy(terminal.take_typed()) == "\u{1b}[1;3R"
+    // Some shells wait for this one before they show anything.
+    terminal.feed("\u{1b}[c")
+    assert std.text.from_utf8_lossy(terminal.take_typed()).starts_with("\u{1b}[?")
+    terminal.feed("\u{1b}]11;?\u{7}")
+    assert std.text.from_utf8_lossy(terminal.take_typed()) == "\u{1b}]11;rgb:0b0b/0e0e/1414\u{7}"
+    terminal.feed("\u{1b}]0;vim notes\u{7}\u{1b}]52;c;aGVsbG8=\u{7}")
+    assert terminal.title() == "vim notes"
+    assert terminal.take_copied() == .Some("hello")
+    assert terminal.take_copied() == .None
+}
+
+test "frames are lines and not letters" {
+    let terminal = Terminal.new(3, 10)
+    terminal.feed("\u{1b}(0lqk\u{1b}(B\r\n=\u{1b}[5b")
+    assert terminal.line(0) == "┌─┐"
+    assert terminal.line(1) == "======"
+}
+
+test "long lines are broken anew" {
+    let terminal = Terminal.new(4, 10)
+    terminal.feed("0123456789abcde\r\n$ ")
+    assert terminal.line(0) == "0123456789"
+    assert terminal.line(1) == "abcde"
+    terminal.resize(4, 20)
+    assert terminal.line(0) == "0123456789abcde"
+    assert terminal.size() == (4u64, 20u64)
+}
+
+test "text can be chosen and pasted" {
+    let terminal = Terminal.new(4, 30)
+    terminal.feed("see /etc/passwd now\r\nmore")
+    terminal.choose(Spot { row: 0, column: 8 })
+    assert terminal.chosen() == .Some("/etc/passwd")
+    terminal.choose_to(Spot { row: 1, column: 1 })
+    assert terminal.chosen() == .Some("/etc/passwd now\nmore")
+    terminal.choose_all()
+    assert terminal.chosen() == .Some("see /etc/passwd now\nmore")
+    terminal.choose_nothing()
+    assert terminal.chosen() == .None
+    terminal.paste("a\nb")
+    assert std.text.from_utf8_lossy(terminal.take_typed()) == "a\rb"
+    terminal.feed("\u{1b}[?2004h")
+    terminal.paste("a\nb\u{1b}[201~c")
+    assert std.text.from_utf8_lossy(terminal.take_typed()) == "\u{1b}[200~a\nb[201~c\u{1b}[201~"
+}
+
+test "fingers reach programs that ask for them" {
+    let terminal = Terminal.new(24, 80)
+    assert !terminal.mode().wants_clicks()
+    terminal.feed("\u{1b}[?1049h\u{1b}[?1h")
+    terminal.wheel(Spot { row: 0, column: 0 }, .Down, 2)
+    assert std.text.from_utf8_lossy(terminal.take_typed()) == "\u{1b}OB\u{1b}OB"
+    terminal.feed("\u{1b}[?1000h\u{1b}[?1006h")
+    terminal.click(Spot { row: 4, column: 9 })
+    terminal.wheel(Spot { row: 4, column: 9 }, .Up, 1)
+    assert std.text.from_utf8_lossy(terminal.take_typed()) == "\u{1b}[<0;10;5M\u{1b}[<0;10;5m\u{1b}[<64;10;5M"
+    terminal.feed("\u{1b}[?1006l")
+    terminal.click(Spot { row: 0, column: 0 })
+    assert std.text.from_utf8_lossy(terminal.take_typed()) == "\u{1b}[M !!\u{1b}[M#!!"
+}
+
+test "colours and widths are what programs meant" {
+    let terminal = Terminal.new(2, 12)
+    terminal.feed("\u{1b}[1;31mA\u{1b}[0;7mB\u{1b}[0;4;38;2;1;2;3m\u{6f22}\u{1b}[0m")
+    let cells = Vec.new<Cell>()
+    let cursor = terminal.draw { cell => cells.push(cell) }
+    assert cursor == .Some(Spot { row: 0, column: 4 })
+    assert cells[0].sign == 65u32 && cells[0].ink == PALETTE[9] && cells[0].paper == PAPER
+    assert cells[1].sign == 66u32 && cells[1].ink == PAPER && cells[1].paper == INK
+    assert cells[2].sign == 0x6f22u32 && cells[2].ink == 0x010203 && cells[2].wide && cells[2].underline
+    assert cells[3].at.column == 4 && cells[3].paper == CURSOR
+}
+
+test "earlier lines can be read again" {
+    let terminal = Terminal.new(3, 20)
+    let lines = ""
+    for n in 0..10 {
+        lines.push("line $n\r\n")
+    }
+    terminal.feed(lines)
+    terminal.scroll(4)
+    assert terminal.back() == 4
+    assert terminal.line(0) == "line 4"
+    terminal.follow()
+    assert terminal.back() == 0
+    assert terminal.line(0) == "line 8"
+    assert terminal.text().starts_with("line 0\nline 1")
+}

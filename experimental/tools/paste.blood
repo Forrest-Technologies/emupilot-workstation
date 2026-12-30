@@ -1,0 +1,68 @@
+namespace tools
+
+// Host-to-guest promised clipboard file fetch tracking.
+// Mirrors crates/tools/src/paste.rs (Win32 OLE promise::offer stays OS-side).
+
+pub const PASTE_PATIENCE_NS: u64 = 60_000_000_000
+pub const PASTE_FILE_CHUNK: u64 = 262_144
+
+@derive(Copy)
+pub struct PendingFetch {
+    request: u64 = 0,
+    offer: u64 = 0,
+    file: u64 = 0,
+    offset: u64 = 0,
+    length: u64 = 0,
+}
+
+pub struct Fetches {
+    waiting: Vec<PendingFetch> = [],
+    last: u64 = 0,
+}
+
+pub fn fetch_begin(mut f: Fetches, offer: u64, file: u64, offset: u64, length: u64) -> u64 {
+    f.last += 1
+    let req = f.last
+    let clamped = if length > PASTE_FILE_CHUNK { PASTE_FILE_CHUNK } else { length }
+    f.waiting.push(PendingFetch { request: req, offer: offer, file: file, offset: offset, length: clamped })
+    req
+}
+
+pub fn fetch_finish(mut f: Fetches, request: u64) -> bool {
+    let found = false
+    let kept = Vec.new<PendingFetch>()
+    let i: u64 = 0
+    while i < f.waiting.len() {
+        if f.waiting[i].request == request {
+            found = true
+        } else {
+            kept.push(PendingFetch {
+                request: f.waiting[i].request,
+                offer: f.waiting[i].offer,
+                file: f.waiting[i].file,
+                offset: f.waiting[i].offset,
+                length: f.waiting[i].length,
+            })
+        }
+        i += 1
+    }
+    f.waiting = kept
+    found
+}
+
+pub fn fetch_abandon(mut f: Fetches) {
+    f.waiting = []
+}
+
+test "paste fetch queue matches tools/paste.rs" {
+    let f = Fetches {}
+    let r1 = fetch_begin(mut f, 10, 0, 0, 1_000_000)
+    let r2 = fetch_begin(mut f, 10, 1, 512, 128)
+    assert r1 == 1 && r2 == 2 && f.waiting.len() == 2
+    assert f.waiting[0].length == PASTE_FILE_CHUNK
+    assert fetch_finish(mut f, r1)
+    assert !fetch_finish(mut f, r1)
+    assert f.waiting.len() == 1
+    fetch_abandon(mut f)
+    assert f.waiting.is_empty() && PASTE_PATIENCE_NS == 60_000_000_000
+}
