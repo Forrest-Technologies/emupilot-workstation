@@ -1,6 +1,6 @@
 # Blood workstation status & gap report
 
-Rust remains the primary application and behavior reference. Blood is an independent experimental implementation for side-by-side benchmarking with disposable machines. Blood archives (`experimental-blood-benchmarks-{platform}.{tar.gz,zip}`) are published alongside the Rust release for all 7 release platforms (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `android-arm64`) without touching production installers, signing, or auto-updates.
+Rust remains the primary application and behavior reference. Blood is an independent experimental implementation kept in parity with Rust via CI. Side-by-side experimental Blood builds (`emupilot-{version}-android-arm64-blood.apk`, `emupilot-console-{version}-{linux,macos}-{x64,arm64}-blood.tar.gz`, `emupilot-workstation-{version}-windows-{x64,arm64}-blood.zip`, and `SHA256SUMS-blood`) are published alongside every Rust release without affecting production installers or auto-updates.
 
 ## Gap report against develop at 3d7a733
 

@@ -114,7 +114,13 @@ jobs:
               --notes-file NOTES.md --generate-notes "${kind[@]}"
   blood:
     if: github.event_name != 'pull_request'
+    needs: version
     uses: ./.github/workflows/blood.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+    secrets:
+      ANDROID_RELEASE_KEYSTORE: ${{ secrets.ANDROID_RELEASE_KEYSTORE }}
+      ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
   publish-blood:
     needs: [version, publish, blood]
     if: needs.version.outputs.publish == 'true'
@@ -124,11 +130,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: experimental-blood-benchmarks
-          path: benchmarks
-      - name: Attach optional benchmarks to the existing Rust release
+          name: experimental-blood-builds
+          path: blood-builds
+      - name: Attach experimental Blood builds to the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.version }}
-        run: gh release upload "v$VERSION" benchmarks/experimental-blood-benchmarks-*
+        run: gh release upload "v$VERSION" blood-builds/*
