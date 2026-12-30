@@ -78,6 +78,18 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
         dialogs_vm_cli(std.sys.Env.arg(1))?
         return
     }
+    if mode == "--inspector-views" {
+        inspector_views_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--seamless" {
+        seamless_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--runtime" {
+        runtime_cli(std.sys.Env.arg(1))?
+        return
+    }
     let flags = launch_flags()
     let command = background_command("C:\\Program Files\\EmuPilot\\workstation.exe")
     std.sys.Stdio.write_out("winapp:$APP_NAME flags=${flags[0]},${flags[1]} background=$command\n")?

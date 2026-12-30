@@ -34,6 +34,14 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
         inspect_cli()?
         return
     }
+    if mode == "--app" {
+        app_cli()?
+        return
+    }
+    if mode == "--ui" {
+        ui_cli()?
+        return
+    }
     if mode == "--keys" {
         let word = std.sys.Env.arg(1) ?? "enter"
         let k = find_named(word) ?? Key { scancode: 0u8, extended: false }
@@ -69,5 +77,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     agents_cli()?
     inspect_cli()?
     host_cli()?
+    app_cli()?
+    ui_cli()?
     std.sys.Stdio.write_out("android:${sample.scancode}\n")?
 }

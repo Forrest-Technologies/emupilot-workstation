@@ -1,0 +1,2435 @@
+namespace winapp
+
+// Portable core of the Hardware Inspector views: crates/app/src/inspector.rs,
+// inspector/explore.rs, inspector/extract.rs, inspector/programs.rs and the formatting/layout
+// rules of inspector/paint.rs, paint/explore.rs, paint/extract.rs and paint/programs.rs.
+//
+// Left in Rust, because they are Win32/JSON/QEMU only: HWND windows, the worker jobs and
+// SendMessage dispatch, Direct2D painting, QEMU hardware reads and writes, file dialogs and
+// clipboard/COM, JSON device descriptions, and timezone formatting of journal entries.
+
+pub const LISTING: u64 = 64
+pub const MOST_MATCHES: u64 = 500
+pub const MOST_FOUND: u64 = 200
+pub const MOST_COPIED: u64 = 1 << 20
+pub const INSPECT_CONFIG: u64 = 256
+pub const LIST_PATIENCE_MS: u64 = 10_000
+pub const EXTRACT_PATIENCE_MS: u64 = 60_000
+pub const PROGRAMS_PATIENCE_MS: u64 = 120_000
+pub const PROGRAMS_PULSE_MS: u64 = 2_000
+pub const MOST_CHOICES: u64 = 6
+pub const INSPECT_PULSE_MS: u64 = 400
+pub const ONLY_LOOKS: str = "This window only looks. Choose Allow Changes first (Ctrl+L)."
+pub const USER_NAME: str = "the user"
+
+// ---------------------------------------------------------------------------------------------
+// Pages and spots
+
+@derive(Copy, Eq)
+pub enum InspectorPage {
+    Explore,
+    Programs,
+    Processor,
+    Memory,
+    Devices,
+    Firmware,
+    Changes,
+}
+
+pub fn inspector_pages() -> Vec<InspectorPage> {
+    [
+        InspectorPage.Explore,
+        InspectorPage.Programs,
+        InspectorPage.Processor,
+        InspectorPage.Memory,
+        InspectorPage.Devices,
+        InspectorPage.Firmware,
+        InspectorPage.Changes,
+    ].to_vec()
+}
+
+pub fn InspectorPage.number(page: InspectorPage) -> u64 {
+    match page {
+        .Explore => 0,
+        .Programs => 1,
+        .Processor => 2,
+        .Memory => 3,
+        .Devices => 4,
+        .Firmware => 5,
+        .Changes => 6,
+    }
+}
+
+pub fn InspectorPage.title(page: InspectorPage) -> str {
+    match page {
+        .Explore => "Explore",
+        .Programs => "Programs",
+        .Processor => "Processor",
+        .Memory => "Memory",
+        .Devices => "Devices",
+        .Firmware => "Firmware",
+        .Changes => "Changes",
+    }
+}
+
+// The kinds of files bytes can be taken out as.
+@derive(Copy, Eq)
+pub enum ExtractForm {
+    Program,
+    Unpacked,
+    Raw,
+    Dump,
+    Hex,
+    C,
+    Rust,
+    Python,
+    Base64,
+    Strings,
+    Code,
+}
+
+@derive(Eq)
+pub struct FormAbout {
+    pub form: ExtractForm = .Raw
+    pub name: str = ""
+    pub label: str = ""
+    pub about: str = ""
+    pub extension: str = ""
+}
+
+pub fn text_utf8(text: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let at: u64 = 0
+    while at < text.len() {
+        out.push(text.byte(at))
+        at += 1
+    }
+    out
+}
+
+pub fn zero_bytes(count: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let at: u64 = 0
+    while at < count {
+        out.push(0u8)
+        at += 1
+    }
+    out
+}
+
+pub fn extract_forms() -> Vec<ExtractForm> {
+    [
+        ExtractForm.Program,
+        ExtractForm.Unpacked,
+        ExtractForm.Raw,
+        ExtractForm.Dump,
+        ExtractForm.Hex,
+        ExtractForm.C,
+        ExtractForm.Rust,
+        ExtractForm.Python,
+        ExtractForm.Base64,
+        ExtractForm.Strings,
+        ExtractForm.Code,
+    ].to_vec()
+}
+
+pub fn ExtractForm.about(form: ExtractForm) -> FormAbout {
+    let rows = Vec.new<FormAbout>()
+    rows.push(FormAbout {
+        form: .Program,
+        name: "program",
+        label: "Program",
+        extension: "exe",
+        about: "A file that other tools open, with headers and imports repaired",
+    })
+    rows.push(FormAbout { form: .Unpacked, name: "unpacked", label: "Unpacked", extension: "bin", about: "What is inside of compressed data" })
+    rows.push(FormAbout { form: .Raw, name: "raw", label: "Raw Bytes", extension: "bin", about: "Exactly these bytes" })
+    rows.push(FormAbout { form: .Dump, name: "dump", label: "Hex Dump", extension: "txt", about: "Addresses, bytes and characters in rows" })
+    rows.push(FormAbout { form: .Hex, name: "hex", label: "Hex", extension: "txt", about: "Only the digits" })
+    rows.push(FormAbout { form: .C, name: "c", label: "C Array", extension: "h", about: "Source code for C and C++" })
+    rows.push(FormAbout { form: .Rust, name: "rust", label: "Rust Array", extension: "rs", about: "Source code for Rust" })
+    rows.push(FormAbout { form: .Python, name: "python", label: "Python Bytes", extension: "py", about: "Source code for Python" })
+    rows.push(FormAbout { form: .Base64, name: "base64", label: "Base64", extension: "txt", about: "Text that survives everywhere" })
+    rows.push(FormAbout { form: .Strings, name: "strings", label: "Strings", extension: "txt", about: "All readable text, with its addresses" })
+    rows.push(FormAbout { form: .Code, name: "code", label: "Instructions", extension: "asm", about: "What a processor would do with them" })
+    let at: u64 = 0
+    while at < rows.len() {
+        if rows[at].form == form {
+            return rows[at].clone()
+        }
+        at += 1
+    }
+    rows[0].clone()
+}
+
+pub fn ExtractForm.is_text(form: ExtractForm) -> bool {
+    match form {
+        .Program => false,
+        .Unpacked => false,
+        .Raw => false,
+        _ => true,
+    }
+}
+
+pub fn ExtractForm.label(form: ExtractForm) -> str {
+    form.about().label
+}
+
+pub fn ExtractForm.extension(form: ExtractForm) -> str {
+    form.about().extension
+}
+
+pub fn extract_form_named(name: str) -> Option<ExtractForm> {
+    let all = extract_forms()
+    let at: u64 = 0
+    while at < all.len() {
+        if all[at].about().name == name {
+            return .Some(all[at])
+        }
+        at += 1
+    }
+    .None
+}
+
+// Every clickable thing in the Inspector.
+@derive(Eq)
+pub enum InspectSpot {
+    Page(InspectorPage),
+    Lock,
+    Pause,
+    Step,
+    Refresh,
+    Cpu(u32),
+    Register(str),
+    Line(u64),
+    Place(u64),
+    Physical,
+    Virtual,
+    GoTo,
+    Find,
+    FindNext,
+    ReadDevice,
+    Write,
+    Discard,
+    Hex,
+    Item(u64),
+    Interrupt,
+    Nmi,
+    Visit(str),
+    Back,
+    Forward,
+    Explain,
+    Bytes,
+    Touch,
+    Field(str),
+    Value,
+    Choice(u64),
+    Teach,
+    TeachLinux,
+    Undo(u32),
+    Mark,
+    Compare(str),
+    AllChanges,
+    SelectTo,
+    End(u64),
+    EndAt,
+    SeekStart,
+    SeekEnd,
+    ExtractAs,
+    Extract(ExtractForm),
+    Copy(ExtractForm),
+    Catch,
+    Programs,
+    Images(u64),
+    Image(u64),
+    SaveImage(u64),
+    Unpack(Option<u64>),
+    UnpackLater,
+    Reveal(u64),
+    Sheet,
+    CloseSheet,
+}
+
+// Whether a click could disturb the guest beyond pausing it.
+pub fn InspectSpot.changes(spot: InspectSpot) -> bool {
+    match spot {
+        .Step => true,
+        .Register(_) => true,
+        .Line(_) => true,
+        .ReadDevice => true,
+        .Write => true,
+        .Interrupt => true,
+        .Nmi => true,
+        .Touch => true,
+        .Value => true,
+        .Choice(_) => true,
+        .Undo(_) => true,
+        .Catch => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Addresses, patterns, listings and register formatting
+
+pub fn hex_digit(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+pub fn parse_radix(text: str, base: u64, start: u64) -> Option<u64> {
+    if start >= text.len() {
+        return .None
+    }
+    let value: u64 = 0
+    let at = start
+    while at < text.len() {
+        let digit = match hex_digit(text.byte(at)) {
+            .Some(d) => d,
+            .None => return .None,
+        }
+        if digit >= base {
+            return .None
+        }
+        if value > (std.u64.MAX - digit) / base {
+            return .None
+        }
+        value = value * base + digit
+        at += 1
+    }
+    .Some(value)
+}
+
+// parse_address: 0x-prefixed hex or plain decimal.
+pub fn parse_address_text(text: str) -> Option<u64> {
+    let trimmed = std.text.trim(text)
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        return parse_radix(trimmed, 16, 2)
+    }
+    parse_radix(trimmed, 10, 0)
+}
+
+pub fn hex0(value: u64) -> str {
+    std.text.fmt_hex_u64(value, 0)
+}
+
+pub fn hex_prefix(value: u64) -> str {
+    "0x${hex0(value)}"
+}
+
+// extract::last_of: a last address, or a length written with a leading plus.
+pub fn last_of(text: str, start: u64) -> Result<u64, str> {
+    let trimmed = std.text.trim(text)
+    if trimmed.starts_with("+") {
+        let length_text = std.text.trim(trimmed[1..trimmed.len()])
+        let length = match parse_address_text(length_text) {
+            .Some(value) => value,
+            .None => return .Err("Enter an address or a length."),
+        }
+        if length == 0 {
+            return .Err("Enter a length of at least 1.")
+        }
+        let more = length - 1
+        if start > std.u64.MAX - more {
+            return .Err("This goes beyond the last address.")
+        }
+        let last = start + more
+        return .Ok(last)
+    }
+    let last = match parse_address_text(trimmed) {
+        .Some(value) => value,
+        .None => return .Err("Enter an address or a length."),
+    }
+    if last < start {
+        return .Err("The end is before ${hex_prefix(start)}, where the selection starts.".clone())
+    }
+    .Ok(last)
+}
+
+@derive(Eq)
+pub struct InspectLine {
+    pub address: u64 = 0
+    pub text: str = ""
+}
+
+// inspector::listed: split disassembler lines into address and instruction text.
+pub fn listed(text: str) -> Vec<InspectLine> {
+    let out = Vec.new<InspectLine>()
+    let lines = text.lines()
+    let at: u64 = 0
+    while at < lines.len() {
+        let line = lines[at].clone()
+        at += 1
+        let cut = std.text.find(line, ":") ?? line.len()
+        if cut >= line.len() {
+            continue
+        }
+        let addr_text = std.text.trim(line[0..cut])
+        let bare = if addr_text.starts_with("0x") {
+            addr_text[2..addr_text.len()].clone()
+        } else {
+            addr_text.clone()
+        }
+        match parse_radix(bare, 16, 0) {
+            .Some(address) => {
+                let rest = std.text.trim(line[cut + 1..line.len()])
+                out.push(InspectLine { address: address, text: rest.clone() })
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+// inspector::pattern: spaced two-digit hex bytes, or the text itself as UTF-8 bytes.
+pub fn pattern(text: str) -> Result<Vec<u8>, str> {
+    if text.is_empty() {
+        return .Err("Enter what to look for.")
+    }
+    let words = Vec.new<str>()
+    let start = false
+    let begin: u64 = 0
+    let at: u64 = 0
+    while at <= text.len() {
+        let end = at == text.len()
+        let split = end || is_space(text.byte(at))
+        if split {
+            if start && at > begin {
+                words.push(text[begin..at].clone())
+            }
+            start = false
+        } else if !start {
+            start = true
+            begin = at
+        }
+        at += 1
+    }
+    let all_bytes = !words.is_empty()
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        if word.len() != 2 || !std.text.is_ascii_hexdigit(word.byte(0)) || !std.text.is_ascii_hexdigit(word.byte(1)) {
+            all_bytes = false
+        }
+        i += 1
+    }
+    if all_bytes {
+        let out = Vec.new<u8>()
+        let j: u64 = 0
+        while j < words.len() {
+            let word = words[j].clone()
+            let high = hex_digit(word.byte(0)) ?? 0
+            let low = hex_digit(word.byte(1)) ?? 0
+            out.push(((high << 4) | low).to_u8())
+            j += 1
+        }
+        return .Ok(out)
+    }
+    let bytes = Vec.new<u8>()
+    let k: u64 = 0
+    while k < text.len() {
+        bytes.push(text.byte(k))
+        k += 1
+    }
+    .Ok(bytes)
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+// How much a processor may do right now: exception level on ARM, ring on a PC.
+pub fn privilege(arch: Arch, regs: RegisterSet) -> Option<u8> {
+    let text = regs.text.clone()
+    let digit: u8 = match arch {
+        .Aarch64 => {
+            let pos = std.text.find(text, " EL") ?? text.len()
+            if pos + 3 < text.len() { text.byte(pos + 3) } else { 0u8 }
+        },
+        .X86_64 => {
+            let pos = std.text.find(text, "CPL=") ?? text.len()
+            if pos + 4 < text.len() { text.byte(pos + 4) } else { 0u8 }
+        },
+    }
+    if digit < 48u8 || digit > 51u8 {
+        return .None
+    }
+    .Some(digit - 48u8)
+}
+
+// inspector::flags: the named flags, what they mean and whether each is set.
+pub fn flags(arch: Arch, regs: RegisterSet) -> Vec<(str, str, bool)> {
+    let out = Vec.new<(str, str, bool)>()
+    match arch {
+        .Aarch64 => {
+            let bits = match regs.get("PSTATE") { .Some(v) => v, .None => return out }
+            push_flag(mut out, "N", "Negative", bits, 31)
+            push_flag(mut out, "Z", "Zero", bits, 30)
+            push_flag(mut out, "C", "Carry", bits, 29)
+            push_flag(mut out, "V", "Overflow", bits, 28)
+            push_flag(mut out, "I", "Interrupts are masked", bits, 7)
+        },
+        .X86_64 => {
+            let bits = match regs.get("RFL") {
+                .Some(v) => v,
+                .None => match regs.get("EFL") {
+                    .Some(v) => v,
+                    .None => return out,
+                },
+            }
+            push_flag(mut out, "CF", "Carry", bits, 0)
+            push_flag(mut out, "ZF", "Zero", bits, 6)
+            push_flag(mut out, "SF", "Sign", bits, 7)
+            push_flag(mut out, "OF", "Overflow", bits, 11)
+            push_flag(mut out, "IF", "Interrupts are enabled", bits, 9)
+        },
+    }
+    out
+}
+
+priv fn push_flag(mut out: Vec<(str, str, bool)>, name: str, meaning: str, bits: u64, shift: u32) {
+    out.push((name.clone(), meaning.clone(), ((bits >> shift) & 1) == 1))
+}
+
+// Registers of 128 bits are printed half at a time by some QEMU versions.
+pub fn is_half(name: str) -> bool {
+    let kinds = ["FPR", "XMM", "Q"]
+    let at: u64 = 0
+    while at < kinds.len() {
+        let kind = kinds[at].clone()
+        at += 1
+        if name.starts_with(kind) && name.len() > kind.len() {
+            let b = name.byte(kind.len())
+            if b >= 48u8 && b <= 57u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@derive(Eq)
+pub struct RegisterSet {
+    pub text: str = ""
+    pub values: Vec<(str, u64)> = []
+}
+
+pub fn RegisterSet.get(regs: RegisterSet, name: str) -> Option<u64> {
+    let at: u64 = 0
+    while at < regs.values.len() {
+        if regs.values[at].0 == name {
+            return .Some(regs.values[at].1)
+        }
+        at += 1
+    }
+    .None
+}
+
+pub fn clean_register_halves(values: Vec<(str, u64)>) -> Vec<(str, u64)> {
+    let out = Vec.new<(str, u64)>()
+    let at: u64 = 0
+    while at < values.len() {
+        if !is_half(values[at].0.clone()) {
+            out.push(values[at].clone())
+        }
+        at += 1
+    }
+    out
+}
+
+pub fn changed_registers(old: Vec<(str, u64)>, new: Vec<(str, u64)>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let at: u64 = 0
+    while at < new.len() {
+        let name = new[at].0.clone()
+        let value = new[at].1
+        let i: u64 = 0
+        while i < old.len() {
+            if old[i].0 == name && old[i].1 != value {
+                out.push(name.clone())
+            }
+            i += 1
+        }
+        at += 1
+    }
+    out
+}
+
+// QEMU PCI device naming helpers (described()'s JSON parsing stays in Rust).
+pub fn class_name(class: u64) -> str {
+    match class >> 8 {
+        0 => "Unclassified device",
+        1 => "Storage controller",
+        2 => "Network controller",
+        3 => "Display controller",
+        4 => "Multimedia device",
+        6 => "Bridge",
+        7 => "Communication controller",
+        9 => "Input device",
+        12 => "Serial bus controller",
+        _ => "Device of class ${hex_text(class, 4)}",
+    }
+}
+
+pub fn pci_place(bus: u8, slot: u8, function: u8) -> str {
+    "${hex_text(bus.to_u64(), 2)}:${hex_text(slot.to_u64(), 2)}.${function}"
+}
+
+pub fn pci_detail(vendor: u16, device: u16, qdev_id: str) -> str {
+    let id = if qdev_id.is_empty() { "" } else { ", $qdev_id".clone() }
+    "${hex_text(vendor.to_u64(), 4)}:${hex_text(device.to_u64(), 4)}$id"
+}
+
+@derive(Eq)
+pub struct DeviceBar {
+    pub label: str = ""
+    pub address: u64 = 0
+    pub size: u64 = 0
+}
+
+// described() keeps only memory BARs that have an address.
+pub fn device_bar(index: u64, kind: str, address: u64, size: u64) -> Option<DeviceBar> {
+    if kind != "memory" || address == 0 || address == std.u64.MAX {
+        return .None
+    }
+    .Some(DeviceBar { label: "BAR $index", address: address, size: size })
+}
+
+// ---------------------------------------------------------------------------------------------
+// explorer.rs: trail, glowing differences, refresh pacing and memory links
+
+@derive(Eq)
+pub struct AtlasField {
+    pub name: str = ""
+    pub value: str = ""
+    pub meaning: str = ""
+    pub about: str = ""
+    pub risk: str = ""
+    pub link: Option<str> = .None
+    pub fixed: str = ""
+    pub changeable: bool = false
+    pub bits: Vec<(u32, u32)> = []
+    pub choices: Vec<str> = []
+}
+
+pub fn AtlasField.can_change(field: AtlasField) -> bool {
+    field.fixed.is_empty() && field.changeable
+}
+
+@derive(Eq)
+pub struct AtlasEntry {
+    pub path: str = ""
+    pub name: str = ""
+    pub about: str = ""
+}
+
+@derive(Eq)
+pub struct AtlasPlace {
+    pub path: str = ""
+    pub title: str = ""
+    pub about: str = ""
+    pub raw: Option<(u64, u32)> = .None
+    pub fields: Vec<AtlasField> = []
+    pub inside: Vec<AtlasEntry> = []
+    pub notes: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct AtlasPlan {
+    pub path: str = ""
+    pub was: str = ""
+    pub now: str = ""
+    pub risk: str = ""
+}
+
+@derive(Eq)
+pub struct AtlasChange {
+    pub id: u32 = 0
+    pub when: u64 = 0
+    pub who: str = ""
+    pub why: str = ""
+    pub path: str = ""
+    pub was: str = ""
+    pub now: str = ""
+    pub undone_by: Option<u32> = .None
+}
+
+pub fn AtlasChange.can_undo(change: AtlasChange) -> bool {
+    match change.undone_by {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+@derive(Eq)
+pub struct AtlasDifference {
+    pub path: str = ""
+    pub was: Option<str> = .None
+    pub now: Option<str> = .None
+}
+
+// Where the user is in the machine, and what waits to be changed.
+@derive(Eq)
+pub struct ExplorerState {
+    pub trail: Vec<str> = []
+    pub step: u64 = 0
+    pub place: Option<AtlasPlace> = .None
+    pub problem: str = ""
+    pub is_result: bool = false
+    pub was_touched: bool = false
+    pub chosen: Option<str> = .None
+    pub lit: Vec<(str, u64)> = []
+    pub plans: Vec<AtlasPlan> = []
+    pub looked_at: u64 = 0
+    pub looked_took: u64 = 0
+    pub changes: Vec<AtlasChange> = []
+    pub marks: Vec<str> = []
+    pub compared: Option<(str, Vec<AtlasDifference>)> = .None
+}
+
+pub fn ExplorerState.new() -> ExplorerState {
+    let trail = Vec.new<str>()
+    trail.push("")
+    ExplorerState { trail: trail, step: 0 }
+}
+
+pub fn ExplorerState.path(e: ExplorerState) -> str {
+    if e.step >= e.trail.len() {
+        return ""
+    }
+    e.trail[e.step].clone()
+}
+
+pub fn ExplorerState.can_go(e: ExplorerState, back: bool) -> bool {
+    if back {
+        e.step > 0 || e.is_result
+    } else {
+        e.step + 1 < e.trail.len()
+    }
+}
+
+pub fn ExplorerState.leave(mut e: ExplorerState) {
+    e.place = .None
+    e.chosen = .None
+    e.is_result = false
+    e.was_touched = false
+    e.problem = ""
+    e.lit.clear()
+}
+
+pub fn ExplorerState.go(mut e: ExplorerState, path: str) {
+    if path != e.path() || e.is_result {
+        let keep = e.step + 1
+        if keep < e.trail.len() {
+            e.trail.truncate(keep)
+        }
+        e.trail.push(path.clone())
+        e.step += 1
+    }
+    e.leave()
+}
+
+// Takes in what is there now. What changed at the same place begins to glow.
+pub fn ExplorerState.take(mut e: ExplorerState, place: AtlasPlace, now: u64) {
+    let lit = Vec.new<(str, u64)>()
+    let at: u64 = 0
+    while at < e.lit.len() {
+        if std.u64.saturating_sub(now, e.lit[at].1) < GLOW_MS {
+            lit.push(e.lit[at].clone())
+        }
+        at += 1
+    }
+    e.lit = lit
+    match e.place.clone() {
+        .Some(old) => {
+            if old.path == place.path {
+                at = 0
+                while at < place.fields.len() && at < old.fields.len() {
+                    let a = place.fields[at].clone()
+                    let b = old.fields[at].clone()
+                    if a.name == b.name && a.value != b.value {
+                        e.lit.push((a.name.clone(), now))
+                    }
+                    at += 1
+                }
+                at = 0
+                while at < place.inside.len() && at < old.inside.len() {
+                    let a = place.inside[at].clone()
+                    let b = old.inside[at].clone()
+                    if a.path == b.path && a.about != b.about {
+                        e.lit.push((a.path.clone(), now))
+                    }
+                    at += 1
+                }
+            }
+        },
+        .None => {},
+    }
+    if e.step < e.trail.len() {
+        e.trail[e.step] = place.path.clone()
+    }
+    e.place = .Some(place.clone())
+    e.problem = ""
+}
+
+pub fn ExplorerState.field(e: ExplorerState) -> Option<AtlasField> {
+    let chosen = match e.chosen.clone() {
+        .Some(name) => name,
+        .None => return .None,
+    }
+    match e.place.clone() {
+        .None => .None,
+        .Some(place) => {
+            let at: u64 = 0
+            while at < place.fields.len() {
+                if place.fields[at].name == chosen {
+                    return .Some(place.fields[at].clone())
+                }
+                at += 1
+            }
+            .None
+        },
+    }
+}
+
+// The change that waits for a field of the place on display.
+pub fn ExplorerState.planned(e: ExplorerState, field: str) -> Option<AtlasPlan> {
+    let place = match e.place.clone() {
+        .Some(place) => place.path.clone(),
+        .None => return .None,
+    }
+    let prefix = "$place/"
+    let at: u64 = 0
+    while at < e.plans.len() {
+        let path = e.plans[at].path.clone()
+        if path.starts_with(prefix) && path[prefix.len()..path.len()] == field {
+            return .Some(e.plans[at].clone())
+        }
+        at += 1
+    }
+    .None
+}
+
+// Whether to look again now without being asked; slow places are looked at less often.
+pub fn ExplorerState.is_due(e: ExplorerState, arch: Arch, now: u64) -> bool {
+    let path = e.path()
+    let passive = arch == .X86_64 || (!path.starts_with("cpu") && !path.is_empty())
+    let elapsed = std.u64.saturating_sub(now, e.looked_at)
+    !e.is_result && !e.was_touched && passive && elapsed > e.looked_took * 8
+}
+
+pub fn ExplorerState.has_read_device(e: ExplorerState) -> bool {
+    e.was_touched
+}
+
+pub fn ExplorerState.is_glowing(e: ExplorerState, now: u64) -> bool {
+    let at: u64 = 0
+    while at < e.lit.len() {
+        if std.u64.saturating_sub(now, e.lit[at].1) < GLOW_MS {
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+// Memory a place is about: physical, or a processor's virtual address.
+pub fn ExplorerState.memory(e: ExplorerState) -> Option<(u64, Option<u32>)> {
+    let parts = e.path().split("/")
+    if parts.len() >= 2 && parts[0] == "physical" {
+        match parse_address_text(parts[1].clone()) {
+            .Some(address) => return .Some((address, .None)),
+            .None => return .None,
+        }
+    }
+    if parts.len() >= 3 && parts[0].starts_with("cpu") && parts[1] == "at" {
+        let cpu_text = parts[0][3..parts[0].len()].clone()
+        let address = match parse_address_text(parts[2].clone()) {
+            .Some(a) => a,
+            .None => return .None,
+        }
+        let cpu = match parse_radix(cpu_text, 10, 0) {
+            .Some(c) => c.to_u32(),
+            .None => return .None,
+        }
+        return .Some((address, .Some(cpu)))
+    }
+    .None
+}
+
+// The parts of a path with the path up to each, starting with the machine.
+pub fn crumbs(path: str) -> Vec<(str, str)> {
+    let all = Vec.new<(str, str)>()
+    all.push(("Machine", ""))
+    if path.is_empty() {
+        return all
+    }
+    let start = 0
+    let at: u64 = 0
+    while at < path.len() {
+        if path.byte(at) == 47u8 {
+            all.push((path[start..at].clone(), path[0..at].clone()))
+            start = at + 1
+        }
+        at += 1
+    }
+    all.push((path[start..path.len()].clone(), path[0..path.len()].clone()))
+    all
+}
+
+// A place around exactly one field whose name is its own last part.
+pub fn surroundings(place: AtlasPlace) -> Option<(str, str)> {
+    if place.fields.len() != 1 || place.raw.is_some() || !place.inside.is_empty() {
+        return .None
+    }
+    let cut = std.text.rfind(place.path, "/") ?? place.path.len()
+    if cut >= place.path.len() {
+        return .None
+    }
+    let parent = place.path[0..cut].clone()
+    let name = place.path[cut + 1..place.path.len()].clone()
+    if !std.text.eq_ignore_ascii_case(name, place.fields[0].name) {
+        return .None
+    }
+    .Some((parent, place.fields[0].name.clone()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// extract.rs and programs.rs state
+
+@derive(Copy, Eq)
+pub enum ThingNature {
+    Program,
+    Packed,
+    Other,
+}
+
+@derive(Eq)
+pub struct ExtractEnd {
+    pub start: u64 = 0
+    pub length: u64 = 0
+    pub what: str = ""
+}
+
+@derive(Eq)
+pub struct ExaminedState {
+    pub thing_start: Option<u64> = .None
+    pub thing_length: u64 = 0
+    pub thing_what: str = ""
+    pub thing_nature: ThingNature = .Other
+    pub ends: Vec<ExtractEnd> = []
+}
+
+@derive(Copy, Eq)
+pub enum ExtractOffer {
+    Ends,
+    Forms,
+    Programs,
+    Images,
+    Kept,
+}
+
+@derive(Copy, Eq)
+pub struct SheetState {
+    pub offer: ExtractOffer = .Ends
+    pub picked: u64 = 0
+    pub first: u64 = 0
+}
+
+// The forms that make sense for a selection, most useful first.
+pub fn forms_for(page: InspectorPage, nature: ThingNature) -> Vec<ExtractForm> {
+    let in_memory = page == .Memory
+    let all = extract_forms()
+    let out = Vec.new<ExtractForm>()
+    let at: u64 = 0
+    while at < all.len() {
+        let form = all[at]
+        let suits = match form {
+            .Program => {
+                let program = nature == .Program
+                in_memory && program
+            },
+            .Unpacked => {
+                let packed = nature == .Packed
+                in_memory && packed
+            },
+            .Code => in_memory,
+            _ => true,
+        }
+        if suits {
+            out.push(form)
+        }
+        at += 1
+    }
+    out
+}
+
+// What would be extracted: selection first, then the recognized thing, then the whole page.
+pub fn wanted_range(
+    page: InspectorPage,
+    selected: Option<(u64, u64)>,
+    memory_base: u64,
+    memory_len: u64,
+    thing: Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    match selected {
+        .Some(range) => return .Some(range),
+        .None => {},
+    }
+    if page == .Memory {
+        return thing
+    }
+    if memory_len > 0 {
+        .Some((memory_base, memory_len))
+    } else {
+        .None
+    }
+}
+
+priv fn add_signed(value: u64, amount: i32) -> u64 {
+    if amount >= 0 {
+        value + amount.to_u64()
+    } else {
+        let back = (-amount).to_u64()
+        std.u64.saturating_sub(value, back)
+    }
+}
+
+// Moves the sheet choice by rows and keeps it visible.
+pub fn pick_sheet(sheet: SheetState, count: u64, by: i32, visible: u64) -> SheetState {
+    let last = if count == 0 { 0 } else { count - 1 }
+    let picked = std.num.min(add_signed(sheet.picked, by), last)
+    let vis = if visible == 0 { 1 } else { visible }
+    let low = std.u64.saturating_sub(picked + 1, vis)
+    let high = picked
+    let first = if sheet.first < low { low } else if sheet.first > high { high } else { sheet.first }
+    SheetState { offer: sheet.offer, picked: picked, first: first }
+}
+
+// Moves the visible rows of a sheet without changing the choice.
+pub fn scroll_sheet(sheet: SheetState, count: u64, by: i32, visible: u64) -> SheetState {
+    let most = std.u64.saturating_sub(count, visible)
+    let first = std.num.min(add_signed(sheet.first, by), most)
+    SheetState { offer: sheet.offer, picked: sheet.picked, first: first }
+}
+
+// Selects bytes and returns the row address to show, with the last byte in view.
+pub fn select_layout(start: u64, length: u64, rows: u64) -> (u64, u64) {
+    let span = if length == 0 { 0 } else { length - 1 }
+    let last = std.u64.saturating_add(start, span)
+    let above_rows = std.num.max(rows, 1) - 1
+    let above = std.num.min(above_rows, span / ROW) * ROW
+    let aligned = last & (std.u64.MAX ^ (ROW - 1))
+    (last, std.u64.saturating_sub(aligned, above))
+}
+
+// A safe file name for what is on the page.
+pub fn selection_file_name(
+    page: InspectorPage,
+    device_place: str,
+    piece_name: str,
+    start: u64,
+) -> str {
+    let raw = if page == .Devices && !device_place.is_empty() {
+        "config-$device_place".clone()
+    } else if page == .Firmware && !piece_name.is_empty() {
+        piece_name.clone()
+    } else {
+        "memory-${hex0(start)}".clone()
+    }
+    let trimmed = std.text.trim(raw)
+    let out = ""
+    let at: u64 = 0
+    while at < trimmed.len() {
+        let cp = std.text.scalar_at(trimmed, at)
+        at += std.text.scalar_len(trimmed.byte(at))
+        let allowed = (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+            || cp == 45 || cp == 95 || cp == 46
+        if allowed {
+            out.push(std.text.from_scalar(cp))
+        } else {
+            out.push("-")
+        }
+    }
+    out
+}
+
+
+// First address and length of the selection. One byte alone is only the cursor.
+pub fn hex_selected(hex: Hex) -> Option<(u64, u64)> {
+    match hex.selection() {
+        .Some((first, last)) => .Some((first, std.u64.saturating_add(last - first, 1))),
+        .None => .None,
+    }
+}
+
+// extract::take: where the table extension becomes aml.
+pub fn written_extension(form: ExtractForm, is_table: bool) -> str {
+    if is_table && form == .Raw { "aml" } else { form.extension() }
+}
+
+// extract::hand_over sayings.
+pub fn copied_text(form: ExtractForm, length: u64) -> str {
+    "Copied ${inspect_size_text(length)} as ${form.label()}."
+}
+
+pub fn saved_text(size: u64, path: str, notes: Vec<str>) -> str {
+    let all = Vec.new<str>()
+    all.push("Saved ${inspect_size_text(size)} as $path.")
+    let at: u64 = 0
+    while at < notes.len() {
+        all.push(notes[at].clone())
+        at += 1
+    }
+    std.text.join(all, " ")
+}
+
+@derive(Eq)
+pub struct ProgramItem {
+    pub name: str = ""
+    pub id: Option<u64> = .None
+    pub virtual_space: bool = false
+    pub table: Option<u64> = .None
+    pub cpu: Option<u32> = .None
+    pub command: str = ""
+    pub part: Option<u64> = .None
+    pub record: Option<u64> = .None
+}
+
+// Running::key: the name that stays the same when the list changes.
+pub fn ProgramItem.key(program: ProgramItem) -> str {
+    match program.id {
+        .Some(id) => "$id",
+        .None => match program.table {
+            .Some(table) => hex_prefix(table),
+            .None => match program.part {
+                .Some(start) => hex_prefix(start),
+                .None => match program.record {
+                    .Some(record) => hex_prefix(record),
+                    .None => program.name.clone(),
+                },
+            },
+        },
+    }
+}
+
+pub fn ProgramItem.has_table(program: ProgramItem) -> Option<u64> {
+    if program.virtual_space { program.table } else { .None }
+}
+
+@derive(Eq)
+pub struct MemoryImage {
+    pub what: str = ""
+    pub start: u64 = 0
+    pub length: u64 = 0
+    pub is_made: bool = false
+}
+
+@derive(Eq)
+pub struct KeptInfo {
+    pub file: str = ""
+    pub start: u64 = 0
+    pub length: u64 = 0
+    pub entry: Option<u64> = .None
+    pub notes: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct UnpackedInfo {
+    pub program_name: str = ""
+    pub kept: Vec<KeptInfo> = []
+}
+
+pub fn plural(count: u64, what: str) -> str {
+    let suffix = if count == 1 { "" } else { "s" }
+    "$count $what$suffix"
+}
+
+// programs::summary: what is said once a program has been taken apart.
+pub fn unpack_summary(unpacked: UnpackedInfo) -> str {
+    if unpacked.kept.is_empty() {
+        return "${unpacked.program_name} left nothing."
+    }
+    let first = unpacked.kept[0].clone()
+    let entry = match first.entry {
+        .Some(address) => " It really begins at ${hex_prefix(address)}.",
+        .None => "",
+    }
+    let notes = ""
+    let at: u64 = 0
+    while at < first.notes.len() {
+        notes.push(" ${first.notes[at]}")
+        at += 1
+    }
+    "Saved ${plural(unpacked.kept.len(), "file")} of ${unpacked.program_name}.$entry$notes"
+}
+
+pub fn images_sentence(name: str, count: u64) -> str {
+    if count == 0 {
+        "Nothing that $name has in memory was recognized."
+    } else if count == 1 {
+        "$name has one program in memory."
+    } else {
+        "$name has $count programs and libraries in memory."
+    }
+}
+
+// Programs state: the list of running programs and the pulse between looks.
+@derive(Eq)
+pub struct ProgramState {
+    pub system_name: str = ""
+    pub programs: Vec<ProgramItem> = []
+    pub is_known: bool = false
+    pub looked_at: Option<u64> = .None
+    pub looked_took: u64 = 0
+    pub chosen: Option<ProgramItem> = .None
+    pub images: Vec<MemoryImage> = []
+    pub unpacked: Option<UnpackedInfo> = .None
+}
+
+pub fn ProgramState.new() -> ProgramState {
+    ProgramState {}
+}
+
+pub fn ProgramState.is_due(p: ProgramState, now: u64) -> bool {
+    match p.looked_at {
+        .Some(when) => {
+            let wait = std.num.max(PROGRAMS_PULSE_MS, p.looked_took * 20)
+            std.u64.saturating_sub(now, when) > wait
+        },
+        .None => false,
+    }
+}
+
+pub fn ProgramState.list(p: ProgramState) -> Vec<ProgramItem> {
+    p.programs.clone()
+}
+
+// Takes a new list; the chosen row stays on the same program when it still runs.
+pub fn ProgramState.replace_programs(
+    mut p: ProgramState,
+    sheet: Option<SheetState>,
+    system_name: str,
+    programs: Vec<ProgramItem>,
+) -> Option<SheetState> {
+    let key: Option<str> = match sheet {
+        .Some(s) => {
+            if s.offer == .Programs && s.picked < p.programs.len() {
+                Option.Some(ProgramItem.key(p.programs[s.picked].clone()))
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+    p.system_name = system_name.clone()
+    p.programs = programs.clone()
+    p.is_known = true
+    let place: Option<u64> = match key {
+        .Some(wanted) => {
+            let found: Option<u64> = .None
+            let at: u64 = 0
+            while at < p.programs.len() {
+                if ProgramItem.key(p.programs[at].clone()) == wanted {
+                    found = .Some(at)
+                    break
+                }
+                at += 1
+            }
+            found
+        },
+        .None => .None,
+    }
+    let last = if p.programs.is_empty() { 0 } else { p.programs.len() - 1 }
+    match sheet {
+        .Some(s) => {
+            if s.offer == .Programs {
+                let picked = std.num.min(match place { .Some(found) => found, .None => s.picked }, last)
+                Option.Some(SheetState { offer: s.offer, picked: picked, first: s.first })
+            } else {
+                Option.Some(SheetState { offer: .Programs, picked: 0, first: 0 })
+            }
+        },
+        .None => Option.Some(SheetState { offer: .Programs, picked: 0, first: 0 }),
+    }
+}
+
+// The state of the Inspector window that the pages share.
+pub struct InspectorViews {
+    pub page: InspectorPage = .Explore
+    pub unlocked: bool = false
+    pub busy: bool = false
+    pub power: Power = .Off
+    pub memory: Hex = Hex {}
+    pub config: Hex = Hex {}
+    pub content: Hex = Hex {}
+    pub examined: ExaminedState = ExaminedState {}
+    pub sheet: Option<SheetState> = .None
+    pub at: u64 = 0
+    pub message: str = ""
+    pub device_place: str = ""
+    pub piece_name: str = ""
+    pub about_kind: Option<MemoryKind> = .None
+    pub program_count: u64 = 0
+    pub image_count: u64 = 0
+    pub kept_count: u64 = 0
+}
+
+pub fn InspectorViews.new() -> InspectorViews {
+    InspectorViews {}
+}
+
+pub fn InspectorViews.is_on(v: InspectorViews) -> bool {
+    match v.power {
+        .Running => true,
+        .Paused => true,
+        _ => false,
+    }
+}
+
+pub fn InspectorViews.is_ready(v: InspectorViews) -> bool {
+    v.is_on() && !v.busy
+}
+
+pub fn InspectorViews.may_change(v: InspectorViews) -> bool {
+    v.unlocked && v.is_ready()
+}
+
+pub fn InspectorViews.shown_hex(v: InspectorViews) -> Option<Hex> {
+    match v.page {
+        .Explore => .None,
+        .Programs => .None,
+        .Processor => .None,
+        .Changes => .None,
+        .Memory => .Some(v.memory.clone()),
+        .Devices => .Some(v.config.clone()),
+        .Firmware => .Some(v.content.clone()),
+    }
+}
+
+pub fn InspectorViews.selected(v: InspectorViews) -> Option<(u64, u64)> {
+    match v.shown_hex() {
+        .Some(hex) => hex_selected(hex),
+        .None => .None,
+    }
+}
+
+pub fn InspectorViews.wanted(v: InspectorViews) -> Option<(u64, u64)> {
+    let selected = v.selected()
+    let memory = match v.shown_hex() {
+        .Some(hex) => (hex.base, hex.bytes.len()),
+        .None => (0u64, 0u64),
+    }
+    let thing: Option<(u64, u64)> = match v.examined.thing_start {
+        .Some(start) => Option.Some((start, v.examined.thing_length)),
+        .None => Option.None,
+    }
+    let base = if v.page == .Memory { memory.0 } else { memory.0 }
+    wanted_range(v.page, selected, base, memory.1, thing)
+}
+
+pub fn InspectorViews.forms(v: InspectorViews) -> Vec<ExtractForm> {
+    forms_for(v.page, v.examined.thing_nature)
+}
+
+pub fn InspectorViews.offers(v: InspectorViews) -> Vec<InspectSpot> {
+    let sheet = match v.sheet {
+        .Some(s) => s,
+        .None => return Vec.new<InspectSpot>(),
+    }
+    let out = Vec.new<InspectSpot>()
+    match sheet.offer {
+        .Ends => {
+            let at: u64 = 0
+            while at < v.examined.ends.len() {
+                out.push(.End(at))
+                at += 1
+            }
+            out.push(.EndAt)
+        },
+        .Forms => {
+            for form in v.forms() {
+                out.push(.Extract(form))
+            }
+        },
+        .Programs => {
+            let at: u64 = 0
+            while at < v.program_count { out.push(.Images(at)); at += 1 }
+        },
+        .Images => {
+            let at: u64 = 0
+            while at < v.image_count { out.push(.Image(at)); at += 1 }
+        },
+        .Kept => {
+            let at: u64 = 0
+            while at < v.kept_count { out.push(.Reveal(at)); at += 1 }
+        },
+    }
+    out
+}
+
+pub fn InspectorViews.open(mut v: InspectorViews, offer: ExtractOffer) -> bool {
+    if offer == .Forms && v.wanted().is_none() {
+        v.message = "Nothing is known about this place. Select the bytes to extract first, with the mouse or Select To."
+        return false
+    }
+    v.sheet = .Some(SheetState { offer: offer, picked: 0, first: 0 })
+    true
+}
+
+pub fn InspectorViews.pick_next(mut v: InspectorViews, by: i32, visible: u64) -> bool {
+    let sheet = match v.sheet {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let count = inspector_offer_count(v, sheet.offer)
+    let next = pick_sheet(sheet, count, by, visible)
+    v.sheet = .Some(next)
+    true
+}
+
+pub fn InspectorViews.scroll_sheet(mut v: InspectorViews, by: i32, visible: u64) -> bool {
+    let sheet = match v.sheet {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let count = inspector_offer_count(v, sheet.offer)
+    let next = scroll_sheet(sheet, count, by, visible)
+    v.sheet = .Some(next)
+    true
+}
+
+// The number of rows a sheet offers, with the program counts supplied by the caller through
+// program_count/images_count/kept_count fields on a separate helper below.
+pub fn InspectorViews.sheet_rows(v: InspectorViews, counts: SheetCounts) -> u64 {
+    let sheet = match v.sheet {
+        .Some(s) => s,
+        .None => return 0,
+    }
+    match sheet.offer {
+        .Ends => v.examined.ends.len() + 1,
+        .Forms => v.forms().len(),
+        .Programs => counts.programs,
+        .Images => counts.images,
+        .Kept => counts.kept,
+    }
+}
+
+priv fn inspector_offer_count(v: InspectorViews, offer: ExtractOffer) -> u64 {
+    match offer {
+        .Ends => v.examined.ends.len() + 1,
+        .Forms => v.forms().len(),
+        .Programs => 0,
+        .Images => 0,
+        .Kept => 0,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SheetCounts {
+    pub programs: u64 = 0
+    pub images: u64 = 0
+    pub kept: u64 = 0,
+}
+
+pub fn InspectorViews.select(mut v: InspectorViews, start: u64, length: u64, rows: u64) {
+    let (last, at) = select_layout(start, length, rows)
+    v.memory.mark(start, last)
+    v.at = at
+}
+
+pub fn InspectorViews.file_name(v: InspectorViews, start: u64) -> str {
+    selection_file_name(v.page, v.device_place, v.piece_name, start)
+}
+
+pub fn InspectorViews.can_extract(v: InspectorViews) -> bool {
+    match v.page {
+        .Memory => match v.about_kind {
+            .Some(.Device) => false,
+            _ => true,
+        },
+        .Devices => true,
+        .Firmware => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paint formatting and layout rules
+
+@derive(Copy, Eq)
+pub enum MemoryKind {
+    Ram,
+    Rom,
+    Flash,
+    Device,
+}
+
+// inspector::paint::size_text: bytes in the shortest unit with one decimal at most.
+pub fn inspect_size_text(bytes: u64) -> str {
+    let shifts = [30u32, 20, 10]
+    let labels = ["GB", "MB", "KB"]
+    let at: u64 = 0
+    while at < shifts.len() {
+        let shift = shifts[at]
+        at += 1
+        if (bytes >> shift) > 0 {
+            let tenths = (bytes * 10 + (1u64 << (shift - 1))) >> shift
+            let number = one_decimal(tenths)
+            let label = labels[at - 1].clone()
+            return "$number $label"
+        }
+    }
+    let suffix = if bytes == 1 { "" } else { "s" }
+    "$bytes byte$suffix"
+}
+
+// inspector::paint::see_through: 0 hides the color, 1 makes it opaque.
+pub fn see_through(color: u32, amount: f32) -> u32 {
+    let top = ((amount * 254.0).to_u32() + 1)
+    let capped = if top > 255 { 255u32 } else { top }
+    (capped << 24) | color
+}
+
+pub fn kind_color(kind: MemoryKind) -> u32 {
+    match kind {
+        .Ram => ACCENT,
+        .Rom => 0xE88BC4,
+        .Flash => 0xA3ACFF,
+        .Device => 0x5F86B5,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct RegionSpan {
+    pub start: u64 = 0
+    pub last: u64 = 0
+    pub kind: MemoryKind = .Ram
+}
+
+priv fn log2_floor(size: u64) -> f32 {
+    if size == 0 {
+        return 0.0
+    }
+    let v = size.to_f32()
+    let count: u32 = 0
+    let x = v
+    while x >= 2.0 && count < 64 {
+        x = x / 2.0
+        count += 1
+    }
+    count.to_f32()
+}
+
+// inspector::paint::widths: regions next to each other, with at least a little room each.
+pub fn map_widths(map: Vec<RegionSpan>, room: f32, least: f32) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    if map.is_empty() {
+        return out
+    }
+    let count = map.len().to_f32()
+    let low = std.f32.min(least, room / count)
+    let spare = room - low * count
+    let weights = Vec.new<f32>()
+    let total = 0.0
+    let at: u64 = 0
+    while at < map.len() {
+        let span = map[at]
+        let size = if span.last > span.start { span.last - span.start } else { 1 }
+        let l = log2_floor(size)
+        let raw = if l - 11.0 > 1.0 { l - 11.0 } else { 1.0 }
+        let weight = if span.kind == .Ram { raw * 4.0 } else { raw }
+        weights.push(weight)
+        total += weight
+        at += 1
+    }
+    at = 0
+    while at < weights.len() {
+        out.push(low + spare * weights[at] / total)
+        at += 1
+    }
+    out
+}
+
+pub fn longest_text(texts: Vec<str>, least: u64, most: u64) -> f32 {
+    let best: u64 = 0
+    let at: u64 = 0
+    while at < texts.len() {
+        let len = std.text.char_count(texts[at].clone())
+        if len > best { best = len }
+        at += 1
+    }
+    let clamped = if best < least { least } else if best > most { most } else { best }
+    clamped.to_f32()
+}
+
+// paint/explore::from_to: how a value changed.
+pub fn from_to(was: str, now: str) -> str {
+    if was.is_empty() {
+        "to $now"
+    } else {
+        "$was  \u{2192}  $now"
+    }
+}
+
+// What a difference to a mark says in one line.
+pub fn difference_text(diff: AtlasDifference) -> str {
+    match diff.was {
+        .Some(was) => match diff.now {
+            .Some(now) => from_to(was, now),
+            .None => "gone: $was",
+        },
+        .None => match diff.now {
+            .Some(now) => "new: $now",
+            .None => "",
+        },
+    }
+}
+
+// paint/explore::tip_of: everything worth knowing about a field.
+pub fn field_tip(field: AtlasField) -> str {
+    let parts = Vec.new<str>()
+    if !field.about.is_empty() { parts.push(field.about.clone()) }
+    if !field.risk.is_empty() { parts.push(field.risk.clone()) }
+    if !field.fixed.is_empty() { parts.push(field.fixed.clone()) }
+    std.text.join(parts, "\n")
+}
+
+// paint/explore::detail: "Bit 3." or "Bits 4 to 7 and ...".
+pub fn bits_text(bits: Vec<(u32, u32)>) -> str {
+    if bits.is_empty() {
+        return ""
+    }
+    if bits.len() == 1 && bits[0].1 == 1 {
+        return "Bit ${bits[0].0}."
+    }
+    let parts = Vec.new<str>()
+    let at: u64 = 0
+    while at < bits.len() {
+        let from = bits[at].0
+        let n = bits[at].1
+        parts.push("${from + n - 1} to $from")
+        at += 1
+    }
+    "Bits ${std.text.join(parts, " and ")}."
+}
+
+// paint/explore::owners: which field owns each bit of the raw value.
+pub fn bit_owners(place: AtlasPlace, width: u64) -> Vec<Option<u64>> {
+    let all = Vec.new<Option<u64>>()
+    let w: u64 = 0
+    while w < width {
+        all.push(Option.None)
+        w += 1
+    }
+    let index: u64 = 0
+    while index < place.fields.len() {
+        let field = place.fields[index].clone()
+        let b: u64 = 0
+        while b < field.bits.len() {
+            let from = field.bits[b].0.to_u64()
+            let count = field.bits[b].1.to_u64()
+            let upto = std.num.min(from + count, width)
+            let bit = from
+            while bit < upto {
+                all[bit] = Option.Some(index)
+                bit += 1
+            }
+            b += 1
+        }
+        index += 1
+    }
+    all
+}
+
+// paint/explore::paragraph: wrapped lines (1 to 3) and the height.
+pub fn paragraph_lines(measured: f32, width: f32) -> u64 {
+    if width <= 0.0 {
+        return 1
+    }
+    let raw = std.f32.ceil(measured / (width * 0.95))
+    if raw < 1.0 { 1 } else if raw > 3.0 { 3 } else { raw.to_u64() }
+}
+
+pub fn paragraph_height(measured: f32, width: f32, scale: f32) -> f32 {
+    let lines = paragraph_lines(measured, width)
+    shell_u(19.0, scale) * lines.to_f32() + shell_u(2.0, scale)
+}
+
+pub fn mono_width(text: str, cell: f32) -> f32 {
+    cell * (std.text.char_count(text) + 1).to_f32()
+}
+
+// paint::beside_list: the list width clamped between 170 and 300 units, and the rest.
+pub fn beside_list_width(room: f32, cell: f32, digits: u64, scale: f32) -> f32 {
+    let needed = cell * (digits + 70).to_f32() + shell_u(24.0, scale)
+    let raw = room - needed - shell_u(20.0, scale)
+    let low = shell_u(170.0, scale)
+    let high = shell_u(300.0, scale)
+    let clamped = if raw < low { low } else if raw > high { high } else { raw }
+    std.f32.round(clamped)
+}
+
+// paint/programs::columns: label and left edge of each column (relative to the page).
+pub fn program_columns(offer: ExtractOffer, width: f32, scale: f32) -> Vec<(str, f32)> {
+    let out = Vec.new<(str, f32)>()
+    match offer {
+        .Programs => {
+            out.push(("Name", shell_u(10.0, scale)))
+            out.push(("Number", shell_u(210.0, scale)))
+            out.push(("Started with", shell_u(320.0, scale)))
+            out.push(("", width))
+        },
+        .Images => {
+            out.push(("What it is", shell_u(10.0, scale)))
+            out.push(("Address", width - shell_u(480.0, scale)))
+            out.push(("Size", width - shell_u(340.0, scale)))
+            out.push(("", width - shell_u(260.0, scale)))
+        },
+        _ => {
+            out.push(("File", shell_u(10.0, scale)))
+            out.push(("Address", width - shell_u(480.0, scale)))
+            out.push(("Size", width - shell_u(340.0, scale)))
+            out.push(("", width - shell_u(260.0, scale)))
+        },
+    }
+    out
+}
+
+pub fn program_row_left(area_x: f32, columns: Vec<(str, f32)>, n: u64) -> f32 {
+    if n >= columns.len() {
+        return area_x
+    }
+    area_x + columns[n].1
+}
+
+// paint/extract::sheet geometry.
+@derive(Copy, Eq)
+pub struct SheetLayout {
+    pub area: Rect = Rect {}
+    pub visible: u64 = 0
+    pub row: f32 = 0.0
+    pub head: f32 = 0.0
+    pub pad: f32 = 0.0
+}
+
+pub fn sheet_layout(
+    within: Rect,
+    right: f32,
+    top: f32,
+    offers: u64,
+    scale: f32,
+) -> SheetLayout {
+    let row = shell_u(32.0, scale)
+    let head = shell_u(38.0, scale)
+    let pad = shell_u(6.0, scale)
+    let fit_raw = std.f32.floor((within.h - head - pad - shell_u(10.0, scale)) / row)
+    let fit = if fit_raw < 1.0 { 1u64 } else { fit_raw.to_u64() }
+    let visible = if offers < 1 { 1 } else if offers > fit { fit } else { offers }
+    let h = head + row * visible.to_f32() + pad
+    let w = std.f32.min(shell_u(580.0, scale), within.w - shell_u(24.0, scale))
+    let low = within.x + shell_u(12.0, scale)
+    let high = within.right() - shell_u(12.0, scale) - w
+    let left = std.f32.min(std.f32.max(right - w, low), high)
+    let y_low = within.y + shell_u(4.0, scale)
+    let y_high = within.bottom() - shell_u(6.0, scale) - h
+    let y = std.f32.max(std.f32.min(top, y_high), y_low)
+    SheetLayout {
+        area: Rect { x: std.f32.floor(left), y: std.f32.floor(y), w: w, h: h },
+        visible: visible,
+        row: row,
+        head: head,
+        pad: pad,
+    }
+}
+
+// paint/extract::selection title.
+pub fn selection_sheet_title(offer: ExtractOffer, page: InspectorPage, selected: Option<(u64, u64)>, wanted: Option<(u64, u64)>, cursor: u64) -> str {
+    if offer == .Ends {
+        let from = match selected { .Some(w) => w.0, .None => cursor }
+        return "Select from ${hex_prefix(from)} to"
+    }
+    match wanted {
+        .Some(w) => {
+            if page != .Memory && selected.is_none() {
+                "Extract all ${inspect_size_text(w.1)} as"
+            } else {
+                "Extract ${inspect_size_text(w.1)} from ${hex_prefix(w.0)} as"
+            }
+        },
+        .None => "",
+    }
+}
+
+// paint::clock formatting for a journal entry.
+pub fn pad_two(value: u64) -> str {
+    if value < 10 { "0$value" } else { "$value" }
+}
+
+pub fn clock_text(hour: u64, minute: u64, second: u64) -> str {
+    "${pad_two(hour)}:${pad_two(minute)}:${pad_two(second)}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// CLI and tests
+
+pub fn sample_place(path: str, value: str, about: str) -> AtlasPlace {
+    let fields = Vec.new<AtlasField>()
+    fields.push(AtlasField { name: "a", value: value.clone(), changeable: true })
+    let inside = Vec.new<AtlasEntry>()
+    inside.push(AtlasEntry { path: "x/y", name: "y", about: about.clone() })
+    AtlasPlace { path: path.clone(), title: "Place", about: "About", fields: fields, inside: inside }
+}
+
+pub fn inspector_views_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.num.parse_u64(std.text.trim(word ?? "")) ?? 0u64
+    let consts_ok = LISTING == 64 && MOST_MATCHES == 500 && MOST_FOUND == 200
+        && MOST_COPIED == 1 << 20 && INSPECT_CONFIG == 256
+        && LIST_PATIENCE_MS == 10_000 && EXTRACT_PATIENCE_MS == 60_000
+        && PROGRAMS_PATIENCE_MS == 120_000 && MOST_CHOICES == 6
+        && INSPECT_PULSE_MS == 400
+        && ONLY_LOOKS.contains("only looks") && USER_NAME == "the user"
+    let pages = inspector_pages()
+    let page_ok = pages.len() == 7
+        && InspectorPage.Explore.number() == 0
+        && InspectorPage.Changes.number() == 6
+        && InspectorPage.Memory.title() == "Memory"
+        && InspectorPage.Firmware.title() == "Firmware"
+    let forms = extract_forms()
+    let about = ExtractForm.Program.about()
+    let form_ok = forms.len() == 11
+        && about.name == "program"
+        && about.label == "Program"
+        && about.extension == "exe"
+        && ExtractForm.Raw.is_text() == false
+    let named = extract_form_named("base64")
+    let form_names_ok = named == .Some(.Base64)
+        && ExtractForm.label(.Base64) == "Base64"
+        && ExtractForm.extension(.Dump) == "txt"
+        && extract_form_named("nope").is_none()
+        && ExtractForm.Base64.is_text()
+    let spots_ok = InspectSpot.Write.changes()
+        && !InspectSpot.GoTo.changes()
+        && InspectSpot.Page(.Explore).changes() == false
+    let parse_ok = parse_address_text("0x1000") == .Some(0x1000)
+        && parse_address_text(" 4096 ") == .Some(4096)
+        && parse_address_text("0x") .is_none()
+        && parse_address_text("gg").is_none()
+        && parse_address_text("1").is_some()
+        && hex_prefix(0x1f) == "0x1f"
+    let ends_ok = last_of("0x1FFF", 0x1000) == .Ok(0x1FFF)
+        && last_of("+0x10", 0x1000) == .Ok(0x100F)
+        && last_of(" + 1 ", 0x1000) == .Ok(0x1000)
+        && last_of("", 0x1000).is_err()
+        && last_of("+", 0x1000).is_err()
+        && last_of("+0", 0x1000).is_err()
+        && last_of("0xFFF", 0x1000).is_err()
+        && last_of("+0xFFFFFFFFFFFFFFFF", 0x1000).is_err()
+    let lines = listed("0x40000000:  f9400a62  ldr x2, [x19, #0x10]\r\nCannot access memory\n0x40000004:  d503201f  nop")
+    let line_ok = lines.len() == 2
+        && lines[0].address == 0x4000_0000
+        && lines[1].address == 0x4000_0004
+        && lines[1].text == "d503201f  nop"
+    let pats_ok = pattern("7F 45 4c 46") == .Ok([0x7Fu8, 0x45, 0x4c, 0x46].to_vec())
+        && pattern("Linux version") == .Ok(text_utf8("Linux version"))
+        && pattern("7F 454C") == .Ok(text_utf8("7F 454C"))
+        && pattern("").is_err()
+    let arm = RegisterSet {
+        text: "SP=ffff800083a3bd80 PSTATE=600000c5 -ZC- EL1h  SVCR=0",
+        values: [("PSTATE", 0x6000_00C5u64)].to_vec(),
+    }
+    let pc = RegisterSet {
+        text: "RIP=000000007ef66af1 RFL=00000246 [---Z-P-] CPL=3 II=0",
+        values: [("RFL", 0x246u64)].to_vec(),
+    }
+    let arm_flags = flags(.Aarch64, arm)
+    let pc_flags = flags(.X86_64, pc)
+    let arm_set = Vec.new<str>()
+    for (name, _, on) in arm_flags { if on { arm_set.push(name.clone()) } }
+    let pc_set = Vec.new<str>()
+    for (name, _, on) in pc_flags { if on { pc_set.push(name.clone()) } }
+    let reg_ok = privilege(.Aarch64, arm) == .Some(1)
+        && privilege(.X86_64, pc) == .Some(3)
+        && privilege(.X86_64, RegisterSet { text: "nothing", values: Vec.new<(str, u64)>() }).is_none()
+        && arm_set == ["Z", "C", "I"].to_vec()
+        && pc_set == ["ZF", "IF"].to_vec()
+        && is_half("Q00") && is_half("XMM15") && is_half("FPR3")
+        && !is_half("X20") && !is_half("FPCR") && !is_half("RIP")
+        && clean_register_halves([("Q0", 1), ("RIP", 2)]) == [("RIP", 2u64)].to_vec()
+        && changed_registers([("A", 1u64), ("B", 2)], [("A", 5u64), ("B", 2)]) == ["A"].to_vec()
+    let pci_ok = class_name(0x200) == "Network controller"
+        && class_name(0x1234) == "Device of class 1234"
+        && pci_place(1, 2, 0) == "01:02.0"
+        && pci_detail(0x1af4, 0x1041, "net0-dev") == "1af4:1041, net0-dev"
+        && pci_detail(0x1af4, 0x1041, "") == "1af4:1041"
+        && device_bar(0, "io", 49152, 64).is_none()
+        && device_bar(4, "memory", 0x80_0000_0000, 16384) == .Some(DeviceBar { label: "BAR 4", address: 0x80_0000_0000, size: 16384 })
+        && device_bar(1, "memory", std.u64.MAX, 1).is_none()
+    let crumbs_ok = crumbs("") == [("Machine", "")].to_vec()
+        && crumbs("cpu0/idt/14") == [
+            ("Machine", ""),
+            ("cpu0", "cpu0"),
+            ("idt", "cpu0/idt"),
+            ("14", "cpu0/idt/14"),
+        ].to_vec()
+    let alone_place = sample_place("cpu0/cr0/a", "1", "")
+    let alone_ok = surroundings(alone_place).is_none()
+    let mut_alone = alone_place.clone()
+    mut_alone.inside.clear()
+    let around = surroundings(mut_alone)
+    let mut_bad = mut_alone.clone()
+    mut_bad.path = "cpu0/cr0"
+    let around_ok = alone_ok && around == .Some(("cpu0/cr0", "a")) && surroundings(mut_bad).is_none()
+    let explorer = ExplorerState.new()
+    let trail_ok = !explorer.can_go(true)
+    explorer.go("cr0")
+    explorer.take(sample_place("cpu0/cr0", "1", ""), 1000)
+    explorer.go("cpu0/cr3")
+    explorer.go("cpu0/cr3")
+    let trail = explorer.trail.clone()
+    let go_ok = trail == ["", "cpu0/cr0", "cpu0/cr3"].to_vec()
+    explorer.step = 1
+    let back_ok = explorer.can_go(true) && explorer.can_go(false)
+    explorer.go("memory")
+    let go_end_ok = explorer.path() == "memory" && !explorer.can_go(false)
+    let glow_e = ExplorerState.new()
+    glow_e.take(sample_place("x", "1", "one"), 1000)
+    let lit0 = glow_e.lit.is_empty()
+    glow_e.take(sample_place("x", "2", "one"), 1000)
+    let lit1 = glow_e.lit.len() == 1
+    glow_e.take(sample_place("x", "2", "two"), 1000)
+    let lit2 = glow_e.is_glowing(1000) && !glow_e.is_glowing(1000 + GLOW_MS)
+    glow_e.leave()
+    glow_e.take(sample_place("z", "3", ""), 1000)
+    let glow_ok = lit0 && lit1 && lit2 && glow_e.lit.is_empty()
+    let due = ExplorerState.new()
+    due.go("cpu0/pages")
+    due.looked_at = 1000
+    due.looked_took = 500
+    let due_ok = !due.is_due(.X86_64, 4000)
+        && due.is_due(.X86_64, 6000)
+        && !due.is_due(.Aarch64, 6000)
+    due.go("pci/00:01.0")
+    let due_arm = due.is_due(.Aarch64, 6000)
+    due.was_touched = true
+    let due_touched = !due.is_due(.X86_64, 6000)
+    let due_ok2 = due_arm && due_touched && due.has_read_device()
+    let mem_paths = ExplorerState.new()
+    mem_paths.go("physical/0x1000/page")
+    let m1 = mem_paths.memory()
+    mem_paths.go("cpu1/at/0xffff0000")
+    let m2 = mem_paths.memory()
+    mem_paths.go("cpu0/cr0")
+    let m3 = mem_paths.memory()
+    mem_paths.go("")
+    let m4 = mem_paths.memory()
+    let mem_ok = m1 == .Some((0x1000, .None))
+        && m2 == .Some((0xFFFF_0000, .Some(1)))
+        && m3.is_none() && m4.is_none()
+    let plan_place = sample_place("cpu0/cr0", "1", "")
+    let plan_e = ExplorerState { place: .Some(plan_place.clone()), chosen: .Some("a") }
+    plan_e.plans.push(AtlasPlan { path: "cpu0/cr0/a", was: "1", now: "2", risk: "" })
+    let field_ok = match plan_e.field() { .Some(field) => field.name == "a" && field.can_change(), .None => false }
+        && match plan_e.planned("a") { .Some(plan) => plan.now == "2", .None => false }
+        && plan_e.planned("b").is_none()
+    let views = InspectorViews.new()
+    let ready_ok = !views.is_ready() && !views.may_change()
+    let running_views = InspectorViews { power: .Running, unlocked: true, ..InspectorViews {} }
+    let ready2 = running_views.is_ready() && running_views.may_change()
+    let mut_mem = running_views.clone()
+    mut_mem.memory = Hex.shown([1u8, 2, 3, 4], 0)
+    mut_mem.memory.mark(0x1000, 0x1003)
+    mut_mem.page = .Memory
+    let sel = mut_mem.selected()
+    let wanted = mut_mem.wanted()
+    let select_ok = sel == .Some((0x1000, 4))
+        && wanted == .Some((0x1000, 4))
+        && mut_mem.forms().len() == 9
+        && mut_mem.can_extract()
+        && mut_mem.open(.Forms)
+    let mut_form = InspectorViews.new()
+    let no_wanted = !mut_form.open(.Forms)
+        && mut_form.message.starts_with("Nothing is known")
+    let mut_sheet = InspectorViews.new()
+    mut_sheet.examined.ends.push(ExtractEnd { start: 0x1000, length: 16, what: "thing" })
+    let offers_before = mut_sheet.offers().len()
+    let opened = mut_sheet.open(.Ends)
+    let offers_after = mut_sheet.offers().len()
+    let count = mut_sheet.sheet_rows(SheetCounts {})
+    mut_sheet.pick_next(1, 1)
+    let picked = match mut_sheet.sheet { .Some(s) => s.picked == 1, .None => false }
+    mut_sheet.scroll_sheet(5, 1)
+    let scrolled = match mut_sheet.sheet { .Some(s) => s.first == 5 || s.first == 1, .None => false }
+    let mut_sel = InspectorViews { power: .Running, ..InspectorViews {} }
+    mut_sel.memory = Hex.shown(zero_bytes(48), 0)
+    mut_sel.page = .Memory
+    mut_sel.select(0x1000, 20, 1)
+    let (last, at) = select_layout(0x1000, 20, 1)
+    let select_ok2 = last == 0x1013 && at == 0x1010 && mut_sel.at == 0x1010
+        && mut_sel.memory.selection() == .Some((0x1000, 0x1013))
+    let file_view = InspectorViews { page: .Memory, ..InspectorViews {} }
+    let names_ok = file_view.file_name(0x1f) == "memory-1f"
+        && selection_file_name(.Devices, "01:02.0", "", 0x1000) == "config-01-02.0"
+        && selection_file_name(.Firmware, "", "ACPI Tables", 0x1000) == "ACPI-Tables"
+        && selection_file_name(.Memory, "", "", 0x1f) == "memory-1f"
+        && written_extension(.Raw, true) == "aml"
+        && written_extension(.Raw, false) == "bin"
+        && copied_text(.Raw, 1024) == "Copied 1 KB as Raw Bytes."
+        && saved_text(1024, "C:\\a.bin", ["note"].to_vec()) == "Saved 1 KB as C:\\a.bin. note"
+    let program = ProgramItem { name: "setup.exe", id: .Some(4), command: "setup.exe" }
+    let kept_notes = ["2 pages are missing."].to_vec()
+    let kept = [
+        KeptInfo { file: "a", start: 0, length: 1, entry: .Some(0x401000), notes: kept_notes.clone() },
+        KeptInfo { file: "b", start: 0, length: 1, entry: .None, notes: kept_notes.clone() },
+    ].to_vec()
+    let summary = unpack_summary(UnpackedInfo { program_name: program.name.clone(), kept: kept })
+    let summary1 = unpack_summary(UnpackedInfo {
+        program_name: program.name.clone(),
+        kept: [KeptInfo { file: "a", start: 0, length: 1, entry: .None, notes: kept_notes.clone() }].to_vec(),
+    })
+    let summary0 = unpack_summary(UnpackedInfo { program_name: program.name.clone(), kept: Vec.new<KeptInfo>() })
+    let summary_ok = summary == "Saved 2 files of setup.exe. It really begins at 0x401000. 2 pages are missing."
+        && summary1 == "Saved 1 file of setup.exe. 2 pages are missing."
+        && summary0 == "setup.exe left nothing."
+    let sentences_ok = images_sentence("setup.exe", 0) == "Nothing that setup.exe has in memory was recognized."
+        && images_sentence("setup.exe", 1) == "setup.exe has one program in memory."
+        && images_sentence("setup.exe", 3) == "setup.exe has 3 programs and libraries in memory."
+    let prog_state = ProgramState.new()
+    let key_ok = AtlasChange { id: 1 }.can_undo()
+        && ProgramItem.has_table(ProgramItem { table: .Some(5), virtual_space: true, ..ProgramItem {} }) == .Some(5)
+        && ProgramItem.has_table(ProgramItem { table: .Some(5), virtual_space: false, ..ProgramItem {} }).is_none()
+        && ProgramItem.key(program) == "4"
+        && ProgramItem.key(ProgramItem { name: "x", table: .Some(0x1000), virtual_space: true, ..ProgramItem {} }) == "0x1000"
+        && ProgramItem.key(ProgramItem { name: "foo", ..ProgramItem {} }) == "foo"
+    let prog_state_ok = !prog_state.is_due(99999)
+    prog_state.looked_at = .Some(1000)
+    prog_state.looked_took = 100
+    let due_prog = prog_state.is_due(1000 + 2001) && !prog_state.is_due(1000 + 2000)
+    let sheet_next = prog_state.replace_programs(.Some(SheetState { offer: .Programs, picked: 0, first: 0 }), "Windows", [program.clone(), ProgramItem { name: "other", id: .Some(5), ..ProgramItem {} }].to_vec())
+    let prog_list = prog_state.list()
+    let replaced_ok = due_prog && prog_state.is_known && prog_list.len() == 2
+        && match sheet_next { .Some(s) => s.offer == .Programs && s.picked == 0, .None => false }
+    let sheet_after_same = prog_state.replace_programs(sheet_next, "Windows", [ProgramItem { name: "other", id: .Some(5), ..ProgramItem {} }, program.clone()].to_vec())
+    let keep_pick_ok = match sheet_after_same { .Some(s) => s.picked == 1, .None => false }
+    let sizes_ok = inspect_size_text(1) == "1 byte"
+        && inspect_size_text(512) == "512 bytes"
+        && inspect_size_text(4096) == "4 KB"
+        && inspect_size_text(3 << 19) == "1.5 MB"
+        && inspect_size_text(4 << 30) == "4 GB"
+    let see_ok = see_through(0x123456, 0.0) == 0x0112_3456 && see_through(0x123456, 1.0) == 0xFF12_3456
+    let colors_ok = kind_color(.Ram) == ACCENT
+        && kind_color(.Rom) == 0xE88BC4
+        && kind_color(.Flash) == 0xA3ACFF
+        && kind_color(.Device) == 0x5F86B5
+    let map = [
+        RegionSpan { start: 0, last: (64 << 20) - 1, kind: .Flash },
+        RegionSpan { start: 0x900_0000, last: 0x900_0FFF, kind: .Device },
+        RegionSpan { start: 0x4000_0000, last: 0x4000_0000 + (4 << 30) - 1, kind: .Ram },
+    ].to_vec()
+    let widths = map_widths(map, 900.0, 4.0)
+    let sum = 0.0
+    let at_i: u64 = 0
+    while at_i < widths.len() { sum += widths[at_i]; at_i += 1 }
+    let map_ok = widths.len() == 3 && sum > 899.9 && sum < 900.1
+        && widths[1] >= 4.0 && widths[1] < widths[0] && widths[0] < widths[2]
+        && map_widths(Vec.new<RegionSpan>(), 900.0, 4.0).is_empty()
+    let texts_ok = longest_text(["a", "four"].to_vec(), 3, 10) == 4.0
+        && longest_text(["a very long name"].to_vec(), 3, 10) == 10.0
+        && from_to("", "1") == "to 1"
+        && from_to("0", "1") == "0  \u{2192}  1"
+        && difference_text(AtlasDifference { path: "a", was: .Some("0"), now: .Some("1") }) == "0  \u{2192}  1"
+        && difference_text(AtlasDifference { path: "a", was: .None, now: .Some("1") }) == "new: 1"
+        && difference_text(AtlasDifference { path: "a", was: .Some("0"), now: .None }) == "gone: 0"
+    let tip_field = AtlasField { about: "about", risk: "risk", fixed: "fixed", ..AtlasField {} }
+    let tips_ok = field_tip(tip_field) == "about\nrisk\nfixed"
+        && bits_text(Vec.new<(u32, u32)>()) == ""
+        && bits_text([(3u32, 1u32)].to_vec()) == "Bit 3."
+        && bits_text([(4u32, 4u32), (8u32, 2u32)].to_vec()) == "Bits 7 to 4 and 9 to 8."
+    let owner_place = AtlasPlace {
+        path: "x",
+        fields: [AtlasField { name: "a", bits: [(0u32, 2u32)].to_vec(), ..AtlasField {} }].to_vec(),
+    }.clone()
+    let owners = bit_owners(owner_place, 3)
+    let owners_ok = owners == [Option.Some(0u64), Option.Some(0), Option.None].to_vec()
+    let layout_ok = paragraph_lines(190.0, 100.0) == 2
+        && paragraph_lines(1000.0, 100.0) == 3
+        && paragraph_lines(0.0, 100.0) == 1
+        && paragraph_height(190.0, 100.0, 1.0) == 40.0
+        && mono_width("abc", 7.0) == 28.0
+        && beside_list_width(900.0, 7.0, 3, 1.0) == 300.0
+        && beside_list_width(100.0, 7.0, 3, 1.0) == 170.0
+    let cols = program_columns(.Programs, 800.0, 1.0)
+    let img_cols = program_columns(.Images, 800.0, 1.0)
+    let cols_ok = cols.len() == 4 && cols[0].0 == "Name" && cols[2].1 == 320.0
+        && img_cols[0].0 == "What it is" && img_cols[2].1 == 460.0
+        && program_row_left(10.0, cols, 1) == 220.0
+        && program_row_left(10.0, cols, 9) == 10.0
+    let sheet = sheet_layout(Rect { x: 0.0, y: 100.0, w: 900.0, h: 400.0 }, 890.0, 200.0, 4, 1.0)
+    let long_sheet = sheet_layout(Rect { x: 0.0, y: 100.0, w: 900.0, h: 400.0 }, 890.0, 200.0, 100, 1.0)
+    let sheet_ok = sheet.visible == 4 && sheet.area.w == 580.0
+        && long_sheet.visible > 4 && long_sheet.visible < 100
+        && selection_sheet_title(.Ends, .Memory, .Some((0x1000, 16)), .Some((0x1000, 16)), 0x2000) == "Select from 0x1000 to"
+        && selection_sheet_title(.Forms, .Memory, .Some((0x1000, 16)), .Some((0x1000, 16)), 0) == "Extract 16 bytes from 0x1000 as"
+        && selection_sheet_title(.Forms, .Firmware, .None, .Some((0x1000, 1024)), 0) == "Extract all 1 KB as"
+        && clock_text(9, 5, 12) == "09:05:12"
+        && pad_two(3) == "03" && pad_two(30) == "30"
+    let misc_ok = prog_state_ok && ready_ok && ready2 && no_wanted && opened && count == 2
+        && picked && scrolled && select_ok && select_ok2 && names_ok
+        && offers_before == 0 && offers_after == 2
+    let head = "inspector-views:consts=${bit(consts_ok)} pages=${bit(page_ok)} forms=${bit(form_names_ok)} spots=${bit(spots_ok)} parse=${bit(parse_ok)} ends=${bit(ends_ok)}"
+    let mid = "lines=${bit(line_ok)} patterns=${bit(pats_ok)} regs=${bit(reg_ok)} pci=${bit(pci_ok)} crumbs=${bit(crumbs_ok)} around=${bit(around_ok)}"
+    let trailhead = "trail=${bit(trail_ok)} go=${bit(go_ok)} back=${bit(back_ok)} end=${bit(go_end_ok)} glow=${bit(glow_ok)} due=${bit(due_ok)} due2=${bit(due_ok2)} mem=${bit(mem_ok)} field=${bit(field_ok)}"
+    let viewsline = "forms_views=${bit(form_names_ok)} prog=${bit(key_ok)} summary=${bit(summary_ok)} sentences=${bit(sentences_ok)} replaced=${bit(replaced_ok)} pick=${bit(keep_pick_ok)} misc=${bit(misc_ok)} form=${bit(form_ok)}"
+    let paintline = "sizes=${bit(sizes_ok)} see=${bit(see_ok)} colors=${bit(colors_ok)} map=${bit(map_ok)} texts=${bit(texts_ok)} tips=${bit(tips_ok)} owners=${bit(owners_ok)} layout=${bit(layout_ok)} cols=${bit(cols_ok)} sheet=${bit(sheet_ok)}"
+    std.sys.Stdio.write_out("$head $mid $trailhead $viewsline $paintline\n")?
+}
+
+test "sizes are short" {
+    assert inspect_size_text(1) == "1 byte"
+    assert inspect_size_text(512) == "512 bytes"
+    assert inspect_size_text(4096) == "4 KB"
+    assert inspect_size_text(3 << 19) == "1.5 MB"
+    assert inspect_size_text(4 << 30) == "4 GB"
+}
+
+test "every region gets a place on the map" {
+    let map = [
+        RegionSpan { start: 0, last: (64 << 20) - 1, kind: .Flash },
+        RegionSpan { start: 0x900_0000, last: 0x900_0FFF, kind: .Device },
+        RegionSpan { start: 0x4000_0000, last: 0x4000_0000 + (4 << 30) - 1, kind: .Ram },
+    ].to_vec()
+    let all = map_widths(map, 900.0, 4.0)
+    assert all.len() == 3
+    let total = all[0] + all[1] + all[2]
+    assert total > 899.9 && total < 900.1
+    assert all[1] >= 4.0 && all[1] < all[0] && all[0] < all[2]
+    assert map_widths(Vec.new<RegionSpan>(), 900.0, 4.0).is_empty()
+}
+
+test "colors never become opaque by accident" {
+    assert see_through(0x123456, 0.0) == 0x0112_3456
+    assert see_through(0x123456, 1.0) == 0xFF12_3456
+    assert kind_color(.Ram) == ACCENT && kind_color(.Rom) == 0xE88BC4
+}
+
+test "explorer trail remembers the way back and forth" {
+    let e = ExplorerState.new()
+    assert e.path() == "" && !e.can_go(true) && !e.can_go(false)
+    e.go("cr0")
+    e.take(sample_place("cpu0/cr0", "1", ""), 1000)
+    e.go("cpu0/cr3")
+    e.go("cpu0/cr3")
+    assert e.trail == ["", "cpu0/cr0", "cpu0/cr3"].to_vec()
+    assert e.step == 2 && e.path() == "cpu0/cr3"
+    e.step = 1
+    assert e.can_go(true) && e.can_go(false)
+    e.go("memory")
+    assert e.path() == "memory" && !e.can_go(false)
+    assert e.trail == ["", "cpu0/cr0", "memory"].to_vec()
+}
+
+test "different values glow at the same place only" {
+    let e = ExplorerState.new()
+    e.take(sample_place("x", "1", "one"), 1000)
+    assert e.lit.is_empty()
+    e.take(sample_place("x", "2", "one"), 1000)
+    assert e.lit.len() == 1 && e.lit[0].0 == "a"
+    e.take(sample_place("x", "2", "two"), 1000)
+    assert e.lit.len() == 2 && e.is_glowing(1000) && !e.is_glowing(1000 + GLOW_MS)
+    e.leave()
+    e.take(sample_place("x", "2", "two"), 1000)
+    assert e.lit.is_empty()
+}
+
+test "slow places are looked at less often" {
+    let e = ExplorerState.new()
+    e.go("cpu0/pages")
+    e.looked_at = 1000
+    e.looked_took = 500
+    assert !e.is_due(.X86_64, 4000)
+    assert e.is_due(.X86_64, 1000 + 4001)
+    assert !e.is_due(.Aarch64, 6000)
+    e.go("pci/00:01.0")
+    assert e.is_due(.Aarch64, 6000)
+    e.was_touched = true
+    assert e.has_read_device()
+    assert !e.is_due(.X86_64, 6000)
+}
+
+test "the bytes of a place can be found" {
+    let e = ExplorerState.new()
+    e.go("physical/0x1000/page")
+    assert e.memory() == .Some((0x1000, .None))
+    e.go("cpu1/at/0xffff0000")
+    assert e.memory() == .Some((0xFFFF_0000, .Some(1)))
+    e.go("cpu0/cr0")
+    assert e.memory().is_none()
+    e.go("")
+    assert e.memory().is_none()
+}
+
+test "paths split into crumbs and lone fields find their place" {
+    assert crumbs("") == [("Machine", "")].to_vec()
+    assert crumbs("cpu0/idt/14") == [
+        ("Machine", ""),
+        ("cpu0", "cpu0"),
+        ("idt", "cpu0/idt"),
+        ("14", "cpu0/idt/14"),
+    ].to_vec()
+    let alone = sample_place("cpu0/cr0/a", "1", "");
+    assert surroundings(alone).is_none()
+    alone.inside.clear()
+    assert surroundings(alone) == .Some(("cpu0/cr0", "a"))
+    alone.path = "cpu0/cr0"
+    assert surroundings(alone).is_none()
+}
+
+test "ends accept an address or a length" {
+    assert last_of("0x1FFF", 0x1000) == .Ok(0x1FFF)
+    assert last_of("+0x10", 0x1000) == .Ok(0x100F)
+    assert last_of(" + 1 ", 0x1000) == .Ok(0x1000)
+    assert last_of("", 0x1000).is_err()
+    assert last_of("+", 0x1000).is_err()
+    assert last_of("+0", 0x1000).is_err()
+    assert last_of("0xFFF", 0x1000).is_err()
+    assert last_of("+0xFFFFFFFFFFFFFFFF", 0x1000).is_err()
+}
+
+test "privilege, flags and register helpers match the app" {
+    let arm = RegisterSet {
+        text: "SP=ffff800083a3bd80 PSTATE=600000c5 -ZC- EL1h  SVCR=0",
+        values: [("PSTATE", 0x6000_00C5u64)].to_vec(),
+    }
+    assert privilege(.Aarch64, arm) == .Some(1)
+    let arm_flags = flags(.Aarch64, arm)
+    let on = ""
+    let at: u64 = 0
+    while at < arm_flags.len() {
+        if arm_flags[at].2 { on.push(arm_flags[at].0.clone()) }
+        at += 1
+    }
+    assert on == "ZCI"
+    let pc = RegisterSet {
+        text: "RIP=000000007ef66af1 RFL=00000246 [---Z-P-] CPL=3 II=0",
+        values: [("RFL", 0x246u64)].to_vec(),
+    }
+    assert privilege(.X86_64, pc) == .Some(3)
+    let pc_flags = flags(.X86_64, pc)
+    assert pc_flags.len() == 5 && pc_flags[1].2 && pc_flags[4].2 && !pc_flags[0].2
+    assert privilege(.X86_64, RegisterSet { text: "nothing", values: Vec.new<(str, u64)>() }).is_none()
+    assert is_half("Q00") && is_half("XMM15") && is_half("FPR3")
+    assert !is_half("X20") && !is_half("FPCR") && !is_half("RIP")
+    let cleaned = clean_register_halves([("Q0", 1u64), ("RIP", 2u64)].to_vec())
+    assert cleaned == [("RIP", 2u64)].to_vec()
+    assert RegisterSet.get(RegisterSet { values: cleaned }, "RIP") == .Some(2)
+    let changed = changed_registers(
+        [("A", 1u64), ("B", 2u64)].to_vec(),
+        [("A", 5u64), ("B", 2u64)].to_vec(),
+    )
+    assert changed == ["A"].to_vec()
+}
+
+test "listings and patterns come out as the app prints them" {
+    let text = "0x40000000:  f9400a62  ldr x2, [x19, #0x10]\r\nCannot access memory\n0x40000004:  d503201f  nop"
+    let lines = listed(text)
+    assert lines.len() == 2
+    assert lines[0].address == 0x4000_0000 && lines[1].address == 0x4000_0004
+    assert lines[1].text == "d503201f  nop"
+    assert pattern("7F 45 4c 46") == .Ok([0x7Fu8, 0x45, 0x4c, 0x46].to_vec())
+    assert pattern("Linux version") == .Ok(text_utf8("Linux version"))
+    assert pattern("7F 454C") == .Ok(text_utf8("7F 454C"))
+    assert pattern("").is_err()
+}
+
+test "PCI naming and BAR filtering follow described()" {
+    assert class_name(0x200) == "Network controller"
+    assert class_name(0xC00) == "Serial bus controller"
+    assert class_name(0x1234) == "Device of class 1234"
+    assert pci_place(1, 2, 0) == "01:02.0"
+    assert pci_detail(0x1af4, 0x1041, "net0-dev") == "1af4:1041, net0-dev"
+    assert pci_detail(0x1af4, 0x1041, "") == "1af4:1041"
+    assert device_bar(0, "io", 49152, 64).is_none()
+    assert device_bar(4, "memory", 0x80_0000_0000, 16384) == .Some(DeviceBar { label: "BAR 4", address: 0x80_0000_0000, size: 16384 })
+    assert device_bar(1, "memory", std.u64.MAX, 1).is_none()
+}
+
+test "extract sheets pick and scroll inside their row count" {
+    let sheet = SheetState { offer: .Ends, picked: 0, first: 0 }
+    let moved = pick_sheet(sheet, 10, 2, 3)
+    assert moved.picked == 2 && moved.first == 0
+    let moved = pick_sheet(sheet, 10, 7, 3)
+    assert moved.picked == 7 && moved.first == 5
+    let moved = pick_sheet(sheet, 10, -10, 3)
+    assert moved.picked == 0 && moved.first == 0
+    let moved = pick_sheet(sheet, 10, 100, 3)
+    assert moved.picked == 9 && moved.first == 7
+    let empty = pick_sheet(sheet, 0, 3, 3)
+    assert empty.picked == 0
+    let scrolled = scroll_sheet(sheet, 10, 4, 3)
+    assert scrolled.first == 4 && scrolled.picked == 0
+    let scrolled = scroll_sheet(sheet, 10, 100, 3)
+    assert scrolled.first == 7
+    assert scroll_sheet(sheet, 10, -5, 3).first == 0
+}
+
+test "extract selection math and names match the app" {
+    let (last, at) = select_layout(0x1000, 1, 1)
+    assert last == 0x1000 && at == 0x1000
+    let (last, at) = select_layout(0x1000, 16, 2)
+    assert last == 0x100F && at == 0x1000
+    let (last, at) = select_layout(0x1000, 48, 2)
+    assert last == 0x102F && at == 0x1010
+    assert selection_file_name(.Devices, "01:02.0", "", 0) == "config-01-02.0"
+    assert selection_file_name(.Firmware, "", "ACPI Tables", 0) == "ACPI-Tables"
+    assert selection_file_name(.Memory, "", "", 0x1f) == "memory-1f"
+    assert selection_file_name(.Memory, "", "", 0x1f).len() == 9
+    assert written_extension(.Raw, true) == "aml"
+    assert written_extension(.Raw, false) == "bin"
+    assert written_extension(.Dump, true) == "txt"
+    assert copied_text(.Raw, 1024) == "Copied 1 KB as Raw Bytes."
+    assert saved_text(1024, "C:\\a.bin", ["note"].to_vec()) == "Saved 1 KB as C:\\a.bin. note"
+    assert forms_for(.Memory, .Program).contains(.Program)
+    assert forms_for(.Memory, .Other).contains(.Code)
+    assert !forms_for(.Firmware, .Program).contains(.Program)
+    assert wanted_range(.Firmware, .None, 0x1000, 16, .None) == .Some((0x1000, 16))
+    assert wanted_range(.Memory, .Some((5, 6)), 0x1000, 16, .None) == .Some((5, 6))
+}
+
+test "program summaries, keys and lists match the app" {
+    let program = ProgramItem { name: "setup.exe", id: .Some(4), ..ProgramItem {} }
+    let notes = ["2 pages are missing."].to_vec()
+    let kept = [
+        KeptInfo { file: "a", start: 0, length: 1, entry: .Some(0x401000), notes: notes.clone() },
+        KeptInfo { file: "b", start: 0, length: 1, entry: .None, notes: notes.clone() },
+    ].to_vec()
+    assert unpack_summary(UnpackedInfo { program_name: "setup.exe", kept: kept })
+        == "Saved 2 files of setup.exe. It really begins at 0x401000. 2 pages are missing."
+    let one = [KeptInfo { file: "a", start: 0, length: 1, entry: .None, notes: notes }].to_vec()
+    assert unpack_summary(UnpackedInfo { program_name: "setup.exe", kept: one })
+        == "Saved 1 file of setup.exe. 2 pages are missing."
+    assert unpack_summary(UnpackedInfo { program_name: "setup.exe", kept: Vec.new<KeptInfo>() })
+        == "setup.exe left nothing."
+    assert images_sentence("setup.exe", 0) == "Nothing that setup.exe has in memory was recognized."
+    assert images_sentence("setup.exe", 1) == "setup.exe has one program in memory."
+    assert images_sentence("setup.exe", 3) == "setup.exe has 3 programs and libraries in memory."
+    assert ProgramItem.key(program) == "4"
+    assert ProgramItem.key(ProgramItem { name: "x", table: .Some(0x1000), ..ProgramItem {} }) == "0x1000"
+    assert ProgramItem.key(ProgramItem { name: "x", part: .Some(0x2000), ..ProgramItem {} }) == "0x2000"
+    assert ProgramItem.key(ProgramItem { name: "x", record: .Some(0x3000), ..ProgramItem {} }) == "0x3000"
+    assert ProgramItem.key(ProgramItem { name: "foo", ..ProgramItem {} }) == "foo"
+    let state = ProgramState.new()
+    assert !state.is_due(1000)
+    state.looked_at = .Some(1000)
+    state.looked_took = 100
+    assert !state.is_due(3000) && state.is_due(3001)
+    state.looked_took = 1000
+    assert !state.is_due(21000) && state.is_due(21001)
+    state.programs = [program.clone()].to_vec()
+    let next = state.replace_programs(
+        .Some(SheetState { offer: .Programs, picked: 0, first: 0 }),
+        "Windows",
+        [ProgramItem { name: "other", id: .Some(5), ..ProgramItem {} }, program.clone()].to_vec(),
+    )
+    assert match next { .Some(s) => s.picked == 1, .None => false }
+    let other = ProgramState.new()
+    let next = other.replace_programs(.Some(SheetState { offer: .Images, picked: 2, first: 1 }), "Windows", Vec.new<ProgramItem>())
+    assert match next { .Some(s) => s.offer == .Programs && s.picked == 0 && s.first == 0, .None => false }
+}
+
+test "inspector views selection, offers and extraction" {
+    let v = InspectorViews { power: .Running, unlocked: true, page: .Memory }
+    assert v.is_ready() && v.may_change() && v.can_extract()
+    assert !v.open(.Forms)
+    assert v.message.starts_with("Nothing is known")
+    let v = InspectorViews { power: .Running, page: .Memory, ..InspectorViews {} }
+    v.memory = Hex.shown([1u8, 2, 3, 4], 0)
+    v.memory.mark(0x1000, 0x1003)
+    assert v.selected() == .Some((0x1000, 4))
+    assert v.wanted() == .Some((0x1000, 4))
+    assert v.forms().len() == 9
+    assert v.open(.Ends)
+    assert v.sheet == .Some(SheetState { offer: .Ends, picked: 0, first: 0 })
+    v.examined.ends.push(ExtractEnd { start: 0x1000, length: 16, what: "thing" })
+    assert v.sheet_rows(SheetCounts {}) == 2
+    assert v.offers().len() == 2
+    assert v.pick_next(1, 1)
+    assert match v.sheet { .Some(s) => s.picked == 1, .None => false }
+    assert v.scroll_sheet(1, 1)
+    v.select(0x1000, 20, 1)
+    assert v.memory.selection() == .Some((0x1000, 0x1013))
+    assert v.at == 0x1010
+    let device_view = InspectorViews { page: .Devices, about_kind: .Some(.Device), ..InspectorViews {} }
+    assert device_view.can_extract()
+    let device_mem = InspectorViews { page: .Memory, about_kind: .Some(.Device), ..InspectorViews {} }
+    assert !device_mem.can_extract()
+    assert InspectorViews { page: .Memory, about_kind: .Some(.Ram), ..InspectorViews {} }.can_extract()
+    assert !InspectorViews { page: .Explore, ..InspectorViews {} }.can_extract()
+}
+
+test "paint geometry and formatting match the app" {
+    assert longest_text(["a", "four"].to_vec(), 3, 10) == 4.0
+    assert longest_text(["a"].to_vec(), 3, 10) == 3.0
+    assert longest_text(["a very long name"].to_vec(), 3, 10) == 10.0
+    assert from_to("", "1") == "to 1"
+    assert from_to("0", "1") == "0  \u{2192}  1"
+    assert difference_text(AtlasDifference { path: "a", was: .None, now: .Some("1") }) == "new: 1"
+    assert difference_text(AtlasDifference { path: "a", was: .Some("0"), now: .None }) == "gone: 0"
+    let field = AtlasField { about: "about", risk: "risk", fixed: "fixed", ..AtlasField {} }
+    assert field_tip(field) == "about\nrisk\nfixed"
+    assert field_tip(AtlasField { about: "a", ..AtlasField {} }) == "a"
+    assert bits_text(Vec.new<(u32, u32)>()) == ""
+    assert bits_text([(3u32, 1u32)].to_vec()) == "Bit 3."
+    assert bits_text([(4u32, 4u32), (8u32, 2u32)].to_vec()) == "Bits 7 to 4 and 9 to 8."
+    let place = AtlasPlace {
+        path: "x",
+        fields: [AtlasField { name: "a", bits: [(0u32, 2u32)].to_vec(), ..AtlasField {} }].to_vec(),
+    }.clone()
+    assert bit_owners(place, 3) == [Option.Some(0u64), Option.Some(0), Option.None].to_vec()
+    assert paragraph_lines(190.0, 100.0) == 2
+    assert paragraph_lines(1000.0, 100.0) == 3
+    assert paragraph_lines(1.0, 100.0) == 1
+    assert paragraph_lines(10.0, 0.0) == 1
+    assert paragraph_height(190.0, 100.0, 1.0) == 40.0
+    assert mono_width("abc", 7.0) == 28.0
+    assert beside_list_width(900.0, 7.0, 3, 1.0) == 300.0
+    assert beside_list_width(100.0, 7.0, 3, 1.0) == 170.0
+    let cols = program_columns(.Programs, 800.0, 1.0)
+    assert cols.len() == 4 && cols[0].0 == "Name" && cols[2].1 == 320.0
+    assert program_row_left(10.0, cols, 1) == 220.0
+    let cols = program_columns(.Kept, 800.0, 1.0)
+    assert cols[0].0 == "File" && cols[1].1 == 320.0
+    let img = program_columns(.Images, 800.0, 1.0)
+    assert img[0].0 == "What it is" && img[2].1 == 460.0
+    let sheet = sheet_layout(Rect { x: 0.0, y: 100.0, w: 900.0, h: 400.0 }, 890.0, 200.0, 4, 1.0)
+    assert sheet.visible == 4 && sheet.area.w == 580.0 && sheet.row == 32.0
+    let long = sheet_layout(Rect { x: 0.0, y: 100.0, w: 900.0, h: 400.0 }, 890.0, 200.0, 100, 1.0)
+    assert long.visible == 10
+    assert selection_sheet_title(.Ends, .Memory, .Some((0x1000, 16)), .Some((0x1000, 16)), 0x2000) == "Select from 0x1000 to"
+    assert selection_sheet_title(.Forms, .Memory, .Some((0x1000, 16)), .Some((0x1000, 16)), 0) == "Extract 16 bytes from 0x1000 as"
+    assert selection_sheet_title(.Forms, .Firmware, .None, .Some((0x1000, 1024)), 0) == "Extract all 1 KB as"
+    assert selection_sheet_title(.Programs, .Memory, .None, .None, 0) == ""
+    assert clock_text(9, 5, 12) == "09:05:12"
+    assert pad_two(0) == "00" && pad_two(12) == "12"
+    assert hex_prefix(0x1f) == "0x1f"
+    assert AtlasChange { id: 1, ..AtlasChange {} }.can_undo()
+    assert !AtlasChange { id: 1, undone_by: .Some(2), ..AtlasChange {} }.can_undo()
+    assert hex_selected(Hex.shown([1u8, 2], 0)) == .None
+    let hex = Hex.shown([1u8, 2, 3], 0)
+    hex.mark(0x1000, 0x1002)
+    assert hex_selected(hex) == .Some((0x1000, 3))
+    assert InspectSpot.Programs.changes() == false
+    assert InspectSpot.Catch.changes()
+    assert InspectSpot.Extract(.Raw).changes() == false
+    assert InspectSpot.Copy(.Strings).changes() == false
+    assert InspectSpot.Unpack(.None).changes() == false
+}
