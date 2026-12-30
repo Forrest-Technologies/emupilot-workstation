@@ -1,4 +1,4 @@
-name: Experimental Blood benchmarks
+name: Experimental Blood builds
 on:
   push:
     branches-ignore: [main, develop]
@@ -7,6 +7,15 @@ on:
     - cron: "17 5 * * *"
   workflow_dispatch:
   workflow_call:
+    inputs:
+      version:
+        type: string
+        default: ""
+    secrets:
+      ANDROID_RELEASE_KEYSTORE:
+        required: false
+      ANDROID_RELEASE_KEYSTORE_PASSWORD:
+        required: false
 permissions:
   contents: read
 jobs:
@@ -93,7 +102,7 @@ jobs:
             archive: zip
           - os: ubuntu-24.04
             platform: android-arm64
-            archive: tar.gz
+            archive: apk
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -107,7 +116,24 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -B -W error experimental/build-platform.py ${{ matrix.platform }}
-      - name: Stage benchmark tools only
+      - name: Assemble, sign and verify Blood Android APK
+        if: matrix.platform == 'android-arm64'
+        env:
+          VERSION: ${{ inputs.version }}
+          OUT: target/experimental
+          KEYSTORE_BASE64: ${{ inputs.version && secrets.ANDROID_RELEASE_KEYSTORE || '' }}
+          KEYSTORE_PASSWORD: ${{ inputs.version && secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD || '' }}
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            export KEYSTORE="$RUNNER_TEMP/release.p12"
+            base64 -d <<< "$KEYSTORE_BASE64" > "$KEYSTORE"
+          fi
+          bash experimental/android/package-apk.sh
+          rm -f "$RUNNER_TEMP/release.p12"
+          cp target/experimental/emupilot-blood.apk android-arm64.apk
+      - name: Stage Blood build artifact
+        if: matrix.platform != 'android-arm64'
         shell: bash
         run: |
           if [[ "${{ matrix.archive }}" == "zip" ]]; then
@@ -129,25 +155,28 @@ jobs:
           pattern: experimental-blood-*
           merge-multiple: true
           path: builds
-      - name: Add licenses and checksums
+      - name: Package side-by-side Blood release downloads
+        env:
+          VERSION: ${{ inputs.version || 'dev' }}
         run: |
           mkdir downloads
-          for platform in linux-x64 linux-arm64 macos-arm64 macos-x64 android-arm64; do
+          for platform in linux-x64 linux-arm64 macos-arm64 macos-x64; do
             mkdir "$platform"
             tar -xzf "builds/$platform.tar.gz" -C "$platform"
             cp builds/LICENSES.txt "$platform/experimental/"
-            tar -C "$platform" -czf "downloads/experimental-blood-benchmarks-$platform.tar.gz" experimental
+            tar -C "$platform" -czf "downloads/emupilot-console-${VERSION}-${platform}-blood.tar.gz" experimental
           done
           for platform in windows-x64 windows-arm64; do
             mkdir "$platform"
             python3 -c "import zipfile; zipfile.ZipFile('builds/$platform.zip').extractall('$platform')"
             cp builds/LICENSES.txt "$platform/experimental/"
-            python3 -c "import shutil; shutil.make_archive('downloads/experimental-blood-benchmarks-$platform', 'zip', '$platform', 'experimental')"
+            python3 -c "import shutil; shutil.make_archive('downloads/emupilot-workstation-${VERSION}-${platform}-blood', 'zip', '$platform', 'experimental')"
           done
+          cp builds/android-arm64.apk "downloads/emupilot-${VERSION}-android-arm64-blood.apk"
           cd downloads
-          sha256sum -- *.tar.gz *.zip > experimental-blood-benchmarks-SHA256SUMS
+          sha256sum -- *.tar.gz *.zip *.apk > SHA256SUMS-blood
       - uses: actions/upload-artifact@v7
         with:
-          name: experimental-blood-benchmarks
+          name: experimental-blood-builds
           path: downloads/
           if-no-files-found: error

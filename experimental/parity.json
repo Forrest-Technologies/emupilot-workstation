@@ -162,7 +162,7 @@
     "app": "2bce217da52f2723b173fc34002eb86ccae70064267a7fa974ee6060ce9cc3ec",
     "core": "7d531cc7080786a8d8114b17379274bdc1c94f722d38e269c70a1bc948351bfb",
     "desktop": "5350c6f339630317beac219181001019a69a43cec9a23675d8b93262015b8e8d",
-    "experimental/android": "06b073ecb726787a4e89fd5139bfdcb8f3ff9a3a5d236b47d89c3d427233d298",
+    "experimental/android": "b61b17a743bb428519da33cb52abc17b123268cba1983896e696ef03008d7fe8",
     "experimental/blood": "1d93df4a94c962b7c870e24c2fd751382450a07a80cd121618cfb5c2735abd05",
     "experimental/space": "644c06c8c56ea6bfbb2fe5c997aca741ce401f7cc0e5ea8a6eeb693f3eb613d0",
     "experimental/tools": "19b143655bd6b3c72565bc287e624ae1f49eca2cec33a4add473534ea3b04e0a",
