@@ -61,7 +61,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         tool_dir = Path(tmp)
         version, digest = toolchain.install(tool_dir, ROOT / "target/blood-archives")
-        compiler = tool_dir / ("blood.exe" if os.name == "nt" else "blood")
+        compiler = toolchain.find_binary(tool_dir)
         (out / "toolchains.txt").write_text(
             f"{version}\nBlood archive SHA256 {digest}\nPlatform {args.platform} ({target or 'native'})\n",
             encoding="utf-8",

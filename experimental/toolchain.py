@@ -93,18 +93,28 @@ def _extract_zip(archive, directory):
                     shutil.copyfileobj(src, dst)
 
 
+def find_binary(directory, windows=None):
+    is_win = (os.name == "nt") if windows is None else windows
+    names = ("bin/blood.exe", "blood.exe") if is_win else ("blood", "bin/blood")
+    for rel in names:
+        candidate = directory / rel
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"Blood compiler binary not found under {directory}")
+
+
 def install(directory, cache=None):
     tag, archive, expected = verified_archive(directory, cache)
     if archive.name.endswith(".zip"):
         _extract_zip(archive, directory)
-        binary = directory / "blood.exe"
+        binary = find_binary(directory, windows=True)
     else:
         with tarfile.open(archive) as bundle:
             for member in bundle:
                 if not (member.isfile() or member.isdir()):
                     raise ValueError("Unexpected Blood archive member")
                 bundle.extract(member, directory, filter="data")
-        binary = directory / "blood"
+        binary = find_binary(directory, windows=False)
     version = subprocess.check_output([str(binary), "--version"], text=True)
     if version.split()[:2] != ["blood", tag[1:]]:
         raise ValueError("Blood binary does not match latest release")
