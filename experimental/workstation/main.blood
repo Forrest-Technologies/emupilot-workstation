@@ -805,6 +805,26 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
         if (try std.sys.Stdio.write_out("200 OK\n")).is_err() { return 1u8 }
         return 0u8
     }
+    if std.sys.Env.arg(0) is .Some(mode) && mode == "--mcp-source" {
+        let target = std.sys.Env.arg(1) ?? ""
+        let probe = std.sys.Env.arg(2) ?? ""
+        if !probe.is_empty() {
+            match source_check_html(probe) {
+                .Ok(_) => {},
+                .Err(err) => { std.sys.Stdio.eprintln(err); return 1u8 },
+            }
+        }
+        match source_validate(target) {
+            .Ok(info) => {
+                if (try std.sys.Stdio.write_out("$info\n")).is_err() { return 1u8 }
+                return 0u8
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln(err)
+                return 1u8
+            },
+        }
+    }
     if std.sys.Env.arg(0) is .Some(mode) && mode == "--mcp-tool" {
         let name = std.sys.Env.arg(1) ?? ""
         if name.is_empty() {

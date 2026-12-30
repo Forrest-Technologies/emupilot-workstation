@@ -12,6 +12,9 @@ struct AgentRequest {
     lines: u64 = 0,
     rpc_id: str,
     until: u64,
+    action: emupilot.AgentAction = .Operate,
+    tool: str = "",
+    args: str = "",
 }
 
 struct Conversation {
@@ -51,7 +54,12 @@ fn agent_dialog(mut v: ui.View<Msg>, q: AgentRequest) {
         v.col("permission", ui.Box { w: .Fixed(460.0), gap: 8.0, pad: ui.Insets.all(10.0), style: fill(mut v, PANEL) }) { mut v =>
             text(mut v, "Agent permission", 18.0, TEXT, ui.FACE_BOLD)
             text(mut v, "Requested by ${q.caller}", 15.0, TEXT, ui.FACE_REGULAR)
-            let action = match q.part { "settings" => if q.lines > 0 { "Read settings and the QEMU log for" } else { "Read settings for" }, "log" => "Read the QEMU log for", "screen" => "View the screen of", _ => "Read the machine summary for" }
+            let action = if !q.tool.is_empty() {
+                let title = mcp_tool_title(q.tool)
+                if title.is_empty() { "Use ${q.tool} on" } else { "$title on" }
+            } else {
+                match q.part { "settings" => if q.lines > 0 { "Read settings and the QEMU log for" } else { "Read settings for" }, "log" => "Read the QEMU log for", "screen" => "View the screen of", _ => "Read the machine summary for" }
+            }
             text(mut v, "$action ${q.name}", 15.0, TEXT, ui.FACE_BOLD)
             v.row("response", ui.Box { gap: 8.0 }) { mut v =>
                 button(mut v, "Deny", false, .AnswerAgent { ticket: q.ticket, allow: false })
@@ -114,10 +122,14 @@ fn read_error(id: str, uri: str, reason: str) -> str {
 }
 
 fn answer_read(s: State, mut client: Conversation, q: AgentRequest, granted: bool) -> str {
-    if granted && q.generation == s.permissions_epoch && s.agents.decide(.Operate, q.machine) != .Deny {
+    if granted && q.generation == s.permissions_epoch && s.agents.decide(q.action, q.machine) != .Deny {
         for m in s.machines {
             if m.id == q.machine && m.path == q.path && m.name == q.name {
-                let action = if q.part == "settings" { "Looking at its settings" } else { "Looking at it" }
+                let action = if q.part == "tool" {
+                    let title = mcp_tool_title(q.tool)
+                    if title.is_empty() { "Using ${q.tool}" } else { move title }
+                } else if q.part == "settings" { "Looking at its settings" }
+                else { "Looking at it" }
                 client.notice = "${q.caller} · ${q.name} · $action"
                 if !q.part.is_empty() {
                     client.approved = .Some(q.clone())
@@ -128,7 +140,7 @@ fn answer_read(s: State, mut client: Conversation, q: AgentRequest, granted: boo
             }
         }
     }
-    if q.part == "settings" { return tool_failure(q.rpc_id, "Permission was not granted.") }
+    if q.part == "settings" || q.part == "tool" { return tool_failure(q.rpc_id, "Permission was not granted.") }
     read_error(q.rpc_id, q.uri, "Permission was not granted.")
 }
 

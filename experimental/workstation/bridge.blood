@@ -139,7 +139,7 @@ priv fn service_client(mut c: AgentClient, s: State, now: u64, mut sessions: Vec
     if c.conversation.question is .Some(pending) {
         let .Some(cancelled) = cancelled_read(mut c, pending.rpc_id) else { return false }
         let permitted = !cancelled && pending.generation == s.permissions_epoch &&
-            s.agents.decide(.Operate, pending.machine) != .Deny && now < pending.until
+            s.agents.decide(pending.action, pending.machine) != .Deny && now < pending.until
         let yes = false
         if permitted {
             let .Some((ticket, allow)) = s.response else { return true }
@@ -457,5 +457,37 @@ test "Slow disk requests yield to cancellation, timeout and permission changes" 
             let response = std.text.from_utf8_slice(buf.view_of())?
             assert response.contains("\"isError\":true") && !response.contains("disks")
         }
+    }
+}
+
+test "Bridge enforces Hardware permission on pending tool prompts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let c = AgentClient { fd }
+        defer c.close()
+        let sessions = Vec.new<Live>()
+        defer sessions.drain_with { move live => live.close() }
+        let s = State {}
+        let id = "00000000000000000000000000000001"
+        s.machines.push(Machine { id, name: "Studio", path: "/one", status: "", power: .Off })
+        s.agents.operate = .Allow
+        s.agents.hardware = .Ask
+        let call = r#"{"id":99,"method":"tools/call","params":{"name":"extract","arguments":{"vm":"Studio","action":"programs"}}}"#
+        std.sys.Net.send(peer, "$call\n")?
+        let usage = UsageJob {}
+        let screen = ScreenJob {}
+        assert service_client(mut c, s, 1, mut sessions, mut screen, mut usage)
+        let .Some(q) = c.conversation.question.take() else { assert false; return }
+        assert q.tool == "extract" && q.action == .Hardware
+        q.ticket = 1
+        q.until = 100
+        c.conversation.question = .Some(move q)
+        s.response = .Some((1, true))
+        assert service_client(mut c, s, 10, mut sessions, mut screen, mut usage)
+        let buf = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut buf, 8192)? > 0
+        let response = std.text.from_utf8_slice(buf.view_of())?
+        assert response.contains("\"id\":99") && response.contains("not powered on")
     }
 }

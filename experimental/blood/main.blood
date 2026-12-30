@@ -713,7 +713,82 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
             let _ = DbusBody {}.into_vec()
             std.sys.Stdio.write_out("$DBUS_CALL|$DBUS_RETURN|$DBUS_ERROR|$DBUS_SIGNAL|$DBUS_PROPERTIES|$DISPLAY_PATIENCE_NS|$DISPLAY_MAX_DIMENSION|$wants|$ok_size\n")?
         },
-        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|copied|disk-proto|clipboard-proto|net-host|forward|host-env|hw-gdb|shares|update|process|dbus-display|workspace|settings|catalog|cloud|cloud-cache|cloud-install|cloud-packed|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
+        "hw-paging" => {
+            let x86 = hw_x86_scheme(0x80000001u64, 0x1000u64, 0x20u64, 0x100u64)
+            let arm = hw_arm_scheme(0x2000u64, 48u64, false)
+            let entries = Map.new<u64, u64>()
+            let steps = match x86 { .Some(s) => hw_page_walk(s, 0x1000u64, entries).len(), .None => 0 }
+            let translated = match arm { .Some(s) => hw_translate(s, 0x1000u64, entries).is_some(), .None => false }
+            let arm_top = hw_arm_top(input.view_of(), 0u64).is_some()
+            let acpi = hw_acpi_tables(input.view_of())
+            let csum = hw_acpi_checksum(input.view_of())
+            let xsdt = hw_acpi_xsdt_addresses(input.view_of()).is_some()
+            let smbios = hw_smbios_entries(input.view_of()).is_some()
+            let vars = hw_firmware_variables(input.view_of()).is_some()
+            let acc = hw_probe_access(.Memory, 0x1000u64, 4u64, .None).is_some()
+            let mem_cmd = hw_probe_memory(0x1000u64, 4u64, .None).is_some()
+            let irq_cmd = hw_probe_irq("pic", 1u32, true).is_some()
+            let rep = hw_probe_reply("OK 0x1234")
+            let num = hw_probe_number(rep).is_some()
+            let bts = hw_probe_bytes(rep, 2u64).is_some()
+            if std.sys.Env.arg(1) is .Some(vm_path) {
+                let audio = AudioDrivers {}
+                if start_vm(vm_path, "", .SoftwareOnly, mut audio, Networks {}) is .Ok(vm) {
+                    defer vm.close()
+                    let opened: Option<HwProbe> = try hw_probe_open(mut vm, "${vm.directory}/qtest.sock")
+                    if move opened is .Some(probe) {
+                        defer probe.close()
+                        let asked: Option<HwProbeReply> = try probe.ask("readb 0")
+                        let _ = asked.is_some()
+                    }
+                }
+            }
+            std.sys.Stdio.write_out("$steps|$translated|$arm_top|${acpi.len()}|$csum|$xsdt|$smbios|$vars|$acc|$mem_cmd|$irq_cmd|$num|$bts\n")?
+        },
+        "hw-trace" => {
+            let text = input.to_str()?
+            let events = match try hw_trace_events(text) { .Ok(v) => v.len(), .Err(_) => 0 }
+            let ev_plan = hw_event_capture("/tmp/trace.bin", false, ["*"], []).is_some()
+            let pkt_plan = hw_packet_capture("/tmp/pkt.pcap", "net0").is_some()
+            let full = hw_capture_full(input.len())
+            let (lines, _) = hw_tap_lines(input.view_of())
+            let width = hw_x86_code_width(0x500u64, 0x200000u64)
+            let arm_word = hw_arm_instruction(0x1000u64, 0xd503201fu32)
+            let line = hw_instruction_line(0x1000u64, [0x90u8], false, arm_word.text, .None)
+            std.sys.Stdio.write_out("$events|$ev_plan|$pkt_plan|$full|${lines.len()}|$width|$line\n")?
+        },
+        "hw-atlas" => {
+            let pieces: Vec<HwBitPiece> = [HwBitPiece { from: 0u64, width: 8u64, to: 0u64 }]
+            let bits = hw_atlas_bits([0x42u8], pieces.view_of()).is_some()
+            let plan = hw_atlas_plan([0x42u8], pieces.view_of(), 0x55u64)
+            let merged = match plan {
+                .Some(edit) => {
+                    let m = hw_atlas_merge(edit, [0x42u8], false).is_some()
+                    let ch = HwAtlasChange { id: 1u64, path: "a", edit }
+                    let r = hw_atlas_replay(ch, [0x42u8], false).is_some()
+                    let u = ch.mark_undone(2u64)
+                    "$m|$r|$u"
+                },
+                .None => "none",
+            }
+            let win = hw_atlas_window([], 0u64, 0u64).is_some()
+            let syms = hw_atlas_symbols(input.to_str()?)
+            let sym_at = hw_atlas_symbol_at(syms, 0x1000u64, 0u64).is_some()
+            let addr = hw_atlas_address("0x1000", Map.new<str, u64>()).is_some()
+            let sec = hw_atlas_elf_section(input.view_of(), ".symtab").is_some()
+            let esyms = hw_atlas_elf_symbols(input.view_of()).is_some()
+            let ranges = match hw_x86_scheme(0x80000001u64, 0x1000u64, 0x20u64, 0x100u64) {
+                .Some(s) => hw_atlas_page_ranges(s, Map.new<u64, u64>(), 0u64, 0x1000u64, 4u64).0.len(),
+                .None => 0,
+            }
+            let btf = hw_atlas_btf(input.view_of(), 8u64)
+            let walked = match btf {
+                .Some(types) => hw_atlas_walk(types, HwAtlasLocation { address: 0u64, bit: 0u64, width: 8u64, shape: 0u64 }, "", Map.new<u64, u64>()).is_some(),
+                .None => false,
+            }
+            std.sys.Stdio.write_out("$bits|$merged|$win|$sym_at|$addr|$sec|$esyms|$ranges|$walked\n")?
+        },
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|copied|disk-proto|clipboard-proto|net-host|forward|host-env|hw-gdb|shares|update|process|dbus-display|hw-paging|hw-trace|hw-atlas|workspace|settings|catalog|cloud|cloud-cache|cloud-install|cloud-packed|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
     }
 }
 
