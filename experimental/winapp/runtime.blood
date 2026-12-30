@@ -1,0 +1,2259 @@
+namespace winapp
+
+// Portable core of crates/app/src/app.rs, shell.rs, surface.rs, gfx.rs, icons.rs and win.rs.
+//
+// Left in Rust, because they are Win32/Direct2D/DXGI/COM only: HWND creation and message loops,
+// WINDOWPLACEMENT/SetWindowLongW/SetWindowPos/ShowWindow, MonitorFromWindow, DirectWrite text
+// measurement and Direct2D render targets, GDI bitmaps and icons, IFileDialog and TaskDialog
+// (ask/ask_on_top), CoInitializeEx, and every Win32 message constant dispatch in Shell::on_message.
+// The menu enablement table lives in menus.blood (state_of) and is reused here.
+
+// ---------------------------------------------------------------------------------------------
+// app.rs: closing, tabs, workspace state and full screen
+
+pub const PREFERENCES_FILE: str = "preferences.json"
+pub const IDLE_MS: u64 = 600_000
+pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000
+pub const FLOPPY_FILES: [(str, str); 2] =
+    [("Floppy images", "*.img;*.ima;*.flp;*.vfd;*.dsk"), ("All files", "*.*")]
+pub const DISC_FILES: [(str, str); 2] = [("Disc images", "*.iso;*.img"), ("All files", "*.*")]
+
+// What becomes of the app when its window closes.
+@derive(Copy, Eq)
+pub enum Closing {
+    // The user has decided to stay.
+    Stay,
+    // There is something left to do in the background.
+    Hide,
+    Exit,
+}
+
+// What to do with one tab that is closed.
+@derive(Copy, Eq)
+pub enum CloseDecision {
+    Stay,
+    Close,
+    PowerOff,
+}
+
+// What a guest power-off asks the app to do afterwards.
+@derive(Copy, Eq)
+pub struct PowerOffEffect {
+    pub revert: Option<u64> = .None
+    pub take_snapshot: bool = false
+    pub close_tab: bool = false
+}
+
+// A virtual machine as the workspace, tabs and library see it.
+@derive(Eq)
+pub struct RuntimeVm {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub power: Power = .Off
+    pub file: str = ""
+    pub log_exists: bool = false
+    pub unity: bool = false
+    pub unified: bool = false
+    pub summary: bool = false
+}
+
+// Preferences that shape the main window and the workspace.
+@derive(Eq)
+pub struct RuntimePrefs {
+    pub vm_folder: Option<str> = .None
+    pub reopen_tabs: bool = true
+    pub on_close: OnClose = .Ask
+    pub show_library: bool = true
+    pub library_width: u32 = 260
+    pub show_thumbnails: bool = true
+    pub show_status_bar: bool = true
+    pub show_favorites: bool = true
+    pub favorites: Vec<str> = []
+    pub open_tabs: Vec<str> = []
+    pub window: Option<[i32; 4]> = .None
+    pub maximized: bool = false
+    pub agents_enabled: bool = true
+}
+
+pub fn RuntimePrefs.new() -> RuntimePrefs {
+    RuntimePrefs {}
+}
+
+// The tab/workspace part of App without any handles or threads.
+@derive(Eq)
+pub struct Workspace {
+    pub vms: Vec<RuntimeVm> = []
+    // Open tabs; None is the home page.
+    pub tabs: Vec<Option<u64>> = []
+    pub active: u64 = 0
+    pub prefs: RuntimePrefs = RuntimePrefs {}
+    pub hidden_since: Option<u64> = .None
+    pub full_screen: bool = false
+    pub unity: Vec<u64> = []
+    pub closing: bool = false
+}
+
+pub fn Workspace.new() -> Workspace {
+    Workspace {}
+}
+
+pub fn Workspace.vm(w: Workspace, id: u64) -> Option<RuntimeVm> {
+    let at: u64 = 0
+    while at < w.vms.len() {
+        if w.vms[at].id == id {
+            return .Some(w.vms[at].clone())
+        }
+        at += 1
+    }
+    .None
+}
+
+pub fn Workspace.current_vm(w: Workspace) -> Option<RuntimeVm> {
+    if w.active >= w.tabs.len() {
+        return .None
+    }
+    match w.tabs[w.active] {
+        .Some(id) => w.vm(id),
+        .None => .None,
+    }
+}
+
+// Whether the console of a virtual machine is on screen instead of its summary page.
+pub fn shows_console(power: Power, summarized: bool) -> bool {
+    power.is_live() && !summarized
+}
+
+pub fn Workspace.has_console(w: Workspace, id: u64) -> bool {
+    match w.vm(id) {
+        .Some(vm) => shows_console(vm.power, vm.summary),
+        .None => false,
+    }
+}
+
+// Remembers the files of the open tabs in the preferences.
+pub fn Workspace.remember_tabs(mut w: Workspace) {
+    let files = Vec.new<str>()
+    let at: u64 = 0
+    while at < w.tabs.len() {
+        match w.tabs[at] {
+            .Some(id) => match w.vm(id) {
+                .Some(vm) => files.push(vm.file.clone()),
+                .None => {},
+            },
+            .None => {},
+        }
+        at += 1
+    }
+    w.prefs.open_tabs = files
+}
+
+pub fn Workspace.select_tab(mut w: Workspace, index: u64) {
+    let count = w.tabs.len()
+    if count == 0 {
+        w.tabs.push(.None)
+    }
+    if count == 0 {
+        w.active = 0
+    } else if index < count {
+        w.active = index
+    } else {
+        w.active = count - 1
+    }
+    w.remember_tabs()
+}
+
+pub fn Workspace.show_vm(mut w: Workspace, id: u64) {
+    let position: Option<u64> = .None
+    let at: u64 = 0
+    while at < w.tabs.len() {
+        if w.tabs[at] == .Some(id) {
+            position = .Some(at)
+            break
+        }
+        at += 1
+    }
+    let index = match position {
+        .Some(found) => found,
+        .None => {
+            w.tabs.push(.Some(id))
+            w.tabs.len() - 1
+        },
+    }
+    w.select_tab(index)
+}
+
+// Full screen only has room for consoles, so it skips the other tabs.
+pub fn Workspace.neighbor_tab(w: Workspace, forward: bool) -> Option<u64> {
+    let count = w.tabs.len()
+    if count == 0 {
+        return .None
+    }
+    let back = if forward { 1 } else { count - 1 }
+    let n: u64 = 1
+    while n < count {
+        let index = (w.active + n * back) % count
+        if !w.full_screen {
+            return .Some(index)
+        }
+        match w.tabs[index] {
+            .Some(id) => if w.has_console(id) { return .Some(index) },
+            .None => {},
+        }
+        n += 1
+    }
+    .None
+}
+
+// Removes one tab and picks the active tab as App::close_tab does.
+pub fn remove_tab(tabs: Vec<Option<u64>>, active: u64, index: u64) -> (Vec<Option<u64>>, u64) {
+    if index >= tabs.len() {
+        return (tabs.clone(), active)
+    }
+    let out = tabs.clone()
+    remove_at(mut out, index)
+    let next = if index < active { active - 1 } else { active }
+    normalize_active(out, next)
+}
+
+// Removes the tab of a virtual machine, as App::close_tab_of does.
+pub fn close_tab_of(tabs: Vec<Option<u64>>, active: u64, id: u64) -> (Vec<Option<u64>>, u64) {
+    let found: Option<u64> = .None
+    let at: u64 = 0
+    while at < tabs.len() {
+        if tabs[at] == .Some(id) {
+            found = .Some(at)
+            break
+        }
+        at += 1
+    }
+    match found {
+        .Some(index) => {
+            let out = tabs.clone()
+            remove_at(mut out, index)
+            let next = if index < active { active - 1 } else { active }
+            normalize_active(out, next)
+        },
+        .None => (tabs.clone(), active),
+    }
+}
+
+priv fn remove_at(mut items: Vec<Option<u64>>, index: u64) {
+    let at = index
+    while at + 1 < items.len() {
+        items[at] = items[at + 1]
+        at += 1
+    }
+    if !items.is_empty() {
+        items.truncate(items.len() - 1)
+    }
+}
+
+priv fn normalize_active(tabs: Vec<Option<u64>>, wanted: u64) -> (Vec<Option<u64>>, u64) {
+    let out = tabs.clone()
+    if out.is_empty() {
+        out.push(.None)
+        return (out, 0)
+    }
+    let last = out.len() - 1
+    let active = if wanted < last { wanted } else { last }
+    (out, active)
+}
+
+// App::state_of lives in menus.blood. This helper answers the same question for a workspace VM.
+pub fn Workspace.state_for(w: Workspace, cmd: Cmd, id: Option<u64>) -> (bool, bool) {
+    let vm = match id {
+        .Some(vm_id) => w.vm(vm_id),
+        .None => w.current_vm(),
+    }
+    let view = View {
+        has_vm: match vm { .Some(_) => true, .None => false },
+        power: match vm.clone() { .Some(v) => .Some(v.power), .None => .None },
+        console_shown: match vm.clone() {
+            .Some(v) => shows_console(v.power, v.summary),
+            .None => false,
+        },
+        full_screen: w.full_screen,
+        unity: match vm.clone() { .Some(v) => v.unity, .None => false },
+        unity_active: match vm.clone() { .Some(v) => v.unified, .None => false },
+        log_exists: match vm { .Some(v) => v.log_exists, .None => false },
+        favorites: w.prefs.favorites.is_empty() == false,
+        show_library: w.prefs.show_library,
+        show_thumbnails: w.prefs.show_thumbnails,
+        show_status_bar: w.prefs.show_status_bar,
+        tabs: tabs_of(w.tabs),
+        active: w.active,
+        ..View {}
+    }
+    state_of(cmd, view)
+}
+
+priv fn tabs_of(tabs: Vec<Option<u64>>) -> Vec<Tab> {
+    let out = Vec.new<Tab>()
+    let at: u64 = 0
+    while at < tabs.len() {
+        out.push(Tab { id: tabs[at], name: "" })
+        at += 1
+    }
+    out
+}
+
+// What closing one tab asks the user, and what the answer does.
+pub fn close_tab_decision(live: bool, pref: OnClose, answer: Option<OnClose>) -> CloseDecision {
+    if !live {
+        return .Close
+    }
+    if pref != .Ask {
+        return if pref == .PowerOff { .PowerOff } else { .Close }
+    }
+    match answer {
+        .None => .Stay,
+        .Some(chosen) => if chosen == .PowerOff { .PowerOff } else { .Close },
+    }
+}
+
+// App::ask_about_running: title, detail and the three buttons.
+pub fn running_question(names: Vec<str>) -> (str, str, Vec<str>) {
+    let title = if names.len() == 1 {
+        "'${names[0]}' is still running"
+    } else {
+        "${names.len()} virtual machines are still running"
+    }
+    let base = "They can keep running in the background. EmuPilot Workstation stays in the notification area until then. Powering off is like pulling the plug, so shut down the guest first if you can."
+    let detail = if names.len() == 1 { base.replace("They", "It") } else { base.clone() }
+    let buttons = ["Run in Background", "Power Off", "Cancel"]
+    (title, detail, buttons.to_vec())
+}
+
+// App::closing.
+pub fn closing_decision(working: bool, running: Vec<str>, pref: OnClose, answer: Option<OnClose>) -> Closing {
+    if running.is_empty() {
+        return if working { .Hide } else { .Exit }
+    }
+    if pref != .Ask {
+        return if pref == .PowerOff { .Exit } else { .Hide }
+    }
+    match answer {
+        .None => .Stay,
+        .Some(chosen) => if chosen == .PowerOff { .Exit } else { .Hide },
+    }
+}
+
+pub fn Workspace.is_hidden(w: Workspace) -> bool {
+    match w.hidden_since {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn Workspace.hide(mut w: Workspace, now: u64) {
+    w.hidden_since = .Some(now)
+}
+
+pub fn Workspace.reveal(mut w: Workspace) -> bool {
+    match w.hidden_since {
+        .Some(_) => {
+            w.hidden_since = .None
+            true
+        },
+        .None => false,
+    }
+}
+
+// App::exit_when_idle.
+pub fn exit_when_idle(
+    hidden_since: Option<u64>,
+    last_agent_use: Option<u64>,
+    now: u64,
+    running_count: u64,
+    working: bool,
+) -> bool {
+    let since = match hidden_since {
+        .Some(since) => since,
+        .None => return false,
+    }
+    let last = match last_agent_use {
+        .Some(used) => std.num.max(since, used),
+        .None => since,
+    }
+    let idle = std.u64.saturating_sub(now, last) > IDLE_MS
+    idle && running_count == 0 && !working
+}
+
+pub fn window_title(name: Option<str>) -> str {
+    match name {
+        .Some(title) => "$title - $APP_NAME",
+        .None => APP_NAME.clone(),
+    }
+}
+
+priv fn power_off_effect(
+    asked: bool,
+    power: Power,
+    choice: OnPowerOff,
+    current_snapshot: Option<u64>,
+    close_tab_on_power_off: bool,
+) -> PowerOffEffect {
+    if !asked || power != .Off {
+        return PowerOffEffect {}
+    }
+    match choice {
+        .Nothing => PowerOffEffect { close_tab: close_tab_on_power_off },
+        .RevertToSnapshot => PowerOffEffect {
+            revert: current_snapshot,
+            close_tab: close_tab_on_power_off,
+        },
+        .TakeSnapshot => PowerOffEffect {
+            take_snapshot: true,
+            close_tab: close_tab_on_power_off,
+        },
+    }
+}
+
+// Full screen replaces the whole monitor with the console of the active guest.
+@derive(Copy, Eq)
+pub struct FullScreenState {
+    pub active: bool = false
+    pub style: u32 = 0
+    pub monitor: Area = Area {}
+}
+
+pub fn FullScreenState.new() -> FullScreenState {
+    FullScreenState {}
+}
+
+priv fn full_screen_allowed(full_screen: bool, has_vm: bool, console_shown: bool) -> bool {
+    !full_screen && has_vm && console_shown
+}
+
+pub fn FullScreenState.enter(mut f: FullScreenState, style: u32, monitor: Area) {
+    f.active = true
+    f.style = style
+    f.monitor = monitor
+}
+
+pub fn FullScreenState.leave(mut f: FullScreenState) -> Option<(u32, Area)> {
+    if !f.active {
+        return .None
+    }
+    f.active = false
+    .Some((f.style, f.monitor))
+}
+
+pub fn full_screen_style(style: u32) -> u32 {
+    style & (WS_OVERLAPPEDWINDOW ^ 0xFFFF_FFFFu32)
+}
+
+// Fit the full-screen window to the monitor after a display change.
+pub fn cover_monitor(monitor: Area) -> Area {
+    monitor
+}
+
+// app::image_files: filters for disk and floppy pickers.
+pub fn image_files(floppy: bool) -> (str, Vec<(str, str)>) {
+    if floppy {
+        ("Floppy images", FLOPPY_FILES.to_vec())
+    } else {
+        ("Disc images", DISC_FILES.to_vec())
+    }
+}
+
+// app::Cmd::run for ToggleSeamless: entering needs a live guest that has unity.
+priv fn toggle_seamless_allowed(unified: bool, live: bool, unity_available: bool) -> (bool, bool) {
+    (unified || (live && unity_available), unified)
+}
+
+// ---------------------------------------------------------------------------------------------
+// shell.rs: layout, tree, notices, hints, tabs and accelerator mapping
+
+pub const TREE_ITEM_HEIGHT: f32 = 30.0
+pub const TREE_ICON_SIDE: f32 = 16.0
+pub const HOME_WIDTH: f32 = 780.0
+pub const MESSAGE_MS: u64 = 8000
+pub const SCROLL_LIMIT: f32 = 400.0
+pub const SCROLL_STEP: f32 = 48.0
+
+@derive(Copy, Eq)
+pub enum TreeNode {
+    Root,
+    Favorites,
+    Machine(u64),
+}
+
+// Rectangles of the current layout, in physical pixels.
+@derive(Eq)
+pub struct ShellLayout {
+    pub bar: Rect = Rect {}
+    pub library: Rect = Rect {}
+    pub tabs: Rect = Rect {}
+    pub page: Rect = Rect {}
+    pub thumbnails: Rect = Rect {}
+    pub status: Rect = Rect {}
+}
+
+pub fn shell_u(units: f32, scale: f32) -> f32 {
+    std.f32.round(units * scale)
+}
+
+// Shell::arrange with a given client size, DPI scale and preferences.
+priv fn layout_shell(
+    width: f32,
+    height: f32,
+    scale: f32,
+    show_library: bool,
+    library_width: f32,
+    show_thumbnails: bool,
+    show_status_bar: bool,
+    full_screen: bool,
+) -> ShellLayout {
+    if full_screen {
+        return ShellLayout { page: Rect { x: 0.0, y: 0.0, w: width, h: height } }
+    }
+    let bar = Rect { x: 0.0, y: 0.0, w: width, h: shell_u(34.0, scale) }
+    let bottom = height
+    let status = Rect {}
+    if show_status_bar {
+        let area = Rect { x: 0.0, y: bottom - shell_u(24.0, scale), w: width, h: shell_u(24.0, scale) }
+        status = area
+        bottom = area.y
+    }
+    let workspace = width
+    let library = Rect {}
+    if show_library {
+        let clamped = std.f32.clamp(library_width, 140.0, 600.0)
+        let wide = std.f32.min(shell_u(clamped, scale), width * 0.6)
+        let area = Rect { x: width - wide, y: bar.bottom(), w: wide, h: bottom - bar.bottom() }
+        library = area
+        workspace = width - wide - shell_u(4.0, scale)
+    }
+    let thumbnails = Rect {}
+    if show_thumbnails {
+        let area = Rect { x: 0.0, y: bottom - shell_u(96.0, scale), w: workspace, h: shell_u(96.0, scale) }
+        thumbnails = area
+        bottom = area.y
+    }
+    let tabs = Rect { x: 0.0, y: bottom - shell_u(32.0, scale), w: workspace, h: shell_u(28.0, scale) }
+    let page = Rect {
+        x: 0.0,
+        y: bar.bottom(),
+        w: workspace,
+        h: if tabs.y > bar.bottom() { tabs.y - bar.bottom() } else { 0.0 },
+    }
+    ShellLayout {
+        bar: bar,
+        library: library,
+        tabs: tabs,
+        page: page,
+        thumbnails: thumbnails,
+        status: status,
+    }
+}
+
+pub fn library_search(layout: ShellLayout, scale: f32) -> Rect {
+    Rect {
+        x: layout.library.x + shell_u(30.0, scale),
+        y: layout.library.y + shell_u(35.0, scale),
+        w: layout.library.w - shell_u(42.0, scale),
+        h: shell_u(17.0, scale),
+    }
+}
+
+pub fn library_tree(layout: ShellLayout, scale: f32) -> Rect {
+    Rect {
+        x: layout.library.x + shell_u(1.0, scale),
+        y: layout.library.y + shell_u(62.0, scale),
+        w: layout.library.w - shell_u(2.0, scale),
+        h: layout.library.h - shell_u(63.0, scale),
+    }
+}
+
+// Shell::notes visibility: notes show for a VM that is not showing its console.
+priv fn notes_visible(has_vm: bool, console: bool, notes_collapsed: bool) -> bool {
+    has_vm && !console && !notes_collapsed
+}
+
+@derive(Eq)
+pub struct LibraryMachine {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub power: Power = .Off
+    pub favorite: bool = false
+}
+
+@derive(Eq)
+pub struct TreeItem {
+    pub node: TreeNode = .Root
+    pub text: str = ""
+    pub icon: Icon = .Computer
+}
+
+// Shell::fill_tree: favorites first when any match, then every matching machine under Local sessions.
+pub fn tree_items(filter: str, machines: Vec<LibraryMachine>) -> Vec<TreeItem> {
+    let needle = std.text.ascii_lower_str(std.text.trim(filter))
+    let matching = Vec.new<LibraryMachine>()
+    let at: u64 = 0
+    while at < machines.len() {
+        let lower = std.text.ascii_lower_str(machines[at].name)
+        if needle.is_empty() || lower.contains(needle) {
+            matching.push(machines[at].clone())
+        }
+        at += 1
+    }
+    // Case-insensitive insertion sort by name.
+    let i: u64 = 1
+    while i < matching.len() {
+        let current = matching[i].clone()
+        let key = std.text.ascii_lower_str(current.name)
+        let j = i
+        while j > 0 && text_after(std.text.ascii_lower_str(matching[j - 1].name), key) {
+            matching[j] = matching[j - 1].clone()
+            j -= 1
+        }
+        matching[j] = current
+        i += 1
+    }
+    let wanted = Vec.new<TreeItem>()
+    let has_favorite = false
+    at = 0
+    while at < matching.len() {
+        if matching[at].favorite { has_favorite = true }
+        at += 1
+    }
+    if has_favorite {
+        wanted.push(TreeItem { node: .Favorites, text: "Favorites", icon: .YouAreHere })
+        at = 0
+        while at < matching.len() {
+            if matching[at].favorite {
+                wanted.push(item_of(matching[at].clone()))
+            }
+            at += 1
+        }
+    }
+    wanted.push(TreeItem { node: .Root, text: "Local sessions", icon: .Computer })
+    at = 0
+    while at < matching.len() {
+        wanted.push(item_of(matching[at].clone()))
+        at += 1
+    }
+    wanted
+}
+
+priv fn item_of(m: LibraryMachine) -> TreeItem {
+    TreeItem { node: .Machine(m.id), text: m.name.clone(), icon: power_icon(m.power) }
+}
+
+priv fn text_after(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    let at: u64 = 0
+    while at < n {
+        if a.byte(at) != b.byte(at) {
+            return a.byte(at) > b.byte(at)
+        }
+        at += 1
+    }
+    a.len() > b.len()
+}
+
+pub fn power_icon(power: Power) -> Icon {
+    match power {
+        .Off => .Computer,
+        .Suspended => .Suspend,
+        .Paused => .Suspend,
+        .Starting => .Play,
+        .Running => .Play,
+        .Suspending => .Play,
+        .Restarting => .Play,
+    }
+}
+
+// Home page notices: what keeps this computer from running VMs, or from running them fast.
+pub fn home_notices(
+    qemu_version: Option<str>,
+    whpx: bool,
+    arch_label: str,
+    extra: Vec<Notice>,
+) -> Vec<Notice> {
+    let notices = Vec.new<Notice>()
+    match qemu_version {
+        .None => notices.push(Notice {
+            icon: .Stop,
+            text: "QEMU was not found. It runs the virtual machines.",
+            action: .Some(("Install QEMU", .Link("https://qemu.weilnetz.de/"))),
+        }),
+        .Some(version) => notices.push(Notice {
+            icon: .Info,
+            text: "QEMU $version is installed.",
+            action: .None,
+        }),
+    }
+    if whpx {
+        notices.push(Notice { icon: .Info, text: "$arch_label acceleration available", action: .None })
+    } else {
+        notices.push(Notice {
+            icon: .Suspend,
+            text: "Virtual machines run slowly until 'Windows Hypervisor Platform' is turned on.",
+            action: .Some(("Enable acceleration", .Link("optionalfeatures.exe"))),
+        })
+    }
+    for notice in extra {
+        notices.push(notice.clone())
+    }
+    notices
+}
+
+// Everything Shell::hint needs to choose the status bar sentence.
+@derive(Eq)
+pub struct HintInput {
+    pub message: str = ""
+    pub message_at: Option<u64> = .None
+    pub now: u64 = 0
+    pub has_vm: bool = false
+    pub power: Power = .Off
+    pub activity_label: str = ""
+    pub activity_percent: Option<u64> = .None
+    pub shows_console: bool = false
+    pub status_label: str = ""
+    pub paused: bool = false
+    pub emulated_windows_setup: bool = false
+    pub has_input: bool = false
+    pub follows_pointer: bool = false
+    pub resting: bool = false
+}
+
+pub fn shell_hint(h: HintInput) -> str {
+    match h.message_at {
+        .Some(at) => {
+            if !h.message.is_empty() && std.u64.saturating_sub(h.now, at) < MESSAGE_MS {
+                return h.message.clone()
+            }
+        },
+        .None => {},
+    }
+    if !h.has_vm {
+        return ""
+    }
+    if !h.activity_label.is_empty() {
+        let percent = match h.activity_percent {
+            .Some(p) => " $p%",
+            .None => "",
+        }
+        return "${h.activity_label}...$percent"
+    }
+    if !h.shows_console {
+        return h.status_label.clone()
+    }
+    if h.paused {
+        return "Paused. Press Ctrl+Shift+P to continue."
+    }
+    if h.power == .Running && h.emulated_windows_setup {
+        let keys = if h.has_input { "Ctrl+Alt to release input" } else { "Ctrl+G for input" }
+        return "Emulated Windows setup can show the same screen for several minutes. $keys."
+    }
+    if h.has_input {
+        if h.follows_pointer {
+            "To return to your computer, move the pointer outside or press Ctrl+Alt."
+        } else {
+            "To return to your computer, press Ctrl+Alt."
+        }
+    } else if h.follows_pointer && !h.resting {
+        "To direct input to this virtual machine, move the pointer inside or press Ctrl+G."
+    } else {
+        "To direct input to this virtual machine, click inside or press Ctrl+G."
+    }
+}
+
+// Shell::paint_tabs: a tab's wanted width, the uniform shrink and where each tab sits.
+pub fn shell_tab_width(measured: f32, scale: f32) -> f32 {
+    std.f32.clamp(measured + shell_u(58.0, scale), shell_u(90.0, scale), shell_u(240.0, scale))
+}
+
+pub fn tabs_shrink(wanted: Vec<f32>, scale: f32, room: f32) -> f32 {
+    let gap = shell_u(6.0, scale)
+    let total = 0.0
+    let at: u64 = 0
+    while at < wanted.len() {
+        total += wanted[at] + gap
+        at += 1
+    }
+    let room_left = (room - shell_u(8.0, scale)) / std.num.max(total, 1.0)
+    if room_left < 1.0 { room_left } else { 1.0 }
+}
+
+pub fn tab_areas(area: Rect, wanted: Vec<f32>, scale: f32) -> Vec<Rect> {
+    let gap = shell_u(6.0, scale)
+    let shrink = tabs_shrink(wanted, scale, area.w)
+    let out = Vec.new<Rect>()
+    let x = area.x + shell_u(4.0, scale)
+    let at: u64 = 0
+    while at < wanted.len() {
+        let w = std.f32.floor(wanted[at] * shrink)
+        out.push(Rect { x: x, y: area.y, w: w, h: area.h })
+        x += w + gap
+        at += 1
+    }
+    out
+}
+
+// Window size the main window takes when no valid saved rectangle exists.
+pub fn default_window_rect(work: Area, scale: f32) -> Area {
+    let w = std.num.min((1180.0 * scale).to_i32(), work.w)
+    let h = std.num.min((780.0 * scale).to_i32(), work.h)
+    let x = work.x + (work.w - w) / 2
+    let y = work.y + (work.h - h) / 2
+    Area { x: x, y: y, w: w, h: h }
+}
+
+pub fn restored_window(saved: Option<[i32; 4]>, saved_valid: bool, work: Area, scale: f32) -> Area {
+    match saved {
+        .Some(rect) => {
+            if saved_valid {
+                Area { x: rect[0], y: rect[1], w: rect[2] - rect[0], h: rect[3] - rect[1] }
+            } else {
+                default_window_rect(work, scale)
+            }
+        },
+        .None => default_window_rect(work, scale),
+    }
+}
+
+priv fn restore_maximized(maximized: bool, show_normal: bool) -> bool {
+    maximized && show_normal
+}
+
+pub fn min_track_size(scale: f32) -> (i32, i32) {
+    ((560.0 * scale).to_i32(), (380.0 * scale).to_i32())
+}
+
+pub fn tree_item_height(scale: f32) -> i32 {
+    (TREE_ITEM_HEIGHT * scale).to_i32()
+}
+
+pub fn tree_icon_side(scale: f32) -> i32 {
+    (TREE_ICON_SIDE * scale).to_i32()
+}
+
+// WM_SYSCOMMAND SC_KEYMENU with Alt and a letter.
+pub fn menu_index_for_letter(letter: u8) -> Option<u64> {
+    let upper = if letter >= 97u8 && letter <= 122u8 { letter - 32 } else { letter }
+    match upper {
+        0 => .Some(0),
+        70 => .Some(0), // F
+        69 => .Some(1), // E
+        86 => .Some(2), // V
+        77 => .Some(3), // M
+        84 => .Some(4), // T
+        72 => .Some(5), // H
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum HitZone {
+    Client,
+    Caption,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+// Shell WM_NCHITTEST: five-unit borders on a normal window, and the bar is a caption where nothing
+// else is laid over it.
+priv fn hit_test(
+    px: i32,
+    py: i32,
+    client: Area,
+    scale: f32,
+    zoomed: bool,
+    bar: Rect,
+    over_region: bool,
+) -> HitZone {
+    if !zoomed {
+        let edge = (5.0 * scale).to_i32()
+        let left = px < edge
+        let right = px >= client.right() - edge
+        let top = py < edge
+        let bottom = py >= client.bottom() - edge
+        if left && top { return .TopLeft }
+        if right && top { return .TopRight }
+        if left && bottom { return .BottomLeft }
+        if right && bottom { return .BottomRight }
+        if left { return .Left }
+        if right { return .Right }
+        if top { return .Top }
+        if bottom { return .Bottom }
+    }
+    let in_bar = bar_contains(bar, px, py)
+    if in_bar && !over_region { .Caption } else { .Client }
+}
+
+priv fn bar_contains(bar: Rect, px: i32, py: i32) -> bool {
+    let x = px.to_f32()
+    let y = py.to_f32()
+    x >= bar.x && y >= bar.y && x < bar.right() && y < bar.bottom()
+}
+
+// Shell::details for the summary page.
+@derive(Eq)
+pub struct DeviceDetail {
+    pub label: str = ""
+    pub value: str = ""
+}
+
+@derive(Eq)
+pub struct DetailInput {
+    pub state_label: str = ""
+    pub config_file: str = ""
+    pub guest_os: str = ""
+    pub guest_default: str = ""
+    pub accel_label: Option<str> = .None
+    pub tools_text: Option<str> = .None
+    pub primary_ip: Option<str> = .None
+    pub snapshot_count: u64 = 0
+    pub snapshot_current: Option<str> = .None
+}
+
+priv fn shell_details(input: DetailInput) -> Vec<DeviceDetail> {
+    let list = Vec.new<DeviceDetail>()
+    list.push(DeviceDetail { label: "State", value: input.state_label.clone() })
+    list.push(DeviceDetail { label: "Configuration file", value: input.config_file.clone() })
+    let os = if input.guest_os.is_empty() { input.guest_default.clone() } else { input.guest_os.clone() }
+    list.push(DeviceDetail { label: "Guest OS", value: os })
+    match input.accel_label.clone() {
+        .Some(label) => {
+            list.push(DeviceDetail { label: "Acceleration", value: label.clone() })
+            let tools = match input.tools_text.clone() {
+                .Some(text) => text,
+                .None => "Not running",
+            }
+            list.push(DeviceDetail { label: "EmuPilot Tools", value: tools })
+        },
+        .None => {},
+    }
+    let ip = match input.primary_ip.clone() { .Some(ip) => ip, .None => "Not available" }
+    list.push(DeviceDetail { label: "Primary IP address", value: ip })
+    if input.snapshot_count > 0 {
+        let current = match input.snapshot_current.clone() { .Some(name) => name, .None => "none" }
+        list.push(DeviceDetail { label: "Snapshots", value: "${input.snapshot_count}, current: $current" })
+    }
+    list
+}
+
+// Virtual keys used by shell::accelerator that are not already in keyboard.blood.
+pub const VK_RETURN_KEY: u16 = 0x0D
+pub const VK_TAB_KEY: u16 = 0x09
+pub const VK_INSERT_KEY: u16 = 0x2D
+pub const VK_F9_KEY: u16 = 0x78
+pub const VK_F11_KEY: u16 = 0x7A
+
+priv fn accelerator_cmd(ctrl: bool, alt: bool, shift: bool, letter: u8, key: u16) -> Option<Cmd> {
+    let upper = if letter >= 97u8 && letter <= 122u8 { letter - 32 } else { letter }
+    if ctrl && !alt && key == VK_TAB_KEY {
+        return .Some(if shift { .PreviousTab } else { .NextTab })
+    }
+    if ctrl && alt && key == VK_RETURN_KEY {
+        return .Some(.FullScreen)
+    }
+    if ctrl && alt && key == VK_INSERT_KEY {
+        return .Some(.SendCad)
+    }
+    if !ctrl && !alt && !shift && key == VK_F9_KEY {
+        return .Some(.ToggleLibrary)
+    }
+    if !ctrl && !alt && !shift && key == VK_F11_KEY {
+        return .Some(.FullScreen)
+    }
+    if ctrl && !alt && !shift {
+        match upper {
+            78 => return .Some(.NewVm),
+            79 => return .Some(.OpenVm),
+            87 => return .Some(.CloseTab),
+            80 => return .Some(.Preferences),
+            66 => return .Some(.PowerOn),
+            68 => return .Some(.Settings),
+            77 => return .Some(.SnapshotManager),
+            71 => return .Some(.GrabInput),
+            73 => return .Some(.InspectHardware),
+            _ => {},
+        }
+    }
+    if ctrl && !alt && shift && upper == 80 {
+        return .Some(.TogglePause)
+    }
+    .None
+}
+
+// Holding a key must not toggle full screen again; tab switching may repeat.
+pub fn accelerator_repeat(cmd: Cmd, repeated: bool) -> bool {
+    if !repeated {
+        return true
+    }
+    match cmd {
+        .PreviousTab => true,
+        .NextTab => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// surface.rs: painted regions, hover/press state and shared button geometry
+
+@derive(Eq)
+pub enum SurfaceTarget {
+    Cmd(Cmd),
+    Menu(u64),
+    PowerMenu,
+    StretchMenu,
+    Tab(u64),
+    CloseTab(u64),
+    Section(u64),
+    Optical(str),
+    Nic(str),
+    Thumbnail(u64),
+    Splitter,
+    Pin,
+    MinimizeWindow,
+    MaximizeWindow,
+    CloseWindow,
+    TakeControl,
+    GuestApps,
+    Inspect(str),
+    Link(str),
+}
+
+@derive(Eq)
+pub struct SurfaceRegion {
+    pub rect: Rect = Rect {}
+    pub target: SurfaceTarget = .Splitter
+    pub tip: str = ""
+}
+
+@derive(Eq)
+pub struct SurfaceState {
+    pub regions: Vec<SurfaceRegion> = []
+    pub hover: Option<SurfaceTarget> = .None
+    pub pressed: Option<SurfaceTarget> = .None
+}
+
+pub fn SurfaceState.new() -> SurfaceState {
+    SurfaceState {}
+}
+
+pub fn SurfaceState.begin(mut s: SurfaceState) {
+    s.regions.clear()
+}
+
+pub fn SurfaceState.add(mut s: SurfaceState, rect: Rect, target: SurfaceTarget, tip: str) {
+    s.regions.push(SurfaceRegion { rect: rect, target: target.clone(), tip: tip.clone() })
+}
+
+pub fn SurfaceState.is_hot(s: SurfaceState, target: SurfaceTarget) -> bool {
+    match s.hover {
+        .Some(held) => held == target,
+        .None => false,
+    }
+}
+
+pub fn SurfaceState.is_pressed(s: SurfaceState, target: SurfaceTarget) -> bool {
+    if !s.is_hot(target) {
+        return false
+    }
+    match s.pressed {
+        .Some(pressed) => pressed == target,
+        .None => false,
+    }
+}
+
+pub fn rect_contains(r: Rect, x: i32, y: i32) -> bool {
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    fx >= r.x && fy >= r.y && fx < r.right() && fy < r.bottom()
+}
+
+// Regions are searched from the top of the paint order down.
+pub fn SurfaceState.region_at(s: SurfaceState, x: i32, y: i32) -> Option<(SurfaceTarget, Rect)> {
+    let at = s.regions.len()
+    while at > 0 {
+        at -= 1
+        let found = s.regions[at]
+        if rect_contains(found.rect, x, y) {
+            return .Some((found.target.clone(), found.rect))
+        }
+    }
+    .None
+}
+
+pub fn SurfaceState.rect_of(s: SurfaceState, target: SurfaceTarget) -> Option<Rect> {
+    let at: u64 = 0
+    while at < s.regions.len() {
+        if s.regions[at].target == target {
+            return .Some(s.regions[at].rect)
+        }
+        at += 1
+    }
+    .None
+}
+
+pub fn SurfaceState.mouse_move(mut s: SurfaceState, x: i32, y: i32) -> bool {
+    let next: Option<SurfaceTarget> = match s.region_at(x, y) {
+        .Some((target, _)) => Option.Some(target),
+        .None => Option.None,
+    }
+    let changed = next != s.hover
+    s.hover = next
+    changed
+}
+
+pub fn SurfaceState.mouse_leave(mut s: SurfaceState) -> bool {
+    match s.hover {
+        .Some(_) => {
+            s.hover = .None
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn SurfaceState.press(mut s: SurfaceState, x: i32, y: i32) -> Option<(SurfaceTarget, Rect)> {
+    let found = s.region_at(x, y)
+    s.pressed = match found.clone() {
+        .Some((target, _)) => .Some(target),
+        .None => .None,
+    }
+    found
+}
+
+// The target when the button came up over the region it went down on.
+pub fn SurfaceState.release(mut s: SurfaceState, x: i32, y: i32) -> Option<(SurfaceTarget, Rect)> {
+    let pressed = match s.pressed.clone() {
+        .Some(target) => target,
+        .None => return .None,
+    }
+    s.pressed = .None
+    match s.region_at(x, y) {
+        .Some((target, rect)) => if target == pressed { .Some((target, rect)) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn screen_rect(rect: Rect, origin: (i32, i32)) -> Area {
+    let native = rect_native(rect)
+    Area { x: native.x + origin.0, y: native.y + origin.1, w: native.w, h: native.h }
+}
+
+pub fn tool_button_area(x: f32, r: Rect, scale: f32) -> Rect {
+    let side = shell_u(26.0, scale)
+    Rect { x: x, y: r.y + std.f32.floor((r.h - side) / 2.0), w: side, h: side }
+}
+
+pub fn tool_button_next(x: f32, scale: f32) -> f32 {
+    x + shell_u(26.0, scale) + shell_u(2.0, scale)
+}
+
+pub fn drop_button_area(x: f32, r: Rect, scale: f32) -> Rect {
+    let w = shell_u(14.0, scale)
+    let h = shell_u(26.0, scale)
+    Rect { x: x - shell_u(2.0, scale), y: r.y + std.f32.floor((r.h - h) / 2.0), w: w, h: h }
+}
+
+pub fn drop_button_next(x: f32, scale: f32) -> f32 {
+    x + shell_u(14.0, scale)
+}
+
+pub fn divider_next(x: f32, scale: f32) -> f32 {
+    x + shell_u(10.0, scale)
+}
+
+pub fn menu_title_width(measured: f32, scale: f32) -> f32 {
+    measured + shell_u(14.0, scale)
+}
+
+pub fn icon_button_icon(area: Rect, scale: f32) -> Rect {
+    let size = std.f32.round(area.h * 0.6)
+    Rect {
+        x: area.x + std.f32.floor((area.w - size) / 2.0),
+        y: area.y + std.f32.floor((area.h - size) / 2.0),
+        w: size,
+        h: size,
+    }
+}
+
+pub fn link_width(measured: f32, room: f32) -> f32 {
+    std.f32.min(measured, room)
+}
+
+// ---------------------------------------------------------------------------------------------
+// gfx.rs: fonts, alignment, rectangles, colors, SVG path tokens, bitmap copy ranges
+
+@derive(Copy, Eq)
+pub enum Font {
+    Normal,
+    Bold,
+    Heading,
+    Title,
+    Banner,
+    Small,
+    Mono,
+}
+
+pub fn font_family(font: Font) -> str {
+    match font {
+        .Mono => "Consolas",
+        _ => "Segoe UI",
+    }
+}
+
+pub fn font_size(font: Font) -> f32 {
+    match font {
+        .Normal => 12.0,
+        .Bold => 12.0,
+        .Small => 11.0,
+        .Heading => 13.0,
+        .Title => 24.0,
+        .Banner => 36.0,
+        .Mono => 12.5,
+    }
+}
+
+// DirectWrite font weights (DWRITE_FONT_WEIGHT_*).
+pub fn font_weight(font: Font) -> u32 {
+    match font {
+        .Bold => 600,
+        .Heading => 600,
+        .Banner => 300,
+        _ => 400,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Align {
+    Left,
+    Center,
+    Wrap,
+}
+
+// A zero top byte means opaque, as 0xRRGGBB constants in surface.rs intend.
+pub fn rgb_part(c: u32, shift: u32) -> f32 {
+    ((c >> shift) & 0xFF).to_f32() / 255.0
+}
+
+pub fn rgb_parts(c: u32) -> (f32, f32, f32, f32) {
+    let a = if c >> 24 == 0 { 1.0 } else { rgb_part(c, 24) }
+    (rgb_part(c, 16), rgb_part(c, 8), rgb_part(c, 0), a)
+}
+
+pub fn rect_inset(r: Rect, d: f32) -> Rect {
+    Rect { x: r.x + d, y: r.y + d, w: r.w - 2.0 * d, h: r.h - 2.0 * d }
+}
+
+pub fn rect_native(r: Rect) -> Area {
+    let right = (r.x + r.w).to_i32()
+    let bottom = (r.y + r.h).to_i32()
+    let left = r.x.to_i32()
+    let top = r.y.to_i32()
+    Area { x: left, y: top, w: right - left, h: bottom - top }
+}
+
+pub fn canvas_u(units: f32, k: f32) -> f32 {
+    std.f32.round(units * k)
+}
+
+// update_bitmap's bounds check: the copy range inside a frame, as x, y, w, h.
+pub fn copy_range(part: Area, frame_width: u64, frame_height: u64) -> Option<(u64, u64, u64, u64)> {
+    if part.w <= 0 || part.h <= 0 || part.x < 0 || part.y < 0 {
+        return .None
+    }
+    let right = part.x.to_i64() + part.w.to_i64()
+    let bottom = part.y.to_i64() + part.h.to_i64()
+    if right > frame_width.to_i64() || bottom > frame_height.to_i64() {
+        return .None
+    }
+    .Some((part.x.to_u64(), part.y.to_u64(), part.w.to_u64(), part.h.to_u64()))
+}
+
+// The SVG path token scanner of gfx.rs: whitespace and commas separate tokens; commands are ASCII
+// letters; numbers have at most one dot and a leading minus.
+pub struct SvgTokens {
+    pub text: str = ""
+    pub pos: u64 = 0
+}
+
+pub fn SvgTokens.new(text: str) -> SvgTokens {
+    SvgTokens { text: text.clone(), pos: 0 }
+}
+
+pub fn SvgTokens.skip(mut t: SvgTokens) {
+    while t.pos < t.text.len() {
+        let b = t.text.byte(t.pos)
+        if b == 32u8 || b == 44u8 || b == 10u8 {
+            t.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+pub fn SvgTokens.at_end(mut t: SvgTokens) -> bool {
+    t.skip()
+    t.pos >= t.text.len()
+}
+
+// The next command letter, or None when a number follows and the previous command repeats.
+pub fn SvgTokens.command(mut t: SvgTokens) -> Option<u8> {
+    t.skip()
+    if t.pos >= t.text.len() {
+        return .None
+    }
+    let b = t.text.byte(t.pos)
+    let letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+    if !letter {
+        return .None
+    }
+    t.pos += 1
+    .Some(b)
+}
+
+pub fn SvgTokens.number(mut t: SvgTokens) -> f32 {
+    t.skip()
+    if t.pos >= t.text.len() {
+        return 0.0
+    }
+    let start = t.pos
+    let seen_dot = false
+    let seen_digit = false
+    let negative = false
+    if t.text.byte(t.pos) == 45u8 {
+        negative = true
+        t.pos += 1
+    }
+    let whole: u64 = 0
+    let tenths: u64 = 0
+    let scale: u64 = 1
+    while t.pos < t.text.len() {
+        let b = t.text.byte(t.pos)
+        if b >= 48u8 && b <= 57u8 {
+            seen_digit = true
+            if seen_dot {
+                if scale < 1_000_000 {
+                    scale *= 10
+                    tenths = tenths * 10 + (b - 48u8).to_u64()
+                }
+            } else {
+                whole = whole * 10 + (b - 48u8).to_u64()
+            }
+            t.pos += 1
+        } else if b == 46u8 && !seen_dot {
+            seen_dot = true
+            t.pos += 1
+        } else {
+            break
+        }
+    }
+    if !seen_digit {
+        t.pos = start
+        return 0.0
+    }
+    let value = whole.to_f32() + tenths.to_f32() / scale.to_f32()
+    if negative { -value } else { value }
+}
+
+// All command letters of an SVG path, in order.
+pub fn svg_commands(path: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let at: u64 = 0
+    while at < path.len() {
+        let b = path.byte(at)
+        let letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if letter {
+            out.push(b)
+        }
+        at += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// icons.rs: shapes on a 24 by 24 grid
+
+pub struct IconShape {
+    pub path: str = ""
+    pub color: u32 = 0
+    // Line width; zero fills the shape.
+    pub stroke: f32 = 0.0
+}
+
+pub const ICON_GRID: f32 = 24.0
+
+pub fn fill_shape(path: str, color: u32) -> IconShape {
+    IconShape { path: path.clone(), color: color, stroke: 0.0 }
+}
+
+pub fn line_shape(path: str, color: u32, stroke: f32) -> IconShape {
+    IconShape { path: path.clone(), color: color, stroke: stroke }
+}
+
+pub fn shape_filled(shape: IconShape) -> bool {
+    shape.stroke == 0.0
+}
+
+pub fn icon_scale(target_width: f32) -> f32 {
+    target_width / ICON_GRID
+}
+
+// How a faded icon's color is derived in Factory::draw_icon.
+pub fn faded_color(color: u32) -> (f32, f32, f32, f32) {
+    let (r, g, b, a) = rgb_parts(color)
+    let gray = r * 0.3 + g * 0.59 + b * 0.11
+    (gray, gray, gray, a * 0.38)
+}
+
+pub const ICON_INK: u32 = 0xA4B7D0
+pub const ICON_BLUE: u32 = 0x57E5C1
+pub const ICON_SKY: u32 = 0x263B55
+pub const ICON_GREEN: u32 = 0x79DE99
+pub const ICON_RED: u32 = 0xFF796F
+pub const ICON_AMBER: u32 = 0xFFC679
+pub const ICON_WHITE: u32 = 0xFFFFFF
+pub const ICON_PAPER: u32 = 0x293F56
+
+fn shape(path: str, color: u32) -> IconShape {
+    fill_shape(path, color)
+}
+
+fn stroke(path: str, color: u32, width: f32) -> IconShape {
+    line_shape(path, color, width)
+}
+
+// The artwork of icons.rs, for the icon set shared through menus.blood.
+pub fn Icon.shapes(icon: Icon) -> Vec<IconShape> {
+    match icon {
+        .App => [
+            shape("M4 1H20A3 3 0 0 1 23 4V20A3 3 0 0 1 20 23H4A3 3 0 0 1 1 20V4A3 3 0 0 1 4 1Z", 0x131F30),
+            shape("M4 14L20 4L15 20L12 15L16 8L9 15Z", 0x57E5C1),
+            shape("M5 19L8 16H11L9 19Z", 0xA3ACFF),
+        ].to_vec(),
+        .Play => [shape("M6 3.5L20.5 12L6 20.5Z", ICON_GREEN)].to_vec(),
+        .Suspend => [
+            shape("M5 5H19V19H5Z", ICON_AMBER),
+            shape("M10.5 8.5H13.5V15.5H10.5Z", ICON_WHITE),
+        ].to_vec(),
+        .Stop => [shape("M5 5H19V19H5Z", ICON_RED)].to_vec(),
+        .Reset => [
+            stroke("M19 12A7 7 0 1 1 16.6 6.7", ICON_GREEN, 2.4),
+            shape("M14 1.5L21 5.5L14.5 10Z", ICON_GREEN),
+        ].to_vec(),
+        .Keys => [
+            stroke("M2.5 6H21.5V18H2.5Z", ICON_INK, 1.6),
+            stroke("M6 10H7 M10 10H11 M14 10H15 M18 10H18.5 M7 14H17", ICON_INK, 1.8),
+        ].to_vec(),
+        .SnapTake => [
+            shape("M3 7H7.5L9 4.5H15L16.5 7H21V19H3Z", ICON_INK),
+            shape("M12 9A4 4 0 1 1 11.99 9Z", ICON_WHITE),
+            shape("M12 11A2 2 0 1 1 11.99 11Z", ICON_INK),
+            shape("M18 13H20.4V16H23.4V18.4H20.4V21.4H18V18.4H15V16H18Z", ICON_GREEN),
+        ].to_vec(),
+        .SnapRevert => [
+            stroke("M5 12A7.5 7.5 0 1 1 7.5 17.6", ICON_BLUE, 2.2),
+            shape("M1 9.5H9.4L5.2 14.8Z", ICON_BLUE),
+            stroke("M12.5 8V12.5L15.5 14.5", ICON_INK, 1.8),
+        ].to_vec(),
+        .SnapManage => [
+            stroke("M12 7V11 M5 15V11H19V15", ICON_INK, 1.6),
+            shape("M9 2H15V7H9Z M2 15H8V20.5H2Z", ICON_BLUE),
+            shape("M9 15H15V20.5H9Z M16 15H22V20.5H16Z", 0x7F9BB3),
+        ].to_vec(),
+        .Floppy => [
+            shape("M4 3H17L21 7V21H4Z", ICON_INK),
+            shape("M8 3H16V9H8Z", ICON_SKY),
+            shape("M12.8 4.2H14.8V7.8H12.8Z", ICON_INK),
+            shape("M7 12.5H18V21H7Z", ICON_WHITE),
+            stroke("M9 15H16 M9 18H16", ICON_INK, 1.2),
+        ].to_vec(),
+        .Cd => [
+            shape("M12 2A10 10 0 1 1 11.99 2Z", 0xB9C4CE),
+            shape("M12 2A10 10 0 0 1 20.7 7L13.7 11A2 2 0 0 0 12 10Z", 0xE3EAF0),
+            shape("M12 8.5A3.5 3.5 0 1 1 11.99 8.5Z", ICON_INK),
+            shape("M12 10.3A1.7 1.7 0 1 1 11.99 10.3Z", ICON_WHITE),
+        ].to_vec(),
+        .Network => [
+            stroke("M12 9V13 M5.5 16V13H18.5V16", ICON_INK, 1.6),
+            shape("M7.5 2.5H16.5V9H7.5Z", ICON_BLUE),
+            shape("M9 4H15V7.5H9Z", ICON_SKY),
+            shape("M2 16H9V21H2Z M15 16H22V21H15Z", ICON_BLUE),
+            shape("M3.4 17.2H7.6V19.8H3.4Z M16.4 17.2H20.6V19.8H16.4Z", ICON_SKY),
+        ].to_vec(),
+        .NewVm => [
+            shape("M2 4H20V17H2Z", ICON_INK),
+            shape("M4 6H18V15H4Z", ICON_SKY),
+            shape("M8.5 17H13.5V19.5H8.5Z M6 19.5H16V21H6Z", ICON_INK),
+            shape("M17 11H20V15H24V18H20V22H17V18H13V15H17Z", ICON_GREEN),
+        ].to_vec(),
+        .Open => [
+            shape("M2 5H9L11 7.5H20V10H6L2 19Z", 0xC9912B),
+            shape("M6.5 10.5H23L19 20H2.5Z", 0xF0C05A),
+        ].to_vec(),
+        .Import => [
+            shape("M4 13H7V18H17V13H20V21H4Z", ICON_INK),
+            shape("M10.5 2H13.5V9H18L12 15.5L6 9H10.5Z", ICON_BLUE),
+        ].to_vec(),
+        .FullScreen => [
+            stroke("M3 8.5V3H8.5 M15.5 3H21V8.5 M21 15.5V21H15.5 M8.5 21H3V15.5", ICON_INK, 2.0),
+            shape("M7 7H17V17H7Z", ICON_BLUE),
+        ].to_vec(),
+        .Seamless => [
+            stroke("M2.5 3H14.5V12.5H2.5Z", ICON_INK, 1.6),
+            shape("M2.5 3H14.5V6H2.5Z", ICON_INK),
+            shape("M9 10H22V21H9Z", ICON_WHITE),
+            stroke("M9 10H21.5V20.5H9Z", ICON_BLUE, 1.6),
+            shape("M9 10H21.5V13H9Z", ICON_BLUE),
+        ].to_vec(),
+        .Folder => [
+            shape("M2 4H9L11 6.5H22V19H2Z", 0xC9912B),
+            shape("M2 9H22V19H2Z", 0xF0C05A),
+        ].to_vec(),
+        .Cpu => [
+            stroke("M8 2V5 M12 2V5 M16 2V5 M8 19V22 M12 19V22 M16 19V22 M2 8H5 M2 12H5 M2 16H5 M19 8H22 M19 12H22 M19 16H22", 0x8A97A3, 1.4),
+            shape("M4.5 4.5H19.5V19.5H4.5Z", ICON_INK),
+            shape("M8.5 8.5H15.5V15.5H8.5Z", 0x9FC3DF),
+        ].to_vec(),
+        .Tools => [
+            shape("M14.5 3A6 6 0 0 1 21 9A6 6 0 0 1 13.5 14.7L6.5 21.5L2.5 17.5L9.4 10.6A6 6 0 0 1 14.5 3Z", 0x7F8C98),
+            shape("M16 3.2L13.5 7.5L16.5 10.5L20.8 8A6 6 0 0 0 16 3.2Z", ICON_WHITE),
+        ].to_vec(),
+        .Settings => [
+            stroke("M3 6H21 M3 12H21 M3 18H21", ICON_INK, 1.8),
+            shape("M8 3.5A2.5 2.5 0 1 1 7.99 3.5Z M16 9.5A2.5 2.5 0 1 1 15.99 9.5Z M9 15.5A2.5 2.5 0 1 1 8.99 15.5Z", ICON_BLUE),
+        ].to_vec(),
+        .Info => [
+            shape("M12 2A10 10 0 1 1 11.99 2Z", ICON_BLUE),
+            shape("M10.8 10H13.2V18H10.8Z M12 5.8A1.5 1.5 0 1 1 11.99 5.8Z", 0x101824),
+        ].to_vec(),
+        .Disk => [
+            shape("M4 3H20L22 14H2Z", 0xAAB5BF),
+            shape("M2 14H22V21H2Z", ICON_INK),
+            shape("M16.5 16.3H19V18.7H16.5Z", 0x6FD36F),
+            stroke("M5 17.5H12", 0xAAB5BF, 1.4),
+        ].to_vec(),
+        .Pin => [
+            shape("M8 2H16V4L14.5 5.5V11L18 14.5V16H6V14.5L9.5 11V5.5L8 4Z", ICON_INK),
+            stroke("M12 16V22", ICON_INK, 1.8),
+        ].to_vec(),
+        .Close => [stroke("M6 6L18 18 M18 6L6 18", ICON_INK, 2.0)].to_vec(),
+        .RestoreDown => [stroke("M4 8H16V20H4Z M8 8V4H20V16H16", ICON_INK, 1.8)].to_vec(),
+        .Minimize => [stroke("M5 17H19", ICON_INK, 2.0)].to_vec(),
+        .Home => [shape("M12 3L22 11.5H19V21H14V15H10V21H5V11.5H2Z", ICON_BLUE)].to_vec(),
+        .Agent => [
+            stroke("M12 5V2.5", 0xE8F1F9, 1.8),
+            shape("M12 0.8A1.7 1.7 0 1 1 11.99 0.8Z M4 6H20V19H4Z M1 10H3V15H1Z M21 10H23V15H21Z", 0xE8F1F9),
+            shape("M8.6 9.4A1.7 1.7 0 1 1 8.59 9.4Z M15.4 9.4A1.7 1.7 0 1 1 15.39 9.4Z M8 15H16V16.6H8Z", 0x12466F),
+        ].to_vec(),
+        .Memory => [
+            shape("M2 6H22V16H2Z", 0x3B8C52),
+            shape("M4.5 8H8V12.5H4.5Z M10.2 8H13.8V12.5H10.2Z M16 8H19.5V12.5H16Z", 0x22302A),
+            shape("M3.5 16H11V18.5H3.5Z M13 16H20.5V18.5H13Z", 0xD6B24A),
+        ].to_vec(),
+        .Usb => [
+            stroke("M12 20V6 M12 16L6.5 12.5V9.5 M12 13.5L17.5 10V8", ICON_INK, 1.8),
+            shape("M12 1.5L15 6.5H9Z M12 18A2.4 2.4 0 1 1 11.99 18Z M6.5 6A2 2 0 1 1 6.49 6Z M15.7 4.5H19.3V8H15.7Z", ICON_INK),
+        ].to_vec(),
+        .Sound => [
+            shape("M3 9H7.5L13 4V20L7.5 15H3Z", ICON_INK),
+            stroke("M16 9A4.5 4.5 0 0 1 16 15 M18.5 6A8.5 8.5 0 0 1 18.5 18", ICON_BLUE, 1.8),
+        ].to_vec(),
+        .Display => [
+            shape("M2 3.5H22V17H2Z", ICON_INK),
+            shape("M4 5.5H20V15H4Z", 0x4C95CF),
+            shape("M4 15L20 5.5V15Z", 0x7FB6E1),
+            shape("M9.5 17H14.5V19H9.5Z M7 19H17V21H7Z", ICON_INK),
+        ].to_vec(),
+        .Serial => [
+            shape("M2 7H22L19.5 17H4.5Z", ICON_INK),
+            shape("M6 9.3H8V11H6Z M9.3 9.3H11.3V11H9.3Z M12.7 9.3H14.7V11H12.7Z M16 9.3H18V11H16Z M7.5 13H9.5V14.7H7.5Z M11 13H13V14.7H11Z M14.5 13H16.5V14.7H14.5Z", ICON_SKY),
+        ].to_vec(),
+        .Computer => [
+            shape("M2 3.5H22V16.5H2Z", ICON_INK),
+            shape("M4 5.5H20V14.5H4Z", ICON_SKY),
+            shape("M10 16.5H14V19H10Z M7 19H17V21H7Z", ICON_INK),
+        ].to_vec(),
+        .SharedFolder => [
+            shape("M2 4H9L11 6.5H22V19H2Z", 0xC9912B),
+            shape("M2 9H22V19H2Z", 0xF0C05A),
+            stroke("M8.5 16L15.5 12.5 M8.5 16L15.5 19.5", ICON_BLUE, 1.6),
+            shape("M8.5 13.6A2.4 2.4 0 1 1 8.49 13.6Z M15.8 10A2.4 2.4 0 1 1 15.79 10Z M15.8 17.2A2.4 2.4 0 1 1 15.79 17.2Z", ICON_BLUE),
+        ].to_vec(),
+        .Snapshot => [
+            shape("M3 7H7.5L9 4.5H15L16.5 7H21V19H3Z", 0x5C6C7A),
+            shape("M12 9A4 4 0 1 1 11.99 9Z", ICON_SKY),
+            shape("M12 11A2 2 0 1 1 11.99 11Z", 0x5C6C7A),
+        ].to_vec(),
+        .YouAreHere => [
+            shape("M12 2A7 7 0 0 1 19 9C19 14 12 22 12 22C12 22 5 14 5 9A7 7 0 0 1 12 2Z", ICON_RED),
+            shape("M12 6.5A2.5 2.5 0 1 1 11.99 6.5Z", ICON_WHITE),
+        ].to_vec(),
+        .File => [
+            shape("M5 2H14L19 7V22H5Z", ICON_INK),
+            shape("M14 2L19 7H14Z", ICON_SKY),
+            stroke("M8 12H16 M8 15.5H16", ICON_SKY, 1.4),
+        ].to_vec(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// win.rs: message word helpers, client/screen translation, dialog ask layout, wide strings
+
+pub const WM_CONTEXTMENU: u32 = 0x007B
+pub const WM_APP: u32 = 0x8000
+pub const WM_TRAY: u32 = WM_APP + 2
+pub const WM_REVEAL: u32 = WM_APP + 3
+
+pub fn low_word(value: i32) -> i32 {
+    let low = value & 0xFFFF
+    if low >= 0x8000 { low - 0x10000 } else { low }
+}
+
+pub fn high_word(value: i32) -> i32 {
+    let high = (value >> 16) & 0xFFFF
+    if high >= 0x8000 { high - 0x10000 } else { high }
+}
+
+pub fn point_of(lparam: i32) -> (i32, i32) {
+    (low_word(lparam), high_word(lparam))
+}
+
+pub fn lparam_of(x: i32, y: i32) -> i32 {
+    (y << 16) | (x & 0xFFFF)
+}
+
+pub fn client_to_screen(x: i32, y: i32, origin: (i32, i32)) -> (i32, i32) {
+    (x + origin.0, y + origin.1)
+}
+
+pub fn screen_to_client(x: i32, y: i32, origin: (i32, i32)) -> (i32, i32) {
+    (x - origin.0, y - origin.1)
+}
+
+// win::wide is already ported as form::wide in form.blood and reused here.
+
+// The button sizing of win::ask_with: button label widths and the resulting dialog width and body.
+pub fn ask_button_width(button: str) -> i16 {
+    let chars: u64 = std.text.char_count(button)
+    let width = chars.to_i16() * 4 + 18
+    if width < 54 { 54 } else if width > 155 { 155 } else { width }
+}
+
+pub fn ask_widths(buttons: Vec<str>) -> Vec<i16> {
+    let out = Vec.new<i16>()
+    let at: u64 = 0
+    while at < buttons.len() {
+        out.push(ask_button_width(buttons[at].clone()))
+        at += 1
+    }
+    out
+}
+
+pub fn ask_width(widths: Vec<i16>, count: u64) -> i16 {
+    let sum = 0i16
+    let at: u64 = 0
+    while at < widths.len() {
+        sum += widths[at]
+        at += 1
+    }
+    let width = sum + (6i16 * count.to_i16()) + 18
+    if width < 300 { 300 } else { width }
+}
+
+// Number of wrapped detail rows: a row per line, at least one per line, 60 columns wide.
+pub fn ask_detail_rows(detail: str) -> u64 {
+    if detail.is_empty() {
+        return 0
+    }
+    let lines = detail.lines()
+    let rows: u64 = 0
+    let at: u64 = 0
+    while at < lines.len() {
+        let chars = std.text.char_count(lines[at])
+        let per_line = (chars + 59) / 60
+        rows += if per_line == 0 { 1 } else { per_line }
+        at += 1
+    }
+    let low = if rows < 3 { 3 } else if rows > 12 { 12 } else { rows }
+    low
+}
+
+pub fn ask_body_height(detail: str) -> i16 {
+    if detail.is_empty() {
+        return 0
+    }
+    let rows = ask_detail_rows(detail)
+    (rows.to_i16() * 11) + 8
+}
+
+pub fn ask_form_height(detail: str) -> i16 {
+    ask_body_height(detail) + 74
+}
+
+// ---------------------------------------------------------------------------------------------
+// CLI and tests
+
+priv fn sample_tabs() -> Vec<Option<u64>> {
+    let tabs = Vec.new<Option<u64>>()
+    tabs.push(Option.None)
+    tabs.push(Option.Some(1))
+    tabs
+}
+
+pub fn sample_workspace() -> Workspace {
+    Workspace {
+        vms: [
+            RuntimeVm { id: 1, name: "Windows 11", power: .Running, file: "win11.vm", log_exists: true },
+            RuntimeVm { id: 2, name: "Ubuntu", power: .Suspended, file: "ubuntu.vm", summary: true },
+        ].to_vec(),
+        tabs: sample_tabs(),
+        active: 1,
+    }
+}
+
+pub fn runtime_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let which = std.num.parse_u64(std.text.trim(word ?? "")) ?? 1u64
+    let w = sample_workspace()
+    let selected_title = window_title(.Some("Windows 11"))
+    let home_title = window_title(.None)
+    let shown = shows_console(.Running, false) && !shows_console(.Off, false) && !shows_console(.Running, true)
+    let (tabs, active) = remove_tab(w.tabs, 1, 1)
+    let closed = tabs.len() == 1 && active == 0
+    let (kept, kept_active) = close_tab_of(w.tabs, 1, 2)
+    let kept_ok = kept.len() == 2 && kept_active == 1
+    let tab_move = match w.neighbor_tab(true) {
+        .Some(0) => true,
+        _ => false,
+    }
+    let _ = which
+    let q = running_question(["Windows 11"].to_vec())
+    let plural_q = running_question(["a", "b"].to_vec())
+    let questions = q.0.contains("still running") && q.1.contains("It can") && q.2.len() == 3
+        && plural_q.0.contains("2 virtual machines") && plural_q.1.contains("They can")
+    let closing = closing_decision(true, Vec.new<str>(), .Ask, .None) == .Hide
+        && closing_decision(false, Vec.new<str>(), .Ask, .None) == .Exit
+        && closing_decision(false, ["a"].to_vec(), .PowerOff, .None) == .Exit
+        && closing_decision(false, ["a"].to_vec(), .Ask, .None) == .Stay
+        && closing_decision(false, ["a"].to_vec(), .Ask, .Some(.RunInBackground)) == .Hide
+    let close_decisions = close_tab_decision(false, .Ask, .None) == .Close
+        && close_tab_decision(true, .Ask, .None) == .Stay
+        && close_tab_decision(true, .PowerOff, .None) == .PowerOff
+        && close_tab_decision(true, .Ask, .Some(.PowerOff)) == .PowerOff
+        && close_tab_decision(true, .Ask, .Some(.RunInBackground)) == .Close
+    let idle = exit_when_idle(.Some(0), .None, IDLE_MS + 1, 0, false)
+        && !exit_when_idle(.Some(0), .None, IDLE_MS, 0, false)
+        && !exit_when_idle(.Some(0), .Some(IDLE_MS), IDLE_MS + 1, 0, false)
+        && !exit_when_idle(.Some(0), .None, IDLE_MS + 1, 1, false)
+        && !exit_when_idle(.Some(0), .None, IDLE_MS + 1, 0, true)
+    let take_effect = power_off_effect(true, .Off, .TakeSnapshot, .Some(4), true)
+    let reverting = power_off_effect(true, .Off, .RevertToSnapshot, .Some(4), false)
+    let effect_ok = take_effect.take_snapshot && take_effect.close_tab && take_effect.revert.is_none()
+        && reverting.revert == .Some(4) && !reverting.close_tab
+    let fs = FullScreenState.new()
+    let entering = full_screen_allowed(false, true, true) && !full_screen_allowed(true, true, true)
+    fs.enter(0x00CF0000, Area { x: 0, y: 0, w: 1920, h: 1080 })
+    let fs_ok = entering && full_screen_style(0x00CF0000) == 0 && cover_monitor(fs.monitor).w == 1920
+    let (img_kind, img_filters) = image_files(false)
+    let images_ok = img_kind == "Disc images" && img_filters.len() == 2
+    let layout = layout_shell(
+        1280.0,
+        800.0,
+        1.0,
+        w.prefs.show_library,
+        w.prefs.library_width.to_f32(),
+        w.prefs.show_thumbnails,
+        w.prefs.show_status_bar,
+        false,
+    )
+    let layout_ok = layout.bar.h == 34.0
+        && layout.status.h == 24.0
+        && layout.library.w == 260.0
+        && layout.library.x == 1020.0
+        && layout.tabs.h == 28.0
+        && layout.page.h > 0.0
+    let full_layout = layout_shell(1920.0, 1080.0, 1.0, true, 260.0, true, true, true)
+    let full_layout_ok = full_layout.page.w == 1920.0 && full_layout.library.w == 0.0
+    let search = library_search(layout, 1.0)
+    let tree = library_tree(layout, 1.0)
+    let boxes_ok = search.w == 260.0 - 42.0 && tree.h == layout.library.h - 63.0
+    let machines = [
+        LibraryMachine { id: 1, name: "Zeta", power: .Running, favorite: false },
+        LibraryMachine { id: 2, name: "alpha", power: .Paused, favorite: true },
+        LibraryMachine { id: 3, name: "Beta", power: .Off, favorite: true },
+    ].to_vec()
+    let items = tree_items("", machines)
+    let tree_ok = items.len() == 7
+        && items[0].node == .Favorites
+        && items[1].text == "alpha"
+        && items[2].text == "Beta"
+        && items[3].node == .Root
+        && items[4].text == "alpha"
+        && items[5].text == "Beta"
+        && items[6].text == "Zeta"
+    let filtered = tree_items("  B ", machines)
+    let filter_ok = filtered.len() == 4 && filtered[0].node == .Favorites && filtered[1].text == "Beta"
+    let notices = home_notices(.None, false, "x64", Vec.new<Notice>())
+    let notices_ok = notices.len() == 2 && notices[0].icon == .Stop && notices[1].icon == .Suspend
+    let hint = shell_hint(HintInput {
+        has_vm: true,
+        power: .Paused,
+        shows_console: true,
+        paused: true,
+        ..HintInput {}
+    })
+    let hint_ok = hint == "Paused. Press Ctrl+Shift+P to continue."
+    let quiet_hint = shell_hint(HintInput {
+        message: "Saved",
+        message_at: .Some(100),
+        now: 200,
+        ..HintInput {}
+    })
+    let messages_ok = quiet_hint == "Saved" && shell_hint(HintInput {}) == ""
+    let tab_wide = shell_tab_width(20.0, 1.0)
+    let shrink = tabs_shrink([200.0f32, 200.0].to_vec(), 1.0, 206.0)
+    let areas = tab_areas(Rect { x: 0.0, y: 0.0, w: 500.0, h: 28.0 }, [200.0f32, 200.0].to_vec(), 1.0)
+    let tabs_ok = tab_wide == 90.0 && shrink < 1.0 && areas.len() == 2 && areas[1].x > areas[0].x
+    let work = Area { x: 0, y: 0, w: 1920, h: 1040 }
+    let default_rect = default_window_rect(work, 1.0)
+    let restored = restored_window(.Some([10, 20, 810, 620]), true, work, 1.0)
+    let windows_ok = default_rect.w == 1180
+        && default_rect.h == 780
+        && default_rect.x == 370
+        && restored.x == 10
+        && restored.w == 800
+        && restored_window(.Some([0, 0, 10, 10]), false, work, 1.0).w == 1180
+        && restore_maximized(true, true)
+        && !restore_maximized(true, false)
+        && min_track_size(1.0) == (560, 380)
+    let metrics = tree_item_height(1.0) == 30 && tree_icon_side(1.0) == 16
+    let menu_letters = menu_index_for_letter(102u8) == .Some(0)
+        && menu_index_for_letter(72u8) == .Some(5)
+        && menu_index_for_letter(90u8).is_none()
+    let zone = hit_test(1, 1, Area { x: 0, y: 0, w: 800, h: 600 }, 1.0, false, Rect { x: 0.0, y: 0.0, w: 800.0, h: 34.0 }, false)
+    let caption = hit_test(100, 10, Area { x: 0, y: 0, w: 800, h: 600 }, 1.0, false, Rect { x: 0.0, y: 0.0, w: 800.0, h: 34.0 }, false)
+    let caption_covered = hit_test(100, 10, Area { x: 0, y: 0, w: 800, h: 600 }, 1.0, false, Rect { x: 0.0, y: 0.0, w: 800.0, h: 34.0 }, true)
+    let hits_ok = zone == .TopLeft && caption == .Caption && caption_covered == .Client
+        && hit_test(799, 599, Area { x: 0, y: 0, w: 800, h: 600 }, 1.0, false, Rect { x: 0.0, y: 0.0, w: 800.0, h: 34.0 }, false) == .BottomRight
+        && hit_test(1, 1, Area { x: 0, y: 0, w: 800, h: 600 }, 1.0, true, Rect { x: 0.0, y: 0.0, w: 800.0, h: 34.0 }, true) == .Client
+    let details = shell_details(DetailInput {
+        state_label: "Running",
+        config_file: "C:\\vm",
+        guest_os: "",
+        guest_default: "Windows 11",
+        accel_label: .Some("Emulated"),
+        snapshot_count: 2,
+        snapshot_current: .Some("One"),
+        ..DetailInput {}
+    })
+    let details_ok = details.len() == 7 && details[4].value == "Not running" && details[6].value == "2, current: One"
+    let acc = accelerator_cmd(true, false, false, 78, 0) == .Some(.NewVm)
+        && accelerator_cmd(true, false, true, 80, 0) == .Some(.TogglePause)
+        && accelerator_cmd(true, true, false, 0, VK_RETURN_KEY) == .Some(.FullScreen)
+        && accelerator_cmd(false, false, false, 0, VK_F9_KEY) == .Some(.ToggleLibrary)
+        && accelerator_cmd(true, false, false, 0, VK_TAB_KEY) == .Some(.NextTab)
+        && accelerator_cmd(true, false, true, 0, VK_TAB_KEY) == .Some(.PreviousTab)
+        && accelerator_repeat(.NextTab, true)
+        && !accelerator_repeat(.FullScreen, true)
+        && accelerator_repeat(.FullScreen, false)
+    let s = SurfaceState.new()
+    s.begin()
+    s.add(Rect { x: 0.0, y: 0.0, w: 100.0, h: 30.0 }, .Cmd(.NewVm), "New")
+    s.add(Rect { x: 10.0, y: 0.0, w: 50.0, h: 30.0 }, .Link("x"), "Link")
+    let top = s.region_at(20, 10)
+    let press = s.press(20, 10)
+    let dropped = s.release(80, 10)
+    let surface_ok = match top {
+        .Some((target, _)) => target == .Link("x"),
+        .None => false,
+    } && match press { .Some(_) => true, .None => false } && dropped.is_none()
+        && s.mouse_move(80, 10) && s.is_hot(.Cmd(.NewVm))
+        && !s.mouse_move(80, 10)
+        && !s.is_pressed(.Cmd(.NewVm))
+        && s.mouse_move(20, 10) && s.is_hot(.Link("x"))
+        && s.rect_of(.Cmd(.NewVm)) == .Some(Rect { x: 0.0, y: 0.0, w: 100.0, h: 30.0 })
+        && s.mouse_leave() && !s.is_hot(.Link("x"))
+    let origin = screen_rect(Rect { x: 10.0, y: 5.0, w: 20.0, h: 10.0 }, (100, 200))
+    let button_area = tool_button_area(4.0, Rect { x: 0.0, y: 0.0, w: 400.0, h: 34.0 }, 1.0)
+    let drop_area = drop_button_area(40.0, Rect { x: 0.0, y: 0.0, w: 400.0, h: 34.0 }, 1.0)
+    let icon_area = icon_button_icon(Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }, 1.0)
+    let geom_ok = origin.x == 110 && origin.y == 205
+        && button_area.h == 26.0 && tool_button_next(4.0, 1.0) == 32.0
+        && drop_area.w == 14.0 && drop_button_next(40.0, 1.0) == 54.0
+        && divider_next(0.0, 1.0) == 10.0
+        && menu_title_width(30.0, 1.0) == 44.0
+        && link_width(200.0, 100.0) == 100.0
+        && icon_area.w == 12.0
+    let font_ok = font_family(.Mono) == "Consolas"
+        && font_size(.Title) == 24.0
+        && font_weight(.Bold) == 600
+        && font_weight(.Normal) == 400
+        && Align.Center != .Left
+    let rgba = rgb_parts(0xFF80_0000)
+    let rgb_ok = rgba.0 > 0.49 && rgba.0 < 0.51 && rgba.3 == 1.0 && rgb_parts(0x00FF_FFFF).3 == 1.0
+    let inset = rect_inset(Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 1.0)
+    let native = rect_native(Rect { x: 1.5, y: 2.0, w: 3.0, h: 4.0 })
+    let gfx_ok = inset.w == 8.0
+        && native.x == 1 && native.y == 2 && native.w == 3 && native.h == 4
+        && canvas_u(2.5, 1.5) == 4.0
+        && copy_range(Area { x: 1, y: 1, w: 2, h: 2 }, 10, 10) == .Some((1, 1, 2, 2))
+        && copy_range(Area { x: 9, y: 9, w: 2, h: 2 }, 10, 10).is_none()
+        && copy_range(Area { w: 0, h: 1 }, 10, 10).is_none()
+    let tokens = SvgTokens.new("1.5-2,.25.5 3")
+    let numbers = [
+        tokens.number(),
+        tokens.number(),
+        tokens.number(),
+        tokens.number(),
+        tokens.number(),
+    ]
+    let cmd_tokens = SvgTokens.new("M1 2 L3 4")
+    let cmd_ok = cmd_tokens.command() == .Some(77)
+    let space_tokens = SvgTokens.new("  ")
+    let token_ok = numbers == [1.5, -2.0, 0.25, 0.5, 3.0]
+        && cmd_ok
+        && space_tokens.at_end()
+        && svg_commands("M1 2 L3 4Z") == [77u8, 76, 90]
+    let app_shapes = Icon.App.shapes()
+    let shapes_ok = app_shapes.len() == 3
+        && shape_filled(app_shapes[0])
+        && app_shapes[0].color == 0x131F30
+        && !shape_filled(Icon.Reset.shapes()[0])
+        && icon_scale(48.0) == 2.0
+        && faded_color(0xFFFFFF).3 == 0.38
+        && Icon.Close.shapes().len() == 1
+    let wide_text = wide("A\u{1F600}")
+    let wide_ok = wide_text.len() == 4 && wide_text[0] == 65u16 && wide_text[1] == 0xD83D && wide_text[2] == 0xDE00 && wide_text[3] == 0u16
+    let words = low_word(-1) == -1
+        && high_word(0x0012_0003) == 0x12
+        && point_of(lparam_of(10, 20)) == (10, 20)
+        && client_to_screen(5, 6, (100, 200)) == (105, 206)
+        && screen_to_client(105, 206, (100, 200)) == (5, 6)
+    let ask_w = ask_widths(["Cancel", "OK"])
+    let ask_widths_ok = ask_button_width("OK") == 54
+        && ask_button_width("Run in Background") == 86
+        && ask_w.len() == 2 && ask_w[0] == 54i16 && ask_w[1] == 54i16
+        && ask_width(ask_w, 2) == 300
+        && ask_detail_rows("") == 0
+        && ask_body_height("") == 0
+        && ask_form_height("") == 74
+        && ask_body_height("one line") == 3 * 11 + 8
+    let fresh = Workspace.new()
+    fresh.vms.push(RuntimeVm { id: 7, name: "Guest", power: .Running, file: "guest.vm" })
+    fresh.show_vm(7)
+    fresh.hide(1000)
+    let hidden_ok = fresh.is_hidden() && fresh.reveal() && !fresh.is_hidden()
+    let current = fresh.current_vm()
+    let state_seen = fresh.state_for(.Settings, .Some(7))
+    let tabs_seen = tabs_of(fresh.tabs)
+    let fs_leave = FullScreenState.new()
+    let left_fs = fs_leave.leave().is_none()
+    let fresh_prefs = RuntimePrefs.new()
+    let misc_wire = hidden_ok
+        && match current { .Some(vm) => vm.id == 7, .None => false }
+        && state_seen == (true, false)
+        && tabs_seen.len() == 1
+        && left_fs
+        && PREFERENCES_FILE == "preferences.json"
+        && fresh_prefs.reopen_tabs
+        && HOME_WIDTH > 0.0 && SCROLL_LIMIT > 0.0 && SCROLL_STEP > 0.0
+        && ICON_PAPER == 0x293F56
+        && WM_APP == 0x8000 && WM_TRAY == 0x8002 && WM_REVEAL == 0x8003
+        && notes_visible(true, false, false) && !notes_visible(true, true, false)
+        && toggle_seamless_allowed(false, true, true) == (true, false)
+        && full_screen_allowed(false, true, true)
+        && restore_maximized(true, true)
+    let head = "runtime:title=$selected_title home=$home_title console=${bit(shown)} closed=${bit(closed)} kept=${bit(kept_ok)}"
+    let mid = "questions=${bit(questions)} closing=${bit(closing)} close=${bit(close_decisions)} idle=${bit(idle)} effect=${bit(effect_ok)}"
+    let tail = "fs=${bit(fs_ok)} images=${bit(images_ok)} layout=${bit(layout_ok)} full=${bit(full_layout_ok)} boxes=${bit(boxes_ok)} tree=${bit(tree_ok)} filter=${bit(filter_ok)}"
+    let shell = "notices=${bit(notices_ok)} hint=${bit(hint_ok)} messages=${bit(messages_ok)} tabs=${bit(tabs_ok)} windows=${bit(windows_ok)} metrics=${bit(metrics)} letters=${bit(menu_letters)} hits=${bit(hits_ok)} details=${bit(details_ok)} acc=${bit(acc)}"
+    let surface = "surface=${bit(surface_ok)} geom=${bit(geom_ok)} font=${bit(font_ok)} rgb=${bit(rgb_ok)} gfx=${bit(gfx_ok)} tokens=${bit(token_ok)} shapes=${bit(shapes_ok)} wide=${bit(wide_ok)} words=${bit(words)} ask=${bit(ask_widths_ok)}"
+    std.sys.Stdio.write_out("$head $mid $tail $shell $surface move=${bit(tab_move)} misc=${bit(misc_wire)}\n")?
+}
+
+test "tabs open, select and close like the app" {
+    let w = Workspace.new()
+    assert w.tabs.is_empty()
+    w.select_tab(4)
+    assert w.tabs.len() == 1 && w.tabs[0].is_none() && w.active == 0
+    w.show_vm(7)
+    assert w.tabs.len() == 2 && w.tabs[1] == .Some(7) && w.active == 1
+    w.show_vm(7)
+    assert w.tabs.len() == 2 && w.active == 1
+    w.show_vm(9)
+    assert w.tabs.len() == 3 && w.active == 2
+    let (tabs, active) = remove_tab(w.tabs, 2, 1)
+    assert tabs.len() == 2 && active == 1
+    let (tabs, active) = remove_tab(w.tabs, 2, 0)
+    assert tabs.len() == 2 && active == 1
+    let (tabs, active) = close_tab_of(w.tabs, 2, 7)
+    assert tabs.len() == 2 && active == 1 && tabs[1] == .Some(9)
+    let only = Vec.new<Option<u64>>()
+    only.push(Option.None)
+    let (tabs, active) = remove_tab(only, 0, 0)
+    assert tabs.len() == 1 && tabs[0].is_none() && active == 0
+}
+
+test "a close question offers the three buttons and pronoun" {
+    let (title, detail, buttons) = running_question(["Setup"].to_vec())
+    assert title == "'Setup' is still running"
+    assert detail.contains("It can keep running")
+    assert buttons.len() == 3 && buttons[0] == "Run in Background"
+    let (title, detail, _) = running_question(["a", "b", "c"].to_vec())
+    assert title == "3 virtual machines are still running"
+    assert detail.contains("They can keep running")
+    assert closing_decision(false, Vec.new<str>(), .Ask, .None) == .Exit
+    assert closing_decision(true, Vec.new<str>(), .Ask, .None) == .Hide
+    assert closing_decision(false, ["a"].to_vec(), .Ask, .None) == .Stay
+    assert closing_decision(false, ["a"].to_vec(), .Ask, .Some(.PowerOff)) == .Exit
+    assert closing_decision(false, ["a"].to_vec(), .RunInBackground, .None) == .Hide
+}
+
+test "the workspace hides, reveals and quits when idle" {
+    let w = Workspace.new()
+    assert !w.is_hidden()
+    w.hide(1000)
+    assert w.is_hidden()
+    assert exit_when_idle(w.hidden_since, .None, 1000 + IDLE_MS + 1, 0, false)
+    assert !exit_when_idle(w.hidden_since, .Some(1000 + IDLE_MS), 1000 + IDLE_MS + 1, 0, false)
+    assert !exit_when_idle(w.hidden_since, .None, 1000 + IDLE_MS + 1, 1, false)
+    assert w.reveal()
+    assert !w.reveal() && !w.is_hidden()
+    assert window_title(.None) == APP_NAME
+    assert window_title(.Some("Guest")) == "Guest - EmuPilot Workstation"
+}
+
+test "power off follows the configured action" {
+    let take = power_off_effect(true, .Off, .TakeSnapshot, .None, true)
+    assert take.take_snapshot && take.close_tab && take.revert.is_none()
+    let revert = power_off_effect(true, .Off, .RevertToSnapshot, .Some(9), false)
+    assert revert.revert == .Some(9) && !revert.close_tab
+    let ignored = power_off_effect(false, .Off, .TakeSnapshot, .Some(9), true)
+    assert !ignored.take_snapshot && !ignored.close_tab
+    let running = power_off_effect(true, .Running, .TakeSnapshot, .Some(9), true)
+    assert !running.take_snapshot
+}
+
+test "shell layout follows the saved preferences" {
+    let l = layout_shell(1200.0, 800.0, 1.0, true, 240.0, true, true, false)
+    assert l.bar == Rect { x: 0.0, y: 0.0, w: 1200.0, h: 34.0 }
+    assert l.status == Rect { x: 0.0, y: 776.0, w: 1200.0, h: 24.0 }
+    // Library is clamped between 140 and 600 and at most 60% of the width.
+    let narrow = layout_shell(1000.0, 700.0, 1.0, true, 50.0, false, false, false)
+    assert narrow.library.w == 140.0
+    assert narrow.thumbnails.w == 0.0 && narrow.status.h == 0.0
+    let wide = layout_shell(800.0, 600.0, 1.0, true, 900.0, false, false, false)
+    assert wide.library.w > 479.9 && wide.library.w < 480.1
+    assert wide.page.w > 315.9 && wide.page.w < 316.1
+    // Full screen gives the whole client to the page.
+    let full = layout_shell(1920.0, 1080.0, 1.5, true, 260.0, true, true, true)
+    assert full.page == Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }
+    assert full.bar.w == 0.0 && full.tabs.w == 0.0
+    // DPI scales the bar.
+    let scaled = layout_shell(1000.0, 700.0, 1.5, false, 260.0, false, false, false)
+    assert scaled.bar.h == 51.0
+}
+
+test "library tree sorts case-insensitively and filters" {
+    let machines = [
+        LibraryMachine { id: 1, name: "b", power: .Running, favorite: false },
+        LibraryMachine { id: 2, name: "A", power: .Off, favorite: true },
+    ].to_vec()
+    let all = tree_items("", machines)
+    assert all.len() == 5
+    assert all[0].node == .Favorites && all[1].text == "A"
+    assert all[2].node == .Root && all[3].text == "A" && all[4].text == "b"
+    assert all[1].icon == power_icon(.Off)
+    assert tree_items("a", machines).len() == 4
+    assert tree_items("zzz", machines).len() == 1
+    let no_fav = tree_items("", [LibraryMachine { id: 5, name: "x" }].to_vec())
+    assert no_fav.len() == 2 && no_fav[0].node == .Root
+}
+
+test "status hints pick the sentence for the current input" {
+    let base = HintInput { has_vm: true, power: .Running, shows_console: true }
+    let input = HintInput { has_input: true, follows_pointer: true, ..base.clone() }
+    assert shell_hint(input).contains("move the pointer outside")
+    let input = HintInput { has_input: true, follows_pointer: false, ..base.clone() }
+    assert shell_hint(input).contains("press Ctrl+Alt")
+    let input = HintInput { has_input: false, follows_pointer: true, resting: false, ..base.clone() }
+    assert shell_hint(input).contains("move the pointer inside")
+    let input = HintInput { has_input: false, follows_pointer: true, resting: true, ..base.clone() }
+    assert shell_hint(input).contains("click inside")
+    let input = HintInput { activity_label: "Saving", activity_percent: .Some(50), ..base.clone() }
+    assert shell_hint(input) == "Saving... 50%"
+    let input = HintInput { message: "Done", message_at: .Some(10), now: 20, ..base.clone() }
+    assert shell_hint(input) == "Done"
+    let input = HintInput { message: "Done", message_at: .Some(10), now: 10 + MESSAGE_MS, ..base.clone() }
+    assert shell_hint(input).contains("Ctrl+G")
+    let input = HintInput { emulated_windows_setup: true, has_input: true, ..base.clone() }
+    assert shell_hint(input).contains("Ctrl+Alt to release input")
+}
+
+test "tab widths shrink together when the bar is too narrow" {
+    assert shell_tab_width(10.0, 1.0) == 90.0
+    assert shell_tab_width(300.0, 1.0) == 240.0
+    let shrink = tabs_shrink([200.0f32, 200.0].to_vec(), 1.0, 406.0)
+    // 406 - 8 = 398 available for 200+6 + 200+6 = 412.
+    assert shrink < 1.0 && shrink > 0.9
+    let full = tabs_shrink([100.0f32].to_vec(), 1.0, 500.0)
+    assert full == 1.0
+    let areas = tab_areas(Rect { x: 0.0, y: 0.0, w: 500.0, h: 28.0 }, [100.0f32, 100.0].to_vec(), 1.0)
+    assert areas[0].x == 4.0 && areas[0].w == 100.0 && areas[1].x == 110.0
+}
+
+test "hit testing finds borders and the caption bar" {
+    let client = Area { x: 0, y: 0, w: 800, h: 600 }
+    let bar = Rect { x: 0.0, y: 0.0, w: 800.0, h: 34.0 }
+    assert hit_test(0, 0, client, 1.0, false, bar, true) == .TopLeft
+    assert hit_test(799, 300, client, 1.0, false, bar, true) == .Right
+    assert hit_test(400, 4, client, 1.0, false, bar, true) == .Top
+    assert hit_test(400, 599, client, 1.0, false, bar, true) == .Bottom
+    assert hit_test(400, 100, client, 1.0, false, bar, true) == .Client
+    assert hit_test(400, 20, client, 1.0, false, bar, false) == .Caption
+    assert hit_test(400, 20, client, 1.0, false, bar, true) == .Client
+    assert hit_test(400, 20, client, 1.0, true, bar, false) == .Caption
+    assert hit_test(0, 0, client, 1.0, true, bar, true) == .Client
+    // At 200% the border is 10 pixels wide.
+    assert hit_test(9, 300, client, 2.0, false, bar, true) == .Left
+    assert hit_test(10, 300, client, 2.0, false, bar, true) == .Client
+}
+
+test "accelerators map Ctrl and Alt shortcuts" {
+    assert accelerator_cmd(true, false, false, 110, 0) == .Some(.NewVm) // lowercase n
+    assert accelerator_cmd(true, false, false, 79, 0) == .Some(.OpenVm)
+    assert accelerator_cmd(true, false, false, 87, 0) == .Some(.CloseTab)
+    assert accelerator_cmd(true, false, false, 80, 0) == .Some(.Preferences)
+    assert accelerator_cmd(true, false, true, 80, 0) == .Some(.TogglePause)
+    assert accelerator_cmd(true, false, false, 66, 0) == .Some(.PowerOn)
+    assert accelerator_cmd(true, false, false, 68, 0) == .Some(.Settings)
+    assert accelerator_cmd(true, false, false, 77, 0) == .Some(.SnapshotManager)
+    assert accelerator_cmd(true, false, false, 71, 0) == .Some(.GrabInput)
+    assert accelerator_cmd(true, false, false, 73, 0) == .Some(.InspectHardware)
+    assert accelerator_cmd(true, true, false, 0, VK_RETURN_KEY) == .Some(.FullScreen)
+    assert accelerator_cmd(true, true, false, 0, VK_INSERT_KEY) == .Some(.SendCad)
+    assert accelerator_cmd(false, false, false, 0, VK_F9_KEY) == .Some(.ToggleLibrary)
+    assert accelerator_cmd(false, false, false, 0, VK_F11_KEY) == .Some(.FullScreen)
+    assert accelerator_cmd(true, false, false, 0, VK_TAB_KEY) == .Some(.NextTab)
+    assert accelerator_cmd(true, false, true, 0, VK_TAB_KEY) == .Some(.PreviousTab)
+    assert accelerator_cmd(false, false, false, 65, 0).is_none()
+    assert accelerator_cmd(true, true, true, 65, 0).is_none()
+    assert accelerator_repeat(.NextTab, true)
+    assert accelerator_repeat(.PreviousTab, true)
+    assert !accelerator_repeat(.FullScreen, true)
+    assert accelerator_repeat(.NewVm, false)
+}
+
+test "surface tracks hover, press and release" {
+    let s = SurfaceState.new()
+    s.begin()
+    s.add(Rect { x: 0.0, y: 0.0, w: 100.0, h: 40.0 }, .Cmd(.NewVm), "new")
+    s.add(Rect { x: 20.0, y: 0.0, w: 40.0, h: 40.0 }, .CloseWindow, "close")
+    assert s.rect_of(.Cmd(.NewVm)) == .Some(Rect { x: 0.0, y: 0.0, w: 100.0, h: 40.0 })
+    assert s.mouse_move(10, 10)
+    assert s.is_hot(.Cmd(.NewVm)) && !s.is_hot(.CloseWindow)
+    assert s.mouse_move(30, 10)
+    assert s.is_hot(.CloseWindow)
+    assert s.press(30, 10) == .Some((.CloseWindow, Rect { x: 20.0, y: 0.0, w: 40.0, h: 40.0 }))
+    assert s.is_pressed(.CloseWindow)
+    assert s.release(10, 10).is_none()
+    assert s.pressed.is_none()
+    assert s.mouse_leave()
+    assert !s.mouse_leave()
+    assert s.mouse_move(10, 10)
+    assert s.mouse_leave()
+    assert s.region_at(1000, 1000).is_none()
+}
+
+test "rectangles, colors and bitmap ranges" {
+    let parts = rgb_parts(0x00_8040_20)
+    assert parts.0 > 0.49 && parts.0 < 0.51
+    assert parts.3 == 1.0
+    let alpha = rgb_parts(0x80_000000)
+    assert alpha.3 > 0.49 && alpha.3 < 0.51
+    assert rect_contains(Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 0, 0)
+    assert !rect_contains(Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 10, 5)
+    assert copy_range(Area { x: 0, y: 0, w: 10, h: 10 }, 10, 10) == .Some((0, 0, 10, 10))
+    assert copy_range(Area { x: 5, y: 5, w: 6, h: 1 }, 10, 10).is_none()
+    assert copy_range(Area { x: -1, y: 0, w: 1, h: 1 }, 10, 10).is_none()
+    let shape = fill_shape("M0 0H1V1Z", 0x112233)
+    assert shape_filled(shape)
+    assert !shape_filled(line_shape("M0 0H1", 0x112233, 2.0))
+    let (r, g, b, a) = faded_color(0xFFFFFF)
+    assert r == g && g == b && a == 0.38
+}
+
+test "svg path tokens split like the app" {
+    let tokens = SvgTokens.new("1.5-2,.25.5 3")
+    assert tokens.number() == 1.5
+    assert tokens.number() == -2.0
+    assert tokens.number() == 0.25
+    assert tokens.number() == 0.5
+    assert tokens.number() == 3.0
+    assert tokens.at_end()
+    let mut_tokens = SvgTokens.new("M4 1H20A3 3 0 0 1 23 4V20Z")
+    assert mut_tokens.command() == .Some(77)
+    assert mut_tokens.number() == 4.0
+    assert mut_tokens.command() == .None
+    assert mut_tokens.number() == 1.0
+    assert svg_commands("M4 1H20A3 3 0 0 1 23 4Z") == [77u8, 72, 65, 90]
+}
+
+test "icon artwork has shapes and colors" {
+    for icon in [
+        Icon.App, Icon.Play, Icon.Stop, Icon.Suspend, Icon.Reset, Icon.SnapTake, Icon.SnapRevert,
+        Icon.SnapManage, Icon.Floppy, Icon.Cd, Icon.Network, Icon.NewVm, Icon.Open, Icon.Import,
+        Icon.FullScreen, Icon.Seamless, Icon.Keys, Icon.Folder, Icon.Cpu, Icon.Tools, Icon.Settings,
+        Icon.Info, Icon.Disk, Icon.Pin, Icon.Close, Icon.RestoreDown, Icon.Minimize, Icon.Home,
+        Icon.Agent, Icon.Memory, Icon.Usb, Icon.Sound, Icon.Display, Icon.Serial, Icon.Computer,
+        Icon.SharedFolder, Icon.Snapshot, Icon.YouAreHere, Icon.File,
+    ] {
+        let shapes = icon.shapes()
+        assert !shapes.is_empty()
+        assert shapes[0].color >> 24 == 0
+        let filled = 0u64
+        let at: u64 = 0
+        while at < shapes.len() {
+            if shape_filled(shapes[at]) { filled += 1 }
+            at += 1
+        }
+        assert filled >= 1 || shapes[0].stroke > 0.0
+    }
+    assert icon_scale(24.0) == 1.0
+    assert icon_scale(48.0) == 2.0
+}
+
+test "windows helpers split the lparam and encode utf16" {
+    assert low_word(0x0012_0034) == 0x34
+    assert low_word(-32768) == -32768
+    assert high_word(-2_147_483_648) == -32768
+    assert high_word(0x0012_0003) == 0x12
+    assert point_of(lparam_of(-10, 25)) == (-10, 25)
+    assert client_to_screen(1, 2, (100, 200)) == (101, 202)
+    assert screen_to_client(101, 202, (100, 200)) == (1, 2)
+    let units = wide("hi")
+    assert units == [104u16, 105, 0]
+    let smile = wide("\u{1F600}")
+    assert smile.len() == 3 && smile[0] == 0xD83D && smile[1] == 0xDE00 && smile[2] == 0
+}
+
+test "ask dialog geometry follows label lengths" {
+    assert ask_button_width("OK") == 54
+    assert ask_button_width("Run in Background") == 86
+    assert ask_button_width("a long button label that definitely clamps") == 155
+    let widths = ask_widths(["Run in Background", "Power Off", "Cancel"])
+    assert widths.len() == 3 && widths[1] == 54
+    assert ask_width(widths, 3) == 300
+    assert ask_width([155i16, 155, 155, 155, 155], 5) == 155 * 5 + 30 + 18
+    assert ask_detail_rows("") == 0
+    assert ask_detail_rows("abc") == 3
+    assert ask_detail_rows("x".repeat(61)) == 3
+    assert ask_detail_rows("x".repeat(61 * 13)) == 12
+    assert ask_body_height("") == 0
+    assert ask_body_height("line") == 3 * 11 + 8
+    assert ask_form_height("line") == 3 * 11 + 8 + 74
+}

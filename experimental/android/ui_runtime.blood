@@ -1,0 +1,2752 @@
+namespace android
+
+// What draws into the pixels of a window and what touches and keys do there, what a program of
+// a space is and how the app keeps track of those that run, and what the app asks of Java.
+// Mirrors the portable parts of crates/android/src/canvas.rs, console.rs, desktop.rs, shell.rs
+// and java.rs.
+//
+// Android-only hooks (documented, not linked in this portable module):
+// - canvas.rs rasterizes with fontdue and draws into an ANativeWindow buffer through EGL;
+//   Surface below is the same clipping, round corners, blending and picture scaling with a
+//   Vec<u32> instead of that buffer. Fonts rasterizes no glyphs here: width() and wrap() are
+//   the same measurements that the font gives on the device.
+// - console.rs talks to a guest through the `Guest` trait: QEMU's display with Vulkan or
+//   EGL, or a terminal over a pseudo terminal of emupilot_space. Facts is what it asks the
+//   guest, and Taken is what it tells it.
+// - desktop.rs connects with the X server of a space (`Windows`, `Display`) and waits for the
+//   socket and for its picture; Desktop below decides the same things without waiting.
+// - shell.rs starts programs with `emupilot_space::pty::Session` on threads; Shell and Job
+//   keep the same numbers, names, and rules for what is forgotten.
+// - java.rs calls JNI on the activity and on Android's services. The tables of names and
+//   signatures below are the contract, and the decisions next to them are the portable part.
+
+// --- Boxes --------------------------------------------------------------------------------
+
+// Whether a point is in a box.
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && y >= r.y && x < r.right() && y < r.bottom()
+}
+
+// Smaller by `by` on every side.
+pub fn Rect.inset(r: Rect, by: i32) -> Rect {
+    Rect.new(r.x + by, r.y + by, std.num.max(r.w - 2 * by, 0), std.num.max(r.h - 2 * by, 0))
+}
+
+// What both have in common.
+pub fn Rect.both(r: Rect, other: Rect) -> Rect {
+    let x = std.num.max(r.x, other.x)
+    let y = std.num.max(r.y, other.y)
+    let right = std.num.min(r.right(), other.right())
+    let bottom = std.num.min(r.bottom(), other.bottom())
+    Rect.new(x, y, std.num.max(right - x, 0), std.num.max(bottom - y, 0))
+}
+
+// The `index`th of `count` equal columns.
+pub fn Rect.column(r: Rect, index: i32, count: i32) -> Rect {
+    if count <= 0 { return r }
+    let from = r.x + r.w * index / count
+    Rect.new(from, r.y, r.x + r.w * (index + 1) / count - from, r.h)
+}
+
+// Where a text goes in its box.
+@derive(Copy, Eq)
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+// Where the left edge of a text of that width goes.
+pub fn Align.left_of(align: Align, r: Rect, width: i32) -> i32 {
+    match align {
+        Align.Left => r.x,
+        Align.Center => r.x + (r.w - width) / 2,
+        Align.Right => r.right() - width,
+    }
+}
+
+// --- Pixels -------------------------------------------------------------------------------
+
+// A window stores red in the lowest byte; colours are written as `0xRRGGBB`.
+pub fn pixel_of(color: u32) -> u32 {
+    0xff000000 | ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff)
+}
+
+// `over` on top of `under` with `alpha` of 255 hiding it completely. Both are pixels of a window.
+pub fn blend_pixels(under: u32, over: u32, alpha: u32) -> u32 {
+    // Out of 256, so that two colours can be mixed at once without one running into the other.
+    let a = (alpha + (alpha >> 7)).to_u64()
+    let low = blend_channel(under, over, a, 0x00ff00ff)
+    let high = blend_channel(under, over, a, 0x0000ff00)
+    0xff000000 | low.to_u32() | high.to_u32()
+}
+
+// The fonts of the app, and the letters they have. A real one rasterizes glyphs; without one
+// nothing is written, which is enough to test where things are.
+@derive(Copy)
+pub struct Fonts {
+    pub ui: bool = false,
+    pub mono: bool = false,
+    // Has the signs the others lack, such as arrows.
+    pub spare: bool = false,
+}
+
+pub fn Fonts.none() -> Fonts {
+    Fonts { ui: false, mono: false, spare: false }
+}
+
+priv fn Fonts.there(ui: bool, mono: bool, spare: bool) -> Fonts {
+    // Whatever is there writes: an app without letters cannot even say what is wrong.
+    Fonts { ui: ui || spare, mono: mono, spare: spare }
+}
+
+pub fn Fonts.has_text(f: Fonts) -> bool {
+    f.ui
+}
+
+// The font that has the letter: a terminal font rarely has every sign.
+pub fn Fonts.which(f: Fonts, mono: bool) -> bool {
+    if mono { f.mono || f.ui } else { f.ui }
+}
+
+// How wide one letter is, in pixels of that size. A font that is not there uses the same ratio
+// that the usual font of the app has.
+pub fn Fonts.advance(f: Fonts, letter: u32, size: i32) -> f32 {
+    let _ = letter
+    let _ = f
+    size.to_f32() * 0.55
+}
+
+// How wide a text is.
+pub fn Fonts.width(f: Fonts, text: str, size: i32) -> i32 {
+    let out = 0.0
+    for c in text.chars() {
+        let scalar: u32 = c
+        out += f.advance(scalar, size)
+    }
+    std.f32.ceil(out).to_i32()
+}
+
+// The text in lines that fit into `width`, broken between words where that is possible.
+pub fn Fonts.wrap(f: Fonts, text: str, size: i32, width: i32) -> Vec<str> {
+    let lines = Vec.new<str>()
+    for paragraph in text.split("\n") {
+        let line = ""
+        for word in paragraph.split(" ") {
+            let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+            if f.width(longer, size) <= width || line.is_empty() {
+                line = longer
+            } else {
+                lines.push(line.clone())
+                line = word.clone()
+            }
+            // A word that is wider than the line, such as a path, is cut where the line ends.
+            while f.width(line, size) > width && std.text.char_count(line) > 1 {
+                let fits = ""
+                for c in line.chars() {
+                    let scalar: u32 = c
+                    let with = "$fits${std.text.from_scalar(scalar)}"
+                    if f.width(with, size) > width && !fits.is_empty() { break }
+                    std.text.push_scalar(mut fits, scalar)
+                }
+                if fits.is_empty() { break }
+                let rest = line[fits.len()..].clone()
+                lines.push(fits)
+                line = rest
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+// The pixels being drawn, and the part of them that may change. A window may have more pixels
+// from one row to the next than its width.
+pub struct Surface {
+    pub pixels: Vec<u32> = [],
+    pub stride: u64 = 0,
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+    pub clip: Rect = Rect {},
+}
+
+pub fn Surface.new(w: i32, h: i32) -> Surface {
+    let stride = if w > 0 { w.to_u64() } else { 0 }
+    let count = stride * h.to_u64()
+    let pixels = Vec.filled<u32>(count, 0u32)
+    Surface { pixels: pixels, stride: stride, w: w, h: h, clip: Rect.new(0, 0, w, h) }
+}
+
+pub fn Surface.all(s: Surface) -> Rect {
+    Rect.new(0, 0, s.w, s.h)
+}
+
+// Limits drawing to a box, and says what the limit was.
+pub fn Surface.clip_to(mut s: Surface, to: Rect) -> Rect {
+    let before = s.clip
+    s.clip = to.both(s.all())
+    before
+}
+
+// Writes one span of a row, cut to what may change.
+fn Surface.row(mut s: Surface, y: i32, from: i32, to: i32, color: u32) {
+    if y < s.clip.y || y >= s.clip.bottom() { return }
+    let start = std.num.max(from, s.clip.x)
+    let end = std.num.min(to, s.clip.right())
+    if start >= end { return }
+    let at = y.to_u64() * s.stride + start.to_u64()
+    let count = (end - start).to_u64()
+    let i = 0u64
+    while i < count {
+        s.pixels[at + i] = color
+        i += 1
+    }
+}
+
+pub fn Surface.fill(mut s: Surface, r: Rect, color: u32) {
+    s.round(r, 0, color)
+}
+
+// A box with round corners.
+pub fn Surface.round(mut s: Surface, r: Rect, radius: i32, color: u32) {
+    let rad = std.num.clamp(radius, 0, std.num.min(r.w / 2, r.h / 2))
+    let paint = pixel_of(color)
+    let y = r.y
+    while y < r.bottom() {
+        let from_top = y - r.y
+        let from_bottom = r.bottom() - 1 - y
+        let near = std.num.min(from_top, from_bottom)
+        let dy = std.num.max(rad - near, 0)
+        let inside = rad * rad - dy * dy
+        let root = if inside > 0 { std.f32.sqrt(inside.to_f32()).to_i32() } else { 0 }
+        let dx = rad - root
+        s.row(y, r.x + dx, r.right() - dx, paint)
+        y += 1
+    }
+}
+
+// Darkens or tints what is already there.
+pub fn Surface.shade(mut s: Surface, r: Rect, color: u32, alpha: u8) {
+    let paint = pixel_of(color)
+    let visible = r.both(s.clip)
+    let y = visible.y
+    while y < visible.bottom() {
+        let x = visible.x
+        while x < visible.right() {
+            let at = y.to_u64() * s.stride + x.to_u64()
+            s.pixels[at] = blend_pixels(s.pixels[at], paint, alpha.to_u32())
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// The outline of a box with round corners.
+pub fn Surface.frame(mut s: Surface, r: Rect, radius: i32, width: i32, color: u32, inside: u32) {
+    s.round(r, radius, color)
+    s.round(r.inset(width), std.num.max(radius - width, 0), inside)
+}
+
+// Draws a picture of `0xRRGGBB` pixels, `wide` by `high`, so that it fills `to`. `smooth`
+// mixes neighbours, which reads better whenever a pixel of the picture is not a whole number
+// of pixels of the window.
+pub fn Surface.picture(mut s: Surface, from: [u32], wide: u64, high: u64, to: Rect, smooth: bool) {
+    if wide == 0 || high == 0 || to.w <= 0 || to.h <= 0 || from.len() < wide * high { return }
+    // Positions in the picture have 16 bits after the point.
+    let step_x = (wide << 16) / to.w.to_u64()
+    let step_y = (high << 16) / to.h.to_u64()
+    let visible = to.both(s.clip)
+    let y = visible.y
+    while y < visible.bottom() {
+        let at = (y - to.y).to_u64() * step_y + step_y / 2
+        if !smooth {
+            let line = (at >> 16)
+            let x = visible.x
+            while x < visible.right() {
+                let into = ((x - to.x).to_u64()) * step_x + step_x / 2
+                let pixel = from[line * wide + (into >> 16)]
+                let write = y.to_u64() * s.stride + x.to_u64()
+                s.pixels[write] = pixel_of(pixel)
+                x += 1
+            }
+        } else {
+            let at = at.saturating_sub(1 << 15)
+            let (top, weight_y) = ((at >> 16), ((at >> 8) & 0xff).to_u32())
+            let lower = std.num.min(top + 1, high - 1)
+            let x = visible.x
+            while x < visible.right() {
+                let into = (((x - to.x).to_u64()) * step_x + step_x / 2).saturating_sub(1 << 15)
+                let (left, weight_x) = ((into >> 16), ((into >> 8) & 0xff).to_u32())
+                let right = std.num.min(left + 1, wide - 1)
+                let above = mix_pixels(from[top * wide + left], from[top * wide + right], weight_x)
+                let below = mix_pixels(from[lower * wide + left], from[lower * wide + right], weight_x)
+                let write = y.to_u64() * s.stride + x.to_u64()
+                s.pixels[write] = pixel_of(mix_pixels(above, below, weight_y))
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+// Two colours of a picture, mixed.
+pub fn mix_pixels(a: u32, b: u32, weight: u32) -> u32 {
+    mix_part(a, b, weight, 0x00ff00ff) | mix_part(a, b, weight, 0x0000ff00)
+}
+
+// One line of text in the middle of the height of its box. What does not fit ends in three
+// dots. Says where the letters go; a rasterizer writes them.
+pub fn text_layout(fonts: Fonts, text: str, r: Rect, size: i32, align: Align) -> (str, i32, i32) {
+    let least = std.num.max(size, 6)
+    let shown = text.clone()
+    let width = fonts.width(text, least)
+    if width > r.w {
+        while !std.text.is_empty(shown) && width > r.w {
+            let count = std.text.char_count(shown)
+            if count <= 1 { break }
+            shown = cut_chars(shown, count - 1)
+            width = fonts.width(shown, least) + fonts.width("…", least)
+        }
+        shown = "$shown…"
+        width = fonts.width(shown, least)
+    }
+    (shown.clone(), align.left_of(r, width), r.y + baseline(least, r.h))
+}
+
+// Where the letters of a line stand: a font that is not there uses three quarters of the height.
+pub fn baseline(size: i32, height: i32) -> i32 {
+    let _ = size
+    height * 3 / 4
+}
+
+pub fn cut_chars(text: str, count: u64) -> str {
+    let out = ""
+    let i = 0u64
+    for c in text.chars() {
+        if i >= count { break }
+        let scalar: u32 = c
+        std.text.push_scalar(mut out, scalar)
+        i += 1
+    }
+    out
+}
+
+// Several lines that begin at the top of the box. Says how high they are together.
+pub fn paragraph_height(fonts: Fonts, text: str, size: i32, width: i32) -> i32 {
+    fonts.wrap(text, size, width).len().to_i32() * (size * 3 / 2)
+}
+
+// --- What a console's guest is -------------------------------------------------------------
+
+// What the console asks of whatever it shows, which is a machine's display or a terminal.
+@derive(Copy, Eq)
+pub struct Facts {
+    pub has_display: bool = false,
+    // A display of a space takes letters as they are; a terminal gets bytes.
+    pub takes_letters: bool = false,
+    // It knows where the pointer is, instead of only how far it moved.
+    pub absolute: bool = true,
+    // A terminal fits into the space that it gets.
+    pub fits: bool = true,
+    // A display with a single program instead of a desktop.
+    pub alone: bool = false,
+    pub size: (u64, u64) = pair_u64(),
+    pub updates: u32 = 0,
+    pub changes: u32 = 0,
+}
+
+// The buttons that a guest knows, as emupilot_machine::display has them.
+pub const BTN_LEFT: u8 = 1
+pub const BTN_RIGHT: u8 = 2
+pub const BTN_WHEEL_UP: u8 = 8
+pub const BTN_WHEEL_DOWN: u8 = 16
+
+// A finger on the screen.
+@derive(Copy)
+pub struct Finger {
+    pub id: i32 = 0,
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+}
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+@derive(Copy)
+pub enum Gesture {
+    None,
+    One { start: (f32, f32), last: (f32, f32), since: u64, moved: bool, dragging: bool, used: bool },
+    Two { centre: (f32, f32), spread: f32, since: u64, zoom: f32, moved: bool, zooming: bool, scroll: f32 },
+    // Wait until every finger is up.
+    Spent,
+}
+
+// How long a finger rests before that means something else.
+pub const LONG_PRESS: u64 = 500
+pub const DOUBLE_TAP: u64 = 350
+// For how long a terminal keeps its size while the space for it changes, as when the keyboard slides in.
+pub const SETTLE: u64 = 120
+// The paper that a terminal is written on.
+pub const CONSOLE_PAPER: u32 = 0x0c1018
+
+// What a key or a finger told the guest, so that the app can pass it on and say what happened.
+pub struct Taken {
+    pub used: bool = false,
+    pub notice: Option<str> = Option.None,
+    pub copy: bool = false,
+    pub paste: bool = false,
+    pub keyboard: bool = false,
+    // Bytes for a terminal.
+    pub sent: Vec<u8> = [],
+    // Keys for a display.
+    pub struck: Vec<Key> = [],
+    // Letters for a display, and whether each went down.
+    pub lettered: Vec<(u32, bool)> = [],
+    // Every state of the buttons that the guest was told, in order.
+    pub buttons: Vec<u8> = [],
+    // Where the pointer was put, if that is known.
+    pub pointed: Option<(u64, u64)> = Option.None,
+    // How far it was moved instead.
+    pub moved: Option<(i32, i32)> = Option.None,
+    // Where a terminal was asked to choose from, or what is below a tap there.
+    pub chose: Option<(u64, u64)> = Option.None,
+    // The rows and columns that a terminal was given.
+    pub fitted: Option<(u16, u16)> = Option.None,
+    // The size that a guest that follows the screen was asked for.
+    pub resized: Option<(u32, u32)> = Option.None,
+    // How far a terminal was turned with a finger, up and down.
+    pub turns_up: u64 = 0,
+    pub turns_down: u64 = 0,
+}
+
+// A program's window on a display of a space.
+pub struct WindowPane {
+    pub id: u32 = 0,
+    pub title: str = "",
+    pub program: str = "",
+    pub place: [i32; 4] = [0, 0, 0, 0],
+    pub is_active: bool = false,
+    pub is_hidden: bool = false,
+}
+
+// A console: one guest, the picture or the terminal of it, and what fingers do there.
+pub struct Console {
+    pub facts: Facts = Facts {},
+    pub name: str = "",
+    // The display, as opposed to the terminal.
+    pub graphics: bool = false,
+    // Whether the guest had a display when this last looked. Those of spaces come and go.
+    pub had_display: bool = false,
+    // Whether the guest knows that somebody looks at it, or does not.
+    pub seen: Option<bool> = Option.None,
+    // Keys of a real keyboard that are held, with the letters they stood for when they were pressed.
+    pub sounding: Vec<(u32, u32)> = [],
+    // A finger moves the pointer like on the pad of a laptop, instead of pressing where it is.
+    pub trackpad: bool = false,
+    pub ctrl: bool = false,
+    pub alt: bool = false,
+    pub shift: bool = false,
+    pub win: bool = false,
+    // One fits the whole picture into the space.
+    pub zoom: f32 = 1.0,
+    pub pan: (f32, f32) = pair_f(),
+    // Where the pointer is, in pixels of the guest.
+    pub pointer: (f32, f32) = pair_f(),
+    pub held: u8 = 0,
+    pub gesture: Gesture = Gesture.None,
+    pub tapped: Option<(u64, (f32, f32))> = Option.None,
+    // Where the picture or the terminal was drawn.
+    pub area: Rect = Rect {},
+    pub shown: Rect = Rect {},
+    // Size of the letters of the terminal compared to the usual one.
+    pub letters: f32 = 1.0,
+    pub scroll: (f32, f32) = pair_f(),
+    // The terminal shows where the cursor is, until someone moves it.
+    pub follows: bool = true,
+    // The part of a line that a finger moved and that was not shown yet.
+    pub part: f32 = 0.0,
+    // How fast the terminal goes on moving after a finger left it, in pixels for each millisecond.
+    pub speed: (f32, u64) = speed_none(),
+    // Where the first character of the terminal was drawn, and how large each is.
+    pub origin: (i32, i32) = place_pair(),
+    pub letter: (i32, i32) = letter_one(),
+    // Some of the text is chosen, or will be once a finger moves.
+    pub choosing: bool = false,
+    // Rows and columns that suit the space there is, since when, and those the terminal was given.
+    pub room: ((u16, u16), u64) = room_none(),
+    pub given: (u16, u16) = unit_pair(),
+    // The resolution follows the space there is.
+    pub matches: bool = false,
+    // How much more the guest gets than suits the space, which makes everything smaller.
+    pub room_for: f32 = 1.0,
+    pub wanted: ((u32, u32), u64) = wanted_none(),
+    pub asked: (u32, u32) = side_pair(),
+    // Said once, below the picture, until it is taken.
+    pub notice: Option<str> = Option.None,
+    // A tap on the terminal asks for the keyboard.
+    pub wants_keyboard: bool = false,
+    // Keys that mean the clipboard.
+    pub wants_copy: bool = false,
+    pub wants_paste: bool = false,
+    pub drawn: (u32, u32, bool) = drawn_none(),
+    // What the program ended with, once it has.
+    pub result: Option<i32> = Option.None,
+    // The guest stands still.
+    pub paused: bool = false,
+    // The windows on a display of a space.
+    pub panes: Vec<WindowPane> = [],
+    // What is chosen in a terminal, if anything.
+    pub chosen: Option<str> = Option.None,
+    // What the terminal says about itself.
+    pub terminal_mode: TerminalMode = TerminalMode {},
+}
+
+// How a console is made: as a display or a terminal, and whether the room of the settings fits it.
+@derive(Copy, Eq)
+pub struct Shape {
+    pub graphics: bool = false,
+    pub matches: bool = false,
+}
+
+pub fn Console.new(facts: Facts, name: str, shape: Shape) -> Console {
+    let had = facts.has_display
+    Console {
+        facts: facts, name: name.clone(), graphics: shape.graphics, had_display: had, matches: shape.matches,
+        paused: false, result: Option.None,
+    }
+}
+
+// Where the guest was drawn.
+pub fn Console.area_of(c: Console) -> Rect {
+    c.area
+}
+
+// Whether the guest shows something that was not drawn yet.
+pub fn Console.has_news(c: Console) -> bool {
+    (c.facts.updates, c.facts.changes, c.paused) != c.drawn
+}
+
+// A finger moves the pointer by distances: because that was chosen, or because the guest knows nothing else.
+pub fn Console.is_pad(c: Console) -> bool {
+    c.trackpad || !c.facts.absolute
+}
+
+// --- What a console does -----------------------------------------------------------------
+
+// The zoom at which one pixel of the guest is one pixel of the screen.
+pub fn Console.exact(c: Console) -> f32 {
+    let (w, h) = c.facts.size
+    if w == 0 || h == 0 || c.area.w == 0 || c.area.h == 0 { return 1.0 }
+    let wide = c.area.w.to_f32() / w.to_f32()
+    let high = c.area.h.to_f32() / h.to_f32()
+    1.0 / std.f32.min(wide, high)
+}
+
+// How the button that changes the zoom says what it does now.
+pub fn Console.zoom_label(c: Console) -> str {
+    if std.f32.abs(c.zoom - 1.0) < 0.01 { return "Fit" }
+    if std.f32.abs(c.zoom - c.exact()) < 0.01 { return "1:1" }
+    "${std.f32.round(c.zoom * 100.0).to_i32()}%"
+}
+
+// Fit, then exact pixels, then twice as large.
+pub fn Console.next_zoom(mut c: Console) {
+    let exact = c.exact()
+    if std.f32.abs(c.zoom - 1.0) < 0.01 && std.f32.abs(exact - 1.0) > 0.05 {
+        c.zoom = exact
+    } else if c.zoom < 1.99 {
+        c.zoom = 2.0
+    } else {
+        c.zoom = 1.0
+    }
+    c.pan = (0.0, 0.0)
+}
+
+// Lets the guest know whether somebody looks at it, which costs less when nobody does.
+// Says which way it is now, or nothing if it was known already.
+pub fn Console.watch(mut c: Console, seen: bool) -> Option<bool> {
+    if c.seen == Option.Some(seen) { return Option.None }
+    c.seen = Option.Some(seen)
+    Option.Some(seen)
+}
+
+// Stops what fingers were doing, for when the app loses the screen. Gives the letters that the
+// guest has to be told were let go of, and the buttons that it has to be told are up.
+pub fn Console.release(mut c: Console) -> Taken {
+    let out = Taken {}
+    if c.held != 0 {
+        c.held = 0
+        out.buttons.push(0u8)
+    }
+    for (_, letter) in c.sounding.clone() {
+        out.lettered.push((letter, false))
+    }
+    c.sounding.clear()
+    c.gesture = Gesture.None
+    c.speed.0 = 0.0
+    out
+}
+
+// How large a pixel of the guest is on the screen.
+pub fn Console.scale(c: Console) -> f32 {
+    let (w, h) = c.facts.size
+    if w == 0 || h == 0 { return 1.0 }
+    let wide = c.area.w.to_f32() / w.to_f32()
+    let high = c.area.h.to_f32() / h.to_f32()
+    std.f32.min(wide, high) * c.zoom
+}
+
+// Where the picture goes. One that is larger than the space can be moved, but never out of it.
+pub fn Console.place(mut c: Console) -> Rect {
+    let (w, h) = c.facts.size
+    let scale = c.scale()
+    let wide = std.f32.round(w.to_f32() * scale)
+    let high = std.f32.round(h.to_f32() * scale)
+    let picture_w = std.num.max(wide, 1.0)
+    let picture_h = std.num.max(high, 1.0)
+    c.pan = (pan_limit(c.pan.0, picture_w, c.area.w), pan_limit(c.pan.1, picture_h, c.area.h))
+    let x = c.area.x.to_f32() + (c.area.w.to_f32() - picture_w) / 2.0 + c.pan.0
+    let y = c.area.y.to_f32() + (c.area.h.to_f32() - picture_h) / 2.0 + c.pan.1
+    c.shown = Rect.new(std.f32.round(x).to_i32(), std.f32.round(y).to_i32(), picture_w.to_i32(), picture_h.to_i32())
+    c.shown
+}
+
+// The pixel of the guest below a point of the screen.
+pub fn Console.to_guest(c: Console, at: (f32, f32)) -> (f32, f32) {
+    let (w, h) = c.facts.size
+    let scale = c.scale()
+    let x = std.num.clamp((at.0 - c.shown.x.to_f32()) / scale, 0.0, std.num.max(w, 1).to_f32() - 1.0)
+    let y = std.num.clamp((at.1 - c.shown.y.to_f32()) / scale, 0.0, std.num.max(h, 1).to_f32() - 1.0)
+    (x, y)
+}
+
+// Moves the pointer to a pixel of the guest. A guest with only a mouse is told the distance instead.
+pub fn Console.go(mut c: Console, to: (f32, f32)) -> Taken {
+    let out = Taken {}
+    let (w, h) = c.facts.size
+    let limit_x = std.num.max(w, 1).to_f32() - 1.0
+    let limit_y = std.num.max(h, 1).to_f32() - 1.0
+    let at = (std.num.clamp(to.0, 0.0, limit_x), std.num.clamp(to.1, 0.0, limit_y))
+    let by = (std.f32.round(at.0 - c.pointer.0).to_i32(), std.f32.round(at.1 - c.pointer.1).to_i32())
+    c.pointer = at
+    if c.facts.absolute {
+        out.pointed = Option.Some((at.0.to_u64(), at.1.to_u64()))
+        out.buttons.push(c.held)
+    } else if by != (0, 0) {
+        out.moved = Option.Some(by)
+        out.buttons.push(c.held)
+    }
+    out
+}
+
+// Presses a button and lets it go again, or only tells the guest which are down.
+// Tells the guest which buttons are down, and remembers it.
+fn Console.buttons(mut c: Console, buttons: u8) -> u8 {
+    c.held = buttons
+    buttons
+}
+
+// Presses a button and lets it go again.
+fn Console.press_button(mut c: Console, button: u8) -> (u8, u8) {
+    let down = c.held | button
+    let first = c.buttons(down)
+    let second = c.buttons(c.held & ~button)
+    (first, second)
+}
+
+// What fingers do. `fingers` are those on the screen after the event. Says what the guest was
+// told, and whether something changed to draw.
+pub fn Console.touch(mut c: Console, phase: Phase, fingers: [Finger], now: u64, dp: f32) -> Taken {
+    let out = Taken {}
+    out.used = true
+    let slop = 9.0 * dp
+    if phase == Phase.Cancel {
+        let done = c.release()
+        for one in done.lettered { out.lettered.push(one) }
+        for one in done.buttons { out.buttons.push(one) }
+        return out
+    }
+    let count = fingers.len()
+    match c.gesture {
+        Gesture.Spent => {
+            if count == 0 { c.gesture = Gesture.None }
+        },
+        _ => {
+            if count >= 2 {
+                if c.held != 0 {
+                    let (one, two) = c.press_button(c.held)
+                    out.buttons.push(one)
+                    out.buttons.push(two)
+                }
+                match c.gesture {
+                    Gesture.Two { .. } if phase == Phase.Move => {
+                        let done = c.two(fingers_centre(fingers), fingers_spread(fingers), dp)
+                        for one in done.buttons { out.buttons.push(one) }
+                        for one in done.lettered { out.lettered.push(one) }
+                    },
+                    _ => {
+                        let zoom = if c.graphics { c.zoom } else { c.letters }
+                        c.gesture = Gesture.Two {
+                            centre: fingers_centre(fingers), spread: fingers_spread(fingers), since: now, zoom: zoom,
+                            moved: false, zooming: false, scroll: 0.0,
+                        }
+                    },
+                }
+            } else if count == 1 {
+                if phase == Phase.Down && c.gesture is Gesture.None {
+                    let at = (fingers[0].x, fingers[0].y)
+                    c.speed = (0.0, now)
+                    // A second tap shortly after the first begins a drag on a pad, like on a laptop.
+                    let again = match c.tapped {
+                        Option.Some((when, _)) => now.saturating_sub(when) < DOUBLE_TAP,
+                        Option.None => false,
+                    }
+                    let dragging = c.graphics && c.is_pad() && again
+                    if dragging {
+                        out.buttons.push(c.buttons(BTN_LEFT))
+                    } else if c.graphics && !c.is_pad() {
+                        let done = c.go(c.to_guest(at))
+                        for one in done.buttons { out.buttons.push(one) }
+                        out.pointed = done.pointed
+                    }
+                    c.gesture = Gesture.One {
+                        start: at, last: at, since: now, moved: false, dragging: dragging, used: false,
+                    }
+                } else {
+                    match c.gesture {
+                        Gesture.One { start, last, since, moved, dragging, used } => {
+                            let at = (fingers[0].x, fingers[0].y)
+                            let by = (at.0 - last.0, at.1 - last.1)
+                            let moved = moved || std.f32.abs(at.0 - start.0) > slop ||
+                                std.f32.abs(at.1 - start.1) > slop
+                            let dragging = dragging
+                            if c.choosing && !c.graphics {
+                                if moved {
+                                    // A terminal chooses the text below the finger.
+                                    out.chose = Option.Some(c.spot(at))
+                                }
+                            } else if moved && !used {
+                                if !c.graphics {
+                                    let done = c.drag_terminal(by, at, dp)
+                                    out.buttons.append_move(done.buttons)
+                                    out.turns_up += done.turns_up
+                                    out.turns_down += done.turns_down
+                                    let time = std.f32.max(now.saturating_sub(c.speed.1).to_f32(), 1.0)
+                                    // What a finger does in between is uneven, so the last movements count together.
+                                    c.speed = (c.speed.0 * 0.4 + by.1 / time * 0.6, now)
+                                } else if c.is_pad() {
+                                    let speed = 1.6 / std.f32.max(c.scale(), 0.05)
+                                    let to = (c.pointer.0 + by.0 * speed, c.pointer.1 + by.1 * speed)
+                                    let done = c.go(to)
+                                    out.moved = done.moved
+                                    out.pointed = done.pointed
+                                } else {
+                                    if !dragging {
+                                        // The button goes down where the finger did, so that what was there is what moves.
+                                        dragging = true
+                                        let there = c.to_guest(start)
+                                        let done = c.go(there)
+                                        out.pointed = done.pointed
+                                        out.buttons.push(c.buttons(BTN_LEFT))
+                                    }
+                                    let here = c.to_guest(at)
+                                    let done = c.go(here)
+                                    out.pointed = done.pointed
+                                }
+                            }
+                            c.gesture = Gesture.One {
+                                start: start, last: at, since: since, moved: moved, dragging: dragging, used: used,
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            } else {
+                // No fingers and no phase to tell.
+                match c.gesture {
+                    Gesture.One { start, moved, dragging, used, .. } => {
+                        c.gesture = Gesture.None
+                        if dragging {
+                            out.buttons.push(c.buttons(0))
+                        } else if !moved && !used {
+                            let done = c.tap(start, now, dp)
+                            for one in done.buttons { out.buttons.push(one) }
+                            out.keyboard = done.keyboard
+                            out.notice = done.notice
+                        } else if now.saturating_sub(c.speed.1) > 60 {
+                            // It stood still before it was lifted.
+                            c.speed.0 = 0.0
+                        }
+                    },
+                    Gesture.Two { since, moved, zooming, .. } => {
+                        // Two fingers that only touched for a moment are the right button.
+                        if c.graphics && !moved && !zooming && now.saturating_sub(since) < DOUBLE_TAP {
+                            let (one, two) = c.press_button(BTN_RIGHT)
+                            out.buttons.push(one)
+                            out.buttons.push(two)
+                        }
+                        c.gesture = if count == 0 { Gesture.None } else { Gesture.Spent }
+                    },
+                    _ => {},
+                }
+            }
+        },
+    }
+    out
+}
+
+fn Console.tap(mut c: Console, at: (f32, f32), now: u64, dp: f32) -> Taken {
+    let out = Taken {}
+    if !c.graphics {
+        if c.choosing {
+            c.choosing = false
+            out.chose = Option.Some((0, 0))
+        } else if c.wants_clicks() {
+            out.chose = Option.Some(c.spot(at))
+        } else {
+            out.keyboard = true
+        }
+        return out
+    }
+    if !c.is_pad() {
+        // The second tap of a double click goes where the first went: fingers are less exact than guests expect.
+        let tap_at = match c.tapped {
+            Option.Some((when, first)) => {
+                if now.saturating_sub(when) < DOUBLE_TAP && near_point(first, at, dp) { first } else { at }
+            },
+            Option.None => at,
+        }
+        let there = c.to_guest(tap_at)
+        let done = c.go(there)
+        out.pointed = done.pointed
+        c.tapped = Option.Some((now, tap_at))
+    } else {
+        c.tapped = Option.Some((now, at))
+    }
+    let (one, two) = c.press_button(BTN_LEFT)
+    out.buttons.push(one)
+    out.buttons.push(two)
+    out
+}
+
+fn Console.two(mut c: Console, centre: (f32, f32), spread: f32, dp: f32) -> Taken {
+    let out = Taken {}
+    let (before, first, since, zoom, moved, zooming, scroll) = match c.gesture {
+        Gesture.Two { centre: was, spread: was_spread, since, zoom, moved, zooming, scroll } => {
+            (was, was_spread, since, zoom, moved, zooming, scroll)
+        },
+        _ => return out,
+    }
+    let by = (centre.0 - before.0, centre.1 - before.1)
+    let zooming = zooming || std.f32.abs(spread / first - 1.0) > 0.12
+    let moved = moved
+    let scroll = scroll
+    if zooming && c.graphics {
+        // The pixel between the fingers stays between them.
+        let below = c.to_guest(before)
+        c.zoom = std.num.clamp(zoom * spread / first, std.num.min(c.exact(), 1.0), 8.0)
+        let scale = c.scale()
+        let (w, h) = c.facts.size
+        c.pan.0 = centre.0 - below.0 * scale - c.area.x.to_f32() -
+            (c.area.w.to_f32() - w.to_f32() * scale) / 2.0
+        c.pan.1 = centre.1 - below.1 * scale - c.area.y.to_f32() -
+            (c.area.h.to_f32() - h.to_f32() * scale) / 2.0
+        c.place()
+    } else if zooming {
+        c.letters = std.num.clamp(zoom * spread / first, 0.5, 3.0)
+    } else if !c.graphics {
+        let done = c.drag_terminal(by, centre, dp)
+        out.buttons.append_move(done.buttons)
+    } else if c.shown.w > c.area.w || c.shown.h > c.area.h {
+        c.pan = (c.pan.0 + by.0, c.pan.1 + by.1)
+    } else {
+        // What is on the screen follows the fingers, as it does everywhere else on a phone.
+        let step = 22.0 * dp
+        let left = scroll + by.1
+        let turned = moved
+        while std.f32.abs(left) >= step {
+            let button = if left > 0.0 { BTN_WHEEL_UP } else { BTN_WHEEL_DOWN }
+            let (one, two) = c.press_button(button)
+            out.buttons.push(one)
+            out.buttons.push(two)
+            left -= std.f32.copysign(step, left)
+            turned = true
+        }
+        c.gesture = Gesture.Two {
+            centre: centre, spread: first, since: since, zoom: zoom,
+            moved: turned, zooming: zooming, scroll: left,
+        }
+        return out
+    }
+    c.gesture = Gesture.Two {
+        centre: centre, spread: first, since: since, zoom: zoom,
+        moved: moved, zooming: zooming, scroll: scroll,
+    }
+    out
+}
+
+// Moves the terminal below the finger, and goes back to earlier lines once its top is reached.
+// A program that fills the screen gets it as turns of a wheel.
+fn Console.drag_terminal(mut c: Console, by: (f32, f32), at: (f32, f32), dp: f32) -> Taken {
+    let out = Taken {}
+    let (_, high) = c.cell(dp)
+    c.part += by.1
+    let rows = std.f32.trunc(c.part / high.to_f32())
+    c.part -= rows * high.to_f32()
+    let count = std.f32.abs(rows).to_u64()
+    let up = rows > 0.0
+    if up { out.turns_up += count } else { out.turns_down += count }
+    c.scroll.1 = 0.0
+    c.follows = false
+    let _ = at
+    out
+}
+
+// The rows and columns of the terminal below a point of the screen.
+pub fn Console.spot(c: Console, at: (f32, f32)) -> (u64, u64) {
+    let (rows, columns) = c.given
+    (spot_place(at.1, c.origin.1, c.letter.1, rows), spot_place(at.0, c.origin.0, c.letter.0, columns))
+}
+
+// Hands a text to the guest as if it was typed.
+pub fn Console.paste(mut c: Console, text: str) -> Taken {
+    let out = Taken {}
+    if c.graphics {
+        for one in text.chars() {
+            let scalar: u32 = one
+            let done = c.write(scalar)
+            out.letters(done)
+        }
+    } else {
+        c.follows = true
+        c.speed.0 = 0.0
+        for b in std.bytes.of_str(text) {
+            out.sent.push(b)
+        }
+        c.choosing = false
+    }
+    out
+}
+
+// --- What happens without a finger -------------------------------------------------------
+
+// The size of a cell of the terminal, and the size of its letters.
+pub fn Console.letter_size(c: Console, dp: f32) -> i32 {
+    if c.facts.fits {
+        return std.num.max(std.f32.round(12.5 * dp * c.letters).to_i32(), 6)
+    }
+    // All eighty columns if they can still be read, and otherwise letters one can read and a view that moves.
+    let columns = c.given.1
+    let fits = c.area.w.to_f32() / std.num.max(columns, 1).to_f32() / 0.6
+    let within = std.num.clamp(fits, 11.0 * dp, 16.0 * dp)
+    std.num.max(std.f32.round(within * c.letters).to_i32(), 6)
+}
+
+pub fn Console.cell(c: Console, dp: f32) -> (i32, i32) {
+    let size = c.letter_size(dp).to_f32()
+    (std.num.max(std.f32.round(size * 0.6).to_i32(), 1), std.num.max(std.f32.round(size * 1.3).to_i32(), 1))
+}
+
+// The rows and columns that a terminal of that much room has.
+pub fn Console.fit_room(c: Console, dp: f32) -> (u16, u16) {
+    let (wide, high) = c.cell(dp)
+    let margin = (6.0 * dp).to_i32()
+    (fit_count(c.area.h, high, margin, 2), fit_count(c.area.w, wide, margin, 8))
+}
+
+// What has to happen without a finger moving. Says what the guest was told, and whether
+// something changed to draw.
+pub fn Console.tick(mut c: Console, now: u64, dp: f32, facts: Facts) -> (Taken, bool) {
+    let out = Taken {}
+    let changed = false
+    if facts.has_display != c.had_display {
+        let done = c.release()
+        for one in done.lettered { out.lettered.push(one) }
+        for one in done.buttons { out.buttons.push(one) }
+        c.had_display = facts.has_display
+        c.graphics = facts.has_display
+        if facts.has_display {
+            // Both have the pointer in the same place from now on.
+            let (w, h) = facts.size
+            let done = c.go((w.to_f32() / 2.0, h.to_f32() / 2.0))
+            out.pointed = done.pointed
+        }
+        return (out, true)
+    }
+    if c.room.0 != c.given && now.saturating_sub(c.room.1) >= SETTLE {
+        c.given = c.room.0
+        out.fitted = Option.Some(c.given)
+        changed = true
+    }
+    if c.gesture is Gesture.None && c.speed.0 != 0.0 {
+        let time = now.saturating_sub(c.speed.1).to_f32()
+        let speed = c.speed.0 * std.f32.pow(0.996, time)
+        c.speed = (if std.f32.abs(speed) < 0.05 * dp { 0.0 } else { speed }, now)
+        let middle = (c.area.x + c.area.w / 2, c.area.y + c.area.h / 2)
+        let done = c.drag_terminal((0.0, speed * time), (middle.0.to_f32(), middle.1.to_f32()), dp)
+        out.turns_up += done.turns_up
+        out.turns_down += done.turns_down
+        changed = true
+    }
+    if c.gesture is Gesture.One {
+        let one = c.gesture
+        match one {
+            Gesture.One { start, last, since, moved, dragging, used } => {
+                if !moved && !dragging && !used && now.saturating_sub(since) >= LONG_PRESS {
+                    if !c.graphics && !c.choosing {
+                        c.choosing = true
+                        out.chose = Option.Some(c.spot(start))
+                    } else if c.graphics {
+                        if !c.is_pad() {
+                            let there = c.to_guest(start)
+                            let done = c.go(there)
+                            out.pointed = done.pointed
+                        }
+                        let (one, two) = c.press_button(BTN_RIGHT)
+                        out.buttons.push(one)
+                        out.buttons.push(two)
+                        c.gesture = Gesture.One {
+                            start: start, last: last, since: since, moved: false, dragging: false, used: true,
+                        }
+                        out.notice = Option.Some("Right click")
+                        return (out, true)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if c.matches && c.graphics && c.wanted.0 != c.asked && now.saturating_sub(c.wanted.1) >= LONG_PRESS {
+        c.asked = c.wanted.0
+        out.resized = Option.Some(c.asked)
+        changed = true
+    }
+    (out, changed)
+}
+
+// Where the guest was drawn, and how a terminal is laid out. Says what a rasterizer needs.
+@derive(Eq)
+pub struct Painted {
+    pub area: Rect = Rect {},
+    pub shown: Rect = Rect {},
+    pub origin: (i32, i32) = place_pair(),
+    pub letter: (i32, i32) = letter_one(),
+    pub margin: i32 = 0,
+    pub rows: u64 = 0,
+    pub columns: u64 = 0,
+    pub scale: f32 = 1.0,
+    pub smooth: bool = false,
+    pub back: u64 = 0,
+    // Where the pointer of the guest is on the screen, if it has one.
+    pub cursor: (i32, i32) = place_pair(),
+    // The rows and columns that a terminal was given by this drawing, if it was the first.
+    pub fitted: Option<(u16, u16)> = Option.None,
+}
+
+// Draws the guest into `area`. The picture or the terminal is drawn by whoever has the pixels;
+// this decides where everything is, and asks the guest for the size of the screen it fits.
+pub fn Console.paint_geometry(mut c: Console, area: Rect, dp: f32, now: u64, facts: Facts,
+                              back: u64, at_cursor: (u64, u64)) -> Painted {
+    if area != c.area {
+        c.area = area
+        let (wide, high) = fitting(area.w, area.h, dp)
+        c.wanted = ((more_room(wide, c.room_for), more_room(high, c.room_for)), now)
+    }
+    c.drawn = (facts.updates, facts.changes, c.paused)
+    let out = Painted { area: area, rows: 0, columns: 0, back: back }
+    if c.graphics {
+        let to = c.place()
+        let scale = c.scale()
+        out.shown = to
+        out.scale = scale
+        out.smooth = std.f32.abs(scale - std.f32.round(scale)) > 0.01 || scale < 1.0
+        out.cursor = (
+            to.x + (c.pointer.0 * scale).to_i32(),
+            to.y + (c.pointer.1 * scale).to_i32(),
+        )
+        return out
+    }
+    let (wide, high) = c.cell(dp)
+    let margin = (6.0 * dp).to_i32()
+    if c.facts.fits {
+        let room = c.fit_room(dp)
+        if c.given == (0, 0) {
+            c.given = room
+            out.fitted = Option.Some(room)
+        }
+        if c.room.0 != room {
+            c.room = (room, now)
+        }
+    }
+    out.margin = margin
+    out.letter = (wide, high)
+    out.rows = c.given.0.to_u64()
+    out.columns = c.given.1.to_u64()
+    let content_w = out.columns.to_i32() * wide + 2 * margin
+    let content_h = out.rows.to_i32() * high + 2 * margin
+    if c.follows && back == 0 {
+        // The cursor stays in view: at the bottom if there are more rows than fit, and not behind the edge.
+        c.scroll.1 = std.num.min((area.h - (at_cursor.0.to_i32() + 1) * high - 2 * margin).to_f32(), 0.0)
+        c.scroll.0 = std.num.min((area.w - (at_cursor.1.to_i32() + 2) * wide - 2 * margin).to_f32(), 0.0)
+    }
+    c.scroll.0 = std.num.clamp(c.scroll.0, std.num.min(area.w - content_w, 0).to_f32(), 0.0)
+    c.scroll.1 = std.num.clamp(c.scroll.1, std.num.min(area.h - content_h, 0).to_f32(), 0.0)
+    c.origin = (area.x + margin + c.scroll.0.to_i32(), area.y + margin + c.scroll.1.to_i32())
+    c.letter = (wide, high)
+    out.origin = c.origin
+    out
+}
+
+// Gives the guest more or less room than before.
+pub fn Console.give_room(mut c: Console, room_for: f32) -> Console {
+    c.room_for = room_for
+    // The next drawing finds out how much that is.
+    c.area = Rect {}
+    c.clone()
+}
+
+// Whether the terminal wants clicks, which fills the screen and asks for them. A program that
+// takes over the whole terminal does, and so does one that asks for the position of a click.
+pub fn Console.wants_clicks(c: Console) -> bool {
+    c.terminal_mode.clicks
+}
+
+// What the terminal of the guest says about itself, as terminal.blood's Mode has it.
+@derive(Copy, Eq)
+pub struct TerminalMode {
+    pub clicks: bool = false,
+    pub full_screen: bool = false,
+    pub own_arrows: bool = false,
+}
+
+pub fn Console.set_terminal(mut c: Console, mode: TerminalMode) {
+    c.terminal_mode = mode
+}
+
+// --- Keys ----------------------------------------------------------------------------------
+
+// The modifiers that wait for a key, with those that are held on a real keyboard.
+pub fn held_modifiers(c: Console, press: Press) -> Held {
+    Held {
+        shift: c.shift || press.shift, alt: c.alt || press.alt, ctrl: c.ctrl || press.ctrl,
+    }
+}
+
+// The modifiers that a display is told are held.
+pub fn Console.modifiers(c: Console, shift: bool) -> Vec<Key> {
+    let out = Vec.new<Key>()
+    if c.ctrl {
+        let key = find_named("ctrl") ?? Key {}
+        out.push(key)
+    }
+    if c.alt {
+        let key = find_named("alt") ?? Key {}
+        out.push(key)
+    }
+    if c.win {
+        let key = find_named("win") ?? Key {}
+        out.push(key)
+    }
+    if c.shift || shift {
+        let key = find_named("shift") ?? Key {}
+        out.push(key)
+    }
+    out
+}
+
+// Presses a key by its name, such as `esc`, `f5` or `ctrl+alt+delete`, with the modifiers that
+// wait for one. `chord` is what keys.chord gives for that name.
+pub fn Console.press_named(mut c: Console, name: str, facts: Facts, own_arrows: bool,
+                           chord: Vec<Key>) -> Taken {
+    let out = Taken {}
+    if !c.graphics {
+        let held = held_modifiers(c, Press {})
+        match bytes_of(name, held, own_arrows) {
+            Option.Some(bytes) => out.sent.append_move(bytes),
+            Option.None => {},
+        }
+        c.ctrl = false
+        c.alt = false
+        c.shift = false
+        c.win = false
+        let _ = facts
+        return out
+    }
+    let held = c.modifiers(false)
+    if chord.len() == 1 {
+        for key in held.clone() {
+            out.struck.push(key)
+        }
+        out.struck.push(chord[0])
+        out.struck.push(chord[0])
+        push_reversed(mut out.struck, held)
+    } else {
+        for key in chord.clone() {
+            out.struck.push(key)
+        }
+        out.struck.push(chord[0])
+    }
+    c.ctrl = false
+    c.alt = false
+    c.shift = false
+    c.win = false
+    out
+}
+
+// Writes a character, with the modifiers that wait for one.
+pub fn Console.write(mut c: Console, letter: u32) -> Taken {
+    let out = Taken {}
+    if !c.graphics {
+        let typed = if c.shift { upper_scalar(letter) } else { letter }
+        let held = Held {
+            shift: c.shift, alt: c.alt, ctrl: c.ctrl,
+        }
+        let bytes = bytes_for(typed, held)
+        out.sent.append_move(bytes)
+        c.ctrl = false
+        c.alt = false
+        c.shift = false
+        return out
+    }
+    if c.facts.takes_letters {
+        let typed = if c.shift { upper_scalar(letter) } else { letter }
+        let held = c.modifiers(false)
+        for key in held.clone() {
+            out.struck.push(key)
+        }
+        out.lettered.push((typed, true))
+        out.lettered.push((typed, false))
+        push_reversed(mut out.struck, held)
+    } else {
+        match stroke(letter) {
+            Option.Some((key, shift)) => {
+                let held = c.modifiers(shift)
+                for one in held.clone() {
+                    out.struck.push(one)
+                }
+                out.struck.push(key)
+                out.struck.push(key)
+                push_reversed(mut out.struck, held)
+            },
+            Option.None => {
+                out.notice = Option.Some(
+                    "'${std.text.from_scalar(letter)}' is not on a US keyboard, which is what the display types with. The terminal takes it.")
+            },
+        }
+    }
+    c.ctrl = false
+    c.alt = false
+    c.shift = false
+    out
+}
+
+pub fn upper_scalar(letter: u32) -> u32 {
+    if letter >= 97 && letter <= 122 { letter - 32 } else { letter }
+}
+
+// A key of Android. Says whether it was one for the guest, and what the guest was told.
+pub fn Console.key(mut c: Console, press: Press, facts: Facts, own_arrows: bool) -> Taken {
+    let out = Taken {}
+    let named = name(press.code)
+    let letter = match press.letter {
+        Option.Some(one) => Option.Some(one),
+        Option.None => letter(press.code, press.shift),
+    }
+    if c.graphics && facts.takes_letters {
+        let done = c.sound(press)
+        if done is Option.Some(said) {
+            out.used = true
+            out.lettered.append_move(said.lettered)
+            return out
+        }
+    }
+    if c.graphics {
+        // A real keyboard is passed on as it is: every key, held as long as it is held.
+        match hardware(press.scan) {
+            Option.Some(key) => {
+                out.used = true
+                out.struck.push(key)
+                return out
+            },
+            Option.None => {},
+        }
+        match named {
+            Option.Some(one) => {
+                out.used = true
+                if one == "shift" || one == "shiftr" || one == "ctrl" || one == "ctrlr" || one == "alt" ||
+                    one == "altr" || one == "win" || one == "superr" {
+                    let key = find_named(one) ?? Key {}
+                    out.struck.push(key)
+                } else if press.down {
+                    let chord = chord_of(one)
+                    let done = c.press_named(one, facts, own_arrows, chord)
+                    out.struck.append_move(done.struck)
+                }
+                return out
+            },
+            Option.None => {},
+        }
+        match letter {
+            Option.Some(scalar) => {
+                out.used = true
+                if press.down {
+                    let done = c.write(scalar)
+                    out.struck.append_move(done.struck)
+                    out.lettered.append_move(done.lettered)
+                    out.notice = done.notice
+                }
+                return out
+            },
+            Option.None => {
+                out.used = false
+                return out
+            },
+        }
+    }
+    match named {
+        Option.Some(one) => {
+            if one == "shift" || one == "shiftr" || one == "ctrl" || one == "ctrlr" || one == "alt" ||
+                one == "altr" || one == "win" || one == "superr" || one == "capslock" {
+                out.used = true
+                return out
+            }
+        },
+        Option.None => {},
+    }
+    if press.ctrl && press.shift {
+        if letter == Option.Some(99) || letter == Option.Some(67) {
+            out.used = true
+            c.wants_copy = press.down || c.wants_copy
+            out.copy = c.wants_copy
+            return out
+        }
+        if letter == Option.Some(118) || letter == Option.Some(86) {
+            out.used = true
+            c.wants_paste = press.down || c.wants_paste
+            out.paste = c.wants_paste
+            return out
+        }
+    }
+    if named is Option.Some(one) {
+        if press.down && one != "space" {
+            let held = held_modifiers(c, press)
+            match bytes_of(one, held, own_arrows) {
+                Option.Some(bytes) => out.sent.append_move(bytes),
+                Option.None => {},
+            }
+        }
+        out.used = true
+        c.ctrl = false
+        c.alt = false
+        c.shift = false
+        return out
+    }
+    if letter is Option.Some(scalar) && press.down {
+        let held = held_modifiers(c, press)
+        let bytes = bytes_for(scalar, held)
+        out.sent.append_move(bytes)
+        out.used = true
+        c.ctrl = false
+        c.alt = false
+        c.shift = false
+        return out
+    }
+    out.used = false
+    out
+}
+
+// Presses what a real keyboard writes, so that the letter is the one that is printed on the key
+// wherever it is from.
+fn Console.sound(mut c: Console, press: Press) -> Option<Taken> {
+    let held = c.sounding.find_index { pair => press.scan != 0 && pair.0 == press.scan }
+    if !press.down {
+        let at = match held {
+            Option.Some(at) => at,
+            Option.None => return Option.None,
+        }
+        let out = Taken {}
+        let taken = c.sounding.try_remove(at)
+        if taken is Option.Some((_, letter)) {
+            out.lettered.push((letter, false))
+        }
+        out.used = true
+        return Option.Some(out)
+    }
+    if press.scan == 0 || press.ctrl || press.alt || c.ctrl || c.alt || c.win || c.shift {
+        return Option.None
+    }
+    let letter = match held {
+        Option.Some(at) => c.sounding[at].1,
+        Option.None => match press.letter {
+            Option.Some(one) => one,
+            Option.None => return Option.None,
+        },
+    }
+    if press.third {
+        let key = find_named("altr") ?? Key {}
+        c.sounding.push((key.scancode.to_u32(), letter))
+    }
+    let out = Taken {}
+    out.lettered.push((letter, true))
+    c.sounding.push((press.scan, letter))
+    out.used = true
+    Option.Some(out)
+}
+
+// What the name of a key stands for when it is a chord, such as `ctrl+alt+delete`.
+pub fn chord_of(name: str) -> Vec<Key> {
+    let out = Vec.new<Key>()
+    for part in name.split("+") {
+        let word = std.text.trim(part)
+        let key = match find_named(word) {
+            Option.Some(found) => found,
+            Option.None => match letter_of_name(word) {
+                Option.Some(code) => find_named("space") ?? Key { scancode: code.to_u8(), extended: false },
+                Option.None => Key { scancode: 0, extended: false },
+            },
+        }
+        out.push(key)
+    }
+    if out.is_empty() { out.push(Key { scancode: 0, extended: false }) }
+    out
+}
+
+priv fn letter_of_name(word: str) -> Option<u32> {
+    if std.text.char_count(word) != 1 { return Option.None }
+    Option.Some(word.byte(0).to_u32())
+}
+
+// Adds everything of one to another.
+fn Taken.letters(mut t: Taken, move more: Taken) {
+    t.used = t.used || more.used
+    t.notice = more.notice
+    t.copy = t.copy || more.copy
+    t.paste = t.paste || more.paste
+    t.keyboard = t.keyboard || more.keyboard
+    t.sent.append_move(more.sent)
+    t.struck.append_move(more.struck)
+    t.lettered.append_move(more.lettered)
+    t.buttons.append_move(more.buttons)
+    if more.pointed is Option.Some(one) { t.pointed = Option.Some(one) }
+    if more.moved is Option.Some(one) { t.moved = Option.Some(one) }
+    if more.chose is Option.Some(one) { t.chose = Option.Some(one) }
+    if more.fitted is Option.Some(one) { t.fitted = Option.Some(one) }
+    if more.resized is Option.Some(one) { t.resized = Option.Some(one) }
+    t.turns_up += more.turns_up
+    t.turns_down += more.turns_down
+}
+
+// --- Programs of spaces ----------------------------------------------------------------
+
+// How large a terminal is before anybody knows how much room there is for it.
+pub const USUAL_ROWS: u16 = 24
+pub const USUAL_COLUMNS: u16 = 80
+// How many programs that ended are remembered until somebody hears of it.
+pub const MOST_ENDED: u64 = 32
+// How large a program's window may be before it is told to be smaller.
+pub const MOST_SIDE: u32 = 3840
+
+// A program in a terminal, usually a shell, with everything that it started.
+pub struct Shell {
+    pub id: u32 = 0,
+    pub space: str = "",
+    // What was asked for, or nothing for what the space starts with.
+    pub command: str = "",
+    pub runs: bool = true,
+    pub given: (u16, u16) = usual_given(),
+    pub result: Option<i32> = Option.None,
+}
+
+pub fn Shell.start(id: u32, space: str, command: str) -> Shell {
+    Shell { id: id, space: space.clone(), command: command.clone(), runs: true, result: Option.None }
+}
+
+pub fn Shell.fit(mut s: Shell, rows: u16, columns: u16) {
+    // What is there already is broken anew before programs hear of the new size and draw over it.
+    s.given = (rows, columns)
+}
+
+pub fn Shell.stop(mut s: Shell) {
+    s.runs = false
+    s.result = Option.Some(137)
+}
+
+// What a program wrote that nobody has read yet.
+pub struct Job {
+    pub id: u32 = 0,
+    pub space: str = "",
+    // What was asked for, by which it is recognised.
+    pub command: str = "",
+    pub since: u64 = 0,
+    // How much of its output is kept, the last ones.
+    pub most: u64 = 0,
+    pub text: Vec<u8> = [],
+    // How much of it is gone from the front.
+    pub lost: u64 = 0,
+    // Nothing will follow.
+    pub over: bool = false,
+    // Its input was closed already.
+    pub closed: bool = false,
+    pub runs: bool = true,
+    pub result: Option<i32> = Option.None,
+    // Somebody knows that it ended.
+    pub heard: bool = false,
+}
+
+// Keeps up to `most` bytes of output, the last ones.
+pub fn Job.start(id: u32, space: str, command: str, most: u64, since: u64) -> Job {
+    Job {
+        id: id, space: space.clone(), command: command.clone(), since: since, most: most,
+        runs: true, result: Option.None,
+    }
+}
+
+// Passes something to its input. With `last` nothing follows.
+pub fn Job.write(mut j: Job, data: [u8], last: bool) -> Result<(), str> {
+    if j.closed { return Result.Err("Its input was closed already.") }
+    if last { j.closed = true }
+    let _ = data
+    Result.Ok(())
+}
+
+// Keeps what a program wrote, and forgets the front once too much of it is there. Gives how
+// much was dropped now.
+pub fn Job.output(mut j: Job, piece: [u8]) -> u64 {
+    for b in piece { j.text.push(b) }
+    let over = j.text.len().saturating_sub(j.most)
+    // Not for every piece, because all the rest moves.
+    if over > j.most / 4 {
+        j.text.drop_front(over)
+        j.lost += over
+        return over
+    }
+    0
+}
+
+// What it wrote since the last time, and how much before that was lost.
+pub fn Job.take(mut j: Job) -> (u64, u64) {
+    let had = j.text.len()
+    let lost = j.lost
+    j.text.clear()
+    j.lost = 0
+    (had, lost)
+}
+
+// Whether that is in what it wrote since the last time.
+pub fn Job.has_written(j: Job, text: str) -> bool {
+    if text.is_empty() { return true }
+    let needle = std.bytes.of_str(text)
+    if needle.len() > j.text.len() { return false }
+    let at = 0u64
+    while at + needle.len() <= j.text.len() {
+        let same = true
+        let i = 0u64
+        while i < needle.len() {
+            if j.text[at + i] != needle[i] { same = false }
+            i += 1
+        }
+        if same { return true }
+        at += 1
+    }
+    false
+}
+
+// How much there is to take, and whether nothing will follow.
+pub fn Job.waiting(j: Job) -> (u64, bool) {
+    (j.text.len(), j.over)
+}
+
+// It does not have to be remembered any more once it has ended.
+pub fn Job.forget(mut j: Job) {
+    j.heard = true
+}
+
+pub fn Job.finish(mut j: Job, code: i32) {
+    j.runs = false
+    j.result = Option.Some(code)
+    j.over = true
+}
+
+pub fn Job.stop(mut j: Job) {
+    j.runs = false
+    if j.result.is_none() { j.result = Option.Some(137) }
+    j.over = true
+}
+
+// The programs of all spaces. A display of a space is here too.
+pub struct Shells {
+    pub windows: Vec<Shell> = [],
+    pub jobs: Vec<Job> = [],
+    pub desktops: Vec<Desktop> = [],
+    // How large a display is that suits the screen of the device, once that is known.
+    pub room: Option<Room> = Option.None,
+    // The number by which agents know the next program.
+    pub next: u32 = 1,
+}
+
+// The number by which agents know a program.
+pub fn Shells.number(mut s: Shells) -> u32 {
+    let id = s.next
+    s.next += 1
+    id
+}
+
+pub fn Shells.open(mut s: Shells, space: str, command: str) -> u32 {
+    let id = s.number()
+    s.windows.push(Shell.start(id, space, command))
+    id
+}
+
+pub fn Shells.work(mut s: Shells, space: str, command: str, most: u64, since: u64) -> u32 {
+    let id = s.number()
+    s.jobs.push(Job.start(id, space, command, most, since))
+    id
+}
+
+// Makes a display in a space, with a desktop or a single program on it.
+pub fn Shells.show(mut s: Shells, move desktop: Desktop) -> u32 {
+    let number = desktop.number
+    s.desktops.push(desktop)
+    number
+}
+
+pub fn Shells.find(mut s: Shells, id: u32) -> Option<Shell> {
+    s.windows.find { shell => shell.id == id }
+}
+
+// The desktop of a space, if it has one that runs.
+pub fn Shells.desktop_of(s: Shells, space: str) -> Option<Desktop> {
+    s.desktops.find { d => d.space == space && !d.is_alone && !d.is_over }
+}
+
+// Those that run, and those that ended and that nobody has heard of yet.
+pub fn Shells.jobs(s: Shells) -> Vec<Job> {
+    let out = Vec.new<Job>()
+    for job in s.jobs.clone() {
+        if job.runs || !job.heard { out.push(job.clone()) }
+    }
+    out
+}
+
+// The spaces that have programs.
+pub fn Shells.names(s: Shells) -> Vec<str> {
+    let names = Vec.new<str>()
+    for shell in s.windows {
+        if shell.runs { names.push(shell.space.clone()) }
+    }
+    for job in s.jobs {
+        if job.runs { names.push(job.space.clone()) }
+    }
+    for desktop in s.desktops {
+        if !desktop.is_over { names.push(desktop.space.clone()) }
+    }
+    names.sort()
+    names.dedup()
+    names
+}
+
+// Hangs up where the window was closed, and forgets what has ended. Gives the names that are left.
+pub fn Shells.tidy(mut s: Shells) -> Vec<str> {
+    let windows = Vec.new<Shell>()
+    for shell in s.windows.clone() {
+        if shell.runs { windows.push(shell.clone()) }
+    }
+    s.windows = windows
+    let desktops = Vec.new<Desktop>()
+    for desktop in s.desktops.clone() {
+        if !desktop.is_over { desktops.push(desktop.clone()) }
+    }
+    s.desktops = desktops
+    // Agents that went away never ask.
+    let ended = 0u64
+    let count = 0u64
+    for job in s.jobs.clone() {
+        if !job.runs {
+            if count >= MOST_ENDED { ended += 1 }
+            count += 1
+        }
+    }
+    let _ = ended
+    let old: Vec<u32> = []
+    let i = 0u64
+    let seen = 0u64
+    while i < s.jobs.len() {
+        let job = s.jobs[i].clone()
+        if !job.runs {
+            if seen >= MOST_ENDED { old.push(job.id) }
+            seen += 1
+        }
+        i += 1
+    }
+    let kept = Vec.new<Job>()
+    for job in s.jobs.clone() {
+        if job.runs || !(job.heard || old.contains(job.id)) { kept.push(job.clone()) }
+    }
+    s.jobs = kept
+    s.names()
+}
+
+// Ends all programs of a space, or of all of them, those in the background too.
+pub fn Shells.stop(mut s: Shells, space: Option<str>) {
+    let i = 0u64
+    while i < s.windows.len() {
+        let shell = s.windows[i].clone()
+        if is_meant(shell.space, space) { s.windows[i].stop() }
+        i += 1
+    }
+    let i = 0u64
+    while i < s.jobs.len() {
+        let job = s.jobs[i].clone()
+        if is_meant(job.space, space) { s.jobs[i].stop() }
+        i += 1
+    }
+    let i = 0u64
+    while i < s.desktops.len() {
+        let desktop = s.desktops[i].clone()
+        if is_meant(desktop.space, space) { s.desktops[i].stop() }
+        i += 1
+    }
+    let _ = s.tidy()
+}
+
+// --- Displays of spaces ------------------------------------------------------------------
+
+// How often a display is looked at while it is prepared, and afterwards.
+pub const TICK_MS: u64 = 250
+// How long a program without a desktop may take for its first window after it said that it is done, because many only
+// start another one. The same for the next window after the last one was closed.
+pub const FIRST_WINDOW_MS: u64 = 30000
+pub const NEXT_WINDOW_MS: u64 = 2000
+
+// A display of a space, with a desktop or a single program on it. It goes on when nobody
+// looks, until it is ended here or by its programs.
+pub struct Desktop {
+    pub id: u32 = 0,
+    pub number: u32 = 0,
+    pub space: str = "",
+    pub name: str = "",
+    // There is only one program, which has no desktop.
+    pub is_alone: bool = false,
+    pub is_watched: bool = true,
+    pub is_over: bool = false,
+    // Which text from the clipboard of the device its programs know of.
+    pub clip: i64 = 0,
+    // There is a picture to look at, and it is not closed.
+    pub has_view: bool = false,
+    // The programs of the space told it that they are there.
+    pub is_ready: bool = false,
+}
+
+pub fn Desktop.start(id: u32, number: u32, space: str, name: str, is_alone: bool) -> Desktop {
+    Desktop {
+        id: id, number: number, space: space.clone(), name: name.clone(), is_alone: is_alone,
+        is_watched: true, is_over: false, clip: 0, has_view: false, is_ready: false,
+    }
+}
+
+// What there is to see, once there is something.
+pub fn Desktop.view(mut d: Desktop) -> bool {
+    if d.is_over { d.has_view = false }
+    d.has_view
+}
+
+// The programs of the space are there and know where to draw.
+pub fn Desktop.ready(mut d: Desktop) {
+    d.is_ready = true
+    d.has_view = true
+}
+
+// Lets its programs know that there is a text on the clipboard of the device. `stamp` tells one
+// from another. Says whether they have to be told.
+pub fn Desktop.offer(mut d: Desktop, stamp: i64) -> bool {
+    if !d.view() { return false }
+    if d.clip == stamp { return false }
+    d.clip = stamp
+    true
+}
+
+// The text of that stamp came from here.
+pub fn Desktop.knows(mut d: Desktop, stamp: i64) {
+    d.clip = stamp
+}
+
+// Whether a program without a desktop has waited long enough for a window.
+pub fn Desktop.patience(d: Desktop, had_some: bool) -> u64 {
+    let _ = d
+    if had_some { NEXT_WINDOW_MS } else { FIRST_WINDOW_MS }
+}
+
+// Whether it has been empty for so long that the space is told that it is not busy.
+pub fn Desktop.empty_for_long(d: Desktop, empty_for: u64, had_some: bool) -> bool {
+    empty_for > d.patience(had_some)
+}
+
+pub fn Desktop.watched(mut d: Desktop, by_somebody: bool) {
+    d.is_watched = by_somebody
+}
+
+pub fn Desktop.stop(mut d: Desktop) {
+    d.is_over = true
+    d.has_view = false
+}
+
+// Ends it like somebody who closes a window, so that its programs hear of it.
+pub fn Desktop.hang_up(mut d: Desktop) {
+    d.is_over = true
+    d.has_view = false
+    d.is_ready = false
+}
+
+// A display that was prepared is over when its programs ended, and its number is free again.
+pub fn Desktop.finish(mut d: Desktop, result: Option<i32>) {
+    if result.is_some() { d.is_over = true }
+}
+
+// The names of the files that say how a display is doing.
+pub const NOTE_BUSY: str = "busy"
+pub const NOTE_READY: str = "ready"
+pub const NOTE_SPACE: str = "space"
+pub const NOTE_ENV: str = "env"
+
+pub fn note_names() -> Vec<str> {
+    let all: Vec<str> = []
+    all.push(NOTE_BUSY.clone())
+    all.push(NOTE_READY.clone())
+    all.push(NOTE_SPACE.clone())
+    all.push(NOTE_ENV.clone())
+    all
+}
+
+// The number that a new display gets: the first one that nobody uses.
+pub fn reserve(used: Vec<u32>) -> u32 {
+    let number = 1u32
+    while used.contains(number) { number += 1 }
+    number
+}
+
+// --- What the app asks of Java ------------------------------------------------------------
+
+// A method of one of the classes of the app, or of Android, with the signature that JNI needs.
+@derive(Eq)
+pub struct Call {
+    pub name: str = "",
+    pub sig: str = "",
+}
+
+pub fn call(name: str, sig: str) -> Call {
+    Call { name: name.clone(), sig: sig.clone() }
+}
+
+pub const STRING_SIG: str = "()Ljava/lang/String;"
+pub const NEW_TASK: i32 = 0x10000000
+// BATTERY_PROPERTY_CAPACITY
+pub const BATTERY_CAPACITY: i32 = 4
+// NetworkCapabilities.TRANSPORT_*
+pub fn transport_names() -> Vec<(str, i32)> {
+    let all: Vec<(str, i32)> = []
+    all.push(("mobile", 0))
+    all.push(("wifi", 1))
+    all.push(("bluetooth", 2))
+    all.push(("ethernet", 3))
+    all.push(("vpn", 4))
+    all
+}
+
+// One of the classes in the `java` folder.
+pub fn own_class(name: str) -> str {
+    "com.forresttechnologies.emupilot.$name"
+}
+
+// What was asked of the activity before anything else: its context, and what finds the classes
+// of the app on every thread.
+pub fn enter_calls() -> Vec<Call> {
+    let all: Vec<Call> = []
+    all.push(call("getApplicationContext", "()Landroid/content/Context;"))
+    all.push(call("getClassLoader", "()Ljava/lang/ClassLoader;"))
+    all
+}
+
+// One of the parts of Android that others can use, such as `clipboard`.
+pub fn service_call() -> Call {
+    call("getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;")
+}
+
+// What the app does with the clipboard.
+pub fn clipboard_calls() -> Vec<Call> {
+    let all: Vec<Call> = []
+    all.push(call("getPrimaryClip", "()Landroid/content/ClipData;"))
+    all.push(call("getPrimaryClipDescription", "()Landroid/content/ClipDescription;"))
+    all.push(call("getItemAt", "(I)Landroid/content/ClipData$$Item;"))
+    all.push(call("coerceToText", "(Landroid/content/Context;)Ljava/lang/CharSequence;"))
+    all.push(call("setPrimaryClip", "(Landroid/content/ClipData;)V"))
+    all.push(call("getDescription", "()Landroid/content/ClipDescription;"))
+    all.push(call("setExtras", "(Landroid/os/PersistableBundle;)V"))
+    all.push(call("putBoolean", "(Ljava/lang/String;Z)V"))
+    all.push(call("getTimestamp", "()J"))
+    all
+}
+
+// The extra that keeps Android from showing a copied secret while it does so.
+pub fn secret_extra_key() -> str {
+    "android.content.extra.IS_SENSITIVE"
+}
+
+// The names of the names of the network that is used now, without the interface behind an address.
+pub fn keep_dns(server: str) -> bool {
+    !server.contains("%")
+}
+
+// What the app asks about the network.
+pub fn network_calls() -> Vec<Call> {
+    let all: Vec<Call> = []
+    all.push(call("getActiveNetwork", "()Landroid/net/Network;"))
+    all.push(call("getLinkProperties", "(Landroid/net/Network;)Landroid/net/LinkProperties;"))
+    all.push(call("getDnsServers", "()Ljava/util/List;"))
+    all.push(call("getHostAddress", STRING_SIG))
+    all.push(call("getNetworkCapabilities", "(Landroid/net/Network;)Landroid/net/NetworkCapabilities;"))
+    all.push(call("hasTransport", "(I)Z"))
+    all.push(call("size", "()I"))
+    all.push(call("get", "(I)Ljava/lang/Object;"))
+    all
+}
+
+// How the screen is: its size, whether it is on, and whether it is locked.
+pub fn screen_calls() -> Vec<Call> {
+    let all: Vec<Call> = []
+    all.push(call("getDisplay", "(I)Landroid/view/Display;"))
+    all.push(call("getRealSize", "(Landroid/graphics/Point;)V"))
+    all.push(call("isInteractive", "()Z"))
+    all.push(call("isKeyguardLocked", "()Z"))
+    all
+}
+
+// What the device is, and how its battery and its network are.
+pub fn about_calls() -> Vec<Call> {
+    let all: Vec<Call> = []
+    all.push(call("getIntProperty", "(I)I"))
+    all.push(call("isCharging", "()Z"))
+    all.push(call("getPackageName", STRING_SIG))
+    all
+}
+
+// The fields of Build that say what the device is.
+pub fn build_fields() -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    all.push(("android/os/Build", "MANUFACTURER"))
+    all.push(("android/os/Build", "MODEL"))
+    all.push(("android/os/Build$$VERSION", "RELEASE"))
+    all
+}
+
+// Whether a battery level is one that a device reports, or a number that means nothing.
+pub fn usable_level(level: i32) -> Option<i32> {
+    if level >= 0 && level <= 100 { Option.Some(level) } else { Option.None }
+}
+
+// The apps that can be opened, in the order of their names.
+pub fn by_label(labels: Vec<str>) -> Vec<str> {
+    let out = labels.clone()
+    out.sort()
+    out
+}
+
+pub fn launcher_calls() -> Vec<Call> {
+    let all: Vec<Call> = []
+    all.push(call("addCategory", "(Ljava/lang/String;)Landroid/content/Intent;"))
+    all.push(call("queryIntentActivities", "(Landroid/content/Intent;I)Ljava/util/List;"))
+    all.push(call("loadLabel", "(Landroid/content/pm/PackageManager;)Ljava/lang/CharSequence;"))
+    all.push(call("setClassName", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"))
+    all.push(call("addFlags", "(I)Landroid/content/Intent;"))
+    all.push(call("startActivity", "(Landroid/content/Intent;)V"))
+    all.push(call("putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"))
+    all.push(call("setData", "(Landroid/net/Uri;)Landroid/content/Intent;"))
+    all.push(call("parse", "(Ljava/lang/String;)Landroid/net/Uri;"))
+    all
+}
+
+// What a text is: a string that has one, or nothing. Nothing has an empty one.
+pub fn jni_text(found: Option<str>) -> str {
+    match found {
+        Option.Some(text) => text.clone(),
+        Option.None => "",
+    }
+}
+
+// The parts of Android that the app uses by name.
+pub fn service_names() -> Vec<str> {
+    let all: Vec<str> = []
+    all.push("clipboard")
+    all.push("connectivity")
+    all.push("display")
+    all.push("power")
+    all.push("keyguard")
+    all.push("batterymanager")
+    all.push("device_policy")
+    all
+}
+
+// Whether the app may do something without asking. Its answer is zero for yes.
+pub fn may(answer: i32) -> bool {
+    answer == 0
+}
+
+// The permissions that are still to be asked for.
+pub fn still_asked(names: Vec<str>, has: Vec<bool>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < names.len() {
+        let allowed = match has.get_cloned(i) {
+            Option.Some(yes) => yes,
+            Option.None => false,
+        }
+        if !allowed { out.push(names[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+// Whether the app may do all of these.
+pub fn has_all(names: Vec<str>, has: Vec<bool>) -> bool {
+    still_asked(names, has).is_empty()
+}
+
+// What the app asks of the activity itself.
+pub fn activity_calls() -> Vec<Call> {
+    let all: Vec<Call> = []
+    all.push(call("handleBack", "(Z)V"))
+    all.push(call("keyboard", "(Z)V"))
+    all.push(call("ask", "([Ljava/lang/String;)V"))
+    all.push(call("getClassLoader", "()Ljava/lang/ClassLoader;"))
+    all.push(call("loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"))
+    all
+}
+
+// Where the libraries of the app are, and the programs that came as such.
+pub fn files_calls() -> Vec<Call> {
+    let all: Vec<Call> = []
+    all.push(call("getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;"))
+    all.push(call("getAssets", "()Landroid/content/res/AssetManager;"))
+    all.push(call("getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;"))
+    all.push(call("getPackageManager", "()Landroid/content/pm/PackageManager;"))
+    all.push(call("checkSelfPermission", "(Ljava/lang/String;)I"))
+    all
+}
+
+// What a question of an agent says among the notifications, and whether it can be allowed there.
+pub fn ask_notice_sig() -> str {
+    "(Landroid/content/Context;JLjava/lang/String;Ljava/lang/String;Z)V"
+}
+
+// What an agent does, among the notifications, and whether somebody took over.
+pub fn work_notice_sig() -> str {
+    "(Landroid/content/Context;Ljava/lang/String;Z)V"
+}
+
+// How the app tells Android that programs run, so that it leaves them alone.
+pub fn keep_calls() -> Vec<Call> {
+    let all: Vec<Call> = []
+    all.push(call("startForegroundService", "(Landroid/content/Intent;)Landroid/content/ComponentName;"))
+    all.push(call("stopService", "(Landroid/content/Intent;)Z"))
+    all.push(call("isIgnoringBatteryOptimizations", "(Ljava/lang/String;)Z"))
+    all.push(call("isAdminActive", "(Landroid/content/ComponentName;)Z"))
+    all.push(call("lockNow", "()V"))
+    all.push(call("isExternalStorageManager", "()Z"))
+    all
+}
+
+// The part of Android that a program of a space can use to look at the screen.
+pub fn hands_field() -> Call {
+    call("self", "Lcom/forresttechnologies/emupilot/Hands;")
+}
+
+// An extra that tells the service why it runs.
+pub fn keep_extra() -> str {
+    "text"
+}
+
+// Whether the files of the package have to be kept for as long as the app runs.
+pub fn assets_are_kept() -> bool {
+    true
+}
+
+// --- Small closed values, so that a record can have them by default ----------------------
+
+pub fn pair_f() -> (f32, f32) {
+    (0.0, 0.0)
+}
+
+pub fn pair_u64() -> (u64, u64) {
+    (0, 0)
+}
+
+pub fn unit_pair() -> (u16, u16) {
+    (0, 0)
+}
+
+pub fn side_pair() -> (u32, u32) {
+    (0, 0)
+}
+
+pub fn place_pair() -> (i32, i32) {
+    (0, 0)
+}
+
+pub fn letter_one() -> (i32, i32) {
+    (1, 1)
+}
+
+pub fn drawn_none() -> (u32, u32, bool) {
+    (u32.MAX, u32.MAX, false)
+}
+
+pub fn room_none() -> ((u16, u16), u64) {
+    ((0, 0), 0)
+}
+
+pub fn wanted_none() -> ((u32, u32), u64) {
+    ((0, 0), 0)
+}
+
+pub fn speed_none() -> (f32, u64) {
+    (0.0, 0)
+}
+
+pub fn usual_given() -> (u16, u16) {
+    (USUAL_ROWS, USUAL_COLUMNS)
+}
+
+pub fn start_window() -> (i32, i32, f32) {
+    (1080, 1920, 2.5)
+}
+
+// One channel of a blend, with the mask of the two that are mixed at once.
+fn blend_channel(under: u32, over: u32, alpha: u64, mask: u32) -> u64 {
+    let below = (under & mask).to_u64()
+    let above = (over & mask).to_u64()
+    ((above * alpha + below * (256u64 - alpha)) >> 8) & mask.to_u64()
+}
+
+// One channel of two colours of a picture, mixed.
+fn mix_part(a: u32, b: u32, weight: u32, mask: u32) -> u32 {
+    let below = (a & mask).to_u64() * (256u64 - weight.to_u64())
+    let above = (b & mask).to_u64() * weight.to_u64()
+    (((below + above) >> 8).to_u32()) & mask
+}
+
+// The middle of the fingers that are there.
+fn fingers_centre(f: [Finger]) -> (f32, f32) {
+    let n = std.num.max(f.len(), 1).to_f32()
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for finger in f {
+        x += finger.x
+        y += finger.y
+    }
+    (x / n, y / n)
+}
+
+// How far two fingers are apart.
+fn fingers_spread(f: [Finger]) -> f32 {
+    if f.len() < 2 { return 1.0 }
+    let (dx, dy) = (f[0].x - f[1].x, f[0].y - f[1].y)
+    std.num.max(std.f32.sqrt(dx * dx + dy * dy), 1.0)
+}
+
+// How far a picture of that size may be moved out of its space.
+fn pan_limit(pan: f32, picture: f32, space: i32) -> f32 {
+    let free = std.num.max((picture - space.to_f32()) / 2.0, 0.0)
+    std.num.clamp(pan, -free, free)
+}
+
+// Whether two points of the screen are close enough to be the same tap.
+fn near_point(a: (f32, f32), b: (f32, f32), dp: f32) -> bool {
+    std.f32.abs(a.0 - b.0) < 24.0 * dp && std.f32.abs(a.1 - b.1) < 24.0 * dp
+}
+
+// The row or column of a terminal below a point.
+fn spot_place(at: f32, from: i32, one: i32, count: u16) -> u64 {
+    let value = std.num.max((at - from.to_f32()) / std.num.max(one, 1).to_f32(), 0.0)
+    std.num.min(value.to_u64(), std.num.max(count, 1).to_u64() - 1)
+}
+
+// How many cells of that size fit into that much room, with a margin on both sides.
+fn fit_count(space: i32, one: i32, margin: i32, least: i32) -> u16 {
+    std.num.clamp((space - 2 * margin) / std.num.max(one, 1), least, 500).to_u16()
+}
+
+// How large a side of a display is, with more room than suits the screen.
+fn more_room(side: u32, room_for: f32) -> u32 {
+    std.num.min((side.to_f32() * room_for).to_u32(), 3840) / 8 * 8
+}
+
+// Adds the keys of a chord backwards, so that they are let go in the other order.
+fn push_reversed(mut out: Vec<Key>, keys: Vec<Key>) {
+    let at = keys.len()
+    while at > 0 {
+        at -= 1
+        out.push(keys[at])
+    }
+}
+
+// Whether a space is the one that is meant, or all of them.
+fn is_meant(name: str, space: Option<str>) -> bool {
+    match space {
+        Option.Some(one) => name == one,
+        Option.None => true,
+    }
+}
+
+// --- Tests -------------------------------------------------------------------------------
+
+fn finger(x: f32, y: f32) -> Finger {
+    Finger { id: 0, x: x, y: y }
+}
+
+// A console whose guest of 800 by 600 is drawn into a space of 400 by 300.
+fn test_console(graphics: bool) -> Console {
+    let facts = Facts { has_display: graphics, absolute: true, size: (800, 600) }
+    let console = Console.new(facts, "Test", Shape { graphics: graphics, matches: false })
+    console.area = Rect.new(0, 0, 400, 300)
+    console
+}
+
+test "boxes keep what is in them" {
+    let r = Rect.new(10, 20, 100, 50)
+    assert r.right() == 110 && r.bottom() == 70
+    assert r.contains(10, 20)
+    assert !r.contains(110, 20)
+    assert r.inset(5) == Rect.new(15, 25, 90, 40)
+    // Never smaller than nothing.
+    assert r.inset(60).w == 0 && r.inset(60).h == 0
+    let other = Rect.new(50, 0, 100, 40)
+    assert r.both(other) == Rect.new(50, 20, 60, 20)
+    assert r.both(Rect.new(200, 200, 10, 10)) == Rect.new(200, 200, 0, 0)
+    // Three columns of 100 are 33, 33 and 34 pixels wide.
+    let columns = Rect.new(0, 0, 100, 10)
+    assert columns.column(0, 3) == Rect.new(0, 0, 33, 10)
+    assert columns.column(1, 3) == Rect.new(33, 0, 33, 10)
+    assert columns.column(2, 3) == Rect.new(66, 0, 34, 10)
+    // A text sits where it is told to.
+    assert Align.Left.left_of(r, 20) == 10
+    assert Align.Center.left_of(r, 20) == 50
+    assert Align.Right.left_of(r, 20) == 90
+}
+
+test "a text is measured and broken into lines" {
+    let fonts = Fonts.there(true, true, false)
+    assert fonts.has_text()
+    assert fonts.which(false) && fonts.which(true)
+    // Five and a half pixels for each pixel of size, as the usual font of the app has it.
+    assert fonts.width("abcd", 10) == 22
+    let lines = fonts.wrap("one two three four", 10, 60)
+    assert lines.len() > 1
+    for line in lines.clone() {
+        assert fonts.width(line, 10) <= 60
+    }
+    assert std.text.join(lines, " ") == "one two three four"
+    // A word that is longer than a line is cut where the line ends.
+    let cut = fonts.wrap("averyveryverylongword", 10, 30)
+    assert cut.len() > 1
+    // What does not fit a box ends in three dots.
+    let (shown, x, y) = text_layout(fonts, "averyverylongword", Rect.new(0, 0, 40, 20), 10, Align.Left)
+    assert shown.ends_with("…")
+    assert x == 0 && y == 15
+    assert paragraph_height(fonts, "a b", 10, 200) == 15
+}
+
+test "pixels blend and a picture fills its box" {
+    assert pixel_of(0x112233) == 0xff332211
+    assert blend_pixels(pixel_of(0x102030), pixel_of(0xffffff), 0) == pixel_of(0x102030)
+    assert blend_pixels(pixel_of(0x102030), pixel_of(0xa0b0c0), 255) == pixel_of(0xa0b0c0)
+    assert blend_pixels(pixel_of(0x000000), pixel_of(0x00ff00), 128) & 0xff00ff == 0
+    assert mix_pixels(0xff0000, 0x0000ff, 128) == 0x7f007f
+    let surface = Surface.new(8, 8)
+    assert surface.stride == 8
+    surface.fill(Rect.new(0, 0, 8, 8), 0x112233)
+    assert surface.pixels[0] == pixel_of(0x112233)
+    // A corner of a picture keeps its colour, and between two there is a mix.
+    let picture: [u32] = [0xff0000, 0x00ff00, 0x0000ff, 0xffffff]
+    surface.picture(picture, 2, 2, Rect.new(0, 0, 8, 8), false)
+    assert surface.pixels[0] == pixel_of(0xff0000)
+    assert surface.pixels[7] == pixel_of(0x00ff00)
+    assert surface.pixels[63] == pixel_of(0xffffff)
+    surface.picture(picture, 2, 2, Rect.new(0, 0, 8, 8), true)
+    assert surface.pixels[0] == pixel_of(0xff0000)
+    assert surface.pixels[3] != pixel_of(0xff0000) && surface.pixels[3] != pixel_of(0x00ff00)
+    // A picture that is not there changes nothing.
+    surface.picture([0u32], 0, 0, Rect.new(0, 0, 8, 8), false)
+}
+
+test "a surface keeps its drawing inside its clip" {
+    let surface = Surface.new(20, 10)
+    let before = surface.clip_to(Rect.new(2, 2, 4, 4))
+    assert before == Rect.new(0, 0, 20, 10)
+    surface.fill(Rect.new(-5, -5, 100, 100), 0x112233)
+    let lit = 0u64
+    for pixel in surface.pixels.clone() {
+        if pixel != 0 { lit += 1 }
+    }
+    assert lit == 16
+    assert surface.pixels[2 * 20 + 2] == pixel_of(0x112233)
+    // Shading changes only what is inside.
+    surface.shade(Rect.new(2, 2, 4, 4), 0xffffff, 255)
+    assert surface.pixels[2 * 20 + 2] == pixel_of(0xffffff)
+    assert surface.pixels[0] == 0
+    // A frame leaves what is inside its line.
+    surface.clip_to(Rect.new(0, 0, 20, 10))
+    surface.frame(Rect.new(0, 0, 10, 10), 0, 1, 0xff0000, 0x0000ff)
+    assert surface.pixels[0] == pixel_of(0xff0000)
+    assert surface.pixels[1 * 20 + 1] == pixel_of(0x0000ff)
+}
+
+test "the zoom of a picture goes fit, then exact, then twice" {
+    let console = test_console(true)
+    assert std.f32.abs(console.exact() - 2.0) < 0.01
+    assert console.zoom_label() == "Fit"
+    console.next_zoom()
+    assert std.f32.abs(console.zoom - 2.0) < 0.01
+    assert console.zoom_label() == "1:1"
+    // Twice as large is not told apart from exact here, so it goes back to fit.
+    console.next_zoom()
+    assert console.zoom == 1.0
+    assert console.zoom_label() == "Fit"
+    // Where exact is one, the next one is twice as large.
+    let other = Console.new(Facts { has_display: true, size: (400, 300) }, "Test", Shape { graphics: true, matches: false })
+    other.area = Rect.new(0, 0, 400, 300)
+    other.next_zoom()
+    assert other.zoom_label() == "200%"
+    other.next_zoom()
+    assert other.zoom == 1.0
+    // A picture that fits is centred in its space.
+    console.area = Rect.new(0, 0, 1000, 1000)
+    assert console.scale() == 1.25
+    let to = console.place()
+    assert to == Rect.new(0, 125, 1000, 750)
+    // One that is larger can be moved, but never further than its edges.
+    console.zoom = 2.0
+    console.pan = (10000.0, -10000.0)
+    let to = console.place()
+    assert to == Rect.new(0, -500, 2000, 1500)
+}
+
+test "a finger taps where it is and a second tap is a double click" {
+    let console = test_console(true)
+    console.place()
+    let done = console.touch(Phase.Down, [finger(100.0, 100.0)], 1000, 1.0)
+    assert done.used
+    // The button goes down and up where the finger was.
+    assert done.pointed == Option.Some((200u64, 200u64))
+    let done = console.touch(Phase.Up, [], 1050, 1.0)
+    assert done.buttons == [1u8, 0u8]
+    // The second tap shortly after goes where the first went, even if the finger is less exact.
+    console.touch(Phase.Down, [finger(110.0, 108.0)], 1100, 1.0)
+    console.touch(Phase.Up, [], 1150, 1.0)
+    assert console.tapped is Option.Some(_)
+    // Both taps left the pointer where the first one put it, which is 200 by 200 of the guest.
+    assert console.pointer == (200.0, 200.0)
+}
+
+test "holding still is the right button, and moving drags from where it began" {
+    let console = test_console(true)
+    console.place()
+    console.touch(Phase.Down, [finger(100.0, 100.0)], 1000, 1.0)
+    let (done, changed) = console.tick(1600, 1.0, console.facts)
+    assert changed
+    assert done.buttons.contains(2u8)
+    assert done.notice == Option.Some("Right click")
+    // After that it is done with this finger.
+    let (_, changed) = console.tick(2000, 1.0, console.facts)
+    assert !changed
+    console.touch(Phase.Up, [], 2100, 1.0)
+    // A finger that moves presses the left button where it went down.
+    let console = test_console(true)
+    console.place()
+    console.touch(Phase.Down, [finger(100.0, 100.0)], 3000, 1.0)
+    let done = console.touch(Phase.Move, [finger(200.0, 200.0)], 3050, 1.0)
+    assert done.buttons.contains(1u8)
+    assert done.pointed is Option.Some(_)
+}
+
+test "two fingers scroll and pinch" {
+    // What does not fit follows the fingers as turns of a wheel.
+    let console = test_console(true)
+    console.place()
+    console.touch(Phase.Down, [finger(100.0, 100.0), finger(200.0, 100.0)], 1000, 1.0)
+    let done = console.touch(Phase.Move, [finger(100.0, 150.0), finger(200.0, 150.0)], 1050, 1.0)
+    assert done.buttons.contains(BTN_WHEEL_UP)
+    // A pinch makes it larger, up to eight times.
+    let console = test_console(true)
+    console.place()
+    console.touch(Phase.Down, [finger(100.0, 100.0), finger(200.0, 100.0)], 1000, 1.0)
+    console.touch(Phase.Move, [finger(50.0, 100.0), finger(250.0, 100.0)], 1050, 1.0)
+    assert console.zoom > 1.0 && console.zoom <= 8.0
+    // A drag on a picture that is larger moves it.
+    let console = test_console(true)
+    console.zoom = 2.0
+    console.place()
+    console.touch(Phase.Down, [finger(100.0, 100.0), finger(200.0, 100.0)], 1000, 1.0)
+    let before = console.pan
+    console.touch(Phase.Move, [finger(100.0, 120.0), finger(200.0, 120.0)], 1050, 1.0)
+    assert console.pan != before
+}
+
+test "the terminal fits its room and grows with a pinch" {
+    let console = Console.new(Facts { fits: true, size: (80, 24) }, "sh", Shape { graphics: false, matches: false })
+    console.area = Rect.new(0, 0, 400, 300)
+    assert console.letter_size(2.0) == 25
+    assert console.cell(2.0) == (15, 33)
+    let room = console.fit_room(2.0)
+    assert room == (8u16, 25u16)
+    let painted = console.paint_geometry(Rect.new(0, 0, 400, 300), 2.0, 1000, console.facts, 0, (0, 0))
+    assert painted.fitted == Option.Some((8u16, 25u16))
+    assert painted.margin == 12
+    assert painted.rows == 8 && painted.columns == 25
+    // A guest that does not fit gets letters that can be read, and a view that moves.
+    let narrow = Console.new(Facts { fits: false, size: (80, 24) }, "sh", Shape { graphics: false, matches: false })
+    narrow.area = Rect.new(0, 0, 200, 300)
+    narrow.given = (24, 80)
+    assert narrow.letter_size(1.0) >= 11
+    // A pinch makes the letters larger.
+    let console = test_console(false)
+    console.touch(Phase.Down, [finger(100.0, 100.0), finger(200.0, 100.0)], 1000, 1.0)
+    console.touch(Phase.Move, [finger(50.0, 100.0), finger(250.0, 100.0)], 1050, 1.0)
+    assert console.letters > 1.0
+}
+
+test "a drag on the terminal goes back through its lines" {
+    let console = Console.new(Facts { fits: true, size: (80, 24) }, "sh", Shape { graphics: false, matches: false })
+    console.area = Rect.new(0, 0, 400, 300)
+    console.given = (24, 80)
+    console.origin = (0, 0)
+    console.letter = (15, 33)
+    console.touch(Phase.Down, [finger(100.0, 100.0)], 1000, 2.0)
+    let done = console.touch(Phase.Move, [finger(100.0, 200.0)], 1050, 2.0)
+    // A hundred pixels is three lines of thirty-three.
+    assert done.turns_up == 3
+    assert console.follows == false
+    // A program that fills the screen gets it as turns of a wheel instead.
+    let console = Console.new(Facts { fits: true, size: (80, 24) }, "sh", Shape { graphics: false, matches: false })
+    console.area = Rect.new(0, 0, 400, 300)
+    console.given = (24, 80)
+    console.letter = (15, 33)
+    console.set_terminal(TerminalMode { clicks: false, full_screen: true, own_arrows: false })
+    console.touch(Phase.Down, [finger(100.0, 100.0)], 1000, 2.0)
+    let done = console.touch(Phase.Move, [finger(100.0, 166.0)], 1050, 2.0)
+    assert done.turns_up == 2
+    // A tap on a terminal that wants clicks chooses there; one that does not asks for the keyboard.
+    let console = Console.new(Facts { fits: true, size: (80, 24) }, "sh", Shape { graphics: false, matches: false })
+    console.area = Rect.new(0, 0, 400, 300)
+    console.given = (24, 80)
+    console.origin = (0, 0)
+    console.letter = (15, 33)
+    console.touch(Phase.Down, [finger(100.0, 100.0)], 1000, 1.0)
+    let done = console.touch(Phase.Up, [], 1050, 1.0)
+    assert done.keyboard
+}
+
+test "keys of a terminal are bytes and keys of a display are keys" {
+    let console = Console.new(Facts { fits: true, size: (80, 24) }, "sh", Shape { graphics: false, matches: false })
+    let done = console.key(Press { down: true, code: 66, ..Press {} }, console.facts, false)
+    assert done.sent == [13]
+    let done = console.key(Press { down: true, code: 0, letter: Option.Some(97), ..Press {} }, console.facts, false)
+    assert done.sent == [97]
+    // Control and shift and C mean the clipboard, not a letter.
+    let done = console.key(Press { down: true, code: 0, letter: Option.Some(99), ctrl: true, shift: true, ..Press {} }, console.facts, false)
+    assert done.copy && done.sent.is_empty()
+    let done = console.key(Press { down: true, code: 0, letter: Option.Some(118), ctrl: true, shift: true, ..Press {} }, console.facts, false)
+    assert done.paste
+    // A key that is not one stays Android's.
+    let done = console.key(Press { down: true, code: 200, ..Press {} }, console.facts, false)
+    assert !done.used
+    // A display that takes letters gets them as they are, with shift.
+    let console = Console.new(Facts { has_display: true, takes_letters: true, size: (800, 600) }, "desk", Shape { graphics: true, matches: false })
+    let done = console.key(Press { down: true, code: 0, letter: Option.Some(97), shift: true, ..Press {} }, console.facts, false)
+    assert done.lettered == [(97u32, true), (97u32, false)]
+    // The shift that a keyboard on the screen would send with the letter has already made it the capital.
+    console.shift = true
+    let done = console.key(Press { down: true, code: 0, letter: Option.Some(97), ..Press {} }, console.facts, false)
+    assert done.lettered == [(65u32, true), (65u32, false)]
+    console.shift = false
+    // A real keyboard is passed on as it is.
+    let done = console.key(Press { down: true, code: 0, scan: 30, ..Press {} }, console.facts, false)
+    assert done.struck == [Key { scancode: 0x1E, extended: false }]
+    // A display without letters turns them into keys.
+    let console = Console.new(Facts { has_display: true, takes_letters: false, size: (800, 600) }, "desk", Shape { graphics: true, matches: false })
+    let done = console.key(Press { down: true, code: 0, letter: Option.Some(98), ..Press {} }, console.facts, false)
+    assert done.struck.len() >= 2
+}
+
+test "a job keeps the end of what it wrote" {
+    let job = Job.start(1, "android", "seq 1000", 100, 0)
+    let many: Vec<u8> = []
+    let i = 0u64
+    while i < 1000 {
+        many.push(65u8)
+        i += 1
+    }
+    let dropped = job.output(many.clone())
+    assert dropped == 900
+    let (ready, lost) = job.take()
+    assert ready == 100 && lost == 900
+    // What was written since the last time is what is searched.
+    job.output([104u8, 105u8])
+    assert job.has_written("hi")
+    assert !job.has_written("ho")
+    assert job.waiting() == (2u64, false)
+    job.finish(0)
+    assert job.waiting() == (2u64, true)
+    // Nothing follows something that was closed.
+    assert job.write([120u8], true) == Result.Ok(())
+    assert job.write([121u8], false) == Result.Err("Its input was closed already.")
+    let job = Job.start(2, "android", "true", 10, 0)
+    job.forget()
+    assert job.heard
+}
+
+test "shells come and go" {
+    let shells = Shells {}
+    let one = shells.open("debian", "sh")
+    let two = shells.work("debian", "ls", 100, 0)
+    assert one == 1 && two == 2
+    shells.open("alpine", "sh")
+    shells.show(Desktop.start(3, 1, "kali", "kali desktop", false))
+    assert shells.names() == ["alpine", "debian", "kali"]
+    // A machine's window and a job that runs both count.
+    assert shells.find(one) is Option.Some(_)
+    assert shells.jobs().len() == 1
+    // A desktop of a space is found by its space.
+    assert shells.desktop_of("kali") is Option.Some(_)
+    assert shells.desktop_of("debian").is_none()
+    // What ended and that nobody heard of stays until it is heard.
+    let job = shells.jobs()[0].clone()
+    shells.jobs[0].finish(0)
+    assert shells.tidy().contains("debian")
+    let _ = job
+    // Stopping a space ends what runs in it.
+    shells.stop(Option.Some("alpine"))
+    assert !shells.names().contains("alpine")
+}
+
+test "a display hands the clipboard on once for each text" {
+    let desktop = Desktop.start(1, 1, "debian", "debian desktop", false)
+    // Without a picture there is nothing to tell.
+    assert !desktop.offer(5)
+    desktop.ready()
+    assert desktop.offer(5)
+    assert !desktop.offer(5)
+    assert desktop.offer(6)
+    // What came from here is not offered back.
+    desktop.knows(6)
+    assert !desktop.offer(6)
+    // A program without a desktop waits longer for its first window than for the next.
+    assert desktop.patience(false) == FIRST_WINDOW_MS
+    assert desktop.patience(true) == NEXT_WINDOW_MS
+    assert desktop.empty_for_long(NEXT_WINDOW_MS + 1, true)
+    assert !desktop.empty_for_long(NEXT_WINDOW_MS - 1, true)
+    desktop.hang_up()
+    assert desktop.is_over && !desktop.view()
+    // The number of a new display is the first one that nobody uses.
+    assert reserve([1u32, 2, 4]) == 3
+    assert reserve(Vec.new()) == 1
+    assert note_names().len() == 4
+    assert TICK_MS == 250 && MOST_ENDED == 32 && USUAL_ROWS == 24 && USUAL_COLUMNS == 80
+}
+
+test "a surface is a stride of a window" {
+    let surface = Surface.new(4, 2)
+    assert surface.pixels.len() == 8
+    surface.fill(Rect.new(1, 0, 2, 1), 0xff0000)
+    assert surface.pixels[1] == pixel_of(0xff0000) && surface.pixels[3] == 0
+    assert Surface.all(surface) == Rect.new(0, 0, 4, 2)
+    assert Painted {} == Painted {}
+    assert CONSOLE_PAPER == 0x0c1018
+    assert MOST_SIDE == 3840
+    assert LONG_PRESS == 500 && DOUBLE_TAP == 350 && SETTLE == 120
+    assert BTN_LEFT == 1 && BTN_RIGHT == 2 && BTN_WHEEL_UP == 8 && BTN_WHEEL_DOWN == 16
+    assert pair_f() == (0.0, 0.0) && pair_u64() == (0u64, 0u64)
+    assert unit_pair() == (0u16, 0u16) && side_pair() == (0u32, 0u32)
+    assert place_pair() == (0i32, 0i32) && letter_one() == (1i32, 1i32)
+    assert drawn_none() == (u32.MAX, u32.MAX, false)
+    assert room_none() == ((0u16, 0u16), 0u64) && wanted_none() == ((0u32, 0u32), 0u64)
+    assert speed_none() == (0.0f32, 0u64)
+    assert usual_given() == (24u16, 80u16)
+    assert start_window() == (1080i32, 1920, 2.5)
+    assert Fonts.none().has_text() == false
+}
+
+test "what the app asks of Java has the signatures that JNI needs" {
+    assert STRING_SIG == "()Ljava/lang/String;"
+    assert NEW_TASK == 0x10000000
+    assert BATTERY_CAPACITY == 4
+    let enter = enter_calls()
+    assert enter.len() == 2
+    assert enter[0].name == "getApplicationContext"
+    assert enter[0].sig == "()Landroid/content/Context;"
+    assert enter[1].sig == "()Ljava/lang/ClassLoader;"
+    assert own_class("Hands") == "com.forresttechnologies.emupilot.Hands"
+    assert service_call().name == "getSystemService"
+    // Every method that the app calls has the signature that its arguments need.
+    assert clipboard_calls().len() == 9
+    assert network_calls().len() == 8
+    assert screen_calls().len() == 4
+    assert about_calls().len() == 3
+    assert launcher_calls().len() == 9
+    assert activity_calls().len() == 5
+    assert files_calls().len() == 5
+    assert keep_calls().len() == 6
+    assert clipboard_calls()[5].name == "getDescription"
+    assert secret_extra_key() == "android.content.extra.IS_SENSITIVE"
+    assert hands_field().sig == "Lcom/forresttechnologies/emupilot/Hands;"
+    assert keep_extra() == "text"
+    assert assets_are_kept()
+    // Names of the network that is used now, without the interface behind an address.
+    assert keep_dns("10.0.0.1")
+    assert !keep_dns("fe80::1%wlan0")
+    // What the device says about itself.
+    assert usable_level(50) == Option.Some(50)
+    assert usable_level(101).is_none()
+    assert transport_names().len() == 5
+    assert build_fields()[2].1 == "RELEASE"
+    assert build_fields()[2].0 == "android/os/Build$$VERSION"
+    assert by_label(["zed", "alpha"]) == ["alpha", "zed"]
+    assert jni_text(Option.Some("x")) == "x"
+    assert jni_text(Option.None) == ""
+    assert may(0) && !may(-1)
+    let names: Vec<str> = ["a", "b"]
+    assert still_asked(names, [true, false]) == ["b"]
+    assert !has_all(names, [false, true])
+    assert has_all(names, [true, true])
+    assert ask_notice_sig() == "(Landroid/content/Context;JLjava/lang/String;Ljava/lang/String;Z)V"
+    assert work_notice_sig() == "(Landroid/content/Context;Ljava/lang/String;Z)V"
+    assert service_names().len() == 7
+    // A name of a method is nothing without its signature.
+    assert call("handleBack", "(Z)V").sig == "(Z)V"
+}
+
+// --- The command line --------------------------------------------------------------------
+
+// What a console says about itself, in one line.
+fn console_line(c: Console) -> str {
+    "${c.name}|${c.graphics}|${c.zoom_label()}|${c.letter_size(2.0)}|${c.is_pad()}|${c.has_news()}"
+}
+
+pub fn ui_cli() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Boxes, letters and pixels.
+    let box = Rect.new(10, 20, 100, 50)
+    std.sys.Stdio.write_out("box=${box.right()}|${box.bottom()}|${box.contains(10, 20)}|${box.inset(5).w}|${box.both(Rect.new(50, 0, 100, 40)).h}|${box.column(1, 3).x}|${Align.left_of(Align.Center, box, 20)}\n")?
+    let fonts = Fonts.there(true, true, false)
+    std.sys.Stdio.write_out("fonts=${fonts.has_text()}|${fonts.which(true)}|${fonts.advance(97, 10)}|${fonts.width("abcd", 10)}|${fonts.wrap("a b c", 10, 12).len()}|${Fonts.none().has_text()}\n")?
+    std.sys.Stdio.write_out("text=${text_layout(fonts, "abcdef", Rect.new(0, 0, 20, 10), 10, Align.Left).0}|${baseline(10, 20)}|${cut_chars("abcd", 2)}|${paragraph_height(fonts, "a b", 10, 100)}\n")?
+    std.sys.Stdio.write_out("pixels=${pixel_of(0x112233)}|${blend_pixels(pixel_of(0x102030), pixel_of(0xffffff), 0) == pixel_of(0x102030)}|${mix_pixels(0xff0000, 0x0000ff, 128)}\n")?
+    let surface = Surface.new(8, 8)
+    surface.fill(Rect.new(0, 0, 8, 8), 0x112233)
+    let before = surface.clip_to(Rect.new(1, 1, 2, 2))
+    surface.round(Rect.new(0, 0, 8, 8), 2, 0x445566)
+    surface.shade(Rect.new(1, 1, 2, 2), 0xffffff, 128)
+    surface.frame(Rect.new(0, 0, 8, 8), 2, 1, 0xffffff, 0x000000)
+    surface.picture([0xff0000u32, 0x00ff00, 0x0000ff, 0xffffff], 2, 2, Rect.new(0, 0, 8, 8), true)
+    std.sys.Stdio.write_out("surface=${Surface.all(surface).w}|${before.w}|${surface.pixels.len()}|${surface.pixels[0]}\n")?
+
+    std.sys.Stdio.write_out("helper=${test_console(true).graphics}\n")?
+
+    // What a guest is, and how large its picture is.
+    let facts = Facts { has_display: true, takes_letters: true, absolute: true, fits: true, alone: false, size: (800, 600), updates: 1, changes: 1 }
+    std.sys.Stdio.write_out("facts=${facts.size.0}|${facts.updates}|${BTN_LEFT}|$BTN_RIGHT|$BTN_WHEEL_UP|$BTN_WHEEL_DOWN|$LONG_PRESS|$DOUBLE_TAP|$SETTLE|$CONSOLE_PAPER\n")?
+
+    // A console of a display: where the picture goes, and what fingers do there.
+    let console = Console.new(facts, "desk", Shape { graphics: true, matches: false })
+    console.area = Rect.new(0, 0, 400, 300)
+    console.place()
+    std.sys.Stdio.write_out("console=${console_line(console)}|${console.area_of().w}|${console.scale()}|${console.exact()}|${console.to_guest((100.0, 100.0)).0}|${console.spot((100.0, 100.0))}\n".clone())?
+    console.next_zoom()
+    console.give_room(1.5)
+    console.watch(true)
+    let taken = console.touch(Phase.Down, [finger(100.0, 100.0)], 1000, 2.0)
+    let moved = console.touch(Phase.Move, [finger(200.0, 200.0)], 1050, 2.0)
+    let two = console.touch(Phase.Down, [finger(100.0, 100.0), finger(200.0, 100.0)], 1100, 2.0)
+    let spun = console.touch(Phase.Move, [finger(100.0, 160.0), finger(200.0, 160.0)], 1150, 2.0)
+    let up = console.touch(Phase.Up, [], 1200, 2.0)
+    std.sys.Stdio.write_out("touch=${taken.buttons.len()}|${moved.pointed.is_some()}|${two.used}|${spun.buttons.len()}|${up.buttons.len()}\n")?
+    console.release()
+    console.touch(Phase.Down, [finger(100.0, 100.0)], 2000, 2.0)
+    let (tick, changed) = console.tick(2600, 2.0, facts)
+    std.sys.Stdio.write_out("tick=$changed|${tick.notice ?? ""}|${console.has_news()}|${console.result.is_some()}\n")?
+    // A key reaches the display with the modifiers that wait for it.
+    let press = Press { down: true, code: 0, letter: Option.Some(97), shift: true, ..Press {} }
+    let keyed = console.key(press, facts, false)
+    std.sys.Stdio.write_out("key=${keyed.lettered.len()}|${keyed.struck.len()}|${keyed.used}|${console.write(66).struck.len()}|${console.press_named("ctrl+alt+delete", facts, false, chord_of("ctrl+alt+delete")).struck.len()}\n")?
+    console.paste("hi")
+    console.set_terminal(TerminalMode { clicks: true, full_screen: false, own_arrows: true })
+    std.sys.Stdio.write_out("mode=${console.wants_clicks()}|${held_modifiers(console, press).shift}|${console.modifiers(true).len()}|${upper_scalar(97)}|${console.cell(2.0).1}|${console.fit_room(2.0).0}\n")?
+
+    // A console of a terminal: its rows and columns, and a drag through its lines.
+    let terminal = Console.new(Facts { fits: true, size: (80, 24) }, "sh", Shape { graphics: false, matches: false })
+    terminal.area = Rect.new(0, 0, 400, 300)
+    terminal.given = (24, 80)
+    terminal.letter = (15, 33)
+    terminal.origin = (0, 0)
+    let painted = terminal.paint_geometry(Rect.new(0, 0, 400, 300), 2.0, 1000, terminal.facts, 0, (3, 30))
+    std.sys.Stdio.write_out("terminal=${painted.rows}|${painted.columns}|${painted.margin}|${painted.origin.1}|${painted.smooth}|${painted.back}|${painted.cursor.0}\n")?
+    terminal.touch(Phase.Down, [finger(100.0, 100.0)], 1000, 2.0)
+    let dragged = terminal.touch(Phase.Move, [finger(100.0, 200.0)], 1050, 2.0)
+    std.sys.Stdio.write_out("drag=${dragged.turns_up}|${dragged.turns_down}|${terminal.choosing}|${painted.fitted.is_some()}\n")?
+    terminal.set_terminal(TerminalMode { clicks: true, full_screen: false, own_arrows: false })
+    terminal.touch(Phase.Down, [finger(100.0, 100.0)], 2000, 2.0)
+    let clicked = terminal.touch(Phase.Up, [], 2050, 2.0)
+    std.sys.Stdio.write_out("clicked=${clicked.chose.is_some()}|${clicked.keyboard}|${clicked.resized.is_some()}|${Painted {}.rows}\n")?
+
+    // Programs of spaces, and what is remembered of them.
+    let shells = Shells {}
+    let one = shells.open("debian", "sh")
+    let two = shells.work("debian", "seq", 100, 0)
+    shells.windows[0].fit(10, 40)
+    std.sys.Stdio.write_out("shell=${one}|$two|${shells.windows[0].given.1}|${shells.jobs().len()}|${shells.names().len()}|${shells.find(one).is_some()}|${shells.desktop_of("x").is_none()}\n")?
+    let job = shells.jobs()[0].clone()
+    let many: Vec<u8> = []
+    let i = 0u64
+    while i < 200 {
+        many.push(65u8)
+        i += 1
+    }
+    let over = job.output(many)
+    let (rest, lost) = job.take()
+    std.sys.Stdio.write_out("job=$over|$rest|$lost|${job.has_written("AA")}|${job.waiting().1}|${job.write([1u8], true) == Result.Ok(())}\n")?
+    job.finish(3)
+    job.forget()
+    job.stop()
+    shells.windows[0].stop()
+    shells.jobs[0].finish(0)
+    std.sys.Stdio.write_out("shells=${shells.tidy().len()}|${shells.stop(Option.None) != ()}|${Shell.start(9, "s", "c").id}|${Shells {}.windows.len()}\n")?
+
+    // Displays of spaces, and the clipboard that they share.
+    let desktop = Desktop.start(1, reserve([1u32, 2]), "debian", "desktop", true)
+    desktop.ready()
+    std.sys.Stdio.write_out("desktop=${desktop.id}|${desktop.number}|${desktop.offer(1)}|${desktop.offer(1)}|${desktop.patience(false)}|${desktop.empty_for_long(1, false)}|${note_names().len()}|$NOTE_BUSY|$NOTE_READY|$NOTE_SPACE|$NOTE_ENV\n")?
+    desktop.knows(1)
+    desktop.watched(false)
+    desktop.view()
+    let windows = Shells {}
+    windows.show(desktop)
+    std.sys.Stdio.write_out("shown=${windows.names().len()}|$TICK_MS|$FIRST_WINDOW_MS|$NEXT_WINDOW_MS|$USUAL_ROWS|$USUAL_COLUMNS|$MOST_ENDED|$MOST_SIDE\n")?
+    windows.desktops[0].hang_up()
+    windows.desktops[0].finish(Option.Some(0))
+
+    // What the app asks of Java.
+    std.sys.Stdio.write_out("java=${enter_calls().len()}|${service_call().name}|${clipboard_calls().len()}|${network_calls().len()}|${screen_calls().len()}|${about_calls().len()}|${launcher_calls().len()}|${activity_calls().len()}|${files_calls().len()}|${keep_calls().len()}\n")?
+    std.sys.Stdio.write_out("java=${own_class("Keep")}|${jni_text(Option.Some("x"))}|${by_label(["b", "a"])[0]}|${usable_level(50) ?? 0}|${keep_dns("x%2")}|${may(0)}|${still_asked(["a"], [false]).len()}|${has_all(["a"], [true])}\n")?
+    std.sys.Stdio.write_out("java=${build_fields().len()}|${transport_names().len()}|$STRING_SIG|$NEW_TASK|$BATTERY_CAPACITY|${secret_extra_key()}|${hands_field().name}|${keep_extra()}|${assets_are_kept()}|${service_names().len()}|${ask_notice_sig()}|${work_notice_sig()}\n")?
+    std.sys.Stdio.write_out("java=${call("handleBack", "(Z)V").sig}|${WindowPane { id: 1, title: "x", program: "XTerm", ..WindowPane {} }.program}\n".clone())?
+
+    // What the small closed values are.
+    std.sys.Stdio.write_out("pairs=${pair_f()}|${pair_u64()}|${unit_pair()}|${side_pair()}|${place_pair()}|${letter_one()}|${drawn_none()}|${room_none()}|${wanted_none()}|${speed_none()}|${usual_given()}|${start_window()}\n")?
+    std.sys.Stdio.write_out("math=${blend_channel(0, 0xffffffff, 255, 0x00ff00ff)}|${mix_part(0xff0000, 0x0000ff, 128, 0x00ff00ff)}|${fingers_centre([finger(1.0, 2.0), finger(3.0, 4.0)])}|${fingers_spread([finger(0.0, 0.0), finger(3.0, 4.0)])}|${pan_limit(100.0, 10.0, 100)}|${near_point((0.0, 0.0), (1.0, 1.0), 1.0)}|${spot_place(10.0, 0, 5, 3)}|${fit_count(100, 10, 5, 2)}|${more_room(641, 1.5)}|${is_meant("a", Option.Some("a"))}\n")?
+    let reversed = Vec.new<Key>()
+    push_reversed(mut reversed, [Key { scancode: 1, extended: false }, Key { scancode: 2, extended: false }])
+    std.sys.Stdio.write_out("pushed=${reversed[0].scancode}|${Finger { id: 1, x: 2.0, y: 3.0 }.x}|${Taken {}.used}|${WindowPane {}.place[0]}|${Phase.Down == Phase.Down}\n")?
+    std.sys.Stdio.write_out("taken=${Facts {}.size.0}|${Phase.Down == Phase.Down}|${console_line(console)}\n")?
+}
