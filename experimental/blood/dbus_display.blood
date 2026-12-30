@@ -1,0 +1,814 @@
+namespace emupilot
+
+// The part of the D-Bus wire protocol that two programs need to talk to each other without a bus, and the parts of
+// QEMU's D-Bus display that decide what goes over it and how pixels are put together.
+
+pub const DBUS_CALL: u8 = 1
+pub const DBUS_RETURN: u8 = 2
+pub const DBUS_ERROR: u8 = 3
+pub const DBUS_SIGNAL: u8 = 4
+pub const DBUS_PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+pub const DISPLAY_CONSOLE: str = "/org/qemu/Display1/Console_0"
+pub const DISPLAY_I_CONSOLE: str = "org.qemu.Display1.Console"
+pub const DISPLAY_I_KEYBOARD: str = "org.qemu.Display1.Keyboard"
+pub const DISPLAY_I_MOUSE: str = "org.qemu.Display1.Mouse"
+pub const DISPLAY_I_LISTENER: str = "org.qemu.Display1.Listener"
+pub const DISPLAY_I_MAP: str = "org.qemu.Display1.Listener.Win32.Map"
+pub const DISPLAY_PATIENCE_NS: u64 = 5000000000
+pub const DISPLAY_MAX_DIMENSION: u64 = 16384
+
+pub const DISPLAY_BUTTON_LEFT: u8 = 1
+pub const DISPLAY_BUTTON_MIDDLE: u8 = 2
+pub const DISPLAY_BUTTON_RIGHT: u8 = 4
+pub const DISPLAY_BUTTON_WHEEL_UP: u8 = 8
+pub const DISPLAY_BUTTON_WHEEL_DOWN: u8 = 16
+pub const DISPLAY_BUTTON_SIDE: u8 = 32
+pub const DISPLAY_BUTTON_EXTRA: u8 = 64
+
+pub const PIXMAN_X8R8G8B8: u32 = 0x2002_0888
+pub const PIXMAN_A8R8G8B8: u32 = 0x2002_8888
+pub const PIXMAN_X8B8G8R8: u32 = 0x2003_0888
+pub const PIXMAN_R5G6B5: u32 = 0x1002_0565
+pub const PIXMAN_X1R5G5B5: u32 = 0x1002_0555
+
+const DBUS_MAX_BODY: u64 = 128 << 20
+const DBUS_MAX_FIELDS: u64 = 64 << 10
+const DBUS_NO_REPLY: u8 = 1
+
+priv fn dbus_align_up(value: u64, to: u64) -> u64 {
+    let rest = value % to
+    if rest == 0 { value } else { value + to - rest }
+}
+
+@derive(Eq)
+pub struct DbusBody {
+    data: Vec<u8> = [],
+}
+
+pub fn DbusBody.into_vec(move b: DbusBody) -> Vec<u8> {
+    b.data
+}
+
+priv fn DbusBody.align(mut b: DbusBody, to: u64) {
+    let next = dbus_align_up(b.data.len(), to)
+    b.data.resize_u8(next, 0)
+}
+
+pub fn DbusBody.u16(mut b: DbusBody, value: u16) {
+    b.align(2)
+    b.data.push_u16_le(value)
+}
+
+pub fn DbusBody.u32(mut b: DbusBody, value: u32) {
+    b.align(4)
+    b.data.push_u32_le(value)
+}
+
+pub fn DbusBody.i32(mut b: DbusBody, value: i32) {
+    b.u32(value.to_u32())
+}
+
+pub fn DbusBody.str(mut b: DbusBody, text: str) {
+    b.u32(text.len().to_u32())
+    b.data.push_str(text)
+    b.data.push_byte(0)
+}
+
+priv fn DbusBody.signature(mut b: DbusBody, text: str) {
+    b.data.push_byte(text.len().to_u8())
+    b.data.push_str(text)
+    b.data.push_byte(0)
+}
+
+pub fn DbusBody.bytes(mut b: DbusBody, bytes: [u8]) {
+    b.u32(bytes.len().to_u32())
+    b.data.push_bytes(bytes)
+}
+
+// The answer to "which properties do you have": at most one, a list of texts.
+pub fn DbusBody.properties(mut b: DbusBody, list: Option<(str, Vec<str>)>) {
+    let slot = dbus_align_up(b.data.len(), 4)
+    b.u32(0u32)
+    b.align(8)
+    let start = b.data.len()
+    if list is .Some(pair) {
+        let (name, texts) = pair
+        b.str(name)
+        b.signature("as")
+        let inner_slot = dbus_align_up(b.data.len(), 4)
+        b.u32(0u32)
+        let inner = b.data.len()
+        for text in texts { b.str(text) }
+        let length = b.data.len() - inner
+        b.data.put_u32_le(inner_slot, length.to_u32())
+    }
+    // The padding in front of the first entry does not count.
+    let length = b.data.len() - start
+    b.data.put_u32_le(slot, length.to_u32())
+}
+
+@derive(Eq)
+pub enum DbusValue {
+    Number(u64),
+    Text(str),
+    // Something nobody here asks for.
+    Other,
+}
+
+@derive(Eq)
+pub struct DbusMessage {
+    kind: u8 = 0,
+    flags: u8 = 0,
+    serial: u32 = 0,
+    // The call this message answers.
+    answers: u32 = 0,
+    path: str = "",
+    interface: str = "",
+    member: str = "",
+    signature: str = "",
+    body: Vec<u8> = [],
+}
+
+pub struct DbusTarget {
+    path: str,
+    interface: str,
+    member: str,
+    signature: str,
+}
+
+pub fn DbusMessage.call(target: DbusTarget, body: DbusBody) -> DbusMessage {
+    DbusMessage {
+        kind: DBUS_CALL,
+        path: target.path.clone(),
+        interface: target.interface.clone(),
+        member: target.member.clone(),
+        signature: target.signature.clone(),
+        body: body.data.clone(),
+    }
+}
+
+// A call whose outcome does not matter.
+pub fn DbusMessage.post(target: DbusTarget, body: DbusBody) -> DbusMessage {
+    let message = DbusMessage.call(target, body)
+    message.flags = DBUS_NO_REPLY
+    message
+}
+
+pub fn DbusMessage.answer(to: DbusMessage, signature: str, body: DbusBody) -> DbusMessage {
+    DbusMessage {
+        kind: DBUS_RETURN,
+        answers: to.serial,
+        signature: signature.clone(),
+        body: body.data.clone(),
+    }
+}
+
+pub fn DbusMessage.wants_reply(message: DbusMessage) -> bool {
+    message.kind == DBUS_CALL && message.flags & DBUS_NO_REPLY == 0
+}
+
+pub fn DbusMessage.args(message: DbusMessage) -> DbusArgs {
+    DbusArgs { data: message.body.view_of() }
+}
+
+priv fn dbus_field(mut b: DbusBody, code: u8, kind: str, text: str) {
+    b.align(8)
+    b.data.push_byte(code)
+    b.signature(kind)
+    if kind == "g" { b.signature(text) } else { b.str(text) }
+}
+
+pub fn DbusMessage.encode(message: DbusMessage) -> Vec<u8> {
+    let out = DbusBody {}
+    out.data.push_byte(108)
+    out.data.push_byte(message.kind)
+    out.data.push_byte(message.flags)
+    out.data.push_byte(1)
+    out.data.push_u32_le(message.body.len().to_u32())
+    out.data.push_u32_le(message.serial)
+    out.data.push_u32_le(0u32)
+    let start = out.data.len()
+    if !message.path.is_empty() { dbus_field(mut out, 1, "o", message.path) }
+    if !message.interface.is_empty() { dbus_field(mut out, 2, "s", message.interface) }
+    if !message.member.is_empty() { dbus_field(mut out, 3, "s", message.member) }
+    if !message.signature.is_empty() { dbus_field(mut out, 8, "g", message.signature) }
+    if message.answers != 0 {
+        out.align(8)
+        out.data.push_byte(5)
+        out.signature("u")
+        out.u32(message.answers)
+    }
+    let length = out.data.len() - start
+    out.data.put_u32_le(12, length.to_u32())
+    out.align(8)
+    out.data.push_bytes(message.body.view_of())
+    out.data
+}
+
+// Reads the next message starting at `offset`, and where the one after it starts.
+pub fn DbusMessage.decode(data: [u8], offset: u64) -> (DbusMessage, u64) fails { std.Malformed } {
+    if offset > data.len() || data.len() - offset < 16 { fail std.Malformed { at: offset } }
+    let fixed = data[offset..offset + 16]
+    let body_length = std.bytes.load_u32_le(fixed, 4).to_u64()
+    let serial = std.bytes.load_u32_le(fixed, 8)
+    let fields_length = std.bytes.load_u32_le(fixed, 12).to_u64()
+    if fixed[0] != 108 || fixed[3] != 1 || body_length > DBUS_MAX_BODY || fields_length > DBUS_MAX_FIELDS {
+        fail std.Malformed { at: offset }
+    }
+    let message = DbusMessage { kind: fixed[1], flags: fixed[2], serial }
+    let fields_start = offset + 16
+    let fields_padded = dbus_align_up(fields_length, 8)
+    if fields_start > data.len() || fields_padded > data.len() - fields_start {
+        fail std.Malformed { at: fields_start }
+    }
+    let fields = data[fields_start..fields_start + fields_length]
+    let args = DbusArgs { data: fields }
+    while args.at < fields_length {
+        args.align(8)
+        let code = args.u8()?
+        let value = args.variant()?
+        match (code, value) {
+            (1, .Text(text)) => message.path = text,
+            (2, .Text(text)) => message.interface = text,
+            (3, .Text(text)) => message.member = text,
+            (5, .Number(number)) => message.answers = number.to_u32(),
+            (8, .Text(text)) => message.signature = text,
+            _ => (),
+        }
+    }
+    let body_start = fields_start + fields_padded
+    if body_start > data.len() || body_length > data.len() - body_start {
+        fail std.Malformed { at: body_start }
+    }
+    let body = Vec.new<u8>()
+    body.push_bytes(data[body_start..body_start + body_length])
+    message.body = move body
+    (message, body_start + body_length)
+}
+
+// Arguments being read.
+@derive(Copy)
+pub struct DbusArgs {
+    data: [u8],
+    at: u64 = 0,
+}
+
+priv fn DbusArgs.align(mut a: DbusArgs, to: u64) {
+    a.at = dbus_align_up(a.at, to)
+}
+
+priv fn DbusArgs.take(mut a: DbusArgs, length: u64) -> [u8] fails { std.Malformed } {
+    if a.at > a.data.len() || length > a.data.len() - a.at { fail std.Malformed { at: a.at } }
+    let part = a.data[a.at..a.at + length]
+    a.at += length
+    part
+}
+
+priv fn DbusArgs.number(mut a: DbusArgs, size: u64) -> u64 fails { std.Malformed } {
+    a.align(size)
+    let raw = a.take(size)?
+    let value: u64 = 0
+    let index: u64 = 0
+    while index < size {
+        value |= raw[index].to_u64() << (8 * index)
+        index += 1
+    }
+    value
+}
+
+priv fn DbusArgs.u8(mut a: DbusArgs) -> u8 fails { std.Malformed } {
+    a.number(1)?.to_u8()
+}
+
+pub fn DbusArgs.u32(mut a: DbusArgs) -> u32 fails { std.Malformed } {
+    a.number(4)?.to_u32()
+}
+
+pub fn DbusArgs.i32(mut a: DbusArgs) -> i32 fails { std.Malformed } {
+    a.u32()?.to_i32()
+}
+
+pub fn DbusArgs.u64(mut a: DbusArgs) -> u64 fails { std.Malformed } {
+    a.number(8)?
+}
+
+pub fn DbusArgs.str(mut a: DbusArgs) -> str fails { std.Malformed } {
+    let length = a.u32()?.to_u64()
+    a.text(length)?
+}
+
+priv fn DbusArgs.text(mut a: DbusArgs, length: u64) -> str fails { std.Malformed } {
+    let text = std.text.from_utf8_lossy(a.take(length)?)
+    let _ = a.take(1)?
+    text
+}
+
+pub fn DbusArgs.bytes(mut a: DbusArgs) -> [u8] fails { std.Malformed } {
+    let length = a.u32()?.to_u64()
+    a.take(length)?
+}
+
+priv fn DbusArgs.variant(mut a: DbusArgs) -> DbusValue fails { std.Malformed } {
+    let length = a.u8()?.to_u64()
+    let signature = a.text(length)?
+    let cursor = DbusSignature { text: move signature }
+    a.value(mut cursor, 0)?
+}
+
+priv fn DbusArgs.value(mut a: DbusArgs, mut signature: DbusSignature, depth: u64)
+    -> DbusValue fails { std.Malformed } {
+    let kind = signature.next() ?? { fail std.Malformed { at: signature.at } }
+    if kind >= 128 || depth >= 16 { fail std.Malformed { at: signature.at } }
+    match kind {
+        121 => DbusValue.Number(a.number(1)?),
+        110 | 113 => DbusValue.Number(a.number(2)?),
+        98 | 105 | 117 | 104 => DbusValue.Number(a.number(4)?),
+        120 | 116 | 100 => DbusValue.Number(a.number(8)?),
+        115 | 111 => DbusValue.Text(a.str()?),
+        103 => {
+            let length = a.u8()?.to_u64()
+            DbusValue.Text(a.text(length)?)
+        },
+        118 => {
+            let length = a.u8()?.to_u64()
+            let inner = a.text(length)?
+            let nested = DbusSignature { text: move inner }
+            a.value(mut nested, depth + 1)?
+        },
+        97 => {
+            let length = a.u32()?.to_u64()
+            let next = signature.peek() ?? 0u8
+            let align_to = if next == 120 || next == 116 || next == 100 || next == 40 || next == 123 {
+                8
+            } else if next == 110 || next == 113 {
+                2
+            } else if next == 121 || next == 103 || next == 118 {
+                1
+            } else {
+                4
+            }
+            a.align(align_to)
+            let _ = a.take(length)?
+            signature.skip_type()?
+            DbusValue.Other
+        },
+        40 | 123 => {
+            a.align(8)
+            while signature.peek() is .Some(byte) && byte != 41 && byte != 125 {
+                let _ = a.value(mut signature, depth + 1)?
+            }
+            if signature.next() is .None { fail std.Malformed { at: signature.at } }
+            DbusValue.Other
+        },
+        _ => fail std.Malformed { at: signature.at },
+    }
+}
+
+// The entries of a dictionary from names to values, as in every message about properties.
+pub fn DbusArgs.properties(mut a: DbusArgs) -> Vec<(str, DbusValue)> fails { std.Malformed } {
+    let length = a.u32()?.to_u64()
+    a.align(8)
+    if a.at > a.data.len() || length > a.data.len() - a.at { fail std.Malformed { at: a.at } }
+    let end = a.at + length
+    let list = Vec.new<(str, DbusValue)>()
+    while a.at < end {
+        a.align(8)
+        let name = a.str()?
+        let value = a.variant()?
+        list.push((name, value))
+    }
+    list
+}
+
+struct DbusSignature {
+    text: str,
+    at: u64 = 0,
+}
+
+priv fn DbusSignature.peek(signature: DbusSignature) -> Option<u8> {
+    if signature.at < signature.text.len() { .Some(signature.text.byte(signature.at)) } else { .None }
+}
+
+priv fn DbusSignature.next(mut signature: DbusSignature) -> Option<u8> {
+    if signature.at >= signature.text.len() { return .None }
+    let byte = signature.text.byte(signature.at)
+    signature.at += 1
+    .Some(byte)
+}
+
+priv fn DbusSignature.skip_type(mut signature: DbusSignature) fails { std.Malformed } {
+    let depth: i64 = 0
+    while signature.at < signature.text.len() {
+        let byte = signature.text.byte(signature.at)
+        signature.at += 1
+        if byte == 40 || byte == 123 {
+            depth += 1
+        } else if byte == 41 || byte == 125 {
+            depth -= 1
+        } else if byte == 97 {
+            continue
+        }
+        if depth == 0 { return }
+    }
+    fail std.Malformed { at: signature.at }
+}
+
+// Fixed-size little-endian D-Bus input calls differ only in serial and payload.
+pub struct DbusInputCall {
+    template: Vec<u8>,
+    count: u64,
+}
+
+pub fn dbus_input_call(interface: str, member: str, signature: str) -> DbusInputCall fails { std.Malformed } {
+    let count = signature.len()
+    let index: u64 = 0
+    while index < count {
+        let byte = signature.byte(index)
+        if byte != 117 && byte != 105 { fail std.Malformed { at: index } }
+        index += 1
+    }
+    let body = DbusBody {}
+    let part: u64 = 0
+    while part < count {
+        body.u32(0u32)
+        part += 1
+    }
+    let message = DbusMessage.post(DbusTarget { path: DISPLAY_CONSOLE, interface: interface.clone(), member: member.clone(), signature: signature.clone() }, body)
+    DbusInputCall { template: message.encode(), count }
+}
+
+pub fn DbusInputCall.encode(call: DbusInputCall, serial: u32, values: [u32]) -> Vec<u8> fails { std.Malformed } {
+    if values.len() != call.count { fail std.Malformed { at: 0 } }
+    let bytes = call.template.clone()
+    bytes.put_u32_le(8, serial)
+    let start = bytes.len() - 4 * call.count
+    let index: u64 = 0
+    while index < call.count {
+        bytes.put_u32_le(start + 4 * index, values[index])
+        index += 1
+    }
+    bytes
+}
+
+// How a pixel is put together, from the codes of the Pixman library.
+@derive(Copy, Eq)
+pub struct PixelFormat {
+    bytes: u64,
+    red_shift: u32,
+    red_width: u32,
+    green_shift: u32,
+    green_width: u32,
+    blue_shift: u32,
+    blue_width: u32,
+}
+
+pub fn PixelFormat.parse(code: u32) -> PixelFormat fails { std.Malformed } {
+    let bits = code >> 24
+    let red_width = (code >> 8) & 15
+    let green_width = (code >> 4) & 15
+    let blue_width = code & 15
+    if !(bits == 16 || bits == 24 || bits == 32) || red_width < 1 || red_width > 8 ||
+        green_width < 1 || green_width > 8 || blue_width < 1 || blue_width > 8 ||
+        red_width + green_width + blue_width > bits {
+        fail std.Malformed { at: code.to_u64() }
+    }
+    let red = 0u32
+    let green = 0u32
+    let blue = 0u32
+    match (code >> 16) & 255 {
+        // Named from the top bit down: ARGB, ABGR, BGRA and RGBA.
+        2 => {
+            red = green_width + blue_width
+            green = blue_width
+            blue = 0
+        },
+        3 => {
+            red = 0
+            green = red_width
+            blue = red_width + green_width
+        },
+        8 => {
+            red = bits - blue_width - green_width - red_width
+            green = bits - blue_width - green_width
+            blue = bits - blue_width
+        },
+        9 => {
+            red = bits - red_width
+            green = bits - red_width - green_width
+            blue = bits - red_width - green_width - blue_width
+        },
+        _ => fail std.Malformed { at: code.to_u64() },
+    }
+    PixelFormat {
+        bytes: (bits / 8).to_u64(),
+        red_shift: red,
+        red_width,
+        green_shift: green,
+        green_width,
+        blue_shift: blue,
+        blue_width,
+    }
+}
+
+pub fn PixelFormat.is_ours(f: PixelFormat) -> bool {
+    f.bytes == 4 && f.red_shift == 16 && f.red_width == 8 && f.green_shift == 8 && f.green_width == 8 &&
+        f.blue_shift == 0 && f.blue_width == 8
+}
+
+pub fn PixelFormat.is_swapped(f: PixelFormat) -> bool {
+    f.bytes == 4 && f.red_shift == 0 && f.red_width == 8 && f.green_shift == 8 && f.green_width == 8 &&
+        f.blue_shift == 16 && f.blue_width == 8
+}
+
+priv fn pixel_channel(pixel: u32, shift: u32, width: u32) -> u32 {
+    let most = (1u32 << width) - 1
+    ((pixel >> shift) & most) * 255 / most
+}
+
+pub fn PixelFormat.convert(f: PixelFormat, pixel: u32) -> u32 {
+    let red = pixel_channel(pixel, f.red_shift, f.red_width)
+    let green = pixel_channel(pixel, f.green_shift, f.green_width)
+    let blue = pixel_channel(pixel, f.blue_shift, f.blue_width)
+    (red << 16) | (green << 8) | blue
+}
+
+// Pixels of a rectangular change in rows of `stride` bytes, as 0x00RRGGBB values.
+pub fn PixelFormat.convert_rows(f: PixelFormat, bytes: [u8], stride: u64, width: u64, height: u64)
+    -> Vec<u32> fails { std.Malformed } {
+    if width == 0 || height == 0 { return Vec.new<u32>() }
+    let row_length = width * f.bytes
+    if stride < row_length || bytes.len() < (height - 1) * stride + row_length {
+        fail std.Malformed { at: bytes.len() }
+    }
+    let out = Vec.new<u32>()
+    let rgb565 = f.bytes == 2 && f.red_shift == 11 && f.red_width == 5 && f.green_shift == 5 &&
+        f.green_width == 6 && f.blue_shift == 0 && f.blue_width == 5
+    let y: u64 = 0
+    while y < height {
+        let row = y * stride
+        let x: u64 = 0
+        while x < width {
+            let at = row + x * f.bytes
+            let pixel: u32 = 0
+            if f.is_ours() {
+                pixel = std.bytes.load_u32_le(bytes, at)
+            } else if f.is_swapped() {
+                pixel = std.bytes.load_u32_be(bytes, at) >> 8
+            } else if rgb565 {
+                let raw = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)
+                let red = (raw >> 11) * 255 / 31
+                let green = ((raw >> 5) & 63) * 255 / 63
+                let blue = (raw & 31) * 255 / 31
+                pixel = (red << 16) | (green << 8) | blue
+            } else {
+                let value: u32 = 0
+                let index: u64 = 0
+                while index < f.bytes {
+                    value |= bytes[at + index].to_u32() << (8 * index).to_u32()
+                    index += 1
+                }
+                pixel = f.convert(value)
+            }
+            out.push(pixel)
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct DisplayArea {
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+}
+
+pub fn display_check_size(width: u64, height: u64) -> Result<(), str> {
+    if width >= 1 && width <= DISPLAY_MAX_DIMENSION && height >= 1 && height <= DISPLAY_MAX_DIMENSION {
+        .Ok(())
+    } else {
+        .Err("the guest display has an impossible size")
+    }
+}
+
+// The part of a change that is on the screen, which may just have become smaller.
+pub fn display_clip(area: DisplayArea, width: u64, height: u64) -> Option<DisplayArea> {
+    if area.x > width || area.y > height { return .None }
+    let w = std.num.min(width - area.x, area.w)
+    let h = std.num.min(height - area.y, area.h)
+    if w > 0 && h > 0 { .Some(DisplayArea { x: area.x, y: area.y, w, h }) } else { .None }
+}
+
+test "messages survive the wire" {
+    let body = DbusBody {}
+    body.u16(7)
+    body.i32(-3)
+    body.str("héllo")
+    body.bytes([1, 2, 3])
+    body.u32(9)
+    let sent = DbusMessage.call(DbusTarget { path: "/a/b", interface: "org.x.Y", member: "Do", signature: "qisayu" }, body)
+    sent.serial = 5
+    let wire = sent.encode()
+    let answer = DbusMessage.answer(sent, "", DbusBody {})
+    answer.serial = 6
+    wire.push_bytes(answer.encode())
+    let (got, next) = DbusMessage.decode(wire.view_of(), 0)?
+    assert got.kind == DBUS_CALL && got.serial == 5 && got.path == "/a/b" && got.member == "Do"
+    assert got.interface == "org.x.Y" && got.signature == "qisayu"
+    assert got.wants_reply()
+    let args = got.args()
+    assert args.number(2)? == 7
+    assert args.i32()? == -3
+    assert args.str()? == "héllo"
+    assert args.bytes()? == [1, 2, 3]
+    assert args.u32()? == 9
+    assert (try args.u32()).is_err()
+    let wide = DbusArgs { data: [1u8, 0, 0, 0, 0, 0, 0, 0] }
+    assert wide.u64()? == 1
+    let (reply, after) = DbusMessage.decode(wire.view_of(), next)?
+    assert reply.kind == DBUS_RETURN && reply.answers == 5 && reply.path.is_empty() && reply.body.is_empty()
+    assert after == wire.len()
+}
+
+test "property lists" {
+    let body = DbusBody {}
+    let texts: Vec<str> = ["one", "three"]
+    body.properties(.Some(("Interfaces", texts)))
+    let m = DbusMessage { body: body.into_vec() }
+    let args = m.args()
+    let listed = args.properties()?
+    assert listed.len() == 1 && listed[0].0 == "Interfaces" && listed[0].1 == DbusValue.Other
+    let body = DbusBody {}
+    body.properties(.None)
+    let none = DbusMessage { body: body.into_vec() }
+    let empty_args = none.args()
+    assert empty_args.properties()?.is_empty()
+
+    // a{sv} with a boolean, a nested variant, an array of structures and a text behind it.
+    let body = DbusBody {}
+    body.u32(0u32)
+    body.align(8)
+    body.str("Flag")
+    body.signature("b")
+    body.u32(1u32)
+    body.align(8)
+    body.str("Nested")
+    body.signature("v")
+    body.signature("u")
+    body.u32(42u32)
+    body.align(8)
+    body.str("List")
+    body.signature("a(ii)")
+    body.u32(16u32)
+    body.align(8)
+    body.i32(1)
+    body.i32(2)
+    body.i32(3)
+    body.i32(4)
+    body.align(8)
+    body.str("Name")
+    body.signature("s")
+    body.str("VGA")
+    let length = body.data.len() - 8
+    body.data.put_u32_le(0, length.to_u32())
+    let m = DbusMessage { body: body.into_vec() }
+    let args = m.args()
+    let parsed = args.properties()?
+    assert parsed.len() == 4
+    assert parsed[0].0 == "Flag" && parsed[0].1 == DbusValue.Number(1)
+    assert parsed[1].0 == "Nested" && parsed[1].1 == DbusValue.Number(42)
+    assert parsed[2].0 == "List" && parsed[2].1 == DbusValue.Other
+    assert parsed[3].0 == "Name" && parsed[3].1 == DbusValue.Text("VGA")
+}
+
+test "damaged messages are refused" {
+    let body = DbusBody {}
+    body.str("text")
+    let good = DbusMessage.call(DbusTarget { path: "/a", interface: "b.c", member: "D", signature: "s" }, body)
+    good.serial = 1
+    let encoded = good.encode()
+    assert (try DbusMessage.decode(encoded.view_of()[0..encoded.len() - 1], 0)).is_err()
+    let long = encoded.clone()
+    long.put_u32_le(4, 4294967295u32)
+    assert (try DbusMessage.decode(long.view_of(), 0)).is_err()
+    let lies_body = DbusBody {}
+    lies_body.u32(500u32)
+    let lies = DbusMessage { body: lies_body.into_vec() }
+    let string_args = lies.args()
+    assert (try string_args.str()).is_err()
+    let property_args = lies.args()
+    assert (try property_args.properties()).is_err()
+    let byte_args = lies.args()
+    assert (try byte_args.bytes()).is_err()
+}
+
+test "input matches dbus encoder" {
+    let serial = 0x1234_5678u32
+    let keys = dbus_input_call(DISPLAY_I_KEYBOARD, "Press", "u")?
+    let reference_body = DbusBody {}
+    reference_body.u32(193u32)
+    let reference = DbusMessage.post(DbusTarget { path: DISPLAY_CONSOLE, interface: DISPLAY_I_KEYBOARD, member: "Press", signature: "u" }, reference_body)
+    reference.serial = serial
+    assert keys.encode(serial, [193u32])? == reference.encode()
+    let releases = dbus_input_call(DISPLAY_I_KEYBOARD, "Release", "u")?
+    let release_body = DbusBody {}
+    release_body.u32(193u32)
+    let release = DbusMessage.post(DbusTarget { path: DISPLAY_CONSOLE, interface: DISPLAY_I_KEYBOARD, member: "Release", signature: "u" }, release_body)
+    release.serial = serial
+    assert releases.encode(serial, [193u32])? == release.encode()
+
+    let pressed = dbus_input_call(DISPLAY_I_MOUSE, "Press", "u")?
+    let press_body = DbusBody {}
+    press_body.u32(193u32)
+    let press = DbusMessage.post(DbusTarget { path: DISPLAY_CONSOLE, interface: DISPLAY_I_MOUSE, member: "Press", signature: "u" }, press_body)
+    press.serial = serial
+    assert pressed.encode(serial, [193u32])? == press.encode()
+    let released = dbus_input_call(DISPLAY_I_MOUSE, "Release", "u")?
+    let released_body = DbusBody {}
+    released_body.u32(193u32)
+    let released_msg = DbusMessage.post(DbusTarget { path: DISPLAY_CONSOLE, interface: DISPLAY_I_MOUSE, member: "Release", signature: "u" }, released_body)
+    released_msg.serial = serial
+    assert released.encode(serial, [193u32])? == released_msg.encode()
+
+    let position = dbus_input_call(DISPLAY_I_MOUSE, "SetAbsPosition", "uu")?
+    let position_body = DbusBody {}
+    position_body.u32(300u32)
+    position_body.u32(451u32)
+    let position_msg = DbusMessage.post(DbusTarget { path: DISPLAY_CONSOLE, interface: DISPLAY_I_MOUSE, member: "SetAbsPosition", signature: "uu" }, position_body)
+    position_msg.serial = serial
+    assert position.encode(serial, [300u32, 451u32])? == position_msg.encode()
+
+    let motion = dbus_input_call(DISPLAY_I_MOUSE, "RelMotion", "ii")?
+    let motion_body = DbusBody {}
+    motion_body.i32(-1)
+    motion_body.i32(28)
+    let motion_msg = DbusMessage.post(DbusTarget { path: DISPLAY_CONSOLE, interface: DISPLAY_I_MOUSE, member: "RelMotion", signature: "ii" }, motion_body)
+    motion_msg.serial = serial
+    assert motion.encode(serial, [4294967295u32, 28u32])? == motion_msg.encode()
+    assert (try dbus_input_call(DISPLAY_I_MOUSE, "Bad", "uz")).is_err()
+}
+
+test "pixel formats convert and rows match the scalar conversion" {
+    let ours = PixelFormat.parse(PIXMAN_X8R8G8B8)?
+    assert ours.is_ours() && !ours.is_swapped()
+    assert PixelFormat.parse(PIXMAN_A8R8G8B8)?.is_ours()
+    assert PixelFormat.parse(PIXMAN_X8B8G8R8)?.is_swapped()
+    let color = PixelFormat.parse(PIXMAN_X8B8G8R8)?.convert(0x0011_2233)
+    assert color == 0x33_2211
+    let blue = PixelFormat.parse(0x2008_0888)?
+    assert blue.convert(0x1122_3344) == 0x33_2211
+    let blue9 = PixelFormat.parse(0x2009_0888)?
+    assert blue9.convert(0x1122_3344) == 0x11_2233
+    let rgb565 = PixelFormat.parse(PIXMAN_R5G6B5)?
+    assert rgb565.convert(0xF81F) == 0xFF_00FF
+    let rgb555 = PixelFormat.parse(PIXMAN_X1R5G5B5)?
+    assert rgb555.convert(0x7C00) == 0xFF_0000
+    assert (try PixelFormat.parse(0x0801_0000)).is_err()
+    assert (try PixelFormat.parse(0)).is_err()
+
+    for code in [PIXMAN_R5G6B5, PIXMAN_X8B8G8R8] {
+        let format = PixelFormat.parse(code)?
+        let width: u64 = 256
+        let height: u64 = 256
+        let stride = width * format.bytes + 3
+        let bytes = Vec.filled<u8>(stride * height, 0)
+        let expected = Vec.new<u32>()
+        let n: u64 = 0
+        while n <= 65535 {
+            let pixel = if format.bytes == 2 { n.to_u32() } else { n.to_u32() | ((n.to_u32() ^ 0xffffffffu32) << 16) }
+            let start = n / 256 * stride + n % 256 * format.bytes
+            let index: u64 = 0
+            while index < format.bytes {
+                bytes[start + index] = ((pixel >> (8 * index.to_u32())) & 255).to_u8()
+                index += 1
+            }
+            expected.push(format.convert(pixel))
+            n += 1
+        }
+        let converted = format.convert_rows(bytes.view_of(), stride, width, height)?
+        assert converted == expected
+        assert (try format.convert_rows(bytes.view_of(), stride - 4, width, height)).is_err()
+    }
+}
+
+test "display sizes and clipped changes" {
+    assert display_check_size(1, 1).is_ok()
+    assert display_check_size(16384, 16384).is_ok()
+    assert display_check_size(0, 1).is_err()
+    assert display_check_size(16385, 1).is_err()
+    let clipped = display_clip(DisplayArea { x: 2, y: 2, w: 10, h: 10 }, 5, 4)
+    assert clipped is .Some(area) && area.x == 2 && area.y == 2 && area.w == 3 && area.h == 2
+    assert display_clip(DisplayArea { x: 5, y: 0, w: 1, h: 1 }, 5, 5).is_none()
+    assert display_clip(DisplayArea { x: 0, y: 0, w: 0, h: 1 }, 5, 5).is_none()
+    assert DISPLAY_BUTTON_LEFT | DISPLAY_BUTTON_MIDDLE | DISPLAY_BUTTON_RIGHT == 7
+    assert DISPLAY_BUTTON_WHEEL_UP == 8 && DISPLAY_BUTTON_WHEEL_DOWN == 16
+    assert DISPLAY_BUTTON_SIDE == 32 && DISPLAY_BUTTON_EXTRA == 64
+    assert DBUS_ERROR == 3 && DBUS_SIGNAL == 4 && DBUS_PROPERTIES == "org.freedesktop.DBus.Properties"
+    assert DISPLAY_I_CONSOLE == "org.qemu.Display1.Console"
+    assert DISPLAY_I_LISTENER == "org.qemu.Display1.Listener"
+    assert DISPLAY_I_MAP == "org.qemu.Display1.Listener.Win32.Map"
+    assert DISPLAY_PATIENCE_NS == 5000000000
+}

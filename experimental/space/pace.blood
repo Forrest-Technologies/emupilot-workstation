@@ -1,0 +1,328 @@
+namespace space
+
+// Keeps programs on the same processor as the one that follows them, for as long as that is faster.
+// Mirrors crates/space/src/pace.rs: the processor sets of bits the way the kernel writes them, which
+// ones join the tracer, and the duty cycle bookkeeping around the moments. The kernel calls themselves
+// (affinity, the alarm and the signal) are the work of Linux systems.
+
+// How long a moment is, in microseconds.
+pub const TICK: i64 = 2000
+
+// After so many of them, the scheduler gets the chance to choose another processor.
+pub const TERM: u64 = 64
+
+// A set of processors, as the kernel hands it out: sixteen words of eight bytes each.
+@derive(Eq)
+pub struct Cpus {
+    bits: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+}
+
+// Whether a processor is in the set.
+pub fn has(cpus: Cpus, cpu: u64) -> bool {
+    if cpu >= 1024 { return false }
+    ((cpus.bits[cpu / 64] >> (cpu % 64)) & 1) == 1
+}
+
+// The set of one processor.
+pub fn one(cpu: u64) -> Cpus {
+    let cpus = Cpus {}
+    if cpu < 1024 {
+        cpus.bits[cpu / 64] = 1u64 << (cpu % 64)
+    }
+    cpus
+}
+
+// Two sets over one another.
+pub fn merge(first: Cpus, second: Cpus) -> Cpus {
+    let out = Cpus {}
+    for i in 0..16 {
+        out.bits[i] = first.bits[i] | second.bits[i]
+    }
+    out
+}
+
+// The processors in the set, in order.
+pub fn members(cpus: Cpus) -> Vec<u64> {
+    let all = Vec.new<u64>()
+    let at: u64 = 0
+    while at < 1024 {
+        if has(cpus, at) {
+            all.push(at)
+        }
+        at += 1
+    }
+    all
+}
+
+// Phones have slow processors next to fast ones. Whoever says nothing about its speed counts as
+// midrange, as the kernel does; those that come to seven tenths of the fastest join the tracer.
+pub fn fast(all: Cpus, speed: u64 -> Option<i64>) -> Cpus {
+    let good = Cpus {}
+    let at: u64 = 0
+    let most: i64 = 0
+    while at < 1024 {
+        if has(all, at) {
+            let found = match speed(at) {
+                .Some(value) => value,
+                .None => 1024,
+            }
+            if found > most {
+                most = found
+            }
+        }
+        at += 1
+    }
+    at = 0
+    while at < 1024 {
+        if has(all, at) {
+            let found = match speed(at) {
+                .Some(value) => value,
+                .None => 1024,
+            }
+            if found * 10 >= most * 7 {
+                good.bits[at / 64] = good.bits[at / 64] | (1u64 << (at % 64))
+            }
+        }
+        at += 1
+    }
+    good
+}
+
+// Who is on this processor, and when they made their last call, and those that chose their
+// processors themselves.
+pub struct Pace {
+    all: Cpus = Cpus {},
+    good: Cpus = Cpus {},
+    here: Option<u64> = .None,
+    guests: Map<i64, u64>,
+    chosen: Map<i64, Cpus>,
+    now: u64 = 0,
+    ticking: bool = false,
+}
+
+pub fn Pace.of(all: Cpus, good: Cpus) -> Pace {
+    Pace {
+        all: all.clone(),
+        good: good.clone(),
+        here: .None,
+        guests: Map.new<i64, u64>(),
+        chosen: Map.new<i64, Cpus>(),
+        now: 0,
+        ticking: false,
+    }
+}
+
+// Settles on a processor, if there is a choice: the one that the tracer is on, or a good one.
+pub fn pick(all: Cpus, good: Cpus, here: u64) -> Option<u64> {
+    if members(all).len() < 2 { return .None }
+    if has(good, here) { return .Some(here) }
+    for cpu in members(good) {
+        return .Some(cpu)
+    }
+    .None
+}
+
+// A thread has stopped for a system call and is about to go on. The caller offers where the tracer
+// is sitting, or nothing when there was nothing to settle on.
+pub fn Pace.event(mut pace: Pace, thread: i64, seat: Option<u64>) -> bool {
+    // One that is here already only refreshes when it last spoke.
+    if pace.guests.contains(thread) {
+        pace.guests.insert(thread, pace.now)
+        return true
+    }
+    if pace.chosen.contains(thread) { return false }
+    match seat {
+        .Some(cpu) => {
+            pace.here = .Some(cpu)
+            pace.guests.insert(thread, pace.now)
+            pace.ticking = true
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn Pace.born(mut pace: Pace, parent: i64, child: i64) {
+    // The kernel lets them inherit where they may run.
+    if pace.guests.contains(parent) {
+        pace.guests.insert(child, pace.now)
+        return
+    }
+    let inherited: Cpus = match pace.chosen.get_view(parent) {
+        .Some(mask) => mask.to_owned(),
+        .None => return,
+    }
+    pace.chosen.insert(child, inherited)
+}
+
+pub fn Pace.gone(mut pace: Pace, thread: i64) {
+    let _ = pace.guests.remove(thread)
+    let _ = pace.chosen.remove(thread)
+}
+
+// Another moment is over. Guests that have not spoken since the last one go back to every
+// processor, and every sixty fourth moment lets everybody go.
+pub fn Pace.tick(mut pace: Pace) {
+    let leaves = pace.now % TERM == 0
+    let doomed = Vec.new<i64>()
+    for thread in pace.guests.keys_view() {
+        let last = pace.guests.get(thread) ?? 0
+        if !(last == pace.now && !leaves) {
+            doomed.push(thread)
+        }
+    }
+    for thread in doomed {
+        let _ = pace.guests.remove(thread)
+    }
+    pace.now = if pace.now == 4294967295 { 0 } else { pace.now + 1 }
+    if pace.guests.is_empty() {
+        pace.here = .None
+        pace.ticking = false
+    }
+}
+
+// What a thread should be told about where it can run, if that is not what the kernel says.
+pub fn Pace.allowed(pace: Pace, thread: i64) -> Option<Cpus> {
+    if pace.guests.contains(thread) { .Some(pace.all.clone()) } else { .None }
+}
+
+// A thread chooses for itself.
+pub fn Pace.choose(mut pace: Pace, thread: i64, cpus: [u8]) {
+    let bits: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let part: u64 = 0
+    let at: u64 = 0
+    while at + 8 <= cpus.len() && part < 16 {
+        let value: u64 = 0
+        let i: u64 = 0
+        while i < 8 {
+            value = value | (cpus[at + i].to_u64() << (i * 8))
+            i += 1
+        }
+        bits[part] = value
+        part += 1
+        at += 8
+    }
+    let _ = pace.guests.remove(thread)
+    pace.chosen.insert(thread, Cpus { bits: bits })
+}
+
+// The processors of a list, in order, as words with commas.
+pub fn listed(ordered: Vec<u64>) -> str {
+    let words = Vec.new<str>()
+    for cpu in ordered {
+        words.push("$cpu")
+    }
+    std.text.join(words, ",")
+}
+
+// With one word, `--pace 3` reads the set of one processor. Without one, it shows what the pacer
+// does on a device with two kinds of processors.
+pub fn pace_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match word {
+        .Some(given) => {
+            let asked: Option<u64> = try { std.num.parse_u64(std.text.trim(given))? }
+            match asked {
+                .Some(cpu) => {
+                    let mask = one(cpu)
+                    let inside = has(mask, cpu)
+                    std.sys.Stdio.write_out("pace:cpu=$cpu one=${listed(members(mask))} inside=$inside\n")?
+                }
+                .None => { std.sys.Stdio.write_out("pace:invalid\n")? }
+            }
+        }
+        .None => {
+            // Two kinds of processors, as on a phone: four small, three large, one large off duty.
+            let phones: [u64; 16] = [239, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            let all = Cpus { bits: phones }
+            let speeds: [i64; 8] = [250, 250, 250, 250, 800, 800, 800, 1024]
+            let good = fast(all, |cpu| .Some(speeds[cpu]))
+            let quick = listed(members(good))
+            let settled = pick(all, good, 2)
+            let seat: u64 = match settled {
+                .Some(cpu) => cpu,
+                .None => 1024,
+            }
+            let pace = Pace.of(all, good)
+            pace.event(4017, .Some(5))
+            let invited: bool = match pace.allowed(4017) {
+                .Some(mask) => has(mask, 0) && has(mask, 1),
+                .None => false,
+            }
+            pace.born(4017, 4018)
+            let inherited = pace.guests.contains(4018) && pace.guests.contains(4017)
+            pace.gone(4017)
+            let departed = pace.guests.contains(4018) && !pace.guests.contains(4017)
+            pace.gone(4018)
+            let cleared = pace.guests.is_empty()
+            pace.tick()
+            let settled = pace.here.is_none() && !pace.ticking
+            // One that chooses for itself stays outside the duty cycle.
+            pace.choose(4019, [1u8, 0, 0, 0, 0, 0, 0, 0])
+            let chosen = pace.chosen.contains(4019) && !pace.event(4019, .Some(5))
+            pace.tick()
+            let kept = pace.chosen.contains(4019)
+            pace.gone(4019)
+            let joined = has(merge(all, one(12)), 12)
+            let term = TERM
+            let tick = TICK
+            std.sys.Stdio.write_out("pace:tick=$tick us every=$term fast=$quick pick=$seat join=$invited inherit=$inherited replace=$departed cleared=$cleared settled=$settled chosen=$chosen kept=$kept merge=$joined\n")?
+        }
+    }
+}
+
+test "processors are counted as the kernel does" {
+    let cpus = one(70)
+    assert cpus.bits[1] == 64
+    assert listed(members(cpus)) == "70"
+    assert !has(cpus, 6) && !has(cpus, 5000)
+}
+
+test "slow processors are left alone" {
+    let phones: [u64; 16] = [239, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let all = Cpus { bits: phones }
+    let speeds: [i64; 8] = [250, 250, 250, 250, 800, 800, 800, 1024]
+    let good = fast(all, |cpu| .Some(speeds[cpu]))
+    assert listed(members(good)) == "5,6,7"
+    assert fast(all, |_cpu| .None) == all
+}
+
+test "guests take turns on the tracer's processor" {
+    let all = merge(one(0), one(1))
+    let good = one(1)
+    let pace = Pace.of(all, good)
+    assert pace.event(4017, .Some(1))
+    assert pace.ticking && pace.guests.contains(4017)
+    match pace.allowed(4017) {
+        .Some(mask) => { assert mask == all }
+        .None => { assert false }
+    }
+    // On the moment that is zero, every sixty fourth, they all go back to every processor.
+    pace.tick()
+    assert !pace.guests.contains(4017) && !pace.ticking && pace.here.is_none()
+    // Re-seated, they stay through one tick and go back on the second.
+    assert pace.event(4017, .Some(1))
+    pace.tick()
+    assert pace.guests.contains(4017)
+    pace.tick()
+    assert !pace.guests.contains(4017)
+    // A child inherits where its parent may run.
+    assert pace.event(300, .Some(1))
+    pace.born(300, 301)
+    assert pace.guests.contains(301)
+    pace.gone(300)
+    assert !pace.guests.contains(300) && pace.guests.contains(301)
+    pace.gone(301)
+    // One that chooses for itself is left alone.
+    pace.choose(11, [1u8, 0, 0, 0, 0, 0, 0, 0])
+    assert pace.chosen.contains(11)
+    assert !pace.event(11, .Some(1))
+    assert pace.allowed(11).is_none()
+    pace.gone(11)
+    assert !pace.chosen.contains(11)
+    // Where a new guest settles.
+    let wider = merge(all, one(9))
+    assert pick(wider, good, 1) is .Some(1)
+    assert pick(wider, good, 2) is .Some(1)
+    assert pick(one(3), good, 3).is_none()
+    assert pick(wider, Cpus {}, 2).is_none()
+}

@@ -1,0 +1,335 @@
+namespace emupilot
+
+// Updates of the app from its releases on GitHub.
+//
+// Blood is a benchmark tool and never installs production updates. The version and release-selection rules stay
+// here so both agree about which release would be newer.
+
+pub const UPDATE_PAGE: str = "https://github.com/Forrest-Technologies/emupilot-workstation/releases"
+// Blood builds leave themselves alone.
+pub const UPDATE_IS_RELEASE: bool = false
+pub const UPDATE_VERSION: str = "0.1.0"
+
+@derive(Eq)
+pub struct UpdateVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: str = "",
+    build: str = "",
+}
+
+@derive(Eq)
+pub struct Update {
+    version: UpdateVersion,
+    address: str,
+    sha256: str,
+}
+
+priv fn update_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn update_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+}
+
+priv fn update_numeric(text: str, at: u64) -> Option<(u64, u64)> {
+    if at >= text.len() || !update_digit(text.byte(at)) { return .None }
+    let start = at
+    let position = at
+    let value: u64 = 0
+    while position < text.len() && update_digit(text.byte(position)) {
+        let digit = text.byte(position).to_u64() - 48
+        if value == 0 && position > start { return .None }
+        if value > 1844674407370955161 || (value == 1844674407370955161 && digit > 5) { return .None }
+        value = value * 10 + digit
+        position += 1
+    }
+    .Some((value, position))
+}
+
+priv fn update_identifiers(text: str, at: u64, pre: bool) -> Option<(str, u64)> {
+    let start = at
+    let position = at
+    loop {
+        let segment = position
+        let nondigit = false
+        while position < text.len() && update_alnum(text.byte(position)) {
+            if !update_digit(text.byte(position)) { nondigit = true }
+            position += 1
+        }
+        if position == segment { return .None }
+        if pre && position - segment > 1 && !nondigit && text.byte(segment) == 48 { return .None }
+        if position < text.len() && text.byte(position) == 46 {
+            position += 1
+            continue
+        }
+        break
+    }
+    .Some((text[start..position].clone(), position))
+}
+
+pub fn UpdateVersion.parse(text: str) -> Option<UpdateVersion> {
+    if text.is_empty() { return .None }
+    let .Some((major, after_major)) = update_numeric(text, 0) else { return .None }
+    if after_major >= text.len() || text.byte(after_major) != 46 { return .None }
+    let .Some((minor, after_minor)) = update_numeric(text, after_major + 1) else { return .None }
+    if after_minor >= text.len() || text.byte(after_minor) != 46 { return .None }
+    let .Some((patch, position)) = update_numeric(text, after_minor + 1) else { return .None }
+    let pre = ""
+    let build = ""
+    let at = position
+    if at < text.len() {
+        let lead = text.byte(at)
+        if lead == 45 {
+            at += 1
+            let .Some((value, next)) = update_identifiers(text, at, true) else { return .None }
+            pre = value
+            at = next
+        }
+        if at < text.len() && text.byte(at) == 43 {
+            at += 1
+            let .Some((value, next)) = update_identifiers(text, at, false) else { return .None }
+            build = value
+            at = next
+        }
+    }
+    if at != text.len() { return .None }
+    .Some(UpdateVersion { major, minor, patch, pre, build })
+}
+
+pub fn UpdateVersion.text(version: UpdateVersion) -> str {
+    let result = "${version.major}.${version.minor}.${version.patch}"
+    if !version.pre.is_empty() { result.push("-"); result.push(version.pre) }
+    if !version.build.is_empty() { result.push("+"); result.push(version.build) }
+    result
+}
+
+// Whether this is a preview, whose users also want the next one.
+pub fn update_preview(version: str) -> bool {
+    let .Some(parsed) = UpdateVersion.parse(version) else { return false }
+    !parsed.pre.is_empty()
+}
+
+priv fn update_all_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        if !update_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn update_without_zeros(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) == 48 { at += 1 }
+    text[at..text.len()].clone()
+}
+
+priv fn update_pre_compare(a: str, b: str) -> std.Ordering {
+    if a.is_empty() && b.is_empty() { return std.Ordering.Equal }
+    if a.is_empty() { return std.Ordering.Greater }
+    if b.is_empty() { return std.Ordering.Less }
+    let left = a.split(".")
+    let right = b.split(".")
+    let shared = std.num.min(left.len(), right.len())
+    let index: u64 = 0
+    while index < shared {
+        let one = left[index]
+        let other = right[index]
+        let one_number = update_all_digits(one)
+        let other_number = update_all_digits(other)
+        let order: std.Ordering = if one_number && other_number {
+            if one.len() != other.len() {
+                if one.len() < other.len() { std.Ordering.Less } else { std.Ordering.Greater }
+            } else { std.text.cmp(one, other) }
+        } else if one_number {
+            .Less
+        } else if other_number {
+            .Greater
+        } else {
+            std.text.cmp(one, other)
+        }
+        if order != std.Ordering.Equal { return order }
+        index += 1
+    }
+    if left.len() < right.len() { std.Ordering.Less } else if left.len() > right.len() { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn update_build_compare(a: str, b: str) -> std.Ordering {
+    if a.is_empty() && b.is_empty() { return std.Ordering.Equal }
+    let left = a.split(".")
+    let right = b.split(".")
+    let shared = std.num.min(left.len(), right.len())
+    let index: u64 = 0
+    while index < shared {
+        let one = left[index]
+        let other = right[index]
+        let one_number = update_all_digits(one)
+        let other_number = update_all_digits(other)
+        let order: std.Ordering = if one_number && other_number {
+            let one_value = update_without_zeros(one)
+            let other_value = update_without_zeros(other)
+            let value_order = if one_value.len() != other_value.len() {
+                if one_value.len() < other_value.len() { std.Ordering.Less } else { std.Ordering.Greater }
+            } else { std.text.cmp(one_value, other_value) }
+            if value_order != std.Ordering.Equal {
+                value_order
+            } else if one.len() != other.len() {
+                if one.len() < other.len() { std.Ordering.Less } else { std.Ordering.Greater }
+            } else { .Equal }
+        } else if one_number {
+            .Less
+        } else if other_number {
+            .Greater
+        } else {
+            std.text.cmp(one, other)
+        }
+        if order != std.Ordering.Equal { return order }
+        index += 1
+    }
+    if left.len() < right.len() { std.Ordering.Less } else if left.len() > right.len() { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+pub fn UpdateVersion.compare(a: UpdateVersion, b: UpdateVersion) -> std.Ordering {
+    if a.major != b.major { return if a.major < b.major { std.Ordering.Less } else { std.Ordering.Greater } }
+    if a.minor != b.minor { return if a.minor < b.minor { std.Ordering.Less } else { std.Ordering.Greater } }
+    if a.patch != b.patch { return if a.patch < b.patch { std.Ordering.Less } else { std.Ordering.Greater } }
+    let pre = update_pre_compare(a.pre, b.pre)
+    if pre != std.Ordering.Equal { return pre }
+    update_build_compare(a.build, b.build)
+}
+
+pub fn update_arch(arch: str) -> str {
+    if arch == "aarch64" { "arm64" } else { "x64" }
+}
+
+// The name that .github/package-release.sh gives a release file.
+pub fn update_asset(version: str, arch: str, os: str) -> str {
+    match os {
+        "linux" | "macos" => "emupilot-console-$version-$os-$arch.tar.gz",
+        "android" => "emupilot-$version-android-$arch.apk",
+        _ => "emupilot-workstation-$version-windows-$arch.zip",
+    }
+}
+
+// Asks a GitHub release list for a version that is newer than this one.
+pub fn update_newest(list: [u8], current: UpdateVersion, previews: bool, arch: str, os: str)
+    -> Option<Update> fails { std.json.Bad } {
+    let releases = std.json.Cursor.new(list)
+    let check = releases
+    check.skip_value()?
+    if !(releases.kind()? is .Array) {
+        fail std.json.Bad { at: releases.offset(), expected: "array", found: .Other }
+    }
+    if !check.at_end() { fail std.json.Bad { at: check.offset(), expected: "end of JSON", found: .Other } }
+    let mapped = update_arch(arch)
+    let best: Option<Update> = .None
+    while releases.next_elem()? is .Some(release) {
+        if release.bool_or("draft", false)? { continue }
+        let tag = release.field("tag_name")?.as_str()?
+        if !tag.starts_with("v") { continue }
+        let .Some(version) = UpdateVersion.parse(tag[1..tag.len()]) else { continue }
+        let prerelease = release.bool_or("prerelease", false)?
+        if (prerelease || !version.pre.is_empty()) && !previews { continue }
+        let version_text = UpdateVersion.text(version)
+        let name = update_asset(version_text, mapped, os)
+        let .Some(found_assets) = release.get_field("assets")? else { continue }
+        let assets = found_assets
+        let found = false
+        let digest = ""
+        while assets.next_elem()? is .Some(asset) {
+            if asset.field("name")?.as_str()? == name {
+                found = true
+                digest = asset.opt_str("digest")? ?? ""
+                break
+            }
+        }
+        if !found || !digest.starts_with("sha256:") { continue }
+        let sha = std.text.lower(digest[7..digest.len()])
+        if UpdateVersion.compare(version, current) != std.Ordering.Greater { continue }
+        let address = "${UPDATE_PAGE}/download/v${UpdateVersion.text(version)}/$name"
+        let next = Update { version: move version, address: move address, sha256: move sha }
+        let replace = match best {
+            .None => true,
+            .Some(previous) => UpdateVersion.compare(next.version, previous.version) != std.Ordering.Less,
+        }
+        if replace { best = .Some(move next) }
+    }
+    best
+}
+
+test "versions parse, round trip and order as semver does" {
+    for text in ["0.2.0-preview.9", "0.2.0-preview.10", "0.3.0", "1.0.0-alpha.1", "1.0.0+bc17664",
+                 "1.20.0+c144a98", "18446744073709551615.1.2"] {
+        let parsed = UpdateVersion.parse(text) ?? { fail std.Malformed { at: 0 } }
+        assert UpdateVersion.text(parsed) == text
+    }
+    for text in ["", "v1.0.0", "1", "1.0", "1.0.0.0", "01.0.0", "1.00.0", "1.0.03", "1.0.0-01",
+                 "1.0.0-", "1.0.0+", "1.0.0-alpha..1", "1.0.0+build_meta", "1.0.0 ", "1.0.0-alpha+",
+                 "18446744073709551616.0.0"] {
+        assert UpdateVersion.parse(text).is_none()
+    }
+    let ordered: Vec<str> = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta",
+        "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.0+0", "1.0.0+00", "1.0.0+1", "1.0.0+a", "1.20.0", "1.20.0+bc17664", "1.20.0+c144a98"]
+    for index in 1..ordered.len() {
+        let left = UpdateVersion.parse(ordered[index - 1]) ?? { fail std.Malformed { at: 0 } }
+        let right = UpdateVersion.parse(ordered[index]) ?? { fail std.Malformed { at: 0 } }
+        assert UpdateVersion.compare(left, right) == std.Ordering.Less
+        assert UpdateVersion.compare(right, left) == std.Ordering.Greater
+        assert UpdateVersion.compare(left, left) == std.Ordering.Equal
+    }
+    let nine = UpdateVersion.parse("0.2.0-preview.9") ?? { fail std.Malformed { at: 0 } }
+    let ten = UpdateVersion.parse("0.2.0-preview.10") ?? { fail std.Malformed { at: 0 } }
+    assert UpdateVersion.compare(nine, ten) == std.Ordering.Less
+    assert update_preview("0.2.0-preview.1") && update_preview("2.0.0-rc.1")
+    assert !update_preview("0.2.0") && !update_preview("not a version")
+    assert !UPDATE_IS_RELEASE && update_preview(UPDATE_VERSION) == false
+    assert update_arch("aarch64") == "arm64" && update_arch("x86_64") == "x64"
+    assert update_asset("1", "x64", "windows") == "emupilot-workstation-1-windows-x64.zip"
+    assert update_asset("1", "arm64", "macos") == "emupilot-console-1-macos-arm64.tar.gz"
+    assert update_asset("1", "x64", "linux") == "emupilot-console-1-linux-x64.tar.gz"
+    assert update_asset("1", "arm64", "android") == "emupilot-1-android-arm64.apk"
+}
+
+test "the newest suitable release is chosen" {
+    let entries = Vec.new<str>()
+    let releases: [(str, bool, bool)] = [
+        ("v0.2.0-preview.9", false, true),
+        ("v0.2.0-preview.10", false, true),
+        ("v0.3.0", true, false),
+        ("v0.1.1", false, false),
+        ("nightly", false, false),
+    ]
+    for (tag, draft, prerelease) in releases {
+        let version = tag[1..tag.len()].clone()
+        let x64 = update_asset(version, "x64", "linux")
+        let arm64 = update_asset(version, "arm64", "linux")
+        entries.push("{\"tag_name\":${std.json.encode(tag)},\"draft\":$draft,\"prerelease\":$prerelease,\"assets\":[{\"name\":\"SHA256SUMS\",\"digest\":null},{\"name\":${std.json.encode(x64)},\"digest\":\"sha256:x64\",\"size\":1},{\"name\":${std.json.encode(arm64)},\"digest\":\"sha256:arm64\",\"size\":1}]}")
+    }
+    let list = std.bytes.of_str("[${std.text.join(entries, ",")}]")
+    let current = UpdateVersion.parse("0.1.0") ?? { fail std.Malformed { at: 0 } }
+    let found = update_newest(list.view_of(), current, true, "x86_64", "linux")?
+    let .Some(update) = found else { fail std.Malformed { at: 0 } }
+    assert UpdateVersion.text(update.version) == "0.2.0-preview.10"
+    let stable = update_newest(list.view_of(), current, false, "x86_64", "linux")?
+    let .Some(update) = stable else { fail std.Malformed { at: 0 } }
+    assert UpdateVersion.text(update.version) == "0.1.1"
+    let prerelease = UpdateVersion.parse("0.1.1-preview.3") ?? { fail std.Malformed { at: 0 } }
+    let stable_after = update_newest(list.view_of(), prerelease, false, "x86_64", "linux")?
+    let .Some(update) = stable_after else { fail std.Malformed { at: 0 } }
+    assert UpdateVersion.text(update.version) == "0.1.1"
+    let same = UpdateVersion.parse("0.1.1") ?? { fail std.Malformed { at: 0 } }
+    assert update_newest(list.view_of(), same, false, "x86_64", "linux")?.is_none()
+    let latest_preview = UpdateVersion.parse("0.2.0-preview.10") ?? { fail std.Malformed { at: 0 } }
+    assert update_newest(list.view_of(), latest_preview, true, "x86_64", "linux")?.is_none()
+    let release = UpdateVersion.parse("0.2.0") ?? { fail std.Malformed { at: 0 } }
+    assert update_newest(list.view_of(), release, true, "x86_64", "linux")?.is_none()
+    let arm = UpdateVersion.parse("0.1.0") ?? { fail std.Malformed { at: 0 } }
+    let armed = update_newest(list.view_of(), arm, false, "aarch64", "linux")?
+    let .Some(update) = armed else { fail std.Malformed { at: 0 } }
+    assert update.address.ends_with("/v0.1.1/${update_asset("0.1.1", "arm64", "linux")}")
+    assert update.sha256 == "arm64"
+    let bad = std.bytes.of_str("<html>Sign in</html>")
+    let rejected = UpdateVersion.parse("0.1.0") ?? { fail std.Malformed { at: 0 } }
+    assert (try update_newest(bad.view_of(), rejected, true, "x86_64", "linux")).is_err()
+}

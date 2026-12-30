@@ -1,0 +1,323 @@
+namespace space
+
+// Tells the kernel which system calls of a space are interesting. All others run at full speed, unseen.
+// Mirrors crates/space/src/filter.rs: the seccomp BPF program builder, its Linux x86_64 calling numbers,
+// and the instruction simulator that the Rust tests run over the built program.
+
+pub const OPENAT2: i64 = 437
+pub const FACCESSAT2: i64 = 439
+pub const FCHMODAT2: i64 = 452
+pub const IO_URING_SETUP: i64 = 425
+pub const LANDLOCK_CREATE_RULESET: i64 = 444
+
+priv const OPENAT: i64 = 257
+// The marker that the space's own loader carries in the flags of `openat`. See load.rs.
+priv const OURS: i64 = 0x656d_7570
+
+// Two of the subjects of socket and of prctl.
+priv const SOL_SOCKET: i64 = 1
+priv const SO_PEERCRED: i64 = 17
+priv const AF_NETLINK: i64 = 16
+priv const NETLINK_AUDIT: i64 = 9
+priv const AF_INET: i64 = 2
+priv const MSG_NOSIGNAL: i64 = 16384
+priv const MSG_DONTWAIT: i64 = 64
+// The five of prctl that are about pretended rights.
+priv const PR_SET_DUMPABLE: i64 = 4
+priv const PR_SET_KEEPCAPS: i64 = 8
+priv const PR_CAPBSET_DROP: i64 = 24
+priv const PR_SET_SECUREBITS: i64 = 28
+priv const PR_CAP_AMBIENT: i64 = 40
+priv const PR_SET_NAME: i64 = 15
+
+// The numbers of the calls that are of interest only under conditions.
+priv const GETSOCKOPT: i64 = 55
+priv const SOCKET: i64 = 41
+priv const PRCTL: i64 = 157
+priv const SENDMSG: i64 = 46
+
+// Instruction codes of classic BPF.
+priv const LOAD: u16 = 0x20
+priv const EQUAL: u16 = 0x15
+priv const RETURN: u16 = 0x06
+priv const ALLOW: u64 = 0x7fff_0000
+priv const TRACE: u64 = 0x7ff0_0000
+// AUDIT_ARCH_AARCH64
+priv const ARCH: i64 = 0xc000_00b7
+
+// Those that name files, sockets or users. The most frequent ones come first, as the kernel compares in this order. The
+// one that is missing, `openat`, comes before all of them. Numbers as Linux x86_64 gives them.
+pub fn calls() -> Vec<i64> {
+    // newfstatat fstat statx faccessat faccessat2 readlinkat execve
+    [262, 5, 292, 269, FACCESSAT2, 267, 59,
+    // getuid geteuid getgid getegid getcwd uname chdir
+    102, 107, 104, 108, 79, 63, 80,
+    // mkdirat unlinkat renameat renameat2 linkat symlinkat mknodat
+    258, 263, 264, 316, 265, 266, 259,
+    // fchmodat fchmodat2 fchownat fchown utimensat truncate
+    268, FCHMODAT2, 260, 93, 280, 76,
+    // statfs inotify_add_watch connect bind getsockname getpeername
+    137, 255, 42, 49, 51, 52,
+    // setxattr lsetxattr fsetxattr getxattr lgetxattr listxattr llistxattr
+    188, 189, 190, 191, 192, 194, 195,
+    // removexattr lremovexattr execveat chroot
+    197, 198, 322, 161,
+    // sched_getaffinity sched_setaffinity setuid setgid
+    203, 204, 105, 106,
+    // setreuid setregid setresuid setresgid getresuid getresgid
+    113, 114, 117, 119, 118, 120,
+    // setfsuid setfsgid getgroups setgroups capget capset
+    121, 122, 115, 116, 125, 126,
+    // These would reach files without being seen here, or keep programs from files that the space has elsewhere.
+    LANDLOCK_CREATE_RULESET, OPENAT2, IO_URING_SETUP, 303]
+}
+
+// Subjects of `prctl` that are about rights a space only pretends to have, or that would hide a process from the one
+// that has to look into it.
+pub fn subjects() -> Vec<i64> {
+    [PR_SET_DUMPABLE, PR_SET_KEEPCAPS, PR_CAPBSET_DROP, PR_SET_SECUREBITS, PR_CAP_AMBIENT]
+}
+
+// The calls that are of interest only when an argument of theirs has one of these values.
+priv fn gates() -> Vec<(i64, Vec<(u64, Vec<i64>)>)> {
+    // Who is at the other end.
+    [(GETSOCKOPT, [(1, [SOL_SOCKET]), (2, [SO_PEERCRED])]),
+    // What sudo and others report to. Without a kernel that has this, they go on without a word.
+    (SOCKET, [(0, [AF_NETLINK]), (2, [NETLINK_AUDIT])]),
+    (PRCTL, [(0, subjects())]),
+    // Who somebody is can go along with a message. Those who send that do it like this, as D-Bus does.
+    (SENDMSG, [(2, [MSG_NOSIGNAL])])]
+}
+
+// Where a line of the program goes on to.
+@derive(Copy, Eq)
+priv enum To {
+    Next,
+    Line(u64),
+    Allow,
+    Trace,
+}
+
+// A line of the program before its jumps become numbers.
+@derive(Copy)
+priv struct Goal {
+    code: u16,
+    yes: To,
+    no: To,
+    k: u64,
+}
+
+// An instruction as the kernel wants it, a `sock_filter`.
+@derive(Copy, Eq)
+pub struct Insn {
+    code: u16 = 0,
+    jt: u8 = 0,
+    jf: u8 = 0,
+    k: u64 = 0,
+}
+
+priv fn equal(k: i64, yes: To, no: To) -> Goal {
+    Goal { code: EQUAL, yes: yes, no: no, k: k.to_u64() }
+}
+
+priv fn load_line(k: u64) -> Goal {
+    Goal { code: LOAD, yes: .Next, no: .Next, k: k }
+}
+
+priv fn return_with(k: u64) -> Insn {
+    Insn { code: RETURN, jt: 0, jf: 0, k: k }
+}
+
+// How many jumps a line makes to reach what it goes on to.
+priv fn steps(where_to: To, at: u64, end: u64) -> u64 {
+    match where_to {
+        .Next => 0,
+        .Line(line) => line - at - 1,
+        .Allow => end - at - 1,
+        .Trace => end - at,
+    }
+}
+
+// One call that is of interest only when its named arguments have these values.
+priv fn subject(move lines: Vec<Goal>, call: i64, checks: Vec<(u64, Vec<i64>)>) -> Vec<Goal> {
+    // One compare per value, and one load for each argument that is named.
+    let how_many = checks.len()
+    let length: u64 = 0
+    for check in checks.clone() {
+        let (_, values) = check
+        length += 1 + values.len()
+    }
+    let here = lines.len()
+    lines.push(equal(call, .Next, .Line(here + 1 + length)))
+    let which: u64 = 0
+    for check in checks.clone() {
+        let (index, values) = check
+        let then = lines.len() + 1 + values.len()
+        lines.push(load_line(16 + 8 * index))
+        let many = values.len()
+        let at: u64 = 0
+        for value in values {
+            // The last check of the last condition reports; the others lead on or give up.
+            let yes: To = if which + 1 == how_many { .Trace } else { .Line(then) }
+            let no: To = if at + 1 == many { .Allow } else { .Next }
+            lines.push(equal(value, yes, no))
+            at += 1
+        }
+        which += 1
+    }
+    lines
+}
+
+// The filter as the kernel wants it.
+pub fn program() -> Vec<Insn> {
+    let lines = Vec.new<Goal>()
+    // Programs for other processors have other numbers, and there are none of those here.
+    lines.push(load_line(4))
+    lines.push(equal(ARCH, .Next, .Allow))
+    lines.push(load_line(0))
+    // The most frequent one of all. Those that load a program are not its own.
+    lines.push(equal(OPENAT, .Next, .Line(6)))
+    lines.push(load_line(16 + 8 * 3))
+    lines.push(equal(OURS, .Allow, .Trace))
+    for call in calls() {
+        lines.push(equal(call, .Trace, .Next))
+    }
+    for gate in gates() {
+        let (call, checks) = gate
+        lines = subject(move lines, call, checks)
+    }
+    let end = lines.len()
+    let table = Vec.new<Insn>()
+    let at: u64 = 0
+    for goal in lines {
+        table.push(Insn {
+            code: goal.code,
+            jt: steps(goal.yes, at, end).to_u8(),
+            jf: steps(goal.no, at, end).to_u8(),
+            k: goal.k,
+        })
+        at += 1
+    }
+    table.push(return_with(ALLOW))
+    table.push(return_with(TRACE))
+    table
+}
+
+// Which word the filter reads: the system call number, the architecture, or one of four arguments.
+priv fn datum(k: u64, call: i64, args: [i64; 4]) -> u64 {
+    if k == 0 { return call.to_u64() }
+    if k == 4 { return ARCH.to_u64() }
+    args[(k - 16) / 8].to_u64()
+}
+
+// What the kernel does with the filter: ALLOW when it runs unseen, TRACE when this has to hear of it.
+pub fn run(table: Vec<Insn>, call: i64, args: [i64; 4]) -> u64 {
+    let at: u64 = 0
+    let value: u64 = 0
+    loop {
+        let line = table[at]
+        at += 1
+        if line.code == LOAD {
+            value = datum(line.k, call, args)
+        } else if line.code == EQUAL {
+            if value == line.k {
+                at += line.jt.to_u64()
+            } else {
+                at += line.jf.to_u64()
+            }
+        } else {
+            return line.k
+        }
+    }
+}
+
+priv fn verdict(k: u64) -> str {
+    if k == ALLOW { "allow" } else if k == TRACE { "trace" } else { "unknown" }
+}
+
+priv fn number(text: str) -> Option<i64> {
+    let value: Option<i64> = try { std.num.parse_i64(std.text.trim(text))? }
+    match value {
+        .Some(checked) => .Some(checked),
+        .None => .None,
+    }
+}
+
+// With one word, `--filter 55,3,1,17` hears what the kernel would do with that call. Without one, it names the size of
+// the program and the verdicts of its own.
+pub fn filter_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let table = program()
+    match word {
+        .Some(given) => {
+            // One call and up to four of its arguments, with commas between them.
+            let parts = given.split(",")
+            let good = parts.len() >= 1 && parts.len() <= 5
+            let call: i64 = 0
+            let args: [i64; 4] = [0, 0, 0, 0]
+            let at: u64 = 0
+            for piece in parts {
+                if good {
+                    match number(piece) {
+                        .Some(value) => {
+                            if at == 0 {
+                                call = value
+                            } else if at <= 4 {
+                                args[at - 1] = value
+                            } else {
+                                good = false
+                            }
+                        }
+                        .None => { good = false }
+                    }
+                }
+                at += 1
+            }
+            if good {
+                std.sys.Stdio.write_out("filter:${verdict(run(table, call, args))}\n")?
+            } else {
+                std.sys.Stdio.write_out("filter:invalid\n")?
+            }
+        }
+        .None => {
+            let openat = verdict(run(table, OPENAT, [0, 0, 0, 0]))
+            let marked = verdict(run(table, OPENAT, [0, 0, 0, OURS]))
+            let quiet = verdict(run(table, 0, [0, 0, 0, 0]))
+            let peercred = verdict(run(table, GETSOCKOPT, [3, SOL_SOCKET, SO_PEERCRED, 0]))
+            let audit = verdict(run(table, SOCKET, [AF_NETLINK, 3, NETLINK_AUDIT, 0]))
+            let pretend = verdict(run(table, PRCTL, [PR_SET_DUMPABLE, 0, 0, 0]))
+            let along = verdict(run(table, SENDMSG, [3, 0, MSG_NOSIGNAL, 0]))
+            let plain = verdict(run(table, SOCKET, [AF_INET, 1, NETLINK_AUDIT, 0]))
+            let called = verdict(run(table, PRCTL, [PR_SET_NAME, 0, 0, 0]))
+            let waiting = verdict(run(table, SENDMSG, [3, 0, MSG_DONTWAIT, 0]))
+            let head = "seccomp:lines=${table.len()} calls=${calls().len()}"
+            let tail = "openat=$openat marked=$marked quiet=$quiet peercred=$peercred audit=$audit prctl=$pretend nosignal=$along inet=$plain name=$called dontwait=$waiting"
+            std.sys.Stdio.write_out("$head $tail\n")?
+        }
+    }
+}
+
+test "only what matters is reported" {
+    let table = program()
+    // A jump has to fit into a byte.
+    assert table.len() < 250
+    for call in calls() {
+        assert run(table, call, [0, 0, 0, 0]) == TRACE
+    }
+    assert run(table, OPENAT, [0, 0, 0, 0]) == TRACE
+    assert run(table, OPENAT, [0, 0, 0, OURS]) == ALLOW
+    for call in [0i64, 1, 9, 202, 16] {
+        assert run(table, call, [0, 0, 0, 0]) == ALLOW
+    }
+    assert run(table, GETSOCKOPT, [3, SOL_SOCKET, SO_PEERCRED, 0]) == TRACE
+    assert run(table, GETSOCKOPT, [3, SOL_SOCKET, 4, 0]) == ALLOW
+    assert run(table, GETSOCKOPT, [3, 6, SO_PEERCRED, 0]) == ALLOW
+    assert run(table, SOCKET, [AF_NETLINK, 3, NETLINK_AUDIT, 0]) == TRACE
+    assert run(table, SOCKET, [AF_NETLINK, 3, 0, 0]) == ALLOW
+    assert run(table, SOCKET, [AF_INET, 1, NETLINK_AUDIT, 0]) == ALLOW
+    for subject in subjects() {
+        assert run(table, PRCTL, [subject, 0, 0, 0]) == TRACE
+    }
+    assert run(table, PRCTL, [PR_SET_NAME, 0, 0, 0]) == ALLOW
+    assert run(table, SENDMSG, [3, 0, MSG_NOSIGNAL, 0]) == TRACE
+    assert run(table, SENDMSG, [3, 0, MSG_DONTWAIT, 0]) == ALLOW
+}

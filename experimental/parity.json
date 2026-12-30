@@ -32,6 +32,10 @@
       "blood": "6e101038b3f526998adfe111109ba6e0fbc6ab865eacd948ff44eb07219f59de",
       "rust": "c24aa0595acb5200cff1de37e02b1633e489c2ee184583d7ae1d95f701089844"
     },
+    "crates/core/src/process.rs": {
+      "blood": "6927619e5458e918825f6a6d2338fc1ff13f06cd82fa654a712927cb34c0a70c",
+      "rust": "76ec0b992b52ce1fa6216b0353c8f04b114aebf2f37593ced7f0b081e7014d9b"
+    },
     "crates/core/src/remote.rs": {
       "blood": "b13f7c02a5cd434b262804e36e61378300d35eeb0145a93b21a96a5c04c3b01c",
       "rust": "58ce85ded47f1a20ffe51b85e6816a6cd534057c2ea6564434977fae9c891a8b"
@@ -40,9 +44,21 @@
       "blood": "4c931d21e85e2c125aad64daca89e682363418e548b616175f3e375defa742e7",
       "rust": "8c690844cbdfc22755dee16b457d27b4d4ae2c6244f2e04b2719fc08e8fa1438"
     },
+    "crates/core/src/shares.rs": {
+      "blood": "007f2de4bb857dc04aa42fae2e5039a03c0730802a83cae09a14ca984aa933d1",
+      "rust": "a6fff89078bef480e70b609050a3e21c906a11c8c48bce3254d962cfc31b312d"
+    },
     "crates/core/src/transfer.rs": {
       "blood": "b13f7c02a5cd434b262804e36e61378300d35eeb0145a93b21a96a5c04c3b01c",
       "rust": "80002ac50fa84be3a926ef3f51aa89871d01f12efd4d72be3658bc1566564248"
+    },
+    "crates/core/src/unix_process.rs": {
+      "blood": "6927619e5458e918825f6a6d2338fc1ff13f06cd82fa654a712927cb34c0a70c",
+      "rust": "b97068bb66ea5487684d192cc11b81d07d1cc97e63a4e8630c8ab582eb066bc3"
+    },
+    "crates/core/src/update.rs": {
+      "blood": "bc765c19448276aa31a75a4d928dc18875eca76013ed1155784a977b1154a549",
+      "rust": "12430855414c16a080861229f9cc740c62e21fbbe05b4ad7e975bb210810e7d5"
     },
     "crates/machine/src/agents.rs": {
       "blood": "025335c084b6959b4f12c34f522fb8e75089f66df5102781ecf8c26cea641a7b",
@@ -56,9 +72,21 @@
       "blood": "51f4432d27ba4a0b3c670c8af7effbbeee004362305b3602323c1db606748057",
       "rust": "cf67d10435ffa40c7968fad1a157a6a352c8d57e791c4ee3896c371bb374a97f"
     },
+    "crates/machine/src/dbus.rs": {
+      "blood": "36fa964fbec5812ce4ab428870d4d1efc4f5180f4959907ab0a5c5e93ab8d063",
+      "rust": "e7fa26dd1166c7e937d34721a5bb87d3c567856f10b56a930e177b86f3cb2852"
+    },
+    "crates/machine/src/display/bus.rs": {
+      "blood": "36fa964fbec5812ce4ab428870d4d1efc4f5180f4959907ab0a5c5e93ab8d063",
+      "rust": "ef665659e5c8226570986ad338d04518b7449c24c02b47dfe6110ff0581c082f"
+    },
     "crates/machine/src/display/clipboard.rs": {
       "blood": "388a7524637338b558c7e82dbb6841a8b339ed76368df4ac2a69d8da8fa93e51",
       "rust": "50e6979d5db8f508e6708b1c44cc6a190350d1d6150f852f16d79b30e91064b1"
+    },
+    "crates/machine/src/display/mod.rs": {
+      "blood": "36fa964fbec5812ce4ab428870d4d1efc4f5180f4959907ab0a5c5e93ab8d063",
+      "rust": "71ad7458ca2fd9ae8bd54ba74748d22c22457634ffc101a5f734f226560bf61f"
     },
     "crates/machine/src/display/rfb.rs": {
       "blood": "5e28de0a39160165355ec589f2cfbbfb40f1b4b11bed9dca3ae2007f7ee9d1b5",
@@ -134,10 +162,10 @@
     "app": "2bce217da52f2723b173fc34002eb86ccae70064267a7fa974ee6060ce9cc3ec",
     "core": "7d531cc7080786a8d8114b17379274bdc1c94f722d38e269c70a1bc948351bfb",
     "desktop": "5350c6f339630317beac219181001019a69a43cec9a23675d8b93262015b8e8d",
-    "experimental/blood": "8a22f153e6aca137f4dfde490bc226fa5a73447f905b2fb71e0d910088697f17",
-    "experimental/space": "8d30a858011e053cbbe98c68aaa4faf21f6d151f7cea315711d11d1c2c3ba55d",
+    "experimental/blood": "7561c01b9987413a61d9259563c53f198f57d7649ca26e68062ee503c1e8e777",
+    "experimental/space": "6e3a763cddedb0adb2048266d4dccb8c8664ded072718ac125da1c9d2c98b82c",
     "experimental/tools": "45ccd05040f856520cd67cf48cc168ce52673c7d338e6aea62c5dcb82a6abbf1",
-    "experimental/workstation": "262bdbda10e98bc41584e4cd547e5104d613abd84b60c8576478845cce86b25f",
+    "experimental/workstation": "d5bffe8b07607062f3b29206a1ef4c366635cdb64ecafa248a7b3d50184009d3",
     "machine": "bda6305d99bfb0876e58760fa1115fd75a236b7cb9c2647f348f2249f4acbf30",
     "mcp": "760199a05dfe2d3cb9d4b19baa7636e002d7c9c043ef19b88ae66fcbf396bbbd",
     "space": "f042f73d79b6712dc7f47131d2030b32809f5f8c64ef04f0eb9f5aaf9cd8a627",

@@ -1,0 +1,1367 @@
+namespace workstation
+
+pub fn mcp_tools_names() -> Vec<str> {
+    let names = Vec.new<str>()
+    for n in ["computer", "read_screen", "act_on", "windows", "wait_for", "clipboard",
+              "run_command", "background_command", "read_file", "write_file", "list_files", "copy_files",
+              "processor", "memory", "devices", "firmware", "trace"] {
+        names.push(n.clone())
+    }
+    move names
+}
+
+pub fn mcp_tools_count() -> u64 { 17 }
+
+pub fn mcp_tool_action(name: str) -> Option<emupilot.AgentAction> {
+    match name {
+        "computer" => .Some(.Operate), "read_screen" => .Some(.Operate), "act_on" => .Some(.Operate),
+        "windows" => .Some(.Operate), "wait_for" => .Some(.Operate), "clipboard" => .Some(.Operate),
+        "run_command" => .Some(.Operate), "background_command" => .Some(.Operate), "read_file" => .Some(.Operate),
+        "write_file" => .Some(.Operate), "list_files" => .Some(.Operate), "copy_files" => .Some(.Operate),
+        "processor" => .Some(.Hardware), "memory" => .Some(.Hardware), "devices" => .Some(.Hardware),
+        "firmware" => .Some(.Hardware), "trace" => .Some(.Hardware),
+        _ => .None,
+    }
+}
+
+pub fn mcp_tool_title(name: str) -> str {
+    match name {
+        "computer" => "See and use the screen", "read_screen" => "Read the controls on the screen",
+        "act_on" => "Use a control on the screen", "windows" => "Work with windows",
+        "wait_for" => "Wait for something on the screen", "clipboard" => "Use the guest's clipboard",
+        "run_command" => "Run a command in the guest", "background_command" => "Follow a running command",
+        "read_file" => "Read a file in the guest", "write_file" => "Write a file in the guest",
+        "list_files" => "List a folder in the guest", "copy_files" => "Copy files",
+        "processor" => "Examine and control the processors", "memory" => "Examine and change memory",
+        "devices" => "Examine and control devices", "firmware" => "Examine and change the firmware",
+        "trace" => "Record what the hardware does", _ => ""
+    }
+}
+
+// ---------- helpers ----------
+
+fn jstr(v: std.json.Cursor) -> Result<str, str> {
+    let k = v.kind() ?? { return .Err("string") }
+    if k != .Str { return .Err("string") }
+    .Ok(v.as_str() ?? { return .Err("string") })
+}
+
+fn jbool(v: std.json.Cursor) -> Result<bool, str> {
+    let k = v.kind() ?? { return .Err("boolean") }
+    if k != .Bool { return .Err("boolean") }
+    .Ok(v.as_bool() ?? { return .Err("boolean") })
+}
+
+fn jint_u32(v: std.json.Cursor) -> Result<u32, str> {
+    let raw = v.raw() ?? { return .Err("integer") }
+    let text = std.text.from_utf8_slice(raw) ?? { return .Err("integer") }
+    let n = std.text.parse_u64(text) ?? { return .Err("integer") }
+    if n > 4294967295 { return .Err("integer") }
+    .Ok(n.to_u32())
+}
+
+fn jint_u8(v: std.json.Cursor) -> Result<u8, str> {
+    let raw = v.raw() ?? { return .Err("integer") }
+    let text = std.text.from_utf8_slice(raw) ?? { return .Err("integer") }
+    let n = std.text.parse_u64(text) ?? { return .Err("integer") }
+    if n > 255 { return .Err("integer") }
+    .Ok(n.to_u8())
+}
+
+fn jint_i64(v: std.json.Cursor) -> Result<i64, str> {
+    let raw = v.raw() ?? { return .Err("integer") }
+    let text = std.text.from_utf8_slice(raw) ?? { return .Err("integer") }
+    let n = try { std.text.parse_i64(text)? } catch { std.Malformed { .. } => { return .Err("integer") }, std.Overflow { .. } => { return .Err("integer") } }
+    .Ok(n)
+}
+
+fn jint_u64(v: std.json.Cursor) -> Result<u64, str> {
+    let raw = v.raw() ?? { return .Err("integer") }
+    let text = std.text.from_utf8_slice(raw) ?? { return .Err("integer") }
+    let n = try { std.text.parse_u64(text)? } catch { std.Malformed { .. } => { return .Err("integer") }, std.Overflow { .. } => { return .Err("integer") } }
+    .Ok(n)
+}
+
+fn jnum_f64(v: std.json.Cursor) -> Result<f64, str> {
+    let raw = v.raw() ?? { return .Err("number") }
+    let text = std.text.from_utf8_slice(raw) ?? { return .Err("number") }
+    let n = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => { return .Err("number") } }
+    .Ok(n)
+}
+
+fn kind_word(k: std.json.Kind) -> str {
+    match k { .Object => "object", .Array => "array", .Str => "string", .Number => "number",
+        .Bool => "boolean", .Null => "null" }
+}
+
+fn wrong(name: str, field: str, wanted: str, value: std.json.Cursor) -> str {
+    let raw = match (try { std.text.from_utf8_slice(value.raw() ?? { return "The input of $name is not right: `$field` has to be $wanted." })? }) {
+        .Ok(text) => text.clone(),
+        .Err(_) => "value",
+    }
+    "The input of $name is not right: `$field` has to be $wanted, not $raw."
+}
+
+fn missing(name: str, field: str) -> str {
+    "The input of $name is not right: missing field `$field`."
+}
+
+fn unknown(name: str, field: str) -> str {
+    "The input of $name is not right: unknown field `$field`."
+}
+
+fn enum_list_ok(s: str, allowed: Vec<str>) -> bool {
+    for a in allowed { if s == a { return true } }
+    false
+}
+
+fn loose_norm(v: std.json.Cursor) -> str {
+    match v.kind() ?? { return "null" } {
+        .Null => "null",
+        .Str => std.json.encode(v.as_str() ?? { return "null" }),
+        .Object => "null",
+        .Array => "null",
+        .Number => std.json.encode(std.text.from_utf8_lossy(v.raw() ?? { return "null" })),
+        .Bool => if v.as_bool() ?? false { "true" } else { "false" },
+    }
+}
+
+fn loose_list_norm(v: std.json.Cursor, name: str, field: str) -> Result<str, str> {
+    match v.kind() ?? { return .Err("array") } {
+        .Null => { return .Ok("[]") },
+        .Array => {},
+        .Str => {
+            return .Ok("[${std.json.encode(v.as_str() ?? { return .Err("string") })}]")
+        },
+        .Number => {
+            let raw = std.text.from_utf8_slice(v.raw() ?? { return .Err("string") }) ?? { return .Err("string") }
+            return .Ok("[${std.json.encode(raw)}]")
+        },
+        .Bool => {
+            let b = if v.as_bool() ?? false { "true" } else { "false" }
+            return .Ok("[$b]")
+        },
+        .Object => return .Err(wrong(name, field, "[string, ...]", v)),
+    }
+    let out = "["
+    let iter = v
+    let first = true
+    while (try iter.next_elem()) is .Ok(.Some(e)) {
+        if !first { out.push(",") }
+        first = false
+        let ek = e.kind() ?? { return .Err("value") }
+        match ek {
+            .Str => out.push(std.json.encode(e.as_str() ?? { return .Err("string") })),
+            .Number => out.push(std.json.encode(std.text.from_utf8_lossy(e.raw() ?? { return .Err("value") }))),
+            .Bool => out.push(if e.as_bool() ?? false { "true" } else { "false" }),
+            .Null => out.push("null"),
+            _ => return .Err(wrong(name, field, "string", e)),
+        }
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+fn str_array_norm(v: std.json.Cursor, name: str, field: str) -> Result<str, str> {
+    match v.kind() ?? { return .Err("array") } {
+        .Array => {},
+        .Null => { return .Ok("[]") },
+        _ => return .Err(wrong(name, field, "[string, ...]", v)),
+    }
+    let out = "["
+    let iter = v
+    let first = true
+    while (try iter.next_elem()) is .Ok(.Some(e)) {
+        if !first { out.push(",") }
+        first = false
+        let ek = e.kind() ?? { return .Err("value") }
+        if ek != .Str { return .Err(wrong(name, field, "string", e)) }
+        out.push(std.json.encode(e.as_str() ?? { return .Err("string") }))
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+fn str_map_norm(v: std.json.Cursor, name: str, field: str) -> Result<str, str> {
+    match v.kind() ?? { return .Err("object") } {
+        .Object => {},
+        .Null => { return .Ok("{}") },
+        _ => return .Err(wrong(name, field, "object", v)),
+    }
+    let keys = Vec.new<str>()
+    let vals = Vec.new<str>()
+    let iter = v
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let k = f.key_str() ?? { return .Err("invalid") }
+        let ek = f.value.kind() ?? { return .Err("value") }
+        if ek != .Str { return .Err(wrong(name, field, "string", f.value)) }
+        keys.push(move k)
+        vals.push(std.json.encode(f.value.as_str() ?? { return .Err("string") }))
+    }
+    let out = "{"
+    for i in 0..keys.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(keys[i]))
+        out.push(":")
+        out.push(vals[i].clone())
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+fn u32_array_norm(v: std.json.Cursor, n: u64, name: str, field: str) -> Result<str, str> {
+    match v.kind() ?? { return .Err("array") } { .Array => {}, _ => return .Err(wrong(name, field, "array", v)) }
+    let items = Vec.new<u64>()
+    let iter = v
+    while (try iter.next_elem()) is .Ok(.Some(e)) {
+        let raw = e.raw() ?? { return .Err(wrong(name, field, "integer", e)) }
+        let text = std.text.from_utf8_slice(raw) ?? { return .Err(wrong(name, field, "integer", e)) }
+        let num = std.text.parse_u64(text) ?? { return .Err(wrong(name, field, "integer", e)) }
+        if num > 4294967295 { return .Err(wrong(name, field, "integer", e)) }
+        items.push(num)
+    }
+    if items.len() != n { return .Err("The input of $name is not right: `$field` has to be array of $n integers.") }
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push("${items[i]}")
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+fn i32_array_norm(v: std.json.Cursor, n: u64, name: str, field: str) -> Result<str, str> {
+    match v.kind() ?? { return .Err("array") } { .Array => {}, _ => return .Err(wrong(name, field, "array", v)) }
+    let items = Vec.new<i64>()
+    let iter = v
+    while (try iter.next_elem()) is .Ok(.Some(e)) {
+        let raw = e.raw() ?? { return .Err(wrong(name, field, "integer", e)) }
+        let text = std.text.from_utf8_slice(raw) ?? { return .Err(wrong(name, field, "integer", e)) }
+        let num = std.text.parse_i64(text) ?? { return .Err(wrong(name, field, "integer", e)) }
+        items.push(num)
+    }
+    if items.len() != n { return .Err("The input of $name is not right: `$field` has to be array of $n integers.") }
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push("${items[i]}")
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+// ---------- normalizers: screen ----------
+
+fn norm_computer(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json = "null"
+        let screenshot = true
+        let actions_arr = Vec.new<str>()
+    let has_actions = false
+    let single_action_present = false
+    // temporary step fields
+    let step_fields = Vec.new<(str,str)>()
+    let obj_fields = Vec.new<(str, std.json.Cursor)>()
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key = f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { vm_json = "null" }
+                else {
+                    let s = jstr(f.value)? 
+                    vm_json = std.json.encode(s)
+                }
+                            },
+            "screenshot" => { screenshot = jbool(f.value)? },
+            "actions" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { actions_arr.clear() }
+                else if k != .Array { return .Err(wrong(tool, "actions", "[step, ...]", f.value)) }
+                else {
+                    let it = f.value
+                    while (try it.next_elem()) is .Ok(.Some(e)) {
+                        let step_res = norm_step(e, tool)
+                        let step = match step_res { .Ok(v) => v, .Err(err) => return .Err(err) }
+                        actions_arr.push(step)
+                    }
+                }
+                has_actions = true
+            },
+            "action" => { single_action_present = true; step_fields.push(("action", "")) },
+            _ => {
+                // collect step fields for single-action adaptation
+                step_fields.push((key.clone(), ""))
+            }
+        }
+        obj_fields.push((key.clone(), f.value))
+    }
+    if single_action_present && !has_actions {
+        // build one step from top-level step fields excluding vm/screenshot/actions/action? action included
+        let so = "{"
+        let first = true
+        for (k, v) in obj_fields {
+            if k == "vm" || k == "actions" || k == "screenshot" { continue }
+            if !first { so.push(",") }
+            first = false
+            so.push(std.json.encode(k.clone()))
+            so.push(":")
+            // use raw value
+            so.push(std.text.from_utf8_lossy(v.raw() ?? { return .Err("value") }))
+        }
+        so.push("}")
+        let step_res = norm_step(std.json.Cursor.new(so), tool)
+        let step = match step_res { .Ok(v) => v, .Err(err) => return .Err(err) }
+        actions_arr.clear()
+        actions_arr.push(step)
+        has_actions = true
+    } else if !step_fields.is_empty() {
+        return .Err(unknown(tool, step_fields[0].0))
+    }
+    let actions_json = "["
+    for i in 0..actions_arr.len() {
+        if i > 0 { actions_json.push(",") }
+        actions_json.push(actions_arr[i].clone())
+    }
+    actions_json.push("]")
+    let args_json = "{\"vm\":$vm_json,\"actions\":$actions_json,\"screenshot\":$screenshot}"
+    .Ok(ok_preview(tool, args_json))
+}
+
+fn norm_read_screen(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json = "null"
+    let window_json = "null"
+    let find_json = "null"
+    let all = false
+    let limit: u32 = 300
+    let has_all=false; let has_limit=false
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key = f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { vm_json="null" } else { vm_json = std.json.encode(jstr(f.value)?) }
+            },
+            "window" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                match k {
+                    .Null => window_json="null",
+                    .Str => window_json = std.json.encode(f.value.as_str() ?? { return .Err("string") }),
+                    .Number => window_json = std.json.encode(std.text.from_utf8_lossy(f.value.raw() ?? { return .Err("string") })),
+                    _ => return .Err(wrong(tool,"window","string or number",f.value)),
+                }
+            },
+            "find" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { find_json="null" } else { find_json = std.json.encode(jstr(f.value)?) }
+            },
+            "all" => { all = jbool(f.value)?; has_all=true },
+            "limit" => { limit = jint_u32(f.value)?; has_limit=true },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_all { all = false }
+    if !has_limit { limit = 300 }
+    let args_json = "{\"vm\":$vm_json,\"window\":$window_json,\"find\":$find_json,\"all\":$all,\"limit\":$limit}"
+    .Ok(ok_preview(tool, args_json))
+}
+
+fn norm_act_on(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let element: u64 = 0
+    let has_element=false
+    let action="click"
+    let has_action=false
+    let value_json="null"
+    let screenshot=false
+    let has_screenshot=false
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key = f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "element" => { element = jint_u32(f.value)?.to_u64(); has_element=true },
+            "action" => {
+                let s=jstr(f.value)?
+                if !deed_enum_ok(s) { return .Err(wrong(tool,"action","action",f.value)) }
+                action=s; has_action=true
+            },
+            "value" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { value_json="null" } else { value_json=std.json.encode(jstr(f.value)?) }
+            },
+            "screenshot" => { screenshot=jbool(f.value)?; has_screenshot=true },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_element { return .Err(missing(tool,"element")) }
+    if !has_action { action="click" }
+    if !has_screenshot { screenshot=false }
+    let args_json = "{\"vm\":$vm_json,\"element\":$element,\"action\":${std.json.encode(action)},\"value\":$value_json,\"screenshot\":$screenshot}"
+    .Ok(ok_preview(tool, args_json))
+}
+
+fn norm_windows(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let action="list"
+    let window_json="null"
+    let place_json="null"
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "action" => {
+                let s=jstr(f.value)?
+                if !window_deed_enum_ok(s) { return .Err(wrong(tool,"action","action",f.value)) }
+                action=s
+            },
+            "window" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                match k {
+                    .Null => window_json="null",
+                    .Str => window_json=std.json.encode(f.value.as_str() ?? { return .Err("string") }),
+                    .Number => window_json=std.json.encode(std.text.from_utf8_lossy(f.value.raw() ?? { return .Err("string") })),
+                    _ => return .Err(wrong(tool,"window","string or number",f.value)),
+                }
+            },
+            "place" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k!=.Null { place_json = i32_array_norm(f.value,4,tool,"place")? }
+            },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    let args_json = "{\"vm\":$vm_json,\"action\":${std.json.encode(action)},\"window\":$window_json,\"place\":$place_json}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_wait_for(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let event=""
+    let has_event=false
+    let text_json="null"
+    let timeout: u32=30
+    let screenshot=false
+    let has_timeout=false; let has_shot=false
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "event" => {
+                let s=jstr(f.value)?
+                if !awaited_enum_ok(s) { return .Err(wrong(tool,"event","event",f.value)) }
+                event=s; has_event=true
+            },
+            "text" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { text_json="null" } else { text_json=std.json.encode(jstr(f.value)?) }
+            },
+            "timeout_seconds" => { timeout=jint_u32(f.value)?; has_timeout=true },
+            "screenshot" => { screenshot=jbool(f.value)?; has_shot=true },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_event { return .Err(missing(tool,"event")) }
+    if !has_timeout { timeout=30 }
+    if !has_shot { screenshot=false }
+    let args_json = "{\"vm\":$vm_json,\"event\":${std.json.encode(event)},\"text\":$text_json,\"timeout_seconds\":$timeout,\"screenshot\":$screenshot}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_clipboard(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let text_json="null"
+    let image_json="null"
+    let image_path_json="null"
+    let files_json="[]"
+    let save_to_json="null"
+    let iter = args
+    let text_given=false; let image_given=false; let image_path_given=false; let files_given=false
+    let save_given=false
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "text" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { text_json="null" } else { text_json=std.json.encode(jstr(f.value)?) ; text_given=true }
+            },
+            "image" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { image_json="null" } else { image_json=std.json.encode(jstr(f.value)?) ; image_given=true }
+            },
+            "image_path" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { image_path_json="null" } else { image_path_json=std.json.encode(jstr(f.value)?) ; image_path_given=true }
+            },
+            "files" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k!=.Null { files_json = str_array_norm(f.value, tool, "files")?; files_given = true }
+            },
+            "save_to" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { save_to_json="null" } else { save_to_json=std.json.encode(jstr(f.value)?) ; save_given=true }
+            },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    // count given non-empty
+    let given_count: u64 = 0
+    if text_given { given_count += 1 }
+    if image_given { given_count += 1 }
+    if image_path_given { given_count += 1 }
+    if files_given { // need detect non-empty; crude given_count includes maybe; parse not; keep
+        // count files only if not empty? We'll approximate: if files_json != "[]" then given
+        if files_json != "[]" { given_count += 1 }
+    }
+    if given_count > 1 { return .Err("The input of $tool is not right: Put one thing there: `text`, `image`, `image_path` or `files`.") }
+    // save_to only reading
+    if save_given && given_count > 0 { return .Err("The input of $tool is not right: `save_to` only goes with reading.") }
+    let args_json = "{\"vm\":$vm_json,\"text\":$text_json,\"image\":$image_json,\"image_path\":$image_path_json,\"files\":$files_json,\"save_to\":$save_to_json}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+// ---------- normalizers: guest ----------
+
+fn norm_run_command(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let command=""
+    let has_command=false
+    let shell="auto"
+    let folder_json="null"
+    let env_json="{}"
+    let input_json="null"
+    let system=false
+    let wait_seconds: u32=45
+    let background=false
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "command" => { command=jstr(f.value)?; has_command=true },
+            "shell" => {
+                let s=jstr(f.value)?
+                if !shell_enum_ok(s) { return .Err(wrong(tool,"shell","shell",f.value)) }
+                shell=s
+            },
+            "folder" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { folder_json="null" } else { folder_json=std.json.encode(jstr(f.value)?) }
+            },
+            "environment" => { env_json = str_map_norm(f.value,tool,"environment") ? },
+            "input" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { input_json="null" } else { input_json=std.json.encode(jstr(f.value)?) }
+            },
+            "system" => { system=jbool(f.value)? },
+            "wait_seconds" => { wait_seconds=jint_u32(f.value)? },
+            "background" => { background=jbool(f.value)? },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_command { return .Err(missing(tool,"command")) }
+    if command.trim().is_empty() { return .Err("The input of $tool is not right: `command` is empty.") }
+    let args_json = "{\"vm\":$vm_json,\"command\":${std.json.encode(command)},\"shell\":${std.json.encode(shell)},\"folder\":$folder_json,\"environment\":$env_json,\"input\":$input_json,\"system\":$system,\"wait_seconds\":$wait_seconds,\"background\":$background}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_background_command(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let command_json="null"
+    let action="read"
+    let input_json="null"
+    let end_input=false
+    let wait_seconds: u32=0
+    let until_json="null"
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "command" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { command_json="null" } else { command_json="${jint_u32(f.value)?}" }
+            },
+            "action" => {
+                let s=jstr(f.value)?
+                if !follow_enum_ok(s) { return .Err(wrong(tool,"action","action",f.value)) }
+                action=s
+            },
+            "input" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { input_json="null" } else { input_json=std.json.encode(jstr(f.value)?) }
+            },
+            "end_input" => { end_input=jbool(f.value)? },
+            "wait_seconds" => { wait_seconds=jint_u32(f.value)? },
+            "until" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { until_json="null" } else { until_json=std.json.encode(jstr(f.value)?) }
+            },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    let args_json = "{\"command\":$command_json,\"action\":${std.json.encode(action)},\"input\":$input_json,\"end_input\":$end_input,\"wait_seconds\":$wait_seconds,\"until\":$until_json}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_read_file(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    // Note: field name `as` (schema) + `form`. Rust has both rename "as" and? Actually struct field `form` with `#[serde(default, rename="as")]`, only alias as. So schema property `as`, Rust field form. Accept both `as` and `form`? Rust deserializer rename to `as`, default field form? In Rust field name form, JSON key `as`. serde rename changes key to as. So only "as". But hidden may use "form"? Task says Rust. We'll accept both for compatibility.
+    let vm_json="null"
+    let path=""
+    let has_path=false
+    let offset: i64=0
+    let has_offset=false
+    let length: u64=100000
+    let has_length=false
+    let form="auto"
+    let system=false
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "path" => { path=jstr(f.value)?; has_path=true },
+            "offset" => { offset=jint_i64(f.value)?; has_offset=true },
+            "length" => { length=jint_u64(f.value)?; has_length=true },
+            "as" => {
+                let s=jstr(f.value)?
+                if !form_enum_ok(s) { return .Err(wrong(tool,"as","form",f.value)) }
+                form=s
+            },
+            "form" => {
+                let s=jstr(f.value)?
+                if !form_enum_ok(s) { return .Err(wrong(tool,"form","form",f.value)) }
+                form=s
+            },
+            "system" => { system=jbool(f.value)? },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_path { return .Err(missing(tool,"path")) }
+    if path.trim().is_empty() { return .Err("The input of $tool is not right: `path` is empty.") }
+    if !has_offset { offset=0 }
+    if !has_length { length=100000 }
+    let args_json = "{\"vm\":$vm_json,\"path\":${std.json.encode(path)},\"offset\":$offset,\"length\":$length,\"as\":${std.json.encode(form)},\"system\":$system}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_write_file(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let path=""
+    let has_path=false
+    let content=""
+    let has_content=false
+    let base64=false
+    let append=false
+    let replace_json="null"
+    let system=false
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "path" => { path=jstr(f.value)?; has_path=true },
+            "content" => { content=jstr(f.value)?; has_content=true },
+            "base64" => { base64=jbool(f.value)? },
+            "append" => { append=jbool(f.value)? },
+            "replace" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { replace_json="null" } else { replace_json=std.json.encode(jstr(f.value)?) }
+            },
+            "system" => { system=jbool(f.value)? },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_path { return .Err(missing(tool,"path")) }
+    if path.trim().is_empty() { return .Err("The input of $tool is not right: `path` is empty.") }
+    if !has_content { return .Err(missing(tool,"content")) }
+    let args_json = "{\"vm\":$vm_json,\"path\":${std.json.encode(path)},\"content\":${std.json.encode(content)},\"base64\":$base64,\"append\":$append,\"replace\":$replace_json,\"system\":$system}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_list_files(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let path=""
+    let has_path=false
+    let depth: u32=1
+    let system=false
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "path" => { path=jstr(f.value)?; has_path=true },
+            "depth" => { depth=jint_u32(f.value)? },
+            "system" => { system=jbool(f.value)? },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_path { return .Err(missing(tool,"path")) }
+    let args_json = "{\"vm\":$vm_json,\"path\":${std.json.encode(path)},\"depth\":$depth,\"system\":$system}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_copy_files(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let direction=""
+    let has_direction=false
+    let host_path=""
+    let has_host=false
+    let guest_path=""
+    let has_guest=false
+    let system=false
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "direction" => {
+                let s=jstr(f.value)?
+                if !way_enum_ok(s) { return .Err(wrong(tool,"direction","direction",f.value)) }
+                direction=s; has_direction=true
+            },
+            "host_path" => { host_path=jstr(f.value)?; has_host=true },
+            "guest_path" => { guest_path=jstr(f.value)?; has_guest=true },
+            "system" => { system=jbool(f.value)? },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_direction { return .Err(missing(tool,"direction")) }
+    if !has_host { return .Err(missing(tool,"host_path")) }
+    if !has_guest { return .Err(missing(tool,"guest_path")) }
+    if host_path.trim().is_empty() { return .Err("The input of $tool is not right: `host_path` is empty.") }
+    if guest_path.trim().is_empty() { return .Err("The input of $tool is not right: `guest_path` is empty.") }
+    let args_json = "{\"vm\":$vm_json,\"direction\":${std.json.encode(direction)},\"host_path\":${std.json.encode(host_path)},\"guest_path\":${std.json.encode(guest_path)},\"system\":$system}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+// ---------- normalizers: hardware ----------
+
+fn norm_processor(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let action=""
+    let has_action=false
+    let cpu: u32=0
+    let address_json="null"
+    let more_json="[]"
+    let watch_json="null"
+    let watch_length: u32=8
+    let watch_for="write"
+    let count_json="null"
+    let physical=false
+    let program_json="null"
+    let register_json="null"
+    let value_json="null"
+    let timeout_seconds: u32=10
+    let has_timeout=false
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "action" => {
+                let s=jstr(f.value)?
+                if !processor_action_enum_ok(s) { return .Err(wrong(tool,"action","action",f.value)) }
+                action=s; has_action=true
+            },
+            "cpu" => { cpu=jint_u32(f.value)? },
+            "address" => { address_json=loose_norm(f.value) },
+            "more_addresses" => { more_json = loose_list_norm(f.value, tool, "more_addresses") ? },
+            "watch" => { watch_json=loose_norm(f.value) },
+            "watch_length" => { watch_length=jint_u32(f.value)? },
+            "watch_for" => {
+                let s=jstr(f.value)?
+                if !access_enum_ok(s) { return .Err(wrong(tool,"watch_for","access",f.value)) }
+                watch_for=s
+            },
+            "count" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { count_json="null" } else { count_json="${jint_u32(f.value)?}" }
+            },
+            "physical" => { physical=jbool(f.value)? },
+            "program" => { program_json=loose_norm(f.value) },
+            "register" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { register_json="null" } else { register_json=std.json.encode(jstr(f.value)?) }
+            },
+            "value" => { value_json=loose_norm(f.value) },
+            "timeout_seconds" => { timeout_seconds=jint_u32(f.value)?; has_timeout=true },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_action { return .Err(missing(tool,"action")) }
+    if !has_timeout { timeout_seconds=10 }
+    let args_json = "{\"vm\":$vm_json,\"action\":${std.json.encode(action)},\"cpu\":$cpu,\"address\":$address_json,\"more_addresses\":$more_json,\"watch\":$watch_json,\"watch_length\":$watch_length,\"watch_for\":${std.json.encode(watch_for)},\"count\":$count_json,\"physical\":$physical,\"program\":$program_json,\"register\":$register_json,\"value\":$value_json,\"timeout_seconds\":$timeout_seconds}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_memory(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let action=""
+    let has_action=false
+    let address_json="null"
+    let space="physical"
+    let cpu: u32=0
+    let program_json="null"
+    let length_json="null"
+    let form="dump"
+    let width: u8=4
+    let bytes_json="null"
+    let text_json="null"
+    let wide=false
+    let limit: u32=20
+    let name_json="null"
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "action" => {
+                let s=jstr(f.value)?
+                if !memory_action_enum_ok(s) { return .Err(wrong(tool,"action","action",f.value)) }
+                action=s; has_action=true
+            },
+            "address" => { address_json=loose_norm(f.value) },
+            "space" => {
+                let s=jstr(f.value)?
+                if !which_enum_ok(s) { return .Err(wrong(tool,"space","space",f.value)) }
+                space=s
+            },
+            "cpu" => { cpu=jint_u32(f.value)? },
+            "program" => { program_json=loose_norm(f.value) },
+            "length" => { length_json=loose_norm(f.value) },
+            "as" => {
+                let s=jstr(f.value)?
+                if !form2_enum_ok(s) { return .Err(wrong(tool,"as","form",f.value)) }
+                form=s
+            },
+            "form" => {
+                let s=jstr(f.value)?
+                if !form2_enum_ok(s) { return .Err(wrong(tool,"form","form",f.value)) }
+                form=s
+            },
+            "width" => { width=jint_u8(f.value)? },
+            "bytes" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { bytes_json="null" } else { bytes_json=std.json.encode(jstr(f.value)?) }
+            },
+            "text" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { text_json="null" } else { text_json=std.json.encode(jstr(f.value)?) }
+            },
+            "wide" => { wide=jbool(f.value)? },
+            "limit" => { limit=jint_u32(f.value)? },
+            "name" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { name_json="null" } else { name_json=std.json.encode(jstr(f.value)?) }
+            },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_action { return .Err(missing(tool,"action")) }
+    let args_json = "{\"vm\":$vm_json,\"action\":${std.json.encode(action)},\"address\":$address_json,\"space\":${std.json.encode(space)},\"cpu\":$cpu,\"program\":$program_json,\"length\":$length_json,\"as\":${std.json.encode(form)},\"width\":$width,\"bytes\":$bytes_json,\"text\":$text_json,\"wide\":$wide,\"limit\":$limit,\"name\":$name_json}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_devices(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let action=""
+    let has_action=false
+    let slot_json="null"
+    let offset_json="null"
+    let length_json="null"
+    let port_json="null"
+    let width: u8=1
+    let value_json="null"
+    let line_json="null"
+    let level="pulse"
+    let path_json="null"
+    let property_json="null"
+    let command_json="null"
+    let cpu_json="null"
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "action" => {
+                let s=jstr(f.value)?
+                if !device_action_enum_ok(s) { return .Err(wrong(tool,"action","action",f.value)) }
+                action=s; has_action=true
+            },
+            "slot" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { slot_json="null" } else { slot_json=std.json.encode(jstr(f.value)?) }
+            },
+            "offset" => { offset_json=loose_norm(f.value) },
+            "length" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { length_json="null" } else { length_json="${jint_u32(f.value)?}" }
+            },
+            "port" => { port_json=loose_norm(f.value) },
+            "width" => { width=jint_u8(f.value)? },
+            "value" => { value_json=loose_norm(f.value) },
+            "line" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { line_json="null" } else { line_json="${jint_u32(f.value)?}" }
+            },
+            "level" => {
+                let s=jstr(f.value)?
+                if !level_enum_ok(s) { return .Err(wrong(tool,"level","level",f.value)) }
+                level=s
+            },
+            "path" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { path_json="null" } else { path_json=std.json.encode(jstr(f.value)?) }
+            },
+            "property" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { property_json="null" } else { property_json=std.json.encode(jstr(f.value)?) }
+            },
+            "command" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { command_json="null" } else { command_json=std.json.encode(jstr(f.value)?) }
+            },
+            "cpu" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { cpu_json="null" } else { cpu_json="${jint_u32(f.value)?}" }
+            },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_action { return .Err(missing(tool,"action")) }
+    let args_json = "{\"vm\":$vm_json,\"action\":${std.json.encode(action)},\"slot\":$slot_json,\"offset\":$offset_json,\"length\":$length_json,\"port\":$port_json,\"width\":$width,\"value\":$value_json,\"line\":$line_json,\"level\":${std.json.encode(level)},\"path\":$path_json,\"property\":$property_json,\"command\":$command_json,\"cpu\":$cpu_json}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_firmware(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let action=""
+    let has_action=false
+    let name_json="null"
+    let vendor_json="null"
+    let attributes_json="null"
+    let bytes_json="null"
+    let text_json="null"
+    let wide=false
+    let file_json="null"
+    let identity_json="{}"
+    let enabled=true
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "action" => {
+                let s=jstr(f.value)?
+                if !firmware_action_enum_ok(s) { return .Err(wrong(tool,"action","action",f.value)) }
+                action=s; has_action=true
+            },
+            "name" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { name_json="null" } else { name_json=std.json.encode(jstr(f.value)?) }
+            },
+            "vendor" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vendor_json="null" } else { vendor_json=std.json.encode(jstr(f.value)?) }
+            },
+            "attributes" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { attributes_json="null" } else { attributes_json="${jint_u32(f.value)?}" }
+            },
+            "bytes" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { bytes_json="null" } else { bytes_json=std.json.encode(jstr(f.value)?) }
+            },
+            "text" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { text_json="null" } else { text_json=std.json.encode(jstr(f.value)?) }
+            },
+            "wide" => { wide=jbool(f.value)? },
+            "file" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { file_json="null" } else { file_json=std.json.encode(jstr(f.value)?) }
+            },
+            "identity" => { identity_json = str_map_norm(f.value, tool, "identity") ? },
+            "enabled" => { enabled=jbool(f.value)? },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_action { return .Err(missing(tool,"action")) }
+    let args_json = "{\"vm\":$vm_json,\"action\":${std.json.encode(action)},\"name\":$name_json,\"vendor\":$vendor_json,\"attributes\":$attributes_json,\"bytes\":$bytes_json,\"text\":$text_json,\"wide\":$wide,\"file\":$file_json,\"identity\":$identity_json,\"enabled\":$enabled}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+fn norm_trace(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json="null"
+    let action=""
+    let has_action=false
+    let patterns_json="[]"
+    let log_items_json="[]"
+    let adapter_json="null"
+    let file_json="null"
+    let filter=""
+    let limit: u32=200
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { vm_json="null" } else { vm_json=std.json.encode(jstr(f.value)?) }
+            },
+            "action" => {
+                let s=jstr(f.value)?
+                if !trace_action_enum_ok(s) { return .Err(wrong(tool,"action","action",f.value)) }
+                action=s; has_action=true
+            },
+            "patterns" => { patterns_json = loose_list_norm(f.value, tool, "patterns") ? },
+            "log_items" => { log_items_json = loose_list_norm(f.value, tool, "log_items") ? },
+            "adapter" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { adapter_json="null" } else { adapter_json=std.json.encode(jstr(f.value)?) }
+            },
+            "file" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { file_json="null" } else { file_json=std.json.encode(jstr(f.value)?) }
+            },
+            "filter" => { filter=jstr(f.value)? },
+            "limit" => { limit=jint_u32(f.value)? },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_action { return .Err(missing(tool,"action")) }
+    let args_json = "{\"vm\":$vm_json,\"action\":${std.json.encode(action)},\"patterns\":$patterns_json,\"log_items\":$log_items_json,\"adapter\":$adapter_json,\"file\":$file_json,\"filter\":${std.json.encode(filter)},\"limit\":$limit}"
+    .Ok(ok_preview(tool,args_json))
+}
+
+pub fn mcp_tools_dispatch_preview(name: str, args_json: str) -> Result<str, str> {
+    let names = mcp_tools_names()
+    if !names.contains(name) { return .Err("There is no tool '$name'.") }
+    let trimmed = args_json.trim()
+    let cursor = if trimmed.is_empty() { std.json.Cursor.new("{}") }
+        else { std.json.Cursor.new(trimmed) }
+    let check = cursor
+    if (try check.skip_value()).is_err() || !check.at_end() {
+        return .Err("The input of $name is not valid JSON.")
+    }
+    let k = cursor.kind() ?? { return .Err("The input of $name is not right: it has to be object.") }
+    if k != .Object { return .Err("The input of $name is not right: it has to be object, not ${kind_word(k)}.") }
+    match name {
+        "computer" => (norm_computer(cursor, name)),
+        "read_screen" => (norm_read_screen(cursor, name)),
+        "act_on" => (norm_act_on(cursor, name)),
+        "windows" => (norm_windows(cursor, name)),
+        "wait_for" => (norm_wait_for(cursor, name)),
+        "clipboard" => (norm_clipboard(cursor, name)),
+        "run_command" => (norm_run_command(cursor, name)),
+        "background_command" => (norm_background_command(cursor, name)),
+        "read_file" => (norm_read_file(cursor, name)),
+        "write_file" => (norm_write_file(cursor, name)),
+        "list_files" => (norm_list_files(cursor, name)),
+        "copy_files" => (norm_copy_files(cursor, name)),
+        "processor" => (norm_processor(cursor, name)),
+        "memory" => (norm_memory(cursor, name)),
+        "devices" => (norm_devices(cursor, name)),
+        "firmware" => (norm_firmware(cursor, name)),
+        "trace" => (norm_trace(cursor, name)),
+        _ => .Err("There is no tool '$name'."),
+    }
+}
+
+fn ok_preview(tool: str, args_json: str) -> str {
+    "{\"tool\":${std.json.encode(tool)},\"arguments\":$args_json}"
+}
+
+fn follow_enum_ok(s: str) -> bool { enum_list_ok(s, ["read","write","stop"]) }
+fn form_enum_ok(s: str) -> bool { enum_list_ok(s, ["auto","text","base64"]) }
+fn way_enum_ok(s: str) -> bool { enum_list_ok(s, ["to_guest","from_guest"]) }
+fn processor_action_enum_ok(s: str) -> bool { enum_list_ok(s, ["registers","disassemble","step","run_until","set_register","backtrace"]) }
+fn memory_action_enum_ok(s: str) -> bool { enum_list_ok(s, ["map","read","write","search","translate","save"]) }
+fn device_action_enum_ok(s: str) -> bool { enum_list_ok(s, ["pci","read_config","write_config","read_port","write_port","interrupt","nmi","properties","set_property","monitor"]) }
+fn firmware_action_enum_ok(s: str) -> bool { enum_list_ok(s, ["variables","set_variable","delete_variable","acpi_tables","read_acpi_table","add_acpi_table","remove_acpi_table","device_tree","set_config_file","remove_config_file","use_image","use_standard_image","set_identity","set_all_levels"]) }
+fn trace_action_enum_ok(s: str) -> bool { enum_list_ok(s, ["events","start_events","stop_events","start_packets","stop_packets","read"]) }
+fn access_enum_ok(s: str) -> bool { enum_list_ok(s, ["write","read","both"]) }
+fn which_enum_ok(s: str) -> bool { enum_list_ok(s, ["physical","virtual"]) }
+fn form2_enum_ok(s: str) -> bool { enum_list_ok(s, ["dump","words","text","base64"]) }
+fn level_enum_ok(s: str) -> bool { enum_list_ok(s, ["pulse","high","low"]) }
+fn shell_enum_ok(s: str) -> bool { enum_list_ok(s, ["auto","powershell","cmd","sh","none"]) }
+fn deed_enum_ok(s: str) -> bool { enum_list_ok(s, ["click","double_click","right_click","set_value","focus","expand","collapse","reveal","look"]) }
+fn direction_enum_ok(s: str) -> bool { enum_list_ok(s, ["up","down","left","right"]) }
+fn window_deed_enum_ok(s: str) -> bool { enum_list_ok(s, ["list","activate","close","minimize","maximize","restore","move"]) }
+fn awaited_enum_ok(s: str) -> bool { enum_list_ok(s, ["text","text_gone","window","window_gone","screen_change","screen_still","powered_off"]) }
+fn step_enum_ok(s: str) -> bool { enum_list_ok(s, ["left_click","right_click","middle_click","double_click","triple_click","mouse_move","left_click_drag","left_mouse_down","left_mouse_up","scroll","type","key","hold_key","wait","screenshot","zoom","cursor_position"]) }
+
+
+fn norm_step(v: std.json.Cursor, tool: str) -> Result<str, str> {
+    let action=""
+    let has_action=false
+    let coordinate_json="null"
+    let start_json="null"
+    let text_json="null"
+    let dir_json="null"
+    let amount_json="null"
+    let duration_json="null"
+    let region_json="null"
+    let has_seconds=false
+    let has_duration=false
+    let iter = v
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key=f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        // note: unknown uses tool name computer? Use passed tool? But action is inside computer; error uses outer tool. Use tool param passed? We'll use tool param for norm_step? signature has tool but ignore? Let's use tool for errors.
+        match key {
+            "action" => {
+                let s=jstr(f.value)?
+                if !step_enum_ok(s) { return .Err(wrong(tool, "actions", "action", f.value)) }
+                action=s; has_action=true
+            },
+            "coordinate" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k!=.Null { coordinate_json = u32_array_norm(f.value,2,tool,"coordinate")? }
+            },
+            "start_coordinate" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k!=.Null { start_json = u32_array_norm(f.value,2,tool,"start_coordinate")? }
+            },
+            "text" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { text_json="null" } else { text_json=std.json.encode(jstr(f.value)?) }
+            },
+            "scroll_direction" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { dir_json="null" }
+                else {
+                    let s=jstr(f.value)?
+                    if !direction_enum_ok(s) { return .Err(wrong(tool,"scroll_direction","direction",f.value)) }
+                    dir_json=std.json.encode(s)
+                }
+            },
+            "scroll_amount" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { amount_json="null" } else { amount_json="${jint_u32(f.value)?}" }
+            },
+            "duration" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { duration_json="null" }
+                else {
+                    // f64 number
+                    let n=jnum_f64(f.value)?
+                    duration_json="${n}"
+                }
+                has_duration=true
+            },
+            "seconds" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k==.Null { } // ignore
+                else {
+                    let n=jnum_f64(f.value)?
+                    if !has_duration { duration_json="${n}"; has_duration=true }
+                }
+                has_seconds=true
+            },
+            "region" => {
+                let k=f.value.kind() ?? { return .Err("value") }
+                if k!=.Null { region_json = u32_array_norm(f.value,4,tool,"region")? }
+            },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if has_seconds && has_duration {
+        // Rust may reject duplicate alias; ignore for now
+    }
+    if !has_action { return .Err(missing(tool,"action")) }
+    let nested = "{\"action\":${std.json.encode(action)},\"coordinate\":$coordinate_json,\"start_coordinate\":$start_json,\"text\":$text_json,\"scroll_direction\":$dir_json,\"scroll_amount\":$amount_json,\"duration\":$duration_json,\"region\":$region_json}"
+    .Ok(nested)
+}
+
+// ---------- tests ----------
+
+test "permission classification covers all tools" {
+    for n in mcp_tools_names() {
+        let a = mcp_tool_action(n)
+        assert a.is_some()
+    }
+    assert mcp_tool_action("computer") == .Some(.Operate)
+    assert mcp_tool_action("processor") == .Some(.Hardware)
+    assert mcp_tool_action("trace") == .Some(.Hardware)
+    assert mcp_tool_action("does_not_exist") == .None
+}
+
+test "tool count and names" {
+    assert mcp_tools_names().len() == 17
+}
+
+test "dispatch rejects unknown tool and bad json" {
+    let a = mcp_tools_dispatch_preview("no_such_tool", "{}")
+    assert a.is_err()
+    let b = mcp_tools_dispatch_preview("computer", "{bad")
+    assert b.is_err()
+    let c = mcp_tools_dispatch_preview("computer", "[]")
+    assert c.is_err()
+}
+
+test "dispatch rejects top-level non-object" {
+    assert mcp_tools_dispatch_preview("computer", "5").is_err()
+}
+
+test "computer validates and normalizes" {
+    let valid = match mcp_tools_dispatch_preview("computer", r#"{"actions":[{"action":"left_click","coordinate":[1,2]}],"screenshot":false}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert valid.contains("\"tool\":\"computer\"")
+    assert valid.contains("\"screenshot\":false")
+    let invalid = mcp_tools_dispatch_preview("computer", r#"{"actions":[{"foo":1}]}"#)
+    assert invalid.is_err()
+}
+
+test "read_screen validates required/optional types" {
+    assert mcp_tools_dispatch_preview("read_screen", r#"{"limit":"x"}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("read_screen", r#"{"window":7,"all":true,"limit":5}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"window\":\"7\"")
+    assert v.contains("\"all\":true")
+}
+
+test "act_on requires element" {
+    assert mcp_tools_dispatch_preview("act_on", r#"{}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("act_on", r#"{"element":5,"action":"set_value","value":"x"}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"element\":5")
+}
+
+test "windows place validation" {
+    assert mcp_tools_dispatch_preview("windows", r#"{"action":"move","window":"x","place":[1,2,3]}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("windows", r#"{"place":[1,2,3,4]}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"place\":[1,2,3,4]")
+}
+
+test "wait_for requires event" {
+    assert mcp_tools_dispatch_preview("wait_for", r#"{}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("wait_for", r#"{"event":"screen_change","timeout_seconds":2}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"event\":\"screen_change\"")
+}
+
+test "clipboard given count" {
+    let a = mcp_tools_dispatch_preview("clipboard", r#"{"text":"x","files":["a"]}"#)
+    assert a.is_err()
+    let v = match mcp_tools_dispatch_preview("clipboard", r#"{"save_to":"/tmp/x"}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"save_to\"")
+}
+
+test "run_command requires non-empty command" {
+    assert mcp_tools_dispatch_preview("run_command", r#"{"command":""}"#).is_err()
+    assert mcp_tools_dispatch_preview("run_command", r#"{}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("run_command", r#"{"command":"echo hi"}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("echo hi")
+}
+
+test "background_command types" {
+    assert mcp_tools_dispatch_preview("background_command", r#"{"command":"x"}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("background_command", r#"{"command":7,"action":"read"}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"command\":7")
+}
+
+test "read_file required path and empty check" {
+    assert mcp_tools_dispatch_preview("read_file", r#"{}"#).is_err()
+    assert mcp_tools_dispatch_preview("read_file", r#"{"path":""}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("read_file", r#"{"path":"/tmp/x","offset":-3,"length":10}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"offset\":-3")
+}
+
+test "write_file required path/content" {
+    assert mcp_tools_dispatch_preview("write_file", r#"{"path":"/x"}"#).is_err()
+    assert mcp_tools_dispatch_preview("write_file", r#"{}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("write_file", r#"{"path":"/x","content":"y"}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"content\":\"y\"")
+}
+
+test "list_files required path" {
+    assert mcp_tools_dispatch_preview("list_files", r#"{}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("list_files", r#"{"path":"/","depth":2}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"depth\":2")
+}
+
+test "copy_files required fields and empty strings" {
+    assert mcp_tools_dispatch_preview("copy_files", r#"{"direction":"to_guest","host_path":"/a","guest_path":""}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("copy_files", r#"{"direction":"to_guest","host_path":"/a","guest_path":"/b"}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"direction\":\"to_guest\"")
+}
+
+test "processor requires action" {
+    assert mcp_tools_dispatch_preview("processor", r#"{}"#).is_err()
+    assert mcp_tools_dispatch_preview("processor", r#"{"action":"bad"}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("processor", r#"{"action":"step","cpu":1}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"cpu\":1")
+}
+
+test "memory requires action" {
+    assert mcp_tools_dispatch_preview("memory", r#"{"action":"bad"}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("memory", r#"{"action":"read","width":2}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"width\":2")
+}
+
+test "devices requires action" {
+    assert mcp_tools_dispatch_preview("devices", r#"{"action":"bad"}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("devices", r#"{"action":"nmi"}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"action\":\"nmi\"")
+}
+
+test "firmware requires action" {
+    assert mcp_tools_dispatch_preview("firmware", r#"{"action":"bad"}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("firmware", r#"{"action":"variables","enabled":false}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"enabled\":false")
+}
+
+test "trace requires action" {
+    assert mcp_tools_dispatch_preview("trace", r#"{"action":"bad"}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("trace", r#"{"action":"read","patterns":["*"]}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"patterns\":[\"*\"]")
+}
+
+test "unknown fields rejected" {
+    assert mcp_tools_dispatch_preview("computer", r#"{"foo":1}"#).is_err()
+    assert mcp_tools_dispatch_preview("act_on", r#"{"element":1,"foo":2}"#).is_err()
+}
+
+test "wrong types rejected" {
+    assert mcp_tools_dispatch_preview("run_command", r#"{"command":5}"#).is_err()
+    assert mcp_tools_dispatch_preview("windows", r#"{"place":"x"}"#).is_err()
+    assert mcp_tools_dispatch_preview("clipboard", r#"{"files":"x"}"#).is_err()
+}

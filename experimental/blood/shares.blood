@@ -1,0 +1,280 @@
+namespace emupilot
+
+// Shared folders: what a guest may do with folders of this computer.
+//
+// The guest is not trusted. It names a share and a path below it, and every part of that path is checked. The place
+// it leads to has to be inside the share even after links were followed. Nothing here creates links, so a guest
+// cannot prepare one.
+
+@derive(Eq)
+pub struct SharedFolder {
+    // How the guest sees it.
+    name: str,
+    path: str,
+    read_only: bool = false,
+    enabled: bool = true,
+}
+
+@derive(Eq)
+pub struct SharedFolders {
+    enabled: bool = false,
+    // Windows guests get a drive letter for them.
+    map_drive: bool = true,
+    folders: Vec<SharedFolder> = [],
+}
+
+// A place in a share that passed the checks.
+@derive(Eq)
+pub struct SharePlace {
+    path: str,
+    root: str,
+    read_only: bool,
+}
+
+// The folders the guest can see right now.
+pub fn SharedFolders.active(shared: SharedFolders) -> Vec<SharedFolder> {
+    let result = Vec.new<SharedFolder>()
+    if !shared.enabled { return result }
+    for folder in shared.folders {
+        if folder.enabled { result.push(folder.clone()) }
+    }
+    result
+}
+
+// Finds an active share by its name in the guest, which is not case-sensitive.
+pub fn SharedFolders.find(shared: SharedFolders, name: str) -> Option<SharedFolder> {
+    if !shared.enabled { return .None }
+    for folder in shared.folders {
+        if folder.enabled && std.text.eq_ignore_ascii_case(folder.name, name) { return .Some(folder.clone()) }
+    }
+    .None
+}
+
+// What a folder is called in the guest unless the user has a better idea.
+pub fn share_name(path: str, others: Vec<SharedFolder>) -> str {
+    let base = ""
+    if std.path.file_name_view(path) is .Some(name) {
+        base = name.to_owned()
+    } else {
+        let first = if path.is_empty() { 67u32 } else { std.text.scalar_at(path, 0) }
+        base = "Drive ${std.text.from_scalar(first)}"
+    }
+    let candidate = base.clone()
+    let number: u64 = 2
+    loop {
+        for other in others {
+            if std.text.eq_ignore_ascii_case(other.name, candidate) { break }
+        } else { return candidate }
+        candidate = "${base} $number"
+        number += 1
+    }
+}
+
+// Why a name cannot be used for a shared folder, phrased for the user. Empty when it is fine.
+pub fn share_problem(name: str, others: Vec<SharedFolder>) -> str {
+    if name.is_empty() || !plain_name(name) {
+        return r#"Enter a name without \ / : * ? " < > | and without a dot at the end."#
+    }
+    for other in others {
+        if std.text.eq_ignore_ascii_case(other.name, name) {
+            return "Another shared folder has this name."
+        }
+    }
+    ""
+}
+
+// Adds a folder or replaces the one with the same name. Turning shared folders on must not bring back what the
+// user shared some other time, so all earlier folders start disabled in that case.
+pub fn share_upsert(shared: SharedFolders, folder: SharedFolder) -> SharedFolders {
+    let folders = Vec.new<SharedFolder>()
+    for item in shared.folders {
+        if std.text.eq_ignore_ascii_case(item.name, folder.name) { continue }
+        folders.push(SharedFolder {
+            name: item.name.clone(),
+            path: item.path.clone(),
+            read_only: item.read_only,
+            enabled: if shared.enabled { item.enabled } else { false },
+        })
+    }
+    folders.push(folder.clone())
+    SharedFolders { enabled: true, map_drive: shared.map_drive, folders: move folders }
+}
+
+// Takes a folder out of the list, leaving the other settings alone.
+pub fn share_remove(shared: SharedFolders, name: str) -> SharedFolders {
+    let folders = Vec.new<SharedFolder>()
+    for item in shared.folders {
+        if item.name != name { folders.push(item.clone()) }
+    }
+    SharedFolders { enabled: shared.enabled, map_drive: shared.map_drive, folders: move folders }
+}
+
+priv fn share_under(root: str, target: str) -> bool {
+    if target == root { return true }
+    if root == "/" { return target.starts_with("/") }
+    target.starts_with("$root/")
+}
+
+// The place a guest path in a share names. Returns NotFound for an unknown or disabled share and for paths that
+// leave their folder, and Denied for a link that leads out of the share. The final part may be missing; the
+// operation on it then fails later, as a filesystem call would.
+pub fn share_place(shared: SharedFolders, path: str) -> Result<SharePlace, FileError> needs { std.sys.Fs } {
+    let parts = path.split("/")
+    let name = if parts.is_empty() { "" } else { parts[0] }
+    let .Some(folder) = shared.find(name) else { return .Err(.NotFound) }
+    let root = match try std.sys.Fs.resolve(folder.path) {
+        .Ok(resolved) => resolved,
+        .Err(err) => return .Err(disk_explain(err)),
+    }
+    // The share itself has to exist.
+    match try std.sys.Fs.stat(root) {
+        .Ok(_) => (),
+        .Err(err) => return .Err(disk_explain(err)),
+    }
+    let current = root.clone()
+    let index: u64 = 1
+    while index < parts.len() {
+        let part = parts[index]
+        if !plain_name(part) { return .Err(.NotFound) }
+        // What was found so far has to exist, and must not have led out of the share.
+        let resolved = match try std.sys.Fs.resolve(current) {
+            .Ok(value) => value,
+            .Err(err) => return .Err(disk_explain(err)),
+        }
+        match try std.sys.Fs.stat(resolved) {
+            .Ok(_) => (),
+            .Err(err) => return .Err(disk_explain(err)),
+        }
+        if !share_under(root, resolved) { return .Err(.Denied) }
+        current = std.path.join(resolved, part)
+        index += 1
+    }
+    let linked_out = false
+    match try std.sys.Fs.lstat(current) {
+        .Ok(meta) => {
+            if meta.kind == .Symlink {
+                match try std.sys.Fs.resolve(current) {
+                    .Ok(target) => {
+                        let present = match try std.sys.Fs.stat(target) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        if present && !share_under(root, target) { linked_out = true }
+                    },
+                    .Err(_) => (),
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    if linked_out { return .Err(.Denied) }
+    .Ok(SharePlace { path: move current, root: move root, read_only: folder.read_only })
+}
+
+// The share itself stays where it is, whatever happens inside.
+pub fn SharePlace.is_root(place: SharePlace) -> bool {
+    place.path == place.root
+}
+
+pub fn SharePlace.writable(place: SharePlace) -> Result<str, FileError> {
+    if place.read_only { return .Err(.Denied) }
+    .Ok(place.path.clone())
+}
+
+pub fn SharePlace.changeable(place: SharePlace) -> Result<str, FileError> {
+    if place.is_root() { return .Err(.Denied) }
+    place.writable()
+}
+
+test "share lists keep active folders, names and replacements" {
+    let folders: Vec<SharedFolder> = [
+        SharedFolder { name: "Open", path: "/a", enabled: true },
+        SharedFolder { name: "Fixed", path: "/b", read_only: true, enabled: false },
+        SharedFolder { name: "Off", path: "/c", enabled: true },
+    ]
+    let shared = SharedFolders { enabled: true, map_drive: true, folders: move folders }
+    let active = shared.active()
+    assert active.len() == 2 && active[0].name == "Open" && active[1].name == "Off"
+    assert shared.find("open") is .Some(folder) && folder.path == "/a"
+    assert shared.find("fixed").is_none()
+    let off = SharedFolders { enabled: false, folders: shared.folders.clone() }
+    assert off.active().is_empty() && off.find("Open").is_none()
+
+    let existing: Vec<SharedFolder> = [
+        SharedFolder { name: "Data", path: "/old", enabled: true },
+        SharedFolder { name: "Other", path: "/x", enabled: true },
+    ]
+    let name = share_name("/home/me/Data", existing)
+    assert name == "Data 2"
+    assert share_name("/", existing) == "Drive /"
+    assert share_name("", existing) == "Drive C"
+    assert share_problem("Data", existing) == "Another shared folder has this name."
+    assert share_problem("data", existing) == "Another shared folder has this name."
+    assert !share_problem("CON", existing).is_empty()
+    assert share_problem("Data 2", existing).is_empty()
+
+    let updated = share_upsert(shared, SharedFolder { name: "DATA", path: "/new", read_only: true })
+    assert updated.enabled && updated.find("data") is .Some(folder) && folder.path == "/new"
+    assert updated.folders.len() == 4 && updated.folders[0].name == "Open"
+    assert updated.folders[3].name == "DATA" && updated.folders[3].read_only
+    let removed = share_remove(updated, "DATA")
+    assert removed.folders.len() == 3 && removed.find("DATA").is_none()
+    // Turning shared folders back on leaves earlier folders disabled.
+    let revived = share_upsert(off, SharedFolder { name: "New", path: "/new" })
+    assert revived.enabled && revived.active().len() == 1 && revived.active()[0].name == "New"
+    assert revived.folders.len() == 4 && !revived.folders[0].enabled
+}
+
+test "nothing outside a share can be reached" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("ftp-shares-")?
+        defer root.close_quiet()
+        let _ = std.sys.Fs.make_dir_all(root.join("open/sub")?)?
+        let _ = std.sys.Fs.make_dir_all(root.join("fixed")?)?
+        std.sys.Fs.write(root.join("secret.txt")?, std.bytes.of_str("secret"))?
+        std.sys.Fs.write(root.join("open/a.txt")?, std.bytes.of_str("0123456789"))?
+        std.sys.Fs.write(root.join("fixed/b.txt")?, std.bytes.of_str("fixed"))?
+        let base = root.path().clone()
+        let folders: Vec<SharedFolder> = [
+            SharedFolder { name: "Open", path: "$base/open", read_only: false, enabled: true },
+            SharedFolder { name: "Fixed", path: "$base/fixed", read_only: true, enabled: true },
+            SharedFolder { name: "Off", path: "", read_only: false, enabled: false },
+        ]
+        let shared = SharedFolders { enabled: true, map_drive: true, folders: move folders }
+        for path in ["", "Off/secret.txt", "Nowhere/a.txt", "Open/../secret.txt", "Open/./a.txt", "Open//a.txt",
+                     r#"Open/sub\..\..\secret.txt"#, "Open/C:/Windows", "Open/a.txt::$$DATA", "Open/a.txt.",
+                     "Open/NUL", "Open/com1.txt", "Open/a.txt/.."] {
+            match share_place(shared, path) {
+                .Ok(_) => fail std.Malformed { at: 0 },
+                .Err(err) => assert err == .NotFound,
+            }
+        }
+        // A link somebody made on this computer. Junctions need no special rights.
+        std.sys.Fs.symlink(base.clone(), root.join("open/way-out")?)?
+        for path in ["Open/way-out", "Open/way-out/secret.txt", "Open/way-out/open/a.txt"] {
+            match share_place(shared, path) {
+                .Ok(_) => fail std.Malformed { at: 0 },
+                .Err(err) => assert err == .Denied,
+            }
+        }
+        let .Ok(place) = share_place(shared, "Open/a.txt") else { fail std.Malformed { at: 0 } }
+        assert !place.is_root() && !place.read_only && place.path == "$base/open/a.txt"
+        let .Ok(root_place) = share_place(shared, "Open") else { fail std.Malformed { at: 0 } }
+        assert root_place.is_root()
+        let change_root: Result<str, FileError> = root_place.changeable()
+        assert change_root.is_err()
+        let .Ok(fixed) = share_place(shared, "Fixed/b.txt") else { fail std.Malformed { at: 0 } }
+        assert fixed.read_only && fixed.changeable().is_err()
+        let .Ok(writable) = share_place(shared, "Open/a.txt") else { fail std.Malformed { at: 0 } }
+        assert writable.changeable() == .Ok("$base/open/a.txt")
+        // Missing trailing parts are allowed; missing parents are not.
+        let .Ok(fresh) = share_place(shared, "Open/sub/new.txt") else { fail std.Malformed { at: 0 } }
+        assert fresh.path == "$base/open/sub/new.txt"
+        match share_place(shared, "Open/missing/child.txt") {
+            .Ok(_) => fail std.Malformed { at: 0 },
+            .Err(err) => assert err == .NotFound,
+        }
+        let off = SharedFolders { enabled: false, folders: shared.folders.clone() }
+        assert share_place(off, "Open/a.txt").is_err()
+    }
+}

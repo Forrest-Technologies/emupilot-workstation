@@ -1,0 +1,395 @@
+namespace space
+
+// Where spaces come from: container images from any registry, and root file systems as archives.
+// Mirrors crates/space/src/images.rs: what a source of a root file system is, how image names are
+// read and shortened, the permission challenge of a registry, and what an archive says about
+// whatever packed it. The downloads themselves are the work of Linux systems.
+
+pub struct Reference {
+    registry: str = "",
+    repository: str = "",
+    version: str = "",
+}
+
+pub enum Source {
+    Image(Reference),
+    Link(str),
+    File(str),
+}
+
+// Where a token sits in a word, if it is in there at all.
+priv fn first_of(text: str, token: str) -> Option<u64> {
+    try { text.find(token)? }
+}
+
+// Where a token sits from a place on, if it is in there at all.
+priv fn next_of(text: str, token: str, from: u64) -> Option<u64> {
+    try { text.find_from(token, from)? }
+}
+
+// Whether a byte is a letter or a number.
+priv fn is_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+// The same, as a character.
+priv fn is_alnum32(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// Whether a byte is one of the letters that a part of a name may carry.
+priv fn byte_allowed(letters: str, b: u8) -> bool {
+    let at: u64 = 0
+    while at < letters.len() {
+        if letters.byte(at) == b { return true }
+        at += 1
+    }
+    false
+}
+
+// A part of a name: never empty, letters and numbers with certain marks, and beginning with a letter.
+priv fn name_ok(text: str, more: str) -> bool {
+    if text.is_empty() { return false }
+    let at: u64 = 0
+    while at < text.len() {
+        if !is_alnum(text.byte(at)) && !byte_allowed(more, text.byte(at)) { return false }
+        at += 1
+    }
+    true
+}
+
+// A port of a registry: a number that fits into a word of sixteen bits.
+priv fn port_size_ok(text: str) -> bool {
+    let at: u64 = 0
+    if text.len() > 0 && text.byte(0) == 43 {
+        at = 1
+    }
+    if text.len() - at == 0 { return false }
+    let value: u64 = 0
+    while at < text.len() {
+        let digit = text.byte(at)
+        if digit < 48 || digit > 57 { return false }
+        value = value * 10 + (digit - 48).to_u64()
+        if value > 65535 { return false }
+        at += 1
+    }
+    true
+}
+
+// What is left after marks at each end: the commas and spaces of a challenge.
+priv fn trim_marks(text: str, left: u8, right: u8) -> str {
+    let from: u64 = 0
+    let end = text.len()
+    while from < end && (text.byte(from) == left || text.byte(from) == right) {
+        from += 1
+    }
+    while end > from && (text.byte(end - 1) == left || text.byte(end - 1) == right) {
+        end -= 1
+    }
+    text[from..end].clone()
+}
+
+// The name of an image, as other programs understand it.
+pub fn Reference.parse(text: str) -> Option<Reference> {
+    // The part after the first `@` names the exact content, not a tag.
+    let split = first_of(text, "@")
+    let name = match split {
+        .Some(at) => text[0..at].clone(),
+        .None => text.clone(),
+    }
+    let digested: Option<str> = match split {
+        .Some(at) => .Some(text[at + 1..text.len()].clone()),
+        .None => .None,
+    }
+    // A colon in front of the last slash belongs to the port of a registry.
+    let head = name
+    let tagged: Option<str> = .None
+    let scan = head.len()
+    while scan > 0 {
+        if head.byte(scan - 1) == 58 {
+            let tag = head[scan..head.len()].clone()
+            if !tag.contains("/") {
+                tagged = .Some(tag)
+                head = head[0..scan - 1].clone()
+            }
+            break
+        }
+        scan -= 1
+    }
+    let (registry, repository) = match first_of(head, "/") {
+        .Some(at) => {
+            let front = head[0..at].clone()
+            if front.contains(".") || front.contains(":") || front == "localhost" {
+                (front, head[at + 1..head.len()].clone())
+            } else {
+                ("docker.io", head)
+            }
+        }
+        .None => ("docker.io", "library/$head"),
+    }
+    let registry = if registry == "docker.io" { "registry-1.docker.io" } else { registry }
+    // The content by its name comes first, then a tag, then the usual.
+    let version: str = match digested {
+        .Some(digest) => digest,
+        .None => match tagged {
+            .Some(tag) => tag,
+            .None => "latest",
+        },
+    }
+    // Every part of the repository is a name of a name inside a name.
+    let ok = true
+    for piece in repository.split("/") {
+        if piece.is_empty() {
+            ok = false
+        } else {
+            if !name_ok(piece, "._-") { ok = false }
+            if !is_alnum(piece.byte(0)) { ok = false }
+        }
+    }
+    let (host, port_text) = match first_of(registry, ":") {
+        .Some(at) => (registry[0..at].clone(), registry[at + 1..registry.len()].clone()),
+        .None => (registry.clone(), "443"),
+    }
+    let host_ok = !host.is_empty() && is_alnum(host.byte(0)) && name_ok(host, ".-")
+    if !ok || !host_ok || !port_size_ok(port_text) || !name_ok(version, "._-:") {
+        return .None
+    }
+    .Some(Reference { registry: registry, repository: repository, version: version })
+}
+
+// Understands `debian`, `ghcr.io/owner/name:tag`, `https://...` and `/path/to/rootfs.tar.xz`.
+pub fn Source.parse(text: str) -> Option<Source> {
+    let clean = std.text.trim(text)
+    if clean.starts_with("https://") { return .Some(Source.Link(clean)) }
+    // Only https links are used, because anybody on the way could change what comes over http.
+    if clean.starts_with("http://") { return .None }
+    if clean.starts_with("/") || clean.starts_with("./") { return .Some(Source.File(clean)) }
+    let marking = "docker://"
+    let bare = if clean.starts_with(marking) { clean[marking.len()..clean.len()].clone() } else { clean }
+    match Reference.parse(bare) {
+        .Some(reference) => .Some(Source.Image(reference)),
+        .None => .None,
+    }
+}
+
+// What follows the last slash.
+priv fn tail_of(text: str) -> str {
+    let last: u64 = 0
+    let found = false
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == 47 {
+            last = at
+            found = true
+        }
+        at += 1
+    }
+    if found { text[last + 1..text.len()].clone() } else { text.clone() }
+}
+
+// What comes before a `?` or a `#` that a link may carry along.
+priv fn cut_marks(link: str) -> str {
+    let end = link.len()
+    let at: u64 = 0
+    while at < link.len() {
+        if link.byte(at) == 63 || link.byte(at) == 35 {
+            end = at
+            break
+        }
+        at += 1
+    }
+    link[0..end].clone()
+}
+
+// A short name for a space that is made from this source.
+pub fn Source.name(source: Source) -> str {
+    let base: str = match source {
+        .Image(reference) => tail_of(reference.repository),
+        .Link(link) => tail_of(cut_marks(link)),
+        .File(path) => tail_of(path),
+    }
+    let cut = match first_of(base, ".tar") {
+        .Some(at) => base[0..at].clone(),
+        .None => base.clone(),
+    }
+    let lower = std.text.lower(cut)
+    // Letters, numbers and marks stay, anything else becomes a dash.
+    let mapped = Vec.new<u32>()
+    for c in lower.chars() {
+        let c32: u32 = c
+        if is_alnum32(c32) || c32 == 45 || c32 == 95 || c32 == 46 {
+            mapped.push(c32)
+        } else {
+            mapped.push(45)
+        }
+    }
+    let at: u64 = 0
+    let many = mapped.len()
+    while at < many && !is_alnum32(mapped[at]) {
+        at += 1
+    }
+    let out: str = ""
+    let taken: u64 = 0
+    while at < many && taken < 32 {
+        out.push(std.text.from_utf8_lossy([mapped[at].to_u8()]))
+        taken += 1
+        at += 1
+    }
+    if out.is_empty() { "linux" } else { out }
+}
+
+// The parts of `Bearer realm="...",service="...",scope="..."`.
+pub fn challenge(header: str) -> Option<(str, Vec<str>)> {
+    let upper = "Bearer "
+    let lower = "bearer "
+    let rest: str = if header.starts_with(upper) {
+        header[upper.len()..header.len()].clone()
+    } else if header.starts_with(lower) {
+        header[lower.len()..header.len()].clone()
+    } else {
+        return .None
+    }
+    let realm: Option<str> = .None
+    let query = Vec.new<str>()
+    loop {
+        match first_of(rest, "=\"") {
+            .Some(at) => {
+                if at + 2 > rest.len() { return .None }
+                let name = trim_marks(rest[0..at], 44, 32)
+                match next_of(rest, "\"", at + 2) {
+                    .Some(end) => {
+                        let value = rest[at + 2..end].clone()
+                        if name == "realm" {
+                            realm = .Some(value)
+                        } else {
+                            query.push("$name=$value")
+                        }
+                        rest = rest[end + 1..rest.len()].clone()
+                    }
+                    .None => { return .None }
+                }
+            }
+            .None => { break }
+        }
+    }
+    match realm {
+        .Some(found) => .Some((found, query)),
+        .None => .None,
+    }
+}
+
+// What packed an archive, read from the first bytes of it: gzip, Zstandard (with the frames that
+// are to be skipped), xz, or whatever was not packed smaller at all.
+pub fn archive_kind(head: [u8]) -> str {
+    if head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b { return "gzip" }
+    if head.len() >= 4 && head[0] == 0x28 && head[1] == 0xb5 && head[2] == 0x2f && head[3] == 0xfd {
+        return "zstd"
+    }
+    // A frame that is to be skipped wears its own mark.
+    if head.len() >= 4 && head[0] >= 0x50 && head[0] <= 0x5f && head[1] == 0x2a && head[2] == 0x4d && head[3] == 0x18 {
+        return "zstd"
+    }
+    if head.len() >= 5 && head[0] == 0xfd && head[1] == 0x37 && head[2] == 0x7a && head[3] == 0x58 && head[4] == 0x5a {
+        return "xz"
+    }
+    "raw"
+}
+
+// What a source says about itself, for the ones who list spaces.
+priv fn describe(source: Source) -> str {
+    let short = source.name()
+    match source {
+        .Image(reference) => "image:${reference.repository}:${reference.version} at ${reference.registry} as $short",
+        .Link(link) => "link:$link as $short",
+        .File(path) => "file:$path as $short",
+    }
+}
+
+// The short name of an image, or nothing of it.
+priv fn name_of(text: str) -> str {
+    match Source.parse(text) {
+        .Some(source) => source.name(),
+        .None => "",
+    }
+}
+
+// With one word, `--images ghcr.io/a/b:c` reads the source of a root file system. Without one, it
+// shows a few of its own.
+pub fn images_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match word {
+        .Some(given) => {
+            match Source.parse(given) {
+                .Some(source) => {
+                    let described = describe(source)
+                    std.sys.Stdio.write_out("$described\n")?
+                }
+                .None => { std.sys.Stdio.write_out("images:invalid\n")? }
+            }
+        }
+        .None => {
+            let ubuntu: str = match Source.parse("ubuntu:24.04") {
+                .Some(source) => describe(source),
+                .None => "",
+            }
+            let asks = "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\",scope=\"repository:library/alpine:pull\""
+            let realm: str = match challenge(asks) {
+                .Some(pair) => {
+                    let (found, _) = pair
+                    found
+                }
+                .None => "",
+            }
+            let packed = archive_kind([0x1fu8, 0x8b, 0x08, 7])
+            let plain = archive_kind(std.bytes.of_str("the same text"))
+            let short = name_of("ghcr.io/void-linux/void-glibc-full:latest")
+            std.sys.Stdio.write_out("images:$ubuntu realm=$realm name=$short kind=$packed raw=$plain\n")?
+        }
+    }
+}
+
+test "images have the names that everybody uses" {
+    assert Source.parse("debian") is .Some(.Image(Reference { registry: "registry-1.docker.io", repository: "library/debian", version: "latest" }))
+    assert Source.parse(" ubuntu:24.04 ") is .Some(.Image(Reference { registry: "registry-1.docker.io", repository: "library/ubuntu", version: "24.04" }))
+    assert Source.parse("docker.io/kalilinux/kali-rolling") is .Some(.Image(Reference { registry: "registry-1.docker.io", repository: "kalilinux/kali-rolling", version: "latest" }))
+    assert Source.parse("ghcr.io/a/b/c:1") is .Some(.Image(Reference { registry: "ghcr.io", repository: "a/b/c", version: "1" }))
+    assert Source.parse("localhost:5000/x") is .Some(.Image(Reference { registry: "localhost:5000", repository: "x", version: "latest" }))
+    assert Source.parse("quay.io/fedora/fedora@sha256:ab") is .Some(.Image(Reference { registry: "quay.io", repository: "fedora/fedora", version: "sha256:ab" }))
+    assert Source.parse("docker://debian:1") is .Some(.Image(Reference { registry: "registry-1.docker.io", repository: "library/debian", version: "1" }))
+    assert Source.parse("/sdcard/a.tar.xz") is .Some(.File("/sdcard/a.tar.xz"))
+    assert Source.parse("https://x.org/os.tar") is .Some(.Link("https://x.org/os.tar"))
+    for bad in ["", "a b", "http://x/y.tar", "../x", "a//b", "a:b:c/d", "ghcr.io/a?b"] {
+        assert Source.parse(bad).is_none()
+    }
+}
+
+test "spaces get short names" {
+    assert name_of("ghcr.io/void-linux/void-glibc-full:latest") == "void-glibc-full"
+    assert name_of("https://x.org/os/ArchLinuxARM-aarch64-latest.tar.gz?a=b/c") == "archlinuxarm-aarch64-latest"
+    assert name_of("/sdcard/My System.tar.xz") == "my-system"
+    assert name_of("/sdcard/.tar") == "linux"
+}
+
+test "registries say who gives permission" {
+    let asks = "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\",scope=\"repository:library/alpine:pull\""
+    match challenge(asks) {
+        .Some(pair) => {
+            let (realm, query) = pair
+            assert realm == "https://auth.docker.io/token"
+            assert query.len() == 2
+            assert query.get_cloned(0) is .Some("service=registry.docker.io")
+            assert query.get_cloned(1) is .Some("scope=repository:library/alpine:pull")
+        }
+        .None => { assert false }
+    }
+    assert challenge("Basic realm=\"x\"").is_none()
+}
+
+test "archives say what packed them" {
+    assert archive_kind(std.bytes.of_str("the same text again and again ")) == "raw"
+    assert archive_kind(std.bytes.of_str("")) == "raw"
+    assert archive_kind([0x1fu8, 0x8b, 0x08, 7]) == "gzip"
+    assert archive_kind([0x28u8, 0xb5, 0x2f, 0xfd]) == "zstd"
+    // A frame that is to be skipped wears the same mark.
+    assert archive_kind([0x53u8, 0x2a, 0x4d, 0x18, 3, 0, 0, 0]) == "zstd"
+    assert archive_kind([0xfdu8, 0x37, 0x7a, 0x58, 0x5a]) == "xz"
+}
