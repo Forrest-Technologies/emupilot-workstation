@@ -75,7 +75,7 @@ def port_units(port):
 
 def inventory():
     paths = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates", "experimental/blood", "experimental/workstation", "experimental/space", "experimental/tools", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.ps1"],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates", "experimental/blood", "experimental/workstation", "experimental/space", "experimental/tools", "experimental/android", "experimental/winapp", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.ps1"],
         cwd=ROOT,
     ).decode().split("\0")
     groups = {}

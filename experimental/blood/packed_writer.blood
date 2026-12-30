@@ -1,0 +1,271 @@
+namespace emupilot
+
+const SINK_BLOCK: u64 = 131072
+const SINK_DATA: u64 = 8192
+const SINK_MAX: u64 = 35184372088832
+
+@derive(Copy)
+struct PackedReplacement {
+    start: u64,
+    end: u64,
+}
+
+struct PackedSink {
+    image: PackedImage,
+    start: u64,
+    end: u64,
+    cursor: u64 = 0,
+    ranges: Vec<PackedReplacement>,
+    touched: Map<u64, bool> = Map.new<u64, bool>(),
+    pending: Option<u64> = .None,
+    data: Vec<u8> = [],
+    failed: bool = false,
+    publishing: bool = false,
+    closed: bool = false,
+}
+
+// The caller owns the exclusively opened file descriptor for this transaction.
+// Open a new output exclusively, or open an existing regular file without following links.
+fn packed_sink_begin(file: std.os.Fd, size: u64, append: bool, move ranges: Vec<PackedReplacement> = []) -> PackedSink
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    if size > SINK_MAX { fail std.Malformed { at: size } }
+    let previous: u64 = 0
+    for range in ranges {
+        if range.start < previous || range.start >= range.end || range.end > size { fail std.Malformed { at: range.start } }
+        previous = range.end
+    }
+    if append {
+        let image = read_packed_image(file)?
+        if size < image.size || image.generation == 0xffffffffffffffffu64 { fail std.Malformed { at: size } }
+        let end = std.num.max(SINK_DATA, image.offset + image.length)
+        for block in image.blocks.keys() {
+            let entry = image.blocks.get(block) ?? { fail std.Malformed { at: block } }
+            end = std.num.max(end, entry.offset + entry.length)
+        }
+        image.size = size
+        return PackedSink { image: move image, start: end, end, ranges: move ranges }
+    }
+    let blank = std.bytes.Bytes.new()
+    blank.resize(SINK_DATA, 0)
+    packed_sink_put(file, 0, blank.view_of())?
+    let id = std.sys.Random.bytes(16)?
+    id[6] = (id[6] & 15) | 64
+    id[8] = (id[8] & 63) | 128
+    let image = PackedImage { key: std.text.to_hex(id), id: move id, size, generation: 0,
+        offset: 0, length: 0, checksum: 0, blocks: Map.new<u64, PackedBlock>(), live: 0 }
+    PackedSink { image: move image, start: SINK_DATA, end: SINK_DATA, ranges: move ranges }
+}
+
+priv fn packed_sink_put(file: std.os.Fd, at: u64, bytes: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.write_at(file, at, bytes)? != bytes.len() { fail std.Malformed { at } }
+}
+
+priv fn packed_sink_first_range(ranges: [PackedReplacement], address: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ranges[mid].end <= address { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn packed_sink_initial(file: std.os.Fd, sink: PackedSink, block: u64) -> Vec<u8>
+    needs { std.sys.Fs, Decoder } fails { std.sys.IoError, std.Malformed } {
+    let first = block * SINK_BLOCK
+    let last = first + SINK_BLOCK
+    let start = packed_sink_first_range(sink.ranges, first)
+    if start < sink.ranges.len() && sink.ranges[start].start <= first && sink.ranges[start].end >= last {
+        let blank = std.bytes.Bytes.new()
+        blank.resize(SINK_BLOCK, 0)
+        return blank.into_vec()
+    }
+    let data = packed_block(file, sink.image, block)?
+    for i in start..sink.ranges.len() {
+        let range = sink.ranges[i]
+        if range.start >= last { break }
+        let from = std.num.max(range.start, first) - first
+        let to = std.num.min(range.end, last) - first
+        for i in from..to { data[i] = 0 }
+    }
+    move data
+}
+
+priv fn packed_sink_store(file: std.os.Fd, mut sink: PackedSink, block: u64, data: [u8])
+    needs { std.sys.Fs, Encoder, Decoder } fails { std.sys.IoError, std.Malformed } {
+    let zero = for byte in data { if byte != 0 { break false } } else { true }
+    if zero {
+        let _ = sink.image.blocks.remove(block)
+        return
+    }
+    let scratch = std.bytes.Bytes.new()
+    scratch.resize(SINK_BLOCK, 0)
+    let output = scratch.into_vec()
+    let verify = std.bytes.Bytes.new()
+    verify.resize(SINK_BLOCK + 1, 0)
+    let check = verify.into_vec()
+    let length = pack_bytes(data, mut output, mut check)
+    let stored = if length == 0 { data } else { output[0..length] }
+    packed_sink_put(file, sink.end, stored)?
+    sink.image.blocks.insert(block, PackedBlock { offset: sink.end, length: stored.len(), checksum: std.hash.crc32(stored) })
+    sink.end += stored.len()
+}
+
+priv fn packed_sink_flush(file: std.os.Fd, mut sink: PackedSink)
+    needs { std.sys.Fs, Encoder, Decoder } fails { std.sys.IoError, std.Malformed } {
+    let .Some(block) = sink.pending else { return }
+    let data = std.mem.replace(mut sink.data, [])
+    packed_sink_store(file, mut sink, block, data)?
+    sink.touched.insert(block, true)
+    sink.pending = .None
+}
+
+fn packed_sink_write(file: std.os.Fd, mut sink: PackedSink, offset: u64, bytes: [u8], stop: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, Encoder, Decoder } fails { std.sys.IoError, std.Malformed } {
+    if sink.closed || sink.failed || offset / SINK_BLOCK < sink.cursor || offset > sink.image.size ||
+        bytes.len() > sink.image.size - offset { fail std.Malformed { at: offset } }
+    sink.failed = true
+    let done: u64 = 0
+    while done < bytes.len() {
+        let at = offset + done
+        if stop.load(.Acquire) { fail std.Malformed { at } }
+        let block = at / SINK_BLOCK
+        let within = at % SINK_BLOCK
+        let count = std.num.min(bytes.len() - done, SINK_BLOCK - within)
+        if sink.pending != .Some(block) { packed_sink_flush(file, mut sink)? }
+        if count == SINK_BLOCK {
+            packed_sink_store(file, mut sink, block, bytes[done..done + count])?
+            sink.touched.insert(block, true)
+            sink.pending = .None
+            sink.data.clear()
+            sink.cursor = block + 1
+        } else {
+            sink.cursor = block
+            if sink.pending.is_none() {
+                sink.data = packed_sink_initial(file, sink, block)?
+                sink.pending = .Some(block)
+            }
+            for i in 0..count { sink.data[within + i] = bytes[done + i] }
+        }
+        done += count
+    }
+    sink.failed = false
+}
+
+priv fn packed_sink_commit(file: std.os.Fd, mut sink: PackedSink) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let index = std.bytes.Bytes.new()
+    let blocks = sink.image.blocks.keys()
+    blocks.sort()
+    for block in blocks {
+        let entry = sink.image.blocks.get(block) ?? { fail std.Malformed { at: block } }
+        index.push_u64_le(block)
+        index.push_u64_le(entry.offset)
+        index.push_u32_le(entry.length.to_u32())
+        index.push_u32_le(entry.checksum)
+    }
+    packed_sink_put(file, sink.end, index.view_of())?
+    std.sys.Fs.truncate(file, sink.end + index.len())?
+    std.sys.Fs.sync(file, .Stable)?
+    let generation = sink.image.generation + 1
+    let header = std.bytes.Bytes.new()
+    header.push_u64_le(0x4b53494452425045)
+    header.push_u32_le(1)
+    header.push_u32_le(SINK_BLOCK.to_u32())
+    for byte in sink.image.id { header.push_byte(byte) }
+    header.push_u64_le(generation)
+    header.push_u64_le(sink.image.size)
+    header.push_u64_le(sink.end)
+    header.push_u64_le(index.len())
+    header.push_u32_le(std.hash.crc32(index.view_of()))
+    header.resize(76, 0)
+    let checksum = std.hash.crc32(header.view_of())
+    header.push_u32_le(checksum)
+    header.resize(4096, 0)
+    // From this point a reader may have observed the new slot.
+    sink.publishing = true
+    packed_sink_put(file, (1 - (generation & 1)) * 4096, header.view_of())?
+    std.sys.Fs.sync(file, .Stable)?
+    sink.closed = true
+    sink.image.key.clone()
+}
+
+fn packed_sink_finish(file: std.os.Fd, mut sink: PackedSink, stop: std.sync.Atomic<bool>) -> str
+    needs { std.sys.Fs, Encoder, Decoder } fails { std.sys.IoError, std.Malformed } {
+    if sink.closed || sink.failed || stop.load(.Acquire) { fail std.Malformed { at: sink.cursor } }
+    sink.failed = true
+    packed_sink_flush(file, mut sink)?
+    // Unwritten zero ranges can only affect blocks present in the old index.
+    for block in sink.image.blocks.keys() {
+        if stop.load(.Acquire) { fail std.Malformed { at: block } }
+        if (try sink.touched.get(block)).is_ok() { continue }
+        let first = block * SINK_BLOCK
+        let range = packed_sink_first_range(sink.ranges, first)
+        if range < sink.ranges.len() && sink.ranges[range].start < first + SINK_BLOCK {
+            let data = packed_sink_initial(file, sink, block)?
+            packed_sink_store(file, mut sink, block, data)?
+        }
+    }
+    packed_sink_commit(file, mut sink)?
+}
+
+fn packed_sink_abandon(file: std.os.Fd, mut sink: PackedSink) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !sink.closed && !sink.publishing { std.sys.Fs.truncate(file, sink.start)? }
+    sink.closed = true
+}
+
+// Copy the live payloads without a decompress/recompress cycle. The caller
+// publishes the new file after this returns successfully.
+fn packed_sink_compact(source: std.os.Fd, target: std.os.Fd, stop: std.sync.Atomic<bool>) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let original = read_packed_image(source)?
+    let sink = packed_sink_begin(target, original.size, false)?
+    sink.image.id = original.id.clone()
+    sink.image.key = original.key.clone()
+    let bytes = std.bytes.Bytes.new()
+    let blocks = original.blocks.keys()
+    blocks.sort()
+    for block in blocks {
+        if stop.load(.Acquire) { fail std.Malformed { at: block } }
+        let entry = original.blocks.get(block) ?? { fail std.Malformed { at: block } }
+        bytes.clear()
+        if std.sys.Fs.read_at(source, entry.offset, entry.length, mut bytes)? != entry.length ||
+            std.hash.crc32(bytes.view_of()) != entry.checksum { fail std.Malformed { at: entry.offset } }
+        packed_sink_put(target, sink.end, bytes.view_of())?
+        sink.image.blocks.insert(block, PackedBlock { offset: sink.end, length: entry.length, checksum: entry.checksum })
+        sink.end += entry.length
+    }
+    if stop.load(.Acquire) { fail std.Malformed { at: sink.end } }
+    packed_sink_commit(target, mut sink)?
+}
+
+test "Packed sink publishes sparse writes, preserves old generations, and compacts live blocks" {
+    provide { std.sys.MemFs, std.sys.Random.Live, Decoder, Encoder } {
+        let file = std.sys.Fs.open("disk", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        let other = std.sys.Fs.open("compact", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move other)
+        let stop = std.sync.Atomic.new(false)
+        let first = packed_sink_begin(file, SINK_BLOCK + 2, false)?
+        packed_sink_write(file, mut first, SINK_BLOCK - 1, [9u8, 8, 7], stop)?
+        let key = packed_sink_finish(file, mut first, stop)?
+        let ranges: Vec<PackedReplacement> = [PackedReplacement { start: SINK_BLOCK, end: SINK_BLOCK + 2 }]
+        let second = packed_sink_begin(file, SINK_BLOCK + 2, true, move ranges)?
+        packed_sink_write(file, mut second, SINK_BLOCK - 1, [6u8], stop)?
+        assert read_packed_image(file)?.generation == 1
+        assert packed_sink_finish(file, mut second, stop)? == key
+        let image = read_packed_image(file)?
+        assert image.generation == 2 && image.blocks.len() == 1
+        assert packed_block(file, image, 0)?[SINK_BLOCK - 1] == 6
+        assert packed_block(file, image, 1)?[0] == 0
+        let third = packed_sink_begin(file, image.size, true)?
+        packed_sink_write(file, mut third, 0, [5u8], stop)?
+        packed_sink_abandon(file, mut third)?
+        assert read_packed_image(file)?.generation == 2
+        assert packed_sink_compact(file, other, stop)? == key
+        let compact = read_packed_image(other)?
+        assert compact.generation == 1 && compact.blocks.len() == 1
+        assert packed_block(other, compact, 0)?[SINK_BLOCK - 1] == 6
+    }
+}

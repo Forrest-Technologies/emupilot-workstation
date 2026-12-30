@@ -1,0 +1,346 @@
+namespace winapp
+
+// Native controls keep keyboard navigation, accessibility and hit testing. Only their surfaces change.
+// Mirrors the portable parts of crates/app/src/theme.rs, the palette of surface.rs, dpi_scale in win.rs,
+// and the layout/text rules of note.rs and agents.rs.
+
+pub const WINDOW: u32 = 0x0C111B
+pub const BAR: u32 = 0x192334
+pub const PAGE: u32 = 0x101824
+pub const LINE: u32 = 0x35455B
+pub const TEXT: u32 = 0xE7EEF8
+pub const MUTED: u32 = 0xAABBD0
+pub const FADED: u32 = 0x8696AD
+pub const LINK: u32 = 0x72EBCE
+pub const HEADING: u32 = 0xF2F7FF
+pub const HOVER: u32 = 0x283D51
+pub const PRESSED: u32 = 0x305868
+pub const ACCENT: u32 = 0x57E5C1
+pub const TAB: u32 = 0x202D42
+pub const AMBER: u32 = 0xFFC679
+
+// The note over the screen of a virtual machine that an agent is using.
+pub const NOTE_WIDTH: f32 = 470.0
+pub const NOTE_HEIGHT: f32 = 30.0
+pub const NOTE_TIMER_MS: u64 = 1000
+
+// COLORREF for GDI, from a plain 0xRRGGBB constant.
+pub fn bgr(rgb: u32) -> u32 {
+    ((rgb & 255u32) << 16) | (rgb & 0xFF00u32) | ((rgb >> 16) & 255u32)
+}
+
+// Windows reports the DPI of a window, never below the 96 it uses as the base.
+pub fn dpi_of(reported: u32) -> u32 {
+    if reported < 96 { 96 } else { reported }
+}
+
+pub fn dpi_scale(reported: u32) -> f32 {
+    dpi_of(reported).to_f32() / 96.0
+}
+
+// 96-dpi units to physical pixels, rounded as theme.rs does.
+pub fn unit(x: f32, scale: f32) -> i32 {
+    std.f32.round(x * scale).to_i32()
+}
+
+// Measurements in 96-dpi units used by the native control painter.
+@derive(Copy)
+pub struct Metrics {
+    pub choice_size: f32 = 12.0,
+    pub choice_inset: f32 = 1.0,
+    pub choice_dot: f32 = 3.0,
+    pub choice_gap: f32 = 5.0,
+    pub combo_text_right: f32 = 18.0,
+    pub combo_arrow_inset: f32 = 15.0,
+    pub label_pad: f32 = 5.0,
+    pub active_underline: f32 = 2.0,
+}
+
+pub fn choice_side(metrics: Metrics, scale: f32, bottom: i32) -> i32 {
+    let side = unit(metrics.choice_size, scale)
+    if side < bottom { side } else { bottom }
+}
+
+pub fn choice_top(bottom: i32, side: i32) -> i32 {
+    (bottom - side) / 2
+}
+
+pub fn choice_text_left(metrics: Metrics, side: i32, scale: f32) -> i32 {
+    side + unit(metrics.choice_gap, scale)
+}
+
+pub fn choice_shape(metrics: Metrics, inset: i32, side: i32, top: i32) -> (i32, i32, i32, i32) {
+    (inset, top + inset, side - inset, top + side - inset)
+}
+
+pub fn combo_text_right(metrics: Metrics, right: i32, scale: f32) -> i32 {
+    right - unit(metrics.combo_text_right, scale)
+}
+
+pub fn combo_arrow_left(metrics: Metrics, right: i32, scale: f32) -> i32 {
+    right - unit(metrics.combo_arrow_inset, scale)
+}
+
+pub fn active_underline_y(metrics: Metrics, bottom: i32, scale: f32) -> i32 {
+    bottom - unit(metrics.active_underline, scale)
+}
+
+pub fn row_text_left(metrics: Metrics, left: i32, scale: f32) -> i32 {
+    left + unit(metrics.label_pad, scale)
+}
+
+pub fn button_inner_rect(right: i32, bottom: i32) -> (i32, i32, i32, i32) {
+    (1, 1, right - 1, bottom - 1)
+}
+
+// The colors each native control takes from its state, as draw() chooses them.
+priv fn choice_ink(enabled: bool, focus: bool) -> u32 {
+    if focus { ACCENT } else if enabled { TEXT } else { FADED }
+}
+
+priv fn choice_ring(focus: bool, checked: bool) -> u32 {
+    if focus || checked { ACCENT } else { FADED }
+}
+
+pub fn choice_dot(enabled: bool) -> u32 {
+    if enabled { ACCENT } else { FADED }
+}
+
+priv fn button_outer(focus: bool, primary: bool) -> u32 {
+    if focus || primary { ACCENT } else { LINE }
+}
+
+priv fn button_ink(enabled: bool, primary: bool, pressed: bool) -> u32 {
+    if primary && !pressed {
+        PAGE
+    } else if enabled {
+        TEXT
+    } else {
+        FADED
+    }
+}
+
+priv fn button_inner(pressed: bool, primary: bool, focus: bool) -> u32 {
+    if pressed {
+        PRESSED
+    } else if primary {
+        ACCENT
+    } else if focus {
+        HOVER
+    } else {
+        TAB
+    }
+}
+
+pub fn surface_fill(tab: bool) -> u32 {
+    if tab { PAGE } else { TAB }
+}
+
+pub fn combo_outer(focus: bool) -> u32 {
+    if focus { ACCENT } else { LINE }
+}
+
+pub fn combo_label_ink(enabled: bool) -> u32 {
+    if enabled { TEXT } else { FADED }
+}
+
+pub fn active_row_fill(focus: bool) -> u32 {
+    if focus { PRESSED } else { HOVER }
+}
+
+pub fn active_ink(active: bool) -> u32 {
+    if active { ACCENT } else { TEXT }
+}
+
+pub fn palette() -> Vec<(str, u32)> {
+    let colors = Vec.new<(str, u32)>()
+    colors.push(("window", WINDOW))
+    colors.push(("bar", BAR))
+    colors.push(("page", PAGE))
+    colors.push(("line", LINE))
+    colors.push(("text", TEXT))
+    colors.push(("muted", MUTED))
+    colors.push(("faded", FADED))
+    colors.push(("link", LINK))
+    colors.push(("heading", HEADING))
+    colors.push(("hover", HOVER))
+    colors.push(("pressed", PRESSED))
+    colors.push(("accent", ACCENT))
+    colors.push(("tab", TAB))
+    colors.push(("amber", AMBER))
+    colors
+}
+
+// The note is a window next to the console, above it, centered over it at the console's DPI.
+pub fn note_rect(x: i32, y: i32, console_width: i32, console_height: i32, scale: f32) -> (i32, i32, i32, i32) {
+    let want = (NOTE_WIDTH * scale).to_i32()
+    let w = if want < console_width { want } else { console_width }
+    let h = (NOTE_HEIGHT * scale).to_i32()
+    (x + (console_width - w) / 2, y, w, h)
+}
+
+pub fn note_action(taken: bool) -> str {
+    if taken { "Hand Back" } else { "Take Control" }
+}
+
+pub fn note_tip(taken: bool) -> str {
+    if taken {
+        "Let the agent continue"
+    } else {
+        "Keep the agent from changing anything until you hand the virtual machine back"
+    }
+}
+
+pub fn note_prompt(taken: bool, name: str, what: str) -> str {
+    if taken {
+        "You have control. $name waits."
+    } else {
+        "$name: $what"
+    }
+}
+
+// A path in lines that a question has room for. Windows would leave out the middle of a long one, which is where
+// an agent could hide something.
+pub fn folded(path: str) -> str {
+    let room: u64 = 60
+    let out = ""
+    let used: u64 = 0
+    let pos: u64 = 0
+    while pos < path.len() {
+        let found = std.text.find_from(path, "\\", pos) ?? path.len()
+        let part_end = if found < path.len() { found + 1 } else { path.len() }
+        let chars = Vec.new<u32>()
+        let at = pos
+        while at < part_end {
+            chars.push(std.text.scalar_at(path, at))
+            at += std.text.scalar_len(path.byte(at))
+        }
+        let chunk: u64 = 0
+        while chunk < chars.len() {
+            let left = chars.len() - chunk
+            let count = if left < room { left } else { room }
+            if used + count > room {
+                out.push("\n")
+                used = 0
+            }
+            let j: u64 = 0
+            while j < count {
+                out.push(std.text.from_scalar(chars[chunk + j]))
+                j += 1
+            }
+            used += count
+            chunk += count
+        }
+        pos = part_end
+    }
+    out
+}
+
+pub fn theme_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let metrics = Metrics {}
+    let scale = dpi_scale(144)
+    let side = choice_side(metrics, scale, 20)
+    let top = choice_top(20, side)
+    let text_left = choice_text_left(metrics, side, scale)
+    let right = combo_text_right(metrics, 300, scale)
+    let arrow = combo_arrow_left(metrics, 300, scale)
+    let underline = active_underline_y(metrics, 24, scale)
+    let cell_left = row_text_left(metrics, 10, scale)
+    let shape = choice_shape(metrics, unit(metrics.choice_inset, scale), side, top)
+    let inner = button_inner_rect(300, 24)
+    let colors = palette()
+    let controls = choice_ink(true, true) == ACCENT
+        && choice_ring(false, true) == ACCENT
+        && choice_ring(false, false) == FADED
+        && choice_dot(false) == FADED
+        && button_outer(false, true) == ACCENT
+        && button_outer(false, false) == LINE
+        && button_ink(true, true, false) == PAGE
+        && button_ink(false, false, false) == FADED
+        && button_inner(true, false, false) == PRESSED
+        && button_inner(false, false, true) == HOVER
+        && button_inner(false, false, false) == TAB
+        && surface_fill(true) == PAGE
+        && surface_fill(false) == TAB
+        && combo_outer(true) == ACCENT
+        && combo_label_ink(false) == FADED
+        && active_row_fill(true) == PRESSED
+        && active_ink(true) == ACCENT
+        && active_ink(false) == TEXT
+    let bgr_ok = bgr(0x123456) == 0x563412 && bgr(ACCENT) == 0xC1E557
+    let note = note_rect(10, 20, 800, 600, scale)
+    let note_ok = note == (57, 20, 705, 45)
+        && note_action(true) == "Hand Back"
+        && note_action(false) == "Take Control"
+        && note_tip(false) == "Keep the agent from changing anything until you hand the virtual machine back"
+        && note_prompt(true, "Agent", "reading") == "You have control. Agent waits."
+        && note_prompt(false, "Agent", "reading") == "Agent: reading"
+    let path = word ?? "C:\\Users\\someone\\a-very-long-folder-name\\another-long-folder-name\\file.iso"
+    let wrapped = folded(path)
+    let lines = wrapped.lines()
+    let width_ok = true
+    for line in lines {
+        if line.len() > 60 { width_ok = false }
+    }
+    let head = "theme:palette=${colors.len()} scale=$scale side=$side top=$top text_left=$text_left"
+    let mid = "combo=$right arrow=$arrow underline=$underline cell=$cell_left"
+    let layout = "shape=${shape.0},${shape.1},${shape.2},${shape.3} inner=${inner.0},${inner.1},${inner.2},${inner.3}"
+    let checks = "controls=${bit(controls)} bgr=${bit(bgr_ok)} note=${bit(note_ok)} lines=${lines.len()} width=${bit(width_ok)}"
+    std.sys.Stdio.write_out("$head $mid $layout $checks first=${lines[0]} tip=${note_tip(false)} note_timer=$NOTE_TIMER_MS\n")?
+}
+
+test "palette, dpi and unit scaling match the Rust theme" {
+    assert ACCENT == 0x57E5C1 && WINDOW == 0x0C111B
+    assert bgr(0x123456) == 0x563412
+    assert bgr(ACCENT) == 0xC1E557
+    assert dpi_of(72) == 96 && dpi_of(192) == 192
+    assert dpi_scale(96) == 1.0 && dpi_scale(144) == 1.5
+    assert unit(12.0, 1.5) == 18 && unit(5.0, 1.5) == 8
+    let m = Metrics {}
+    assert choice_side(m, 1.5, 20) == 18 && choice_side(m, 1.5, 10) == 10
+    assert choice_top(20, 18) == 1
+    assert choice_text_left(m, 18, 1.5) == 26
+    assert combo_text_right(m, 300, 1.5) == 273
+    assert combo_arrow_left(m, 300, 1.5) == 277
+    assert active_underline_y(m, 24, 1.5) == 21
+    assert row_text_left(m, 10, 1.5) == 18
+    assert choice_shape(m, unit(m.choice_inset, 1.5), 18, 1) == (2, 3, 16, 17)
+    assert button_inner_rect(300, 24) == (1, 1, 299, 23)
+}
+
+test "control colors follow focus, enabled and press state" {
+    assert choice_ink(true, true) == ACCENT && choice_ink(true, false) == TEXT && choice_ink(false, false) == FADED
+    assert choice_ring(true, false) == ACCENT && choice_ring(false, true) == ACCENT && choice_ring(false, false) == FADED
+    assert choice_dot(true) == ACCENT && choice_dot(false) == FADED
+    assert button_outer(false, true) == ACCENT && button_outer(false, false) == LINE
+    assert button_ink(true, true, false) == PAGE && button_ink(true, true, true) == TEXT && button_ink(false, false, false) == FADED
+    assert button_inner(true, true, true) == PRESSED
+    assert button_inner(false, true, false) == ACCENT
+    assert button_inner(false, false, true) == HOVER
+    assert button_inner(false, false, false) == TAB
+    assert surface_fill(true) == PAGE && surface_fill(false) == TAB
+    assert combo_outer(true) == ACCENT && combo_label_ink(true) == TEXT && combo_label_ink(false) == FADED
+    assert active_row_fill(true) == PRESSED && active_row_fill(false) == HOVER
+    assert active_ink(true) == ACCENT && active_ink(false) == TEXT
+}
+
+test "the agent note is centered above the console" {
+    assert note_rect(10, 20, 800, 600, 1.5) == (57, 20, 705, 45)
+    assert note_rect(0, 0, 400, 300, 1.5) == (0, 0, 400, 45)
+    assert note_action(false) == "Take Control" && note_action(true) == "Hand Back"
+    assert note_prompt(false, "Agent", "reading") == "Agent: reading"
+    assert note_prompt(true, "Agent", "reading") == "You have control. Agent waits."
+    assert NOTE_TIMER_MS == 1000
+}
+
+test "long paths are shown completely" {
+    assert folded(r#"C:\a\b.iso"#) == r#"C:\a\b.iso"#
+    let long = "C:\\Users\\${std.text.repeat("x", 50)}\\${std.text.repeat("y", 130)}.iso"
+    let shown = folded(long)
+    let lines = shown.lines()
+    assert lines.len() > 3
+    for line in lines {
+        assert line.len() <= 60
+    }
+    assert shown.replace("\n", "") == long
+}

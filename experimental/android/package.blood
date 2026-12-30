@@ -1,0 +1,5 @@
+Package {
+    name: "android"
+    version: "0.1.0"
+    entry: "android.main"
+}

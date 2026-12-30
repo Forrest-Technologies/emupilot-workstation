@@ -1,0 +1,548 @@
+namespace winapp
+
+// Sends the keyboard to a guest. Mirrors the portable key state machine and the Win32
+// virtual-key / scan-code translation of crates/app/src/keyboard.rs.
+
+// A PC set 1 make code, and whether it has an `E0` prefix.
+@derive(Copy, Eq)
+pub struct Code {
+    pub scan: u8 = 0,
+    pub extended: bool = false,
+}
+
+pub fn Code.of(scan: u8, extended: bool) -> Code {
+    Code { scan: scan, extended: extended }
+}
+
+pub const CTRL: u8 = 0x1D
+pub const ALT: u8 = 0x38
+pub const LEFT_CTRL: Code = Code { scan: CTRL, extended: false }
+pub const LEFT_ALT: Code = Code { scan: ALT, extended: false }
+pub const LEFT_SHIFT: Code = Code { scan: 0x2A, extended: false }
+
+// Virtual-key codes used by the translation tables.
+pub const VK_PAUSE: u16 = 0x13
+pub const VK_CAPITAL: u16 = 0x14
+pub const VK_SNAPSHOT: u16 = 0x2C
+pub const VK_SLEEP: u16 = 0x5F
+pub const VK_NUMLOCK: u16 = 0x90
+pub const VK_SCROLL: u16 = 0x91
+pub const VK_LWIN: u16 = 0x5B
+pub const VK_RWIN: u16 = 0x5C
+pub const VK_APPS: u16 = 0x5D
+pub const VK_VOLUME_MUTE: u16 = 0xAD
+pub const VK_VOLUME_DOWN: u16 = 0xAE
+pub const VK_VOLUME_UP: u16 = 0xAF
+pub const VK_RSHIFT: u16 = 0xA1
+pub const VK_LCONTROL: u16 = 0xA2
+pub const VK_RCONTROL: u16 = 0xA3
+pub const VK_PACKET: u16 = 0xE7
+pub const VK_LEFT: u16 = 0x25
+pub const VK_UP: u16 = 0x26
+pub const VK_RIGHT: u16 = 0x27
+pub const VK_DOWN: u16 = 0x28
+pub const VK_PRIOR: u16 = 0x21
+pub const VK_NEXT: u16 = 0x22
+pub const VK_END: u16 = 0x23
+pub const VK_HOME: u16 = 0x24
+pub const VK_INSERT: u16 = 0x2D
+pub const VK_DELETE: u16 = 0x2E
+
+pub fn leaves(code: Code) -> bool {
+    code.scan == CTRL || code.scan == ALT
+}
+
+pub fn modifies(code: Code) -> bool {
+    if leaves(code) { return true }
+    if !code.extended && (code.scan == 0x2A || code.scan == 0x36) { return true }
+    code.extended && (code.scan == 0x5B || code.scan == 0x5C)
+}
+
+// Who believes that a key is down. Both sides have to hear about its release.
+@derive(Copy)
+pub struct Held {
+    pub guest: bool = false,
+    pub host: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum Action {
+    // Ctrl+Alt went down and up with nothing in between: the user wants the keyboard back.
+    Leave,
+    FullScreen,
+    CtrlAltDel,
+    PreviousTab,
+    NextTab,
+    Capture,
+}
+
+pub fn Action.label(action: Action) -> str {
+    match action {
+        .Leave => "leave",
+        .FullScreen => "fullscreen",
+        .CtrlAltDel => "cad",
+        .PreviousTab => "previous",
+        .NextTab => "next",
+        .Capture => "capture",
+    }
+}
+
+@derive(Eq)
+pub struct Outcome {
+    // Keys to press (true) or release in the guest.
+    pub send: Vec<(Code, bool)> = [],
+    // The host should see this event as well.
+    pub pass: bool = false,
+    pub action: Option<Action> = .None,
+}
+
+@derive(Copy)
+pub struct Binding {
+    pub code: Code = Code {},
+    pub held: Held = Held {},
+}
+
+// The keys the user holds down right now, kept in BTreeMap order by Code.
+pub struct Keys {
+    pub down: Vec<Binding> = [],
+    // Something happened since Ctrl+Alt went down, so letting go is not a request to leave.
+    pub combined: bool = false,
+}
+
+priv fn order_key(code: Code) -> u64 {
+    (code.scan.to_u64() << 1) | (if code.extended { 1u64 } else { 0u64 })
+}
+
+priv fn Keys.look(keys: Keys, code: Code) -> Option<u64> {
+    let at: u64 = 0
+    while at < keys.down.len() {
+        if keys.down[at].code == code { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+pub fn Keys.contains(keys: Keys, code: Code) -> bool {
+    keys.look(code).is_some()
+}
+
+priv fn Keys.entry(mut keys: Keys, code: Code) -> u64 {
+    if keys.look(code) is .Some(at) { return at }
+    keys.down.push(Binding { code: code, held: Held {} })
+    keys.down.sort_by_key { item => order_key(item.code) }
+    keys.look(code) ?? 0u64
+}
+
+priv fn Keys.remove_at(mut keys: Keys, index: u64) {
+    let at = index
+    while at + 1 < keys.down.len() {
+        keys.down[at] = keys.down[at + 1]
+        at += 1
+    }
+    keys.down.truncate(keys.down.len() - 1)
+}
+
+pub fn Keys.both(keys: Keys) -> bool {
+    let ctrl = keys.contains(Code.of(CTRL, false)) || keys.contains(Code.of(CTRL, true))
+    let alt = keys.contains(Code.of(ALT, false)) || keys.contains(Code.of(ALT, true))
+    ctrl && alt
+}
+
+// Modifiers that are down and that the guest has not heard of.
+pub fn Keys.modifiers(mut keys: Keys) -> Vec<(Code, bool)> {
+    let send = Vec.new<(Code, bool)>()
+    let at: u64 = 0
+    while at < keys.down.len() {
+        let code = keys.down[at].code
+        if modifies(code) && !keys.down[at].held.guest {
+            keys.down[at].held.guest = true
+            send.push((code, true))
+        }
+        at += 1
+    }
+    send
+}
+
+// Lets go of everything in the guest while the user's fingers stay where they are.
+pub fn Keys.lift(mut keys: Keys) -> Vec<(Code, bool)> {
+    let send = Vec.new<(Code, bool)>()
+    let at: u64 = 0
+    while at < keys.down.len() {
+        if keys.down[at].held.guest {
+            keys.down[at].held.guest = false
+            let code = keys.down[at].code
+            send.push((code, false))
+        }
+        at += 1
+    }
+    send
+}
+
+pub fn Keys.press(mut keys: Keys, code: Code) -> Outcome {
+    let both = keys.both()
+    let repeated = keys.look(code)
+    if both && !leaves(code) {
+        keys.combined = true
+        let action: Option<Action> = if code.scan == 0x1C {
+            .Some(.FullScreen)
+        } else if code.scan == 0x52 && code.extended {
+            .Some(.CtrlAltDel)
+        } else if code.scan == 0x4B && code.extended {
+            .Some(.PreviousTab)
+        } else if code.scan == 0x4D && code.extended {
+            .Some(.NextTab)
+        } else if code.scan == 0x37 && code.extended {
+            .Some(.Capture)
+        } else {
+            .None
+        }
+        if action is .Some(chosen) {
+            let _ = keys.entry(code)
+            let act: Option<Action> = if repeated.is_none() { .Some(chosen) } else { .None }
+            let send = keys.lift()
+            return Outcome { send: send, pass: false, action: act }
+        }
+    }
+    // A key that was down before the guest got the keyboard, or whose shortcut was carried out, repeats.
+    if repeated is .Some(at) {
+        let held = keys.down[at].held
+        if !held.guest { return Outcome {} }
+    }
+    if leaves(code) && !both {
+        keys.combined = false
+    }
+    let send = if modifies(code) { Vec.new<(Code, bool)>() } else { keys.modifiers() }
+    let at = keys.entry(code)
+    keys.down[at].held.guest = true
+    send.push((code, true))
+    Outcome { send: send, pass: false, action: .None }
+}
+
+pub fn Keys.release(mut keys: Keys, code: Code) -> Outcome {
+    let both = keys.both()
+    // The host saw this key go down before the guest got the keyboard.
+    let found = match keys.look(code) {
+        .Some(at) => at,
+        .None => return Outcome { send: [], pass: true, action: .None },
+    }
+    let held = keys.down[found].held
+    keys.remove_at(found)
+    let send = Vec.new<(Code, bool)>()
+    if held.guest {
+        send.push((code, false))
+    }
+    let leave = leaves(code) && both && !keys.combined
+    if leave {
+        let lifted = keys.lift()
+        for key in lifted {
+            send.push(key)
+        }
+    }
+    Outcome { send: send, pass: held.host, action: if leave { .Some(.Leave) } else { .None } }
+}
+
+// Notes a key that is down without telling the guest.
+pub fn Keys.note(mut keys: Keys, code: Code) {
+    let at = keys.entry(code)
+    keys.down[at].held.host = true
+    keys.combined = keys.both()
+}
+
+priv fn vk_letter_scan(key: u16) -> u32 {
+    if key >= 0x41 && key <= 0x5A {
+        let letters: [u32; 26] = [
+            0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+            0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+        ]
+        return letters[(key - 0x41).to_u64()]
+    }
+    if key >= 0x30 && key <= 0x39 {
+        if key == 0x30 { return 0x0B }
+        return (key - 0x30).to_u32() + 1
+    }
+    if key >= 0x70 && key <= 0x79 {
+        return 0x3B + (key - 0x70).to_u32()
+    }
+    if key == 0x7A { return 0x57 }
+    if key == 0x7B { return 0x58 }
+    0
+}
+
+priv fn vk_to_scan(key: u16) -> u32 {
+    match key {
+        VK_LEFT => 0xE04B,
+        VK_RIGHT => 0xE04D,
+        VK_UP => 0xE048,
+        VK_DOWN => 0xE050,
+        VK_HOME => 0xE047,
+        VK_END => 0xE04F,
+        VK_PRIOR => 0xE049,
+        VK_NEXT => 0xE051,
+        VK_INSERT => 0xE052,
+        VK_DELETE => 0xE053,
+        VK_LWIN => 0xE05B,
+        VK_RWIN => 0xE05C,
+        VK_APPS => 0xE05D,
+        VK_LCONTROL => 0x1D,
+        VK_RCONTROL => 0xE01D,
+        VK_RSHIFT => 0x36,
+        0x0D => 0x1C,
+        0x20 => 0x39,
+        0x1B => 0x01,
+        0x09 => 0x0F,
+        0x08 => 0x0E,
+        0x2F => 0xE035,
+        _ => vk_letter_scan(key),
+    }
+}
+
+priv fn gray_key(key: u16) -> bool {
+    key == VK_LEFT
+        || key == VK_RIGHT
+        || key == VK_UP
+        || key == VK_DOWN
+        || key == VK_HOME
+        || key == VK_END
+        || key == VK_PRIOR
+        || key == VK_NEXT
+        || key == VK_INSERT
+        || key == VK_DELETE
+}
+
+// The code a guest expects for a key, or none for keys that stay with the host.
+pub fn code_of(key: u16, scancode: u32, extended: bool) -> Option<Code> {
+    if key == VK_VOLUME_MUTE || key == VK_VOLUME_DOWN || key == VK_VOLUME_UP || key == VK_SLEEP {
+        return .None
+    }
+    if key == VK_NUMLOCK {
+        return .Some(Code.of(0x45, false))
+    }
+    // Pause shares its code with Num Lock; the guest side knows it as Ctrl+Num Lock.
+    if key == VK_PAUSE {
+        return .Some(Code.of(0x46, true))
+    }
+    if key == VK_SNAPSHOT {
+        return .Some(Code.of(0x37, true))
+    }
+    // The hook calls this one extended, but no keyboard sends it that way.
+    if key == VK_RSHIFT {
+        return .Some(Code.of(0x36, false))
+    }
+    if scancode & 0x7F == 0 {
+        // Made up by a program that only gave the key's meaning.
+        let code = vk_to_scan(key)
+        if code != 0 {
+            let gray = gray_key(key)
+            let is_ext = extended || gray || (code >> 8) == 0xE0
+            return .Some(Code.of((code & 0x7F).to_u8(), is_ext))
+        }
+        return .None
+    }
+    .Some(Code.of((scancode & 0x7F).to_u8(), extended))
+}
+
+pub fn message_code(w: u64, l: i64) -> Option<Code> {
+    let key = (w & 0xFFFF).to_u16()
+    let scancode = ((l >> 16) & 0xFF).to_u32()
+    let extended = (l & (1i64 << 24)) != 0
+    code_of(key, scancode, extended)
+}
+
+pub fn is_lock(key: u16) -> bool {
+    key == VK_CAPITAL || key == VK_NUMLOCK || key == VK_SCROLL
+}
+
+// Presses the lock keys whose state differs from the host's keyboard.
+priv fn lock_codes(numpad_on: bool, capital_on: bool, lights: u8, may_correct: bool) -> Vec<u8> {
+    let codes = Vec.new<u8>()
+    let wrong_num = numpad_on != ((lights & 2) != 0)
+    let wrong_caps = capital_on != ((lights & 4) != 0)
+    if (wrong_num || wrong_caps) && may_correct {
+        if wrong_num { codes.push(0x45) }
+        if wrong_caps { codes.push(0x3A) }
+    }
+    codes
+}
+
+@derive(Copy, Eq)
+pub enum Delivery {
+    Tap(u8),
+    Key { scan: u8, extended: bool, down: bool },
+}
+
+// What state.deliver() sends for a batch of guest key events.
+pub fn deliver(keys: Vec<(Code, bool)>, both: bool) -> Vec<Delivery> {
+    let out = Vec.new<Delivery>()
+    let at: u64 = 0
+    while at < keys.len() {
+        let (code, down) = keys[at]
+        if down && code.scan >= 0x02 && code.scan <= 0x0A && !code.extended && both {
+            out.push(Delivery.Tap(code.scan))
+        } else {
+            out.push(Delivery.Key { scan: code.scan, extended: code.extended, down: down })
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn code_text(value: Option<Code>) -> str {
+    match value {
+        .Some(code) => "${code.scan},${code.extended}",
+        .None => "none",
+    }
+}
+
+pub fn keyboard_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let asked = std.num.parse_u64(std.text.trim(word ?? "")) ?? 0x25u64
+    let vk: u16 = if asked <= 65535 { asked.to_u16() } else { 0x25u16 }
+    let translated = code_of(vk, 0, false)
+    let from_message = message_code(0x25, (0x4Bi64 << 16) | (1i64 << 24))
+
+    let leave_keys = Keys {}
+    let a = leave_keys.press(LEFT_CTRL)
+    let b = leave_keys.press(LEFT_ALT)
+    let left = leave_keys.release(LEFT_ALT)
+    let _ = leave_keys.release(LEFT_CTRL)
+    let leave_ok = a.send.len() == 1
+        && b.send.len() == 1
+        && left.send.len() == 2
+        && left.action is .Some(.Leave)
+        && !left.pass
+
+    let shortcut_keys = Keys {}
+    let _ = shortcut_keys.press(LEFT_CTRL)
+    let _ = shortcut_keys.press(LEFT_ALT)
+    let tab = shortcut_keys.press(Code.of(0x4D, true))
+    let repeated = shortcut_keys.press(Code.of(0x4D, true))
+    let combo = shortcut_keys.press(Code.of(0x14, false))
+    let shortcut_ok = tab.action is .Some(.NextTab) && tab.send.len() == 2 && repeated.send.is_empty() && combo.send.len() == 3
+
+    let noted = Keys {}
+    noted.note(LEFT_CTRL)
+    noted.note(LEFT_ALT)
+    noted.note(Code.of(0x1C, false))
+    let hold = noted.press(Code.of(0x1C, false))
+    let up = noted.release(Code.of(0x1C, false))
+    let note_ok = hold.send.is_empty() && up.pass && noted.contains(LEFT_CTRL) && noted.both()
+
+    let batch: Vec<(Code, bool)> = [(Code.of(2, false), true), (Code.of(0x14, false), true)]
+    let sent = deliver(batch, true)
+    let tap_ok = sent.len() == 2 && sent[0] == Delivery.Tap(2) && sent[1] == Delivery.Key { scan: 0x14, extended: false, down: true }
+    let locks = lock_codes(true, false, 0, true)
+    let lock_ok = locks.len() == 1 && locks[0] == 0x45 && lock_codes(true, false, 2, true).is_empty()
+        && lock_codes(false, true, 0, false).is_empty()
+    let keys_ok = is_lock(VK_NUMLOCK) && is_lock(VK_CAPITAL) && is_lock(VK_SCROLL) && !is_lock(0x41)
+        && code_of(VK_PACKET, 0, false).is_none()
+    let mods = modifies(LEFT_SHIFT) && modifies(Code.of(0x5B, true)) && !modifies(Code.of(0x14, false))
+    let text = code_text(translated)
+    let check = code_text(from_message)
+    let leave_label = Action.label(left.action ?? .Leave)
+    let head = "keyboard:requested=$vk translated=$text message=$check leave=${bit(leave_ok)} action=$leave_label"
+    let tail = "shortcut=${bit(shortcut_ok)} note=${bit(note_ok)} tap=${bit(tap_ok)} lock=${bit(lock_ok)} locks=${locks.len()} mods=${bit(mods)}"
+    std.sys.Stdio.write_out("$head $tail locks_ok=${bit(keys_ok)}\n")?
+}
+
+test "ctrl alt leaves the guest" {
+    let k = Keys {}
+    let left_ctrl = LEFT_CTRL
+    let left_alt = LEFT_ALT
+    assert k.press(left_ctrl) == Outcome { send: [(left_ctrl, true)], pass: false, action: .None }
+    assert k.press(left_alt) == Outcome { send: [(left_alt, true)], pass: false, action: .None }
+    // The guest is left without a key held down.
+    let left = k.release(left_alt)
+    assert left.send == [(left_alt, false), (left_ctrl, false)]
+    assert !left.pass && left.action is .Some(.Leave)
+    // The other key is let go a moment later.
+    assert k.release(left_ctrl) == Outcome {}
+}
+
+test "combinations with ctrl alt belong to the guest" {
+    let k = Keys {}
+    let t = Code.of(0x14, false)
+    k.press(LEFT_CTRL)
+    k.press(LEFT_ALT)
+    assert k.press(t) == Outcome { send: [(t, true)], pass: false, action: .None }
+    assert k.release(t) == Outcome { send: [(t, false)], pass: false, action: .None }
+    assert k.release(LEFT_ALT) == Outcome { send: [(LEFT_ALT, false)], pass: false, action: .None }
+    assert k.release(LEFT_CTRL) == Outcome { send: [(LEFT_CTRL, false)], pass: false, action: .None }
+    assert k.down.is_empty()
+    // The next time starts afresh.
+    k.press(LEFT_ALT)
+    k.press(LEFT_CTRL)
+    assert k.release(LEFT_ALT).action is .Some(.Leave)
+}
+
+test "shortcuts stay with the app and can be repeated" {
+    let k = Keys {}
+    let right = Code.of(0x4D, true)
+    let t = Code.of(0x14, false)
+    k.press(LEFT_CTRL)
+    k.press(LEFT_ALT)
+    let next = k.press(right)
+    assert next.action is .Some(.NextTab)
+    assert next.send == [(LEFT_CTRL, false), (LEFT_ALT, false)]
+    // Holding the key does nothing, pressing it again does.
+    assert k.press(right) == Outcome {}
+    assert k.release(right) == Outcome {}
+    assert k.press(right).action is .Some(.NextTab)
+    k.release(right)
+    // A combination for the new guest arrives complete.
+    assert k.press(t) == Outcome { send: [(LEFT_CTRL, true), (LEFT_ALT, true), (t, true)], pass: false, action: .None }
+    k.release(t)
+    assert k.release(LEFT_ALT).action is .None
+    assert k.release(LEFT_CTRL).action is .None
+}
+
+test "keys from before reach both sides" {
+    // Ctrl+Alt+Enter pressed in the app has just shown the guest full screen.
+    let k = Keys {}
+    let enter = Code.of(0x1C, false)
+    k.note(LEFT_CTRL)
+    k.note(LEFT_ALT)
+    k.note(enter)
+    assert k.press(enter) == Outcome {}
+    let up = Outcome { send: [], pass: true, action: .None }
+    assert k.release(enter) == up
+    assert k.release(LEFT_ALT) == up
+    assert k.release(LEFT_CTRL) == up
+    // Ctrl held while the pointer moves in.
+    let t = Code.of(0x14, false)
+    k.note(LEFT_CTRL)
+    assert k.press(t) == Outcome { send: [(LEFT_CTRL, true), (t, true)], pass: false, action: .None }
+    assert k.release(LEFT_CTRL) == Outcome { send: [(LEFT_CTRL, false)], pass: true, action: .None }
+    // A release that nobody waits for in the guest.
+    assert k.release(enter) == up
+}
+
+test "keys have the codes guests expect" {
+    assert code_of(VK_RSHIFT, 0x36, true) == .Some(Code.of(0x36, false))
+    assert code_of(VK_NUMLOCK, 0x45, true) == .Some(Code.of(0x45, false))
+    assert code_of(VK_PAUSE, 0x45, false) == .Some(Code.of(0x46, true))
+    assert code_of(VK_RCONTROL, 0x1D, true) == .Some(Code.of(CTRL, true))
+    assert code_of(VK_VOLUME_UP, 0x30, true).is_none()
+    // Without a scan code.
+    assert code_of(VK_LEFT, 0, false) == .Some(Code.of(0x4B, true))
+    assert code_of(VK_LWIN, 0, false) == .Some(Code.of(0x5B, true))
+    assert message_code(0x25, (0x4Bi64 << 16) | (1i64 << 24)) == .Some(Code.of(0x4B, true))
+    assert code_of(0x41, 0, false) == .Some(Code.of(0x1E, false))
+    assert code_of(0x31, 0, false) == .Some(Code.of(0x02, false))
+    assert code_of(VK_SLEEP, 0x45, false).is_none()
+    assert code_of(VK_PACKET, 0, false).is_none()
+}
+
+test "lock keys and taps follow the guest state" {
+    assert is_lock(VK_NUMLOCK) && is_lock(VK_CAPITAL) && is_lock(VK_SCROLL)
+    assert !is_lock(0x41)
+    assert lock_codes(true, false, 0, true) == [0x45u8]
+    assert lock_codes(true, false, 2, true).is_empty()
+    assert lock_codes(false, true, 0, true) == [0x3Au8]
+    assert lock_codes(false, true, 0, false).is_empty()
+    let batch: Vec<(Code, bool)> = [(Code.of(2, false), true), (Code.of(0x14, false), true)]
+    let sent = deliver(batch, true)
+    assert sent.len() == 2
+    assert sent[0] == Delivery.Tap(2)
+    assert sent[1] == Delivery.Key { scan: 0x14, extended: false, down: true }
+    let plain = deliver([(Code.of(2, false), true)], false)
+    assert plain[0] == Delivery.Key { scan: 2, extended: false, down: true }
+}

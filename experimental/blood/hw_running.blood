@@ -1,0 +1,795 @@
+namespace emupilot
+
+/// Captured RAM regions, sorted by guest address and without overlaps.
+pub struct HwGuestSpan {
+    address: u64,
+    bytes: Vec<u8>,
+}
+
+pub struct HwGuestProcess {
+    name: str,
+    command: str = "",
+    record: u64,
+    id: Option<u64> = .None,
+    table: Option<u64> = .None,
+    image: Option<u64> = .None,
+    entry: Option<u64> = .None,
+    length: Option<u64> = .None,
+}
+
+priv fn hw_running_add(a: u64, b: u64) -> Option<u64> {
+    if b > 0xffffffffffffffffu64 - a { .None } else { .Some(a + b) }
+}
+
+priv fn hw_running_span(spans: [HwGuestSpan], address: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spans[mid].address <= address { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let index = lo - 1
+    let part = spans[index]
+    if address - part.address >= part.bytes.len() { return .None }
+    .Some(index)
+}
+
+priv fn hw_running_read(spans: [HwGuestSpan], address: u64, count: u64) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    while done < count {
+        let at = hw_running_add(address, done) ?? { return .None }
+        let index = hw_running_span(spans, at) ?? { return .None }
+        let part = spans[index]
+        let offset = at - part.address
+        let size = std.num.min(count - done, part.bytes.len() - offset)
+        out.push_bytes(part.bytes[offset..offset + size])
+        done += size
+    }
+    .Some(out.into_vec())
+}
+
+priv fn hw_running_word(spans: [HwGuestSpan], base: u64, offset: u64, width: u64) -> Option<u64> {
+    let at = hw_running_add(base, offset) ?? { return .None }
+    let index = hw_running_span(spans, at) ?? { return .None }
+    let span = spans[index]
+    let pos = at - span.address
+    if width <= span.bytes.len() - pos { return hw_extract_number(span.bytes, pos, width) }
+    let bytes = hw_running_read(spans, at, width) ?? { return .None }
+    hw_extract_number(bytes, 0, width)
+}
+
+priv fn hw_running_string(spans: [HwGuestSpan], address: u64, limit: u64) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    while done < limit {
+        let at = hw_running_add(address, done) ?? { return .None }
+        let index = hw_running_span(spans, at) ?? { return .None }
+        let part = spans[index]
+        let first = at - part.address
+        let end = first + std.num.min(limit - done, part.bytes.len() - first)
+        let last = first
+        while last < end && part.bytes[last] != 0 { last += 1 }
+        out.push_bytes(part.bytes[first..last])
+        if last < end { break }
+        done += last - first
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn hw_running_basename(path: str) -> str {
+    let name = ""
+    for part in path.replace("\\", "/").split("/") { name = part.clone() }
+    name
+}
+
+priv fn hw_running_arguments(bytes: [u8]) -> str {
+    let command = ""
+    let first: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != 0 { continue }
+        if i > first {
+            if !command.is_empty() { command.push(" ") }
+            command.push(std.text.from_utf8_lossy(bytes[first..i]))
+        }
+        first = i + 1
+    }
+    if first < bytes.len() {
+        if !command.is_empty() { command.push(" ") }
+        command.push(std.text.from_utf8_lossy(bytes[first..bytes.len()]))
+    }
+    command
+}
+
+@derive(Copy)
+struct HwDosBlock {
+    first: u64,
+    owner: u64,
+    paragraphs: u64,
+}
+
+priv fn hw_running_dos_chain(ram: [u8], start: u64) -> Option<Vec<HwDosBlock>> {
+    let blocks = Vec.new<HwDosBlock>()
+    let at = start
+    while at < 0xa000 {
+        let byte = at * 16
+        let tag = hw_extract_number(ram, byte, 1) ?? { return .None }
+        let owner = hw_extract_number(ram, byte + 1, 2) ?? { return .None }
+        let paragraphs = hw_extract_number(ram, byte + 3, 2) ?? { return .None }
+        if (tag != 77 && tag != 90) || (blocks.is_empty() && owner != 8) { return .None }
+        blocks.push(HwDosBlock { first: at + 1, owner, paragraphs })
+        at += paragraphs + 1
+        if at > 0xa000 { return .None }
+        if tag == 90 {
+            return if blocks.len() >= 3 && at >= 0x2800 { .Some(move blocks) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn hw_running_dos_env(ram: [u8], psp: u64) -> str {
+    let segment = hw_extract_number(ram, psp + 0x2c, 2) ?? 0
+    if segment == 0 { return "" }
+    let start = segment * 16
+    if start >= ram.len() { return "" }
+    let end = start + std.num.min(4096, ram.len() - start)
+    let at = start
+    while at + 1 < end {
+        if ram[at] == 0 && ram[at + 1] == 0 {
+            if at + 4 >= end { return "" }
+            let path = hw_extract_text(ram[0..end], at + 4, end - at - 4) ?? ""
+            for part in hw_running_basename(path).split(".") { return part.clone() }
+            return ""
+        }
+        at += 1
+    }
+    ""
+}
+
+fn hw_running_dos(ram: [u8]) -> Vec<HwGuestProcess> {
+    let found = Vec.new<HwGuestProcess>()
+    for start in 0x40..std.num.min(0x4000, ram.len() / 16) {
+        let blocks = hw_running_dos_chain(ram, start) ?? { continue }
+        for block in blocks {
+            let psp = block.first * 16
+            if block.owner != block.first || hw_extract_number(ram, psp, 2) != .Some(0x20cd) { continue }
+            let name = (hw_extract_text(ram, psp - 8, 8) ?? "").trim()
+            if name.is_empty() { name = hw_running_dos_env(ram, psp) }
+            if name.is_empty() { name = "A program" }
+            let command = ""
+            if psp + 128 < ram.len() {
+                let count = std.num.min(ram[psp + 128].to_u64(), std.num.min(126, ram.len() - psp - 129))
+                let at = psp + 129
+                let end = at
+                while end < at + count && ram[end] != 0 && ram[end] != 13 { end += 1 }
+                command = std.text.from_utf8_lossy(ram[at..end]).trim()
+            }
+            found.push(HwGuestProcess { name, command, record: psp - 16, image: .Some(psp),
+                entry: .Some(psp + 256), length: .Some(block.paragraphs * 16) })
+        }
+        break
+    }
+    found
+}
+
+priv fn hw_running_temple_title(record: [u8]) -> str {
+    let at: u64 = 16
+    while at < record.len() {
+        let last = at
+        while last < record.len() && record[last] >= 32 && record[last] < 127 { last += 1 }
+        if last - at >= 4 && (last == record.len() || record[last] == 0) {
+            return std.text.from_utf8_lossy(record[at..std.num.min(last, at + 60)]).trim()
+        }
+        at += 8
+    }
+    "Task"
+}
+
+fn hw_running_temple(spans: [HwGuestSpan], limit: u64) -> Vec<HwGuestProcess> {
+    let found = Vec.new<HwGuestProcess>()
+    for span in spans {
+        if span.bytes.len() < 4 { continue }
+        for at in 0..span.bytes.len() - 3 {
+            if found.len() >= limit { return found }
+            if span.bytes[at..at + 4] != [84u8, 115, 107, 83] { continue }
+            let tag = hw_running_add(span.address, at) ?? { continue }
+            if tag < 8 { continue }
+            let record = tag - 8
+            if hw_running_word(spans, record, 0, 8) != .Some(record) { continue }
+            let index = hw_running_span(spans, record) ?? { continue }
+            let part = spans[index]
+            let first = record - part.address
+            let size = std.num.min(4096, part.bytes.len() - first)
+            let name = hw_running_temple_title(part.bytes[first..first + size])
+            found.push(HwGuestProcess { name, record })
+        }
+    }
+    found
+}
+
+pub struct HwLinuxTaskLayout {
+    comm: u64,
+    tgid: u64,
+    tasks: u64,
+    mm: u64,
+    pgd: u64,
+    arguments: Option<(u64, u64)> = .None,
+    auxv: Option<u64> = .None,
+}
+
+/// A previously translated guest page-table root and its virtual memory.
+pub struct HwGuestSpace {
+    table: u64,
+    spans: Vec<HwGuestSpan>,
+}
+
+priv fn hw_running_auxv(kernel: [HwGuestSpan], at: u64) -> Option<(u64, u64)> {
+    for width in [8u64, 4] {
+        let image: Option<u64> = .None
+        let entry: Option<u64> = .None
+        for i in 0..24 {
+            let offset = i * width * 2
+            let kind = hw_running_word(kernel, at, offset, width) ?? { break }
+            if kind == 0 { break }
+            let value = hw_running_word(kernel, at, offset + width, width) ?? { break }
+            if kind == 3 { image = .Some(value & ~4095u64) }
+            if kind == 9 { entry = .Some(value) }
+        }
+        if image is .Some(base) && entry is .Some(ip) { return .Some((base, ip)) }
+    }
+    .None
+}
+
+fn hw_running_linux(kernel: [HwGuestSpan], spaces: [HwGuestSpace], roots: Map<u64, u64>, first: u64,
+    layout: HwLinuxTaskLayout, limit: u64) -> Vec<HwGuestProcess> {
+    let result = Vec.new<HwGuestProcess>()
+    let seen = Map.new<u64, bool>()
+    let task = first
+    for _ in 0..std.num.min(limit, 65536) {
+        let next = hw_running_word(kernel, task, layout.tasks, 8) ?? { break }
+        if next < layout.tasks { break }
+        task = next - layout.tasks
+        if task == first || (try seen.get(task)).is_ok() { break }
+        seen.insert(task, true)
+        let mm = hw_running_word(kernel, task, layout.mm, 8) ?? { continue }
+        if mm == 0 { continue }
+        let root = hw_running_word(kernel, mm, layout.pgd, 8) ?? { continue }
+        let table = roots.get(root) ?? { continue }
+        let comm = hw_running_add(task, layout.comm) ?? { continue }
+        let name = hw_running_string(kernel, comm, 16) ?? { continue }
+        let id = hw_running_word(kernel, task, layout.tgid, 4) ?? { continue }
+        let item = HwGuestProcess { name, record: task, id: .Some(id), table: .Some(table) }
+        if layout.auxv is .Some(offset) && hw_running_add(mm, offset) is .Some(note) &&
+            hw_running_auxv(kernel, note) is .Some((image, ip)) {
+            item.image = .Some(image)
+            item.entry = .Some(ip)
+        }
+        if layout.arguments is .Some((arg_start, arg_end)) &&
+            hw_running_word(kernel, mm, arg_start, 8) is .Some(start) &&
+            hw_running_word(kernel, mm, arg_end, 8) is .Some(end) && end >= start {
+            for space in spaces {
+                if space.table != table { continue }
+                let data = hw_running_read(space.spans, start, std.num.min(end - start, 4096)) ?? { break }
+                item.command = hw_running_arguments(data)
+                for word in item.command.split(" ") {
+                    let full = hw_running_basename(word)
+                    if item.name.len() == 15 && full.starts_with(item.name) { item.name = move full }
+                    break
+                }
+                break
+            }
+        }
+        result.push(move item)
+    }
+    result
+}
+
+@derive(Copy)
+pub struct HwNtTaskLayout {
+    width: u64,
+    table: u64,
+    id: u64,
+    links: u64,
+    name: u64,
+    peb: Option<u64> = .None,
+}
+
+priv fn hw_running_kernel_pointer(address: u64, width: u64) -> bool {
+    if width == 8 { address >> 47 == 0x1ffff } else { address >= 0x80000000 && address <= 0xffffffff }
+}
+
+fn hw_running_nt_layouts(physical: [HwGuestSpan], system_name: u64, width: u64) -> Vec<(u64, HwNtTaskLayout)> {
+    let found = Vec.new<(u64, HwNtTaskLayout)>()
+    if width != 4 && width != 8 { return found }
+    let signature = hw_running_read(physical, system_name, 15) ?? { return found }
+    if signature[0..15] != [83u8, 121, 115, 116, 101, 109, 0, 0, 0, 0, 0, 0, 0, 0, 0] { return found }
+    let table = if width == 8 { 0x28u64 } else { 0x18u64 }
+    let at = (system_name - std.num.min(system_name, 0xc00)) & ~15u64
+    let end = system_name - std.num.min(system_name, 0x80)
+    while at < end {
+        if hw_running_word(physical, at, 0, 1) == .Some(3) {
+            let root = hw_running_word(physical, at, table, width) ?? 0
+            let frame = root & 0x000ffffffffff000
+            if frame != 0 && root >> 52 == 0 && hw_running_span(physical, frame).is_some() {
+                let id = table + width
+                while id + width * 3 <= system_name - at {
+                    if hw_running_word(physical, at, id, width) == .Some(4) {
+                        let links = id + width
+                        let next = hw_running_word(physical, at, links, width) ?? 0
+                        let prev = hw_running_word(physical, at, links + width, width) ?? 0
+                        if hw_running_kernel_pointer(next, width) && hw_running_kernel_pointer(prev, width) &&
+                            next % width == 0 && prev % width == 0 {
+                            found.push((at, HwNtTaskLayout { width, table, id, links, name: system_name - at }))
+                        }
+                    }
+                    id += width
+                }
+            }
+        }
+        at += 8
+    }
+    found
+}
+
+priv fn hw_running_utf16(bytes: [u8]) -> str {
+    let data = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at + 2 <= bytes.len() {
+        let first = std.bytes.load_u16_le(bytes, at).to_u64()
+        at += 2
+        let code = first
+        if first >= 0xd800 && first <= 0xdbff {
+            let second = hw_extract_number(bytes, at, 2) ?? 0
+            if second >= 0xdc00 && second <= 0xdfff {
+                code = 0x10000 + (first - 0xd800) * 1024 + (second - 0xdc00)
+                at += 2
+            } else { code = 0xfffd }
+        } else if first >= 0xdc00 && first <= 0xdfff { code = 0xfffd }
+        if code < 128 {
+            data.push_byte(code.to_u8())
+        } else {
+            if code >= 0x10000 { data.push_byte((0xf0 | (code >> 18)).to_u8()) }
+            if code >= 0x800 { data.push_byte(((if code >= 0x10000 { 0x80u64 } else { 0xe0u64 }) | (code >> 12 & 63)).to_u8()) }
+            data.push_byte(((if code >= 0x800 { 0x80u64 } else { 0xc0u64 }) | (code >> 6 & 63)).to_u8())
+            data.push_byte((0x80 | (code & 63)).to_u8())
+        }
+    }
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn hw_running_nt_text(user: [HwGuestSpan], parameters: u64, field: u64, width: u64) -> str {
+    let at = hw_running_add(parameters, field) ?? { return "" }
+    let length = std.num.min(4096, hw_running_word(user, at, 0, 2) ?? 0) & ~1u64
+    if length == 0 { return "" }
+    let pointer = hw_running_word(user, at, width, width) ?? { return "" }
+    let bytes = hw_running_read(user, pointer, length) ?? { return "" }
+    hw_running_utf16(bytes)
+}
+
+priv fn hw_running_nt_environment(user: [HwGuestSpan], peb: u64, width: u64, mut item: HwGuestProcess) {
+    let wide = width == 8
+    let image = hw_running_word(user, peb, if wide { 0x10 } else { 8 }, width) ?? { return }
+    if hw_running_word(user, image, 0, 2) != .Some(0x5a4d) { return }
+    item.image = .Some(image)
+    let parameters = hw_running_word(user, peb, if wide { 0x20 } else { 0x10 }, width) ?? { return }
+    if parameters == 0 { return }
+    let name = hw_running_basename(hw_running_nt_text(user, parameters, if wide { 0x60 } else { 0x38 }, width))
+    if item.name.len() >= 14 && std.text.lower(name).starts_with(std.text.lower(item.name)) { item.name = move name }
+    item.command = hw_running_nt_text(user, parameters, if wide { 0x70 } else { 0x40 }, width)
+}
+
+fn hw_running_nt(kernel: [HwGuestSpan], physical: [HwGuestSpan], system: u64, layout: HwNtTaskLayout,
+    limit: u64, spaces: [HwGuestSpace] = []) -> Vec<HwGuestProcess> {
+    let found = Vec.new<HwGuestProcess>()
+    let width = layout.width
+    if width != 4 && width != 8 { return found }
+    let next = hw_running_word(physical, system, layout.links, width) ?? { return found }
+    let first = hw_running_word(kernel, next, width, width) ?? { return found }
+    if !hw_running_kernel_pointer(first, width) || hw_running_word(kernel, first, 0, width) != .Some(next) { return found }
+    let link = first
+    let seen = Map.new<u64, bool>()
+    for _ in 0..std.num.min(limit, 16384) {
+        if link < layout.links || !hw_running_kernel_pointer(link, width) || (try seen.get(link)).is_ok() { break }
+        seen.insert(link, true)
+        let at = link - layout.links
+        if hw_running_word(kernel, at, 0, 1) == .Some(3) &&
+            hw_running_word(kernel, at, layout.id, width) is .Some(id) &&
+            hw_running_word(kernel, at, layout.table, width) is .Some(table) &&
+            hw_running_add(at, layout.name) is .Some(text) &&
+            hw_running_string(kernel, text, 15) is .Some(name) && !name.is_empty() {
+            let item = HwGuestProcess { name, record: at, id: .Some(id), table: .Some(table) }
+            if layout.peb is .Some(field) && hw_running_word(kernel, at, field, width) is .Some(peb) && peb != 0 {
+                for space in spaces {
+                    if space.table != table { continue }
+                    hw_running_nt_environment(space.spans, peb, width, mut item)
+                    break
+                }
+            }
+            found.push(move item)
+        }
+        link = hw_running_word(kernel, link, 0, width) ?? { break }
+    }
+    found
+}
+
+fn hw_running_stack(space: HwGuestSpace, address: u64, bytes: [u8]) -> Option<HwGuestProcess> {
+    for width in [8u64, 4] {
+        let phent = if width == 8 { 56u64 } else { 32u64 }
+        let step = width * 2
+        let length = std.num.min(bytes.len(), 1048576)
+        for i in 0..length / width {
+            let at = i * width
+            if hw_extract_number(bytes, at, width) != .Some(3) ||
+                hw_extract_number(bytes, at + step, width) != .Some(4) ||
+                hw_extract_number(bytes, at + step + width, width) != .Some(phent) { continue }
+            let headers = hw_extract_number(bytes, at + width, width) ?? { continue }
+            let image = headers & ~4095u64
+            if hw_running_word(space.spans, image, 0, 4) != .Some(0x464c457f) { continue }
+            let first = at
+            while first >= step {
+                let tag = hw_extract_number(bytes, first - step, width) ?? { break }
+                if tag == 0 || tag >= 64 { break }
+                first -= step
+            }
+            let entry: Option<u64> = .None
+            let name = ""
+            for pair in 0..64 {
+                let pos = first + pair * step
+                let tag = hw_extract_number(bytes, pos, width) ?? { break }
+                if tag == 0 { break }
+                let value = hw_extract_number(bytes, pos + width, width) ?? { break }
+                if tag == 9 { entry = .Some(value) }
+                if (tag == 31 || tag == 15) && name.is_empty() {
+                    let path = hw_running_string(space.spans, value, 1024) ?? { continue }
+                    if path.contains("/") { name = hw_running_basename(path) }
+                }
+            }
+            if name.is_empty() { name = "A program" }
+            let record = hw_running_add(address, at) ?? { return .None }
+            return .Some(HwGuestProcess { name, record, entry, image: .Some(image), table: .Some(space.table) })
+        }
+    }
+    let prefix = std.bytes.of_str("executable_path=")
+    if bytes.len() <= prefix.len() { return .None }
+    let at = bytes.len() - prefix.len()
+    while at > 0 {
+        at -= 1
+        if bytes[at..at + prefix.len()] != prefix { continue }
+        let path = hw_extract_text(bytes, at + prefix.len(), 1024) ?? { return .None }
+        if path.is_empty() { continue }
+        let record = hw_running_add(address, at) ?? { return .None }
+        let command = ""
+        let pos = at + prefix.len() + path.len()
+        for _ in 0..32 {
+            while pos < bytes.len() && bytes[pos] == 0 { pos += 1 }
+            let word = hw_extract_text(bytes, pos, 4096) ?? { break }
+            if word.contains("=") { break }
+            if !command.is_empty() { command.push(" ") }
+            command.push(word)
+            pos += word.len()
+        }
+        return .Some(HwGuestProcess { name: hw_running_basename(path), command, record, table: .Some(space.table) })
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct HwRunningSegment {
+    base: u64,
+    limit: u64,
+    access: u64,
+    flags: u64,
+}
+
+fn hw_running_descriptor(bytes: [u8], at: u64, wide: bool) -> Option<HwRunningSegment> {
+    let raw = hw_extract_number(bytes, at, 8) ?? { return .None }
+    let access = (raw >> 40) & 255
+    let flags = (raw >> 52) & 15
+    let base = (raw >> 16 & 0xffffff) | (raw >> 32 & 0xff000000)
+    let limit = (raw & 0xffff) | (raw >> 32 & 0xf0000)
+    if flags & 8 != 0 { limit = (limit << 12) | 4095 }
+    if wide && access & 16 == 0 {
+        let high_at = hw_running_add(at, 8) ?? { return .None }
+        let high = hw_extract_number(bytes, high_at, 8) ?? { return .None }
+        if high >> 32 != 0 { return .None }
+        base |= high << 32
+    }
+    .Some(HwRunningSegment { base, limit, access, flags })
+}
+
+test "Running parses DOS ownership and command tails" {
+    let blank = std.bytes.Bytes.new()
+    blank.resize(0x5000, 0)
+    let bytes = blank.into_vec()
+    bytes[0x400] = 77
+    bytes[0x401] = 8
+    bytes[0x403] = 15
+    bytes[0x500] = 77
+    bytes[0x501] = 0x51
+    bytes[0x503] = 15
+    bytes[0x510] = 0xcd
+    bytes[0x511] = 0x20
+    bytes[0x590] = 3
+    bytes[0x591] = 32
+    bytes[0x592] = 120
+    bytes[0x593] = 13
+    bytes[0x600] = 90
+    bytes[0x603] = 0x9f
+    bytes[0x604] = 0x9f
+    let found = hw_running_dos(bytes)
+    assert found.len() == 1 && found[0].image == .Some(0x510) && found[0].command == "x"
+}
+
+test "Running recognizes a TempleOS task by its self pointer and decodes a segment" {
+    let bytes: Vec<u8> = [0, 16, 0, 0, 0, 0, 0, 0, 84, 115, 107, 83, 0, 0, 0, 0, 73, 100, 108, 101, 0]
+    let spans: Vec<HwGuestSpan> = [HwGuestSpan { address: 0x1000, bytes: move bytes }]
+    let tasks = hw_running_temple(spans, 10)
+    assert tasks.len() == 1 && tasks[0].name == "Idle"
+    let segment = hw_running_descriptor([0xffu8, 0xff, 0, 0, 0, 0x9a, 0xcf, 0], 0, false) ?? { assert false; return }
+    assert segment.base == 0 && segment.limit == 0xffffffff && segment.access == 0x9a
+    let space = HwGuestSpace { table: 0x123000, spans: move spans }
+    let apple = "executable_path=/bin/echo\0echo\0hello\0PATH=x\0"
+    let note = hw_running_stack(space, 0x2000, std.bytes.of_str(apple)) ?? { assert false; return }
+    assert note.name == "echo" && note.command == "echo hello" && note.table == .Some(0x123000)
+}
+
+test "Running stops at missing guest records" {
+    let layout = HwLinuxTaskLayout { comm: 8, tgid: 16, tasks: 24, mm: 32, pgd: 0 }
+    assert hw_running_linux([], [], Map.new<u64, u64>(), 0x1000, layout, 10).is_empty()
+    assert hw_running_nt_layouts([], 0x8000, 8).is_empty()
+    let nt = HwNtTaskLayout { width: 8, table: 40, id: 128, links: 136, name: 512 }
+    assert hw_running_nt([], [], 0x1000, nt, 10).is_empty()
+}
+
+@derive(Copy)
+pub struct HwRunningFileArea {
+    start: u64,
+    end: u64,
+    offset: u64,
+    tree: u64,
+}
+
+priv fn hw_running_xarray_node(entry: u64) -> bool {
+    entry > 4096 && entry & 3 == 2
+}
+
+priv fn hw_running_xarray(kernel: [HwGuestSpan], tree: u64, index: u64, page_size: u64, shift_at: u64, slots: u64) -> Option<u64> {
+    if !hw_running_xarray_node(tree) && index > 0 { return .None }
+    let entry = tree
+    let first: u64 = 0
+    for depth in 0..12 {
+        if !hw_running_xarray_node(entry) { break }
+        let node = entry - 2
+        let shift = hw_running_word(kernel, node, shift_at, 1) ?? { return .None }
+        if shift >= 64 || (depth == 0 && index >> shift > 63) { return .None }
+        let slot = index >> shift & 63
+        let table = hw_running_add(node, slots) ?? { return .None }
+        entry = hw_running_word(kernel, table, slot * 8, 8) ?? { return .None }
+        if entry & 3 == 2 && entry < 256 {
+            slot = entry >> 2
+            entry = hw_running_word(kernel, table, slot * 8, 8) ?? { return .None }
+        }
+        if slot > 0xffffffffffffffffu64 >> shift { return .None }
+        first = hw_running_add(first, slot << shift) ?? { return .None }
+    }
+    if entry == 0 || entry & 3 != 0 || index < first || page_size == 0 ||
+        index - first > (0xffffffffffffffffu64 - entry) / page_size { return .None }
+    .Some(entry + (index - first) * page_size)
+}
+
+/// Recover the physical pages of file mappings which have not faulted in yet.
+fn hw_running_file_pages(kernel: [HwGuestSpan], areas: [HwRunningFileArea], mapped: Map<u64, u64>,
+    page_size: u64, shift: u64, slots: u64, known_base: Option<u64>) -> Map<u64, u64> {
+    let missing = Map.new<u64, u64>()
+    if page_size == 0 { return missing }
+    let records = Vec.new<(u64, u64)>()
+    let votes = Map.new<u64, u64>()
+    let left: u64 = 262144
+    let base = known_base
+    let most: u64 = 3
+    for area in areas {
+        let at = area.start
+        if at % 4096 != 0 { continue }
+        while at < area.end && left > 0 {
+            left -= 1
+            let index = hw_running_add(area.offset, (at - area.start) / 4096) ?? { break }
+            if hw_running_xarray(kernel, area.tree, index, page_size, shift, slots) is .Some(record) {
+                records.push((at, record))
+                if known_base.is_none() && (try mapped.get(at)) is .Ok(place) && place / 4096 <= record / page_size {
+                    let candidate = record - place / 4096 * page_size
+                    let count = (votes.get(candidate) ?? 0) + 1
+                    votes.insert(candidate, count)
+                    if count > most { base = .Some(candidate); most = count }
+                }
+            }
+            at = hw_running_add(at, 4096) ?? { break }
+        }
+        if left == 0 { break }
+    }
+    let .Some(origin) = base else { return missing }
+    for (at, record) in records {
+        if record < origin || (try mapped.get(at)).is_ok() { continue }
+        let distance = record - origin
+        if distance % page_size == 0 && distance / page_size <= 0x000fffffffffffffu64 {
+            missing.insert(at, distance / page_size * 4096)
+        }
+    }
+    missing
+}
+
+pub struct HwRunningStage {
+    entry: u64,
+    section: str,
+    level: bool,
+    outward: u64,
+}
+
+/// Select the latest new section reached with a clean stack and substantial imports.
+fn hw_running_original(stages: [HwRunningStage]) -> Option<u64> {
+    let most: u64 = 0
+    for stage in stages { most = std.num.max(most, stage.outward) }
+    let threshold = most / 4 + (if most % 4 == 0 { 0u64 } else { 1u64 })
+    let level = for stage in stages {
+        if stage.outward >= threshold && stage.level { break true }
+    } else { false }
+    let named = for stage in stages { if !stage.section.is_empty() { break true } } else { false }
+    let seen = Map.new<str, bool>()
+    let result: Option<u64> = .None
+    for i in 0..stages.len() {
+        let stage = stages[i]
+        if stage.outward < threshold || (level && !stage.level) { continue }
+        if named && (try seen.get(stage.section)).is_ok() { continue }
+        seen.insert(stage.section.clone(), true)
+        result = .Some(i)
+    }
+    result
+}
+
+test "Running maps file pages and finds the last first entry into unpacked code" {
+    let files = [HwRunningFileArea { start: 0x3000, end: 0x4000, offset: 0, tree: 0x10100 }]
+    let pages = hw_running_file_pages([], files, Map.new<u64, u64>(), 64, 0, 0, .Some(0x10000))
+    assert pages.get(0x3000)? == 0x4000
+    let stages = [
+        HwRunningStage { entry: 1, section: ".stub", level: true, outward: 1 },
+        HwRunningStage { entry: 2, section: ".text", level: true, outward: 8 },
+        HwRunningStage { entry: 3, section: ".text", level: true, outward: 8 },
+        HwRunningStage { entry: 4, section: ".data", level: false, outward: 8 },
+    ]
+    assert hw_running_original(stages) == .Some(1)
+}
+
+test "Running walks a Linux task list and resolves a process address space" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(512, 0)
+    let bytes = buffer.into_vec()
+    hw_extract_put(mut bytes, 24, 8, 0x1118)
+    hw_extract_put(mut bytes, 280, 8, 0x1018)
+    hw_extract_put(mut bytes, 288, 8, 0x1180)
+    hw_extract_put(mut bytes, 272, 4, 42)
+    hw_extract_put(mut bytes, 384, 8, 0x9000)
+    hw_extract_put(mut bytes, 392, 8, 0x7000)
+    hw_extract_put(mut bytes, 400, 8, 0x7009)
+    hw_extract_put(mut bytes, 416, 8, 3)
+    hw_extract_put(mut bytes, 424, 8, 0x4040)
+    hw_extract_put(mut bytes, 432, 8, 9)
+    hw_extract_put(mut bytes, 440, 8, 0x4200)
+    let name = std.bytes.of_str("worker")
+    for i in 0..name.len() { bytes[264 + i] = name[i] }
+    let spans = [HwGuestSpan { address: 0x1000, bytes: move bytes }]
+    let roots = Map.new<u64, u64>()
+    roots.insert(0x9000, 0x5000)
+    let memory: Vec<HwGuestSpan> = [HwGuestSpan { address: 0x7000, bytes: std.bytes.of_str("worker\0x\0") }]
+    let spaces = [HwGuestSpace { table: 0x5000, spans: move memory }]
+    let layout = HwLinuxTaskLayout { comm: 8, tgid: 16, tasks: 24, mm: 32, pgd: 0, arguments: .Some((8, 16)), auxv: .Some(32) }
+    let found = hw_running_linux(spans, spaces, roots, 0x1000, layout, 10)
+    assert found.len() == 1 && found[0].id == .Some(42) && found[0].table == .Some(0x5000)
+    assert found[0].image == .Some(0x4000) && found[0].entry == .Some(0x4200) && found[0].command == "worker x"
+    assert hw_running_utf16([0x3du8, 0xd8, 0, 0xde, 0, 0xdc]) == "😀�"
+}
+
+@derive(Copy, Eq)
+pub enum HwRunningTable { X86, X64, Arm64 }
+
+priv fn hw_running_stable_entry(entry: u64) -> u64 {
+    if entry & 1 == 0 { 0 } else { entry & 0x000ffffffffff087 }
+}
+
+/// Find candidate process roots using known kernel mappings on x86 or by
+/// identifying ARM table pages that are not children of another table.
+fn hw_running_tables(ram: [HwGuestSpan], active: [u64], kind: HwRunningTable, limit: u64) -> Vec<u64> {
+    let roots = Vec.new<u64>()
+    let seen = Map.new<u64, bool>()
+    for root in active {
+        let root = root & ~4095u64
+        if (try seen.get(root)).is_ok() { continue }
+        if roots.len() >= limit { return roots }
+        roots.push(root)
+        seen.insert(root, true)
+    }
+    let arm = kind == .Arm64
+    let width = if kind == .X86 { 4u64 } else { 8u64 }
+    let split = if kind == .X86 { 768u64 } else { 256u64 }
+    let patterns = Vec.new<Vec<(u64, u64)>>()
+    if !arm {
+        for root in roots {
+            let page = hw_running_read(ram, root, 4096) ?? { continue }
+            let kernel = Vec.new<(u64, u64)>()
+            for i in split..4096 / width {
+                let entry = hw_running_stable_entry(hw_extract_number(page, i * width, width) ?? 0)
+                if entry != 0 && entry & ~4095u64 != root { kernel.push((i, entry)) }
+            }
+            if !kernel.is_empty() { patterns.push(move kernel) }
+        }
+        if patterns.is_empty() { return roots }
+    }
+    let children = Map.new<u64, bool>()
+    let candidates = Vec.new<u64>()
+    for span in ram {
+        let skip = (4096 - (span.address & 4095)) & 4095
+        if skip > span.bytes.len() { continue }
+        for i in 0..(span.bytes.len() - skip) / 4096 {
+            let at = skip + i * 4096
+            let root = hw_running_add(span.address, at) ?? { break }
+            let page = span.bytes[at..at + 4096]
+            if arm {
+                let links = Vec.new<u64>()
+                let valid = for j in 0..512 {
+                    let entry = std.bytes.load_u64_le(page, j * 8)
+                    if entry == 0 { continue }
+                    let child = entry & 0x0000fffffffff000
+                    if entry & 0x07ff000000000fff != 3 || hw_running_span(ram, child).is_none() {
+                        break false
+                    }
+                    links.push(child)
+                } else { true }
+                if !valid || links.is_empty() { continue }
+                candidates.push(root)
+                for child in links { children.insert(child, true) }
+            } else {
+                if roots.len() >= limit { return roots }
+                if (try seen.get(root)).is_ok() { continue }
+                let matches = for pattern in patterns {
+                    let same = for (index, entry) in pattern {
+                        let value = hw_extract_number(page, index * width, width) ?? 0
+                        if hw_running_stable_entry(value) != entry { break false }
+                    } else { true }
+                    if same { break true }
+                } else { false }
+                if !matches { continue }
+                let user = for j in 0..split {
+                    if (hw_extract_number(page, j * width, width) ?? 0) & 5 == 5 { break true }
+                } else { false }
+                if user { roots.push(root); seen.insert(root, true) }
+            }
+        }
+    }
+    for root in candidates {
+        if roots.len() >= limit { break }
+        if (try children.get(root)).is_err() && (try seen.get(root)).is_err() {
+            roots.push(root)
+            seen.insert(root, true)
+        }
+    }
+    roots
+}
+
+test "Running discovers peer x64 roots and removes ARM child tables" {
+    let zero = std.bytes.Bytes.new()
+    zero.resize(8192, 0)
+    let bytes = zero.into_vec()
+    hw_extract_put(mut bytes, 256 * 8, 8, 0x903)
+    hw_extract_put(mut bytes, 4096 + 256 * 8, 8, 0x963)
+    hw_extract_put(mut bytes, 4096, 8, 0x5007)
+    let spans = [HwGuestSpan { address: 0x1000, bytes: move bytes }]
+    let roots = hw_running_tables(spans, [0x1000u64], .X64, 10)
+    assert roots.len() == 2 && roots[1] == 0x2000
+    let zero = std.bytes.Bytes.new()
+    zero.resize(12288, 0)
+    let arm = zero.into_vec()
+    hw_extract_put(mut arm, 0, 8, 0x2003)
+    hw_extract_put(mut arm, 4096, 8, 0x3003)
+    let spans = [HwGuestSpan { address: 0x1000, bytes: move arm }]
+    let roots = hw_running_tables(spans, [], .Arm64, 10)
+    assert roots.len() == 1 && roots[0] == 0x1000
+}

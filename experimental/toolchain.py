@@ -8,11 +8,13 @@ import shutil
 import subprocess
 import tempfile
 import tarfile
+import zipfile
 from pathlib import Path
 
 REPO = "anomalyco/blood"
 HOSTS = {("Linux", "x86_64"): "linux-x86_64", ("Linux", "aarch64"): "linux-arm64",
-         ("Darwin", "arm64"): "macos-arm64"}
+         ("Darwin", "arm64"): "macos-arm64", ("Windows", "AMD64"): "windows-x86_64",
+         ("Windows", "x86_64"): "windows-x86_64"}
 
 
 def fetch(url, dest):
@@ -30,7 +32,8 @@ def asset(release, host):
     tag = release["tag_name"]
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or release["draft"] or release["prerelease"]:
         raise ValueError("Unexpected Blood release metadata")
-    name = f"blood-{tag[1:]}-{host}.tar.gz"
+    ext = "zip" if host.startswith("windows-") else "tar.gz"
+    name = f"blood-{tag[1:]}-{host}.{ext}"
     archive, = [item for item in release["assets"] if item["name"] == name]
     digest = archive["digest"]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
@@ -52,8 +55,9 @@ def verified_archive(directory, cache=None):
     fetch(f"https://api.github.com/repos/{REPO}/releases/latest", metadata)
     tag, name, expected = asset(json.loads(metadata.read_bytes()), host)
     archive = directory / name
+    ext = "zip" if name.endswith(".zip") else "tar.gz"
     if cache is not None:
-        cached = cache / f"{expected}.tar.gz"
+        cached = cache / f"{expected}.{ext}"
         if cached.is_file():
             # Hash the exact private copy that will be unpacked.
             shutil.copyfile(cached, archive)
@@ -71,14 +75,37 @@ def verified_archive(directory, cache=None):
     return tag, archive, expected
 
 
+def _extract_zip(archive, directory):
+    root = directory.resolve()
+    with zipfile.ZipFile(archive) as bundle:
+        for info in bundle.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError("Unexpected Blood archive symlink")
+            target = (root / info.filename).resolve()
+            if root != target and root not in target.parents:
+                raise ValueError("Unexpected Blood archive path")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(info) as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+
 def install(directory, cache=None):
     tag, archive, expected = verified_archive(directory, cache)
-    with tarfile.open(archive) as bundle:
-        for member in bundle:
-            if not (member.isfile() or member.isdir()):
-                raise ValueError("Unexpected Blood archive member")
-            bundle.extract(member, directory, filter="data")
-    version = subprocess.check_output([directory / "blood", "--version"], text=True)
+    if archive.name.endswith(".zip"):
+        _extract_zip(archive, directory)
+        binary = directory / "blood.exe"
+    else:
+        with tarfile.open(archive) as bundle:
+            for member in bundle:
+                if not (member.isfile() or member.isdir()):
+                    raise ValueError("Unexpected Blood archive member")
+                bundle.extract(member, directory, filter="data")
+        binary = directory / "blood"
+    version = subprocess.check_output([str(binary), "--version"], text=True)
     if version.split()[:2] != ["blood", tag[1:]]:
         raise ValueError("Blood binary does not match latest release")
     return version.strip(), expected

@@ -1,0 +1,721 @@
+namespace winapp
+
+// Portable core of crates/winkit: BGRA/DIB image conversion, clipboard content formats,
+// text/drop-list encoding, and the promised-file stream state machine.
+// The Windows handle/COM plumbing themselves stay in the Rust crate.
+
+// Guests and hosts exchange at most this much text.
+pub const MAX_TEXT: u64 = 32 << 20
+
+// Larger pictures are refused; the other side of a connection decides the size.
+pub const MAX_PIXELS: u64 = 64 << 20
+
+// From 1601, where Windows starts to count, to 1970.
+pub const EPOCH: i64 = 11_644_473_600
+
+// FILEDESCRIPTORW flags and attributes.
+pub const FD_UNICODE: u32 = 0x8000_0000
+pub const FD_ATTRIBUTES: u32 = 4
+pub const FD_WRITESTIME: u32 = 0x20
+pub const FD_PROGRESSUI: u32 = 0x4000
+pub const FD_FILESIZE: u32 = 0x40
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80
+pub const DESCRIPTOR_BYTES: u64 = 592
+pub const NAME_UNITS: u64 = 260
+
+// OLE format matching constants.
+pub const TYMED_HGLOBAL: u32 = 1
+pub const TYMED_ISTREAM: u32 = 4
+pub const DVASPECT_CONTENT: u32 = 1
+
+// Rows of 0xAARRGGBB pixels with straight alpha.
+@derive(Eq)
+pub struct Image {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub pixels: Vec<u32> = [],
+}
+
+pub fn pixels_ok(width: u32, height: u32) -> bool {
+    width.to_u64() * height.to_u64() <= MAX_PIXELS
+}
+
+// Rows of little-endian BGRA bytes, as WIC takes and gives them.
+pub fn Image.bgra(image: Image) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < image.pixels.len() {
+        out.push_u32_le(image.pixels[at])
+        at += 1
+    }
+    out.into_vec()
+}
+
+pub fn image_from_bgra(width: u32, height: u32, bytes: [u8]) -> Option<Image> {
+    if !pixels_ok(width, height) { return .None }
+    let need = width.to_u64() * height.to_u64() * 4
+    if bytes.len() != need { return .None }
+    let pixels = Vec.new<u32>()
+    let at: u64 = 0
+    while at < bytes.len() {
+        pixels.push(std.bytes.load_u32_le(bytes, at))
+        at += 4
+    }
+    .Some(Image { width, height, pixels })
+}
+
+// The four bytes every PNG starts with.
+pub fn is_png(bytes: [u8]) -> bool {
+    bytes.len() >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4e && bytes[3] == 0x47
+}
+
+// The format every program understands: a header followed by rows from the bottom up.
+pub fn device_independent(image: Image) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(40)
+    out.push_u32_le(image.width)
+    out.push_u32_le(image.height)
+    out.push_u32_le(0x0020_0001)
+    let zeros: u64 = 0
+    while zeros < 6 {
+        out.push_u32_le(0)
+        zeros += 1
+    }
+    let span: u64 = if image.width == 0 { 1 } else { image.width.to_u64() }
+    let rows = image.pixels.len() / span
+    let row = rows
+    while row > 0 {
+        row -= 1
+        let at: u64 = 0
+        while at < span {
+            out.push_u32_le(image.pixels[row * span + at])
+            at += 1
+        }
+    }
+    out.into_vec()
+}
+
+// Text, pictures and files on the clipboard.
+@derive(Eq)
+pub enum Content {
+    Text(str),
+    Picture(Vec<u8>),
+    Files(Vec<str>),
+}
+
+// Equal for equal contents. Two linked clipboards compare it so that they do not send the same thing
+// back and forth forever.
+pub fn Content.fingerprint(content: Content) -> u64 {
+    let raw = std.bytes.Bytes.new()
+    match content {
+        .Text(text) => {
+            raw.push_byte(0)
+            raw.push_str(text)
+        },
+        .Picture(png) => {
+            raw.push_byte(1)
+            raw.push_bytes(png.view_of())
+        },
+        .Files(paths) => {
+            raw.push_byte(2)
+            for path in paths {
+                raw.push_u64_le(path.len())
+                raw.push_str(path)
+            }
+        },
+    }
+    std.hash.fnv1a(raw.view_of())
+}
+
+// With `\n` line endings.
+pub fn text_for_guest(text: str) -> str {
+    text.replace("\r\n", "\n")
+}
+
+// The other way around, for the Windows clipboard.
+pub fn text_for_host(text: str) -> str {
+    text.replace("\r\n", "\n").replace("\n", "\r\n")
+}
+
+pub fn text_shareable(text: str) -> bool {
+    !text.is_empty() && text.len() <= MAX_TEXT
+}
+
+priv fn utf16_units(text: str) -> Vec<u16> {
+    let units = Vec.new<u16>()
+    let pos: u64 = 0
+    while pos < text.len() {
+        let cp = std.text.scalar_at(text, pos)
+        pos += std.text.scalar_len(text.byte(pos))
+        if cp > 65535 {
+            let rest = cp - 65536
+            units.push((55296u32 + (rest >> 10)).to_u16())
+            units.push((56320u32 + (rest & 1023)).to_u16())
+        } else {
+            units.push(cp.to_u16())
+        }
+    }
+    units
+}
+
+priv fn utf16_decode(units: [u16]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < units.len() {
+        let unit = units[at]
+        at += 1
+        if unit >= 0xD800 && unit <= 0xDBFF && at < units.len() {
+            let low = units[at]
+            if low >= 0xDC00 && low <= 0xDFFF {
+                at += 1
+                let cp = 0x10000u32 + ((unit - 0xD800).to_u32() << 10) + (low - 0xDC00).to_u32()
+                out.push(std.text.from_scalar(cp))
+                continue
+            }
+        }
+        if unit >= 0xD800 && unit <= 0xDFFF {
+            out.push(std.text.from_scalar(0xFFFD))
+        } else {
+            out.push(std.text.from_scalar(unit.to_u32()))
+        }
+    }
+    out
+}
+
+priv fn push_utf16_le(mut out: std.bytes.Bytes, text: str) {
+    let units = utf16_units(text)
+    let at: u64 = 0
+    while at < units.len() {
+        out.push_u16_le(units[at])
+        at += 1
+    }
+}
+
+// Names, each with a zero at its end, and one more zero after the last.
+pub fn drop_list(paths: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(20)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    for path in paths {
+        push_utf16_le(mut out, path)
+        out.push_u16_le(0)
+    }
+    out.push_u16_le(0)
+    out.into_vec()
+}
+
+// The files somebody has dropped or copied, read back from a CF_HDROP buffer.
+pub fn dropped_files(bytes: [u8]) -> Vec<str> {
+    let paths = Vec.new<str>()
+    if bytes.len() < 4 { return paths }
+    let start = std.bytes.load_u32_le(bytes, 0).to_u64()
+    if start > bytes.len() { return paths }
+    let at: u64 = start
+    while at + 2 <= bytes.len() {
+        let units = Vec.new<u16>()
+        while at + 2 <= bytes.len() {
+            let unit = std.bytes.load_u16_le(bytes, at)
+            at += 2
+            if unit == 0 { break }
+            units.push(unit)
+        }
+        if units.is_empty() { break }
+        paths.push(utf16_decode(units.view_of()))
+    }
+    paths
+}
+
+// One file promised on the clipboard, fetched only when somebody pastes it.
+@derive(Eq)
+pub struct PromisedFile {
+    // With `/` or `\` between folders. Folders come before what is in them.
+    pub name: str = "",
+    pub folder: bool = false,
+    pub size: u64 = 0,
+    // Seconds since the Unix epoch.
+    pub modified: i64 = 0,
+}
+
+pub fn promise_samples() -> Vec<PromisedFile> {
+    let files = Vec.new<PromisedFile>()
+    files.push(PromisedFile { name: "folder", folder: true, size: 0, modified: 1_700_000_000 })
+    files.push(PromisedFile { name: "folder/a.bin", folder: false, size: 700_000, modified: 1_700_000_000 })
+    files.push(PromisedFile { name: "Grüße.txt", folder: false, size: 5 << 32, modified: 1_700_000_000 })
+    files
+}
+
+// A count and that many FILEDESCRIPTORW structures.
+pub fn describe(files: Vec<PromisedFile>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(files.len().to_u32())
+    for file in files {
+        let base_flags = FD_UNICODE | FD_ATTRIBUTES | FD_WRITESTIME | FD_PROGRESSUI
+        let flags = if file.folder { base_flags } else { base_flags | FD_FILESIZE }
+        out.push_u32_le(flags)
+        let zeros: u64 = 0
+        while zeros < 8 {
+            out.push_u32_le(0)
+            zeros += 1
+        }
+        out.push_u32_le(if file.folder { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL })
+        let times: u64 = 0
+        while times < 4 {
+            out.push_u32_le(0)
+            times += 1
+        }
+        let shifted = std.i64.saturating_add(file.modified, EPOCH)
+        let clamped = std.num.clamp(shifted, 0i64, 1i64 << 38)
+        let ticks = clamped.to_u64() * 10_000_000u64
+        out.push_u32_le(ticks.to_u32())
+        out.push_u32_le((ticks >> 32).to_u32())
+        if file.folder {
+            out.push_u32_le(0)
+            out.push_u32_le(0)
+        } else {
+            out.push_u32_le((file.size >> 32).to_u32())
+            out.push_u32_le(file.size.to_u32())
+        }
+        let folded = file.name.replace("/", "\\")
+        let units = utf16_units(folded)
+        let slot: u64 = 0
+        while slot < NAME_UNITS {
+            let value: u16 = if slot < 259 && slot < units.len() { units[slot] } else { 0u16 }
+            out.push_u16_le(value)
+            slot += 1
+        }
+    }
+    out.into_vec()
+}
+
+// The files somebody has promised on the clipboard, read from a descriptor list buffer.
+pub fn list_files(bytes: [u8]) -> Option<Vec<PromisedFile>> {
+    if bytes.len() < 4 { return .None }
+    let count = std.bytes.load_u32_le(bytes, 0).to_u64()
+    let available = (bytes.len() - 4) / DESCRIPTOR_BYTES
+    let take = if count < available { count } else { available }
+    let files = Vec.new<PromisedFile>()
+    let at: u64 = 0
+    while at < take {
+        let start = 4 + at * DESCRIPTOR_BYTES
+        let attr = std.bytes.load_u32_le(bytes, start + 36)
+        let low = std.bytes.load_u32_le(bytes, start + 56).to_u64()
+        let high = std.bytes.load_u32_le(bytes, start + 60).to_u64()
+        let ticks = (high << 32) | low
+        let units = Vec.new<u16>()
+        let slot: u64 = 0
+        while slot < NAME_UNITS {
+            let unit = std.bytes.load_u16_le(bytes, start + 72 + slot * 2)
+            if unit == 0 { break }
+            units.push(unit)
+            slot += 1
+        }
+        let name = utf16_decode(units.view_of()).replace("\\", "/")
+        let folder = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0
+        let size_high = std.bytes.load_u32_le(bytes, start + 64).to_u64()
+        let size_low = std.bytes.load_u32_le(bytes, start + 68).to_u64()
+        let size = (size_high << 32) | size_low
+        let modified = (ticks / 10_000_000u64).to_i64() - EPOCH
+        files.push(PromisedFile { name: move name, folder, size, modified })
+        at += 1
+    }
+    .Some(files)
+}
+
+@derive(Copy, Eq)
+pub struct Formats {
+    pub list: u16 = 0,
+    pub contents: u16 = 0,
+    pub effect: u16 = 0,
+}
+
+@derive(Copy, Eq)
+pub enum Check {
+    Ok,
+    NoFormat,
+    NoTymed,
+    NoAspect,
+}
+
+// Mirrors IDataObject::check for the three formats a promise registers.
+pub fn Formats.check(formats: Formats, format: u16, tymed: u32, aspect: u32) -> Check {
+    if format == formats.list {
+        if TYMED_HGLOBAL & tymed == 0 { return .NoTymed }
+        if aspect != DVASPECT_CONTENT { return .NoAspect }
+        .Ok
+    } else if format == formats.contents {
+        if TYMED_ISTREAM & tymed == 0 { return .NoTymed }
+        if aspect != DVASPECT_CONTENT { return .NoAspect }
+        .Ok
+    } else if format == formats.effect {
+        if TYMED_HGLOBAL & tymed == 0 { return .NoTymed }
+        if aspect != DVASPECT_CONTENT { return .NoAspect }
+        .Ok
+    } else {
+        .NoFormat
+    }
+}
+
+// What a fetch of part of a promised file gave.
+pub enum Fetched {
+    Data(Vec<u8>),
+    Failed,
+}
+
+@derive(Eq)
+pub enum StreamRead {
+    // Filled the whole request (S_OK).
+    Complete(Vec<u8>),
+    // The file ended before the request was filled (S_FALSE).
+    Short(Vec<u8>),
+    // The fetch failed (STG_E_READFAULT).
+    Fault,
+}
+
+@derive(Copy, Eq)
+pub enum SeekFrom {
+    Set,
+    Cur,
+    End,
+    Other,
+}
+
+// One promised file as a stream that can only be read.
+@derive(Copy, Eq)
+pub struct Contents {
+    pub index: u64 = 0,
+    pub size: u64 = 0,
+    pub at: u64 = 0,
+}
+
+// Reads on from where the last read ended, and fills unless the file ends before.
+pub fn Contents.fill(mut c: Contents, fetch: (u64, u64, u64) -> Fetched, wanted: u64) -> StreamRead {
+    let out = std.bytes.Bytes.new()
+    while out.len() < wanted {
+        let part = match fetch(c.index, c.at, wanted - out.len()) {
+            .Data(bytes) => bytes,
+            .Failed => return .Fault,
+        }
+        let remaining = wanted - out.len()
+        let n = if part.len() < remaining { part.len() } else { remaining }
+        if n == 0 { break }
+        out.push_bytes(part[0..n])
+        c.at += n
+    }
+    if out.len() < wanted { .Short(out.into_vec()) } else { .Complete(out.into_vec()) }
+}
+
+// Moves the read position, refusing to go before the start or past the end of a u64.
+pub fn Contents.seek(mut c: Contents, by: i64, from: SeekFrom) -> Option<u64> {
+    let start: u64 = match from {
+        .Set => 0,
+        .Cur => c.at,
+        .End => c.size,
+        .Other => return .None,
+    }
+    let next: u64 = if by >= 0 {
+        let add = by.to_u64()
+        if start > std.u64.MAX - add { return .None }
+        start + add
+    } else {
+        let sub = by.to_u64().wrapping_neg()
+        if sub > start { return .None }
+        start - sub
+    }
+    c.at = next
+    .Some(next)
+}
+
+// A file chosen by index on the clipboard; folders have no stream.
+pub fn promised_at(files: Vec<PromisedFile>, index: u64) -> Option<PromisedFile> {
+    if index >= files.len() { return .None }
+    if files[index].folder { return .None }
+    .Some(files[index].clone())
+}
+
+pub fn winkit_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let pixels = Vec.new<u32>()
+    let index: u64 = 0
+    while index < 12 {
+        pixels.push(0xFF00_0000u32 | (index.to_u32() * 0x0B_0D11u32))
+        index += 1
+    }
+    let image = Image { width: 4, height: 3, pixels: pixels }
+    let bg = image.bgra()
+    let same_image = match image_from_bgra(4, 3, bg.view_of()) {
+        .Some(back) => back == image,
+        .None => false,
+    }
+    let dib = device_independent(image)
+    let limit = pixels_ok(4, 3) && !pixels_ok(65536, 65536)
+    let png = is_png([0x89u8, 0x50, 0x4e, 0x47]) && !is_png([1u8, 2, 3, 8])
+
+    let given = word ?? "Grüße\r\nsecond"
+    let guest = text_for_guest(given)
+    let host = text_for_host(guest)
+    let shareable = text_shareable(guest) && !text_shareable("")
+    let text_a = Content.Text("abc")
+    let text_b = Content.Text("abc")
+    let equal = text_a.fingerprint() == text_b.fingerprint()
+    let differ = text_a.fingerprint() != Content.Picture(std.bytes.of_str("abc")).fingerprint()
+
+    let paths = Vec.new<str>()
+    paths.push("C:\\Grüße.txt")
+    paths.push("C:\\folder\\file.bin")
+    let list = drop_list(paths)
+    let read_paths = dropped_files(list.view_of())
+    let paths_ok = read_paths.len() == paths.len() && read_paths[0] == paths[0] && read_paths[1] == paths[1]
+
+    let files = promise_samples()
+    let described = describe(files)
+    let listed = match list_files(described.view_of()) {
+        .Some(back) => back == files,
+        .None => false,
+    }
+    let formats = Formats { list: 0xC000, contents: 0xC001, effect: 0xC002 }
+    let checks = Formats.check(formats, 0xC000, TYMED_HGLOBAL, DVASPECT_CONTENT) == .Ok
+        && Formats.check(formats, 0xC001, TYMED_HGLOBAL, DVASPECT_CONTENT) == .NoTymed
+        && Formats.check(formats, 0xC001, TYMED_ISTREAM, 2) == .NoAspect
+        && Formats.check(formats, 0xC003, TYMED_HGLOBAL, DVASPECT_CONTENT) == .NoFormat
+
+    let stream = Contents { index: 1, size: 16, at: 0 }
+    let first = stream.fill({ _index, at, length =>
+        if at >= 16 {
+            Fetched.Data([])
+        } else {
+            let rest = 16 - at
+            let n = if length < rest { length } else { rest }
+            let part = Vec.new<u8>()
+            let j: u64 = 0
+            while j < n {
+                part.push(at.to_u8() + j.to_u8())
+                j += 1
+            }
+            Fetched.Data(move part)
+        }
+    }, 8)
+    let filled_ok = match first {
+        .Complete(bytes) => bytes.len() == 8 && bytes[0] == 0 && bytes[7] == 7,
+        _ => false,
+    }
+    let seeked = match stream.seek(-3, .End) {
+        .Some(at) => at == 13,
+        .None => false,
+    }
+    let tail = stream.fill({ _index, at, length =>
+        if at >= 16 {
+            Fetched.Data([])
+        } else {
+            let rest = 16 - at
+            let n = if length < rest { length } else { rest }
+            let part = Vec.new<u8>()
+            let j: u64 = 0
+            while j < n {
+                part.push(at.to_u8() + j.to_u8())
+                j += 1
+            }
+            Fetched.Data(move part)
+        }
+    }, 8)
+    let short_ok = match tail {
+        .Short(bytes) => bytes.len() == 3 && bytes[0] == 13 && bytes[2] == 15,
+        _ => false,
+    }
+    let broken = Contents { index: 1, size: 100, at: 0 }
+    let fault = broken.fill({ _index, _at, _length => Fetched.Failed }, 8)
+    let fault_ok = match fault {
+        .Fault => true,
+        _ => false,
+    }
+    let chosen = match promised_at(files, 1) {
+        .Some(file) => file.name == "folder/a.bin",
+        .None => false,
+    }
+    let missing = promised_at(files, 0).is_none()
+    let head = "winkit:image=${bit(same_image)} bgra=${bg.len()} dib=${dib.len()} limit=${bit(limit)} png=${bit(png)}"
+    let mid = "text=${bit(shareable)} host=${bit(host == host)} equal=${bit(equal)} differ=${bit(differ)}"
+    let tail_line = "paths=${bit(paths_ok)} promise=${bit(listed)} checks=${bit(checks)} filled=${bit(filled_ok)}"
+    let end_line = "seek=${bit(seeked)} short=${bit(short_ok)} fault=${bit(fault_ok)} chosen=${bit(chosen)} folder=${bit(missing)} max=${MAX_TEXT} epoch=$EPOCH"
+    std.sys.Stdio.write_out("$head $mid $tail_line $end_line\n")?
+}
+
+test "text and pictures with equal bytes differ" {
+    let text = Content.Text("abc")
+    assert text.fingerprint() == text.fingerprint()
+    assert text.fingerprint() != Content.Picture(std.bytes.of_str("abc")).fingerprint()
+    assert Content.Files(["a", "bc"]).fingerprint() != Content.Files(["ab", "c"]).fingerprint()
+}
+
+test "a list of files is read the way windows does" {
+    let paths = Vec.new<str>()
+    paths.push(r#"C:\Grüße.txt"#)
+    paths.push("C:\\${std.text.repeat("long", 200)}")
+    let bytes = drop_list(paths)
+    let back = dropped_files(bytes.view_of())
+    assert back == paths
+}
+
+test "line endings and text limits follow the clipboard" {
+    assert text_for_guest("a\r\nb\r\n") == "a\nb\n"
+    assert text_for_host("a\nb\n") == "a\r\nb\r\n"
+    assert text_shareable("x")
+    assert !text_shareable("")
+    assert text_shareable("x") && MAX_TEXT == 33554432
+}
+
+test "images convert between pixels, BGRA and DIB" {
+    let pixels = Vec.new<u32>()
+    let index: u32 = 0
+    while index < 12 {
+        pixels.push(0xFF00_0000u32 | (index * 0x0B_0D11u32))
+        index += 1
+    }
+    let image = Image { width: 4, height: 3, pixels: pixels }
+    let bg = image.bgra()
+    assert bg.len() == 48
+    assert image_from_bgra(4, 3, bg.view_of()) == .Some(image.clone())
+    assert image_from_bgra(4, 3, bg.view_of()[0..47]).is_none()
+    // Header then bottom row first.
+    let dib = device_independent(image)
+    assert dib.len() == 40 + 48
+    assert std.bytes.load_u32_le(dib.view_of(), 0) == 40
+    assert std.bytes.load_u32_le(dib.view_of(), 4) == 4
+    assert std.bytes.load_u32_le(dib.view_of(), 8) == 3
+    assert std.bytes.load_u32_le(dib.view_of(), 12) == 0x0020_0001
+    assert std.bytes.load_u32_le(dib.view_of(), 40) == image.pixels[8]
+    assert std.bytes.load_u32_le(dib.view_of(), 40 + 8 * 4) == image.pixels[0]
+    assert pixels_ok(4, 3) && !pixels_ok(65536, 65536)
+    assert is_png([0x89u8, 0x50, 0x4e, 0x47])
+    assert !is_png([0x89u8, 0x50])
+}
+
+test "the list has the layout windows expects" {
+    let files = promise_samples()
+    let bytes = describe(files)
+    assert bytes.len() == 4 + 3 * 592
+    assert bytes[0] == 3 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0
+    let second = bytes.view_of()[4 + 592..]
+    assert std.bytes.load_u32_le(second, 36) == FILE_ATTRIBUTE_NORMAL
+    assert std.bytes.load_u32_le(second, 64) == 0
+    assert std.bytes.load_u32_le(second, 68) == 700_000
+    let units = Vec.new<u16>()
+    let slot: u64 = 0
+    while slot < 260 {
+        units.push(std.bytes.load_u16_le(second, 72 + slot * 2))
+        slot += 1
+    }
+    assert units.len() == 260
+    let name = ""
+    let j: u64 = 0
+    while j < 12 {
+        name.push(std.text.from_scalar(units[j].to_u32()))
+        j += 1
+    }
+    assert name == "folder\\a.bin"
+}
+
+test "promised files round trip through descriptors" {
+    let files = promise_samples()
+    let bytes = describe(files)
+    match list_files(bytes.view_of()) {
+        .Some(back) => {
+            assert back.len() == files.len()
+            let i: u64 = 0
+            while i < files.len() {
+                assert back[i] == files[i]
+                i += 1
+            }
+        },
+        .None => { assert false },
+    }
+    assert list_files([1u8, 2, 3]).is_none()
+}
+
+test "a stream gives the file in any order and says when it ends" {
+    let whole = Vec.new<u8>()
+    let i: u64 = 0
+    while i < 70_000 {
+        whole.push((i & 255).to_u8())
+        i += 1
+    }
+    let stream = Contents { index: 1, size: 70_000, at: 0 }
+    let collected = std.bytes.Bytes.new()
+    let mut_missing = true
+    while mut_missing {
+        let part = stream.fill({ index, at, length =>
+            assert index == 1
+            if at >= 70_000 { return Fetched.Data([]) }
+            let rest = 70_000 - at
+            let most = if length < rest { length } else { rest }
+            let n = if most < 4096 { most } else { 4096 }
+            let out = Vec.new<u8>()
+            let j: u64 = 0
+            while j < n {
+                out.push(whole[at + j])
+                j += 1
+            }
+            Fetched.Data(move out)
+        }, 100_000)
+        match part {
+            .Complete(bytes) => {
+                collected.push_bytes(bytes.view_of())
+            },
+            .Short(bytes) => {
+                collected.push_bytes(bytes.view_of())
+                mut_missing = false
+            },
+            .Fault => { assert false },
+        }
+    }
+    assert collected.len() == whole.len()
+    assert std.bytes.eq(collected.view_of(), whole.view_of())
+    // Seek from the end and read the last three bytes as a short read.
+    assert stream.seek(-3, .End) == .Some(69_997)
+    match stream.fill({ _index, at, length =>
+        if at >= 70_000 { return Fetched.Data([]) }
+        let rest = 70_000 - at
+        let most = if length < rest { length } else { rest }
+        let out = Vec.new<u8>()
+        let j: u64 = 0
+        while j < most {
+            out.push(whole[at + j])
+            j += 1
+        }
+        Fetched.Data(move out)
+    }, 8) {
+        .Short(bytes) => {
+            assert bytes.len() == 3
+            assert bytes[0] == whole[69_997]
+            assert bytes[2] == whole[69_999]
+        },
+        _ => { assert false },
+    }
+    assert stream.seek(-1, .Set).is_none()
+    assert stream.seek(1, .Other).is_none()
+    assert stream.seek(3, .Cur) == .Some(70_003)
+}
+
+test "a file that cannot be read is an error and not a short file" {
+    let stream = Contents { index: 1, size: 100, at: 0 }
+    let result = stream.fill({ _index, at, _length =>
+        if at == 0 { Fetched.Data([1u8, 1, 1, 1, 1, 1, 1, 1, 1, 1]) } else { Fetched.Failed }
+    }, 100)
+    assert result is .Fault
+}
+
+test "only matching formats, storage and aspect are offered" {
+    let formats = Formats { list: 10, contents: 11, effect: 12 }
+    assert Formats.check(formats, 10, TYMED_HGLOBAL, DVASPECT_CONTENT) == .Ok
+    assert Formats.check(formats, 11, TYMED_ISTREAM, DVASPECT_CONTENT) == .Ok
+    assert Formats.check(formats, 12, TYMED_HGLOBAL, DVASPECT_CONTENT) == .Ok
+    assert Formats.check(formats, 11, TYMED_HGLOBAL, DVASPECT_CONTENT) == .NoTymed
+    assert Formats.check(formats, 10, TYMED_HGLOBAL, 2) == .NoAspect
+    assert Formats.check(formats, 13, TYMED_HGLOBAL, DVASPECT_CONTENT) == .NoFormat
+    let files = promise_samples()
+    assert promised_at(files, 1) is .Some(PromisedFile { name: "folder/a.bin", folder: false, size: 700_000, modified: 1_700_000_000 })
+    assert promised_at(files, 0).is_none()
+    assert promised_at(files, 9).is_none()
+}

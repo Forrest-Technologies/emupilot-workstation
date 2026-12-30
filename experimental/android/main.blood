@@ -1,0 +1,31 @@
+namespace android
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    if mode == "--keys" {
+        let word = std.sys.Env.arg(1) ?? "enter"
+        let k = find_named(word) ?? Key { scancode: 0u8, extended: false }
+        let press = Press { down: true, code: 66, scan: 28, letter: .None, third: false, shift: false, ctrl: false, alt: false }
+        let nm = name(29) ?? ""
+        let lt = letter(29, false).is_some()
+        let hw = hardware(29).is_some()
+        let st = stroke(65).is_some()
+        let lay = us_layout(word).is_some()
+        let none = Held { shift: false, alt: false, ctrl: false }
+        let bo = bytes_of(word, none, false).is_some()
+        let bf = bytes_for(65, none).len()
+        std.sys.Stdio.write_out("${k.scancode}|${press.code}|$nm|$lt|$hw|$st|$lay|$bo|$bf\n")?
+        return
+    }
+    let none = Held { shift: false, alt: false, ctrl: false }
+    let sample = find_named("enter") ?? Key { scancode: 0x1Cu8, extended: false }
+    let _ = Press { down: true, code: 66, scan: 28, letter: .None, third: false, shift: false, ctrl: false, alt: false }
+    let _ = name(66)
+    let _ = letter(29, false)
+    let _ = hardware(29)
+    let _ = stroke(65)
+    let _ = us_layout("a")
+    let _ = bytes_of("enter", none, false)
+    let _ = bytes_for(65, none)
+    std.sys.Stdio.write_out("android:${sample.scancode}\n")?
+}
