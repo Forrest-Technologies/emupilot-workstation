@@ -60,6 +60,40 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.I
         space_cli(std.sys.Env.arg(1))?
         return
     }
+    if mode == "--desktop" {
+        let k = desktop_kind_parse(std.sys.Env.arg(1) ?? "small")
+        let p = desktop_plain("a\\sb")
+        let c = desktop_is_chromium("/usr/bin/chromium")
+        let (sock, pic, note) = desktop_display_paths("/data/spaces", 1)
+        let r = DesktopRoom {}
+        std.sys.Stdio.write_out("${k.is_some()}|$p|$c|$sock|$pic|$note|${r.width}|$DESKTOP_SOCKETS\n")?
+        return
+    }
+    if mode == "--phone" {
+        let arg = std.sys.Env.arg(1) ?? "phone_see"
+        let sock = phone_socket_path("/data/spaces")
+        let sn = phone_short_name(arg)
+        let h = phone_wants_help(arg)
+        let b = phone_parse_bool("on").is_some()
+        let na = phone_normalize_arg(arg)
+        std.sys.Stdio.write_out("$sock|$sn|$h|$b|$na|$PHONE_PROTOCOL_VERSION|$PHONE_CLIENT_NAME\n")?
+        return
+    }
+    if mode == "--pty" {
+        let argv = pty_build_argv(PtyStart { helper: "space", shelf: "/data", space_name: "s", words: ["sh"] }, true)
+        let code = pty_exit_status("", true)
+        let sz = PtySize {}
+        std.sys.Stdio.write_out("${argv.len()}|$code|${sz.rows}x${sz.columns}\n")?
+        return
+    }
+    if mode == "--sys" {
+        let addr = sys_unmark_addr(0xB400_0000_0000_1000u64)
+        let room = sys_has_room(SYS_LEAST_FREE_BYTES + 1024, 512)
+        let owner = sys_parse_owner("1000:1000").is_some()
+        let fmt = sys_format_owner(1000, 1000)
+        std.sys.Stdio.write_out("$addr|$room|$owner|$fmt|$SYS_AT_EACCESS|$SYS_TIOCSPTLCK|$SYS_TIOCGPTN|$SYS_TIOCGSID|$SYS_OWNER_XATTR\n")?
+        return
+    }
     let ids = Ids.all(0)
     let _ = ids.set(1000, true)
     let _ = ids.set_two(SAME, 1000, false)

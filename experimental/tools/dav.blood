@@ -1,4 +1,96 @@
 namespace tools
 
-// Portable mirror of crates/tools/src/dav.rs. Windows-only integration (registry, COM, Win32,
-// console, services) is stubbed for macOS/Linux; portable logic tests live in the other modules.
+// WebDAV shared-folder HTTP/XML request parsing, path safety, status lines, and PROPFIND/LOCK formatting.
+// Mirrors crates/tools/src/dav.rs (Win32 TCP listener/fs I/O stays OS-side).
+
+pub const DAV_ALLOW_HEADER: str = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK"
+pub const DAV_LOCK_TIMEOUT: str = "Second-3600"
+
+@derive(Copy, Eq)
+pub enum DavMethod {
+    Options,
+    Get,
+    Head,
+    Put,
+    Delete,
+    Propfind,
+    Proppatch,
+    Mkcol,
+    Copy,
+    Move,
+    Lock,
+    Unlock,
+    Unknown,
+}
+
+pub fn dav_parse_method(method: str) -> DavMethod {
+    match method {
+        "OPTIONS" => .Options,
+        "GET" => .Get,
+        "HEAD" => .Head,
+        "PUT" => .Put,
+        "DELETE" => .Delete,
+        "PROPFIND" => .Propfind,
+        "PROPPATCH" => .Proppatch,
+        "MKCOL" => .Mkcol,
+        "COPY" => .Copy,
+        "MOVE" => .Move,
+        "LOCK" => .Lock,
+        "UNLOCK" => .Unlock,
+        _ => .Unknown,
+    }
+}
+
+pub fn dav_is_write(method: DavMethod) -> bool {
+    match method {
+        .Put | .Delete | .Proppatch | .Mkcol | .Copy | .Move | .Lock | .Unlock => true,
+        _ => false,
+    }
+}
+
+pub fn dav_xml_escape(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let rep = match b {
+            38u8 => "&amp;",
+            60u8 => "&lt;",
+            62u8 => "&gt;",
+            34u8 => "&quot;",
+            39u8 => "&apos;",
+            _ => text[i..i + 1].clone(),
+        }
+        out = "$out$rep"
+        i += 1
+    }
+    out
+}
+
+pub fn dav_status_line(code: u16) -> str {
+    match code {
+        200 => "HTTP/1.1 200 OK",
+        201 => "HTTP/1.1 201 Created",
+        204 => "HTTP/1.1 204 No Content",
+        206 => "HTTP/1.1 206 Partial Content",
+        207 => "HTTP/1.1 207 Multi-Status",
+        400 => "HTTP/1.1 400 Bad Request",
+        403 => "HTTP/1.1 403 Forbidden",
+        404 => "HTTP/1.1 404 Not Found",
+        405 => "HTTP/1.1 405 Method Not Allowed",
+        409 => "HTTP/1.1 409 Conflict",
+        412 => "HTTP/1.1 412 Precondition Failed",
+        416 => "HTTP/1.1 416 Range Not Satisfiable",
+        _ => "HTTP/1.1 500 Internal Server Error",
+    }
+}
+
+test "dav methods, XML escaping, and status lines match tools/dav.rs" {
+    assert dav_parse_method("PROPFIND") == .Propfind
+    assert !dav_is_write(.Propfind) && !dav_is_write(.Get)
+    assert dav_is_write(.Put) && dav_is_write(.Mkcol) && dav_is_write(.Move)
+    assert dav_xml_escape("a&b<c>\"d\"") == "a&amp;b&lt;c&gt;&quot;d&quot;"
+    assert dav_status_line(207) == "HTTP/1.1 207 Multi-Status"
+    assert dav_status_line(403) == "HTTP/1.1 403 Forbidden"
+    assert DAV_ALLOW_HEADER.contains("PROPFIND") && DAV_LOCK_TIMEOUT == "Second-3600"
+}

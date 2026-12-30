@@ -1,4 +1,36 @@
 namespace tools
 
-// Portable mirror of crates/tools/src/machine.rs. Windows-only integration (registry, COM, Win32,
-// console, services) is stubbed for macOS/Linux; portable logic tests live in the other modules.
+// Guest OS identity formatting and IP address filtering (loopback/link-local exclusion).
+// Mirrors crates/tools/src/machine.rs (Win32 GetAdaptersAddresses/RtlGetVersion stay OS-side).
+
+pub fn machine_keep_ip(addr: str) -> bool {
+    let trimmed = addr.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.starts_with("169.254.") || trimmed.starts_with("fe80:") {
+        return false
+    }
+    true
+}
+
+pub fn machine_os_label(major: u32, minor: u32, build: u32) -> str {
+    if major == 10 && build >= 22000 {
+        "Windows 11 (build $build)"
+    } else if major == 10 {
+        "Windows 10 (build $build)"
+    } else {
+        "Windows $major.$minor (build $build)"
+    }
+}
+
+test "machine IP filtering and OS label match tools/machine.rs" {
+    assert !machine_keep_ip("127.0.0.1")
+    assert !machine_keep_ip("::1")
+    assert !machine_keep_ip("169.254.1.2")
+    assert !machine_keep_ip("fe80::1")
+    assert machine_keep_ip("10.0.2.15")
+    assert machine_keep_ip("192.168.1.50")
+    assert machine_os_label(10, 0, 26100) == "Windows 11 (build 26100)"
+    assert machine_os_label(10, 0, 19045) == "Windows 10 (build 19045)"
+}

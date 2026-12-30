@@ -1,0 +1,99 @@
+namespace space
+
+// Desktops of spaces: X11 display commands, .desktop entry parsing, and Chromium --no-sandbox injection.
+// Mirrors crates/space/src/desktop.rs (Linux/Android UnixSocket/fs hooks documented as OS-side).
+
+pub const DESKTOP_SOCKETS: str = "/tmp/.X11-unix"
+
+@derive(Eq)
+pub enum DesktopKind {
+    Small,
+    Full,
+    Own { command: str },
+    Alone { words: Vec<str> },
+}
+
+pub fn desktop_kind_parse(text: str) -> Option<DesktopKind> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    match trimmed {
+        "small" => .Some(.Small),
+        "full" => .Some(.Full),
+        _ => .Some(.Own { command: trimmed.clone() }),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct DesktopRoom {
+    width: u32 = 1280,
+    height: u32 = 720,
+    dots: u32 = 96,
+}
+
+pub fn desktop_plain(value: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let ch = value.byte(i)
+        if ch == 92u8 && i + 1 < value.len() {
+            let next = value.byte(i + 1)
+            let rep = match next {
+                115u8 => " ",
+                110u8 => "\n",
+                116u8 => "\t",
+                114u8 => "\r",
+                92u8 => "\\",
+                _ => value[i..i + 2].clone(),
+            }
+            out = "$out$rep"
+            i += 2
+        } else {
+            out = "$out${value[i..i + 1]}"
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn desktop_is_chromium(exec_path: str) -> bool {
+    let file = exec_path
+    let i: u64 = 0
+    let last_slash: Option<u64> = .None
+    while i < exec_path.len() {
+        if exec_path.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+        i += 1
+    }
+    if last_slash is .Some(pos) {
+        file = exec_path[pos + 1..exec_path.len()]
+    }
+    file.starts_with("chromium")
+        || file.starts_with("google-chrome")
+        || file.starts_with("brave")
+        || file.starts_with("microsoft-edge")
+        || file.starts_with("vivaldi")
+        || file.starts_with("opera")
+}
+
+pub fn desktop_display_paths(shelf_dir: str, number: u32) -> (str, str, str) {
+    let base = "$shelf_dir/.x11"
+    ("$base/X$number", "$base/V$number", "$base/$number.space")
+}
+
+test "desktop kind, unescape, chromium detection, and display paths match space/desktop.rs" {
+    assert desktop_kind_parse("  ").is_none()
+    assert desktop_kind_parse("small") == .Some(.Small)
+    assert desktop_kind_parse("full") == .Some(.Full)
+    assert desktop_kind_parse("xfce4-session") == .Some(.Own { command: "xfce4-session" })
+    assert desktop_plain("a\\sb\\nc\\\\d") == "a b\nc\\d"
+    assert desktop_is_chromium("/usr/bin/chromium-browser")
+    assert desktop_is_chromium("google-chrome")
+    assert !desktop_is_chromium("/usr/bin/firefox")
+    let (sock, pic, note) = desktop_display_paths("/data/spaces", 2)
+    assert sock == "/data/spaces/.x11/X2" && pic == "/data/spaces/.x11/V2" && note == "/data/spaces/.x11/2.space"
+    let r = DesktopRoom {}
+    assert r.width == 1280 && r.dots == 96 && DESKTOP_SOCKETS == "/tmp/.X11-unix"
+}

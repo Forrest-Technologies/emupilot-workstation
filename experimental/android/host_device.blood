@@ -1,0 +1,908 @@
+namespace android
+
+// The machines of the library as the engine knows them, prepared, started, changed and
+// worked on while they are off, and the Android side of the app: its window, what touches
+// it, the keys, and the work that takes time. Mirrors the portable half of
+// crates/android/src/host.rs and crates/android/src/device.rs.
+//
+// Android-only hooks (documented, not linked in this portable module):
+// - Home wraps a QEMU process per machine: Vm::open/power_on/session/status come from
+//   emupilot_core::vm, and the display and the serial line from emupilot_machine. Here a
+//   machine is its Machine record, and every call keeps its portable message.
+// - Unpack copies assets of the package with java::assets(); the files that QEMU needs are
+//   listed here.
+// - Vm::delete_from_disk, Vm::clone_to and Vm::export_disk write the app's storage; the
+//   names and the order are here.
+// - device.rs runs an android_activity::AndroidApp loop with JNI for insets, the window,
+//   the clipboard, sharing and permissions. measure(), letter_of() and the decisions
+//   about what is shown and what is counted are the portable part.
+
+// --- What QEMU starts its cards with ------------------------------------------------------
+
+// All of them are small.
+pub fn roms() -> Vec<str> {
+    let all: Vec<str> = []
+    for name in [
+        "keymaps/en-us", "vgabios-stdvga.bin", "vgabios-virtio.bin", "vgabios-vmware.bin",
+        "vgabios-cirrus.bin", "vgabios-ramfb.bin", "kvmvapic.bin", "linuxboot_dma.bin",
+        "efi-virtio.rom", "efi-e1000.rom", "efi-e1000e.rom", "efi-rtl8139.rom", "efi-pcnet.rom",
+        "efi-ne2k_pci.rom", "efi-vmxnet3.rom", "pxe-eepro100.rom", "bios-256k.bin",
+    ] {
+        all.push(name.clone())
+    }
+    all
+}
+
+// Android has no /etc/resolv.conf. The app keeps one for its spaces, which machines use as
+// well: QEMU looks in the folder of the machine for it.
+pub fn names_file() -> str {
+    ".resolv.conf"
+}
+
+pub fn pc_firmware() -> Vec<str> {
+    let all: Vec<str> = []
+    for name in ["edk2-x86_64-code.fd", "edk2-x86_64-secure-code.fd", "edk2-i386-vars.fd"] {
+        all.push(name.clone())
+    }
+    all
+}
+
+pub fn arm_firmware() -> Vec<str> {
+    let all: Vec<str> = []
+    for name in ["edk2-aarch64-code.fd", "edk2-arm-vars.fd"] { all.push(name.clone()) }
+    all
+}
+
+// What a machine that starts with the kernel of the package needs besides that.
+pub fn kernel_files() -> Vec<str> {
+    let all: Vec<str> = []
+    for name in ["vmlinuz-lts", "initramfs-lts"] { all.push(name.clone()) }
+    all
+}
+
+// What has to be in the folder of a machine before QEMU starts it: files of the package,
+// and the link that tells it who knows the addresses of names.
+@derive(Eq)
+pub struct CopyPlan {
+    pub files: Vec<str> = [],
+    pub names: bool = false,
+}
+
+pub fn copy_plan(config: VmConfig) -> CopyPlan {
+    let plan = CopyPlan { names: true }
+    for name in roms() { plan.files.push(name.clone()) }
+    if config.arch == .X86_64 {
+        for name in pc_firmware() { plan.files.push(name.clone()) }
+    } else {
+        for name in arm_firmware() { plan.files.push(name.clone()) }
+        // Only those that start with the kernel of the package need it.
+        if config.way_to_start == Boot.code(.Kernel) {
+            for name in kernel_files() { plan.files.push(name.clone()) }
+        }
+    }
+    // The Alpine that comes with the app is a file as well.
+    let built_in = false
+    for drive in config.drives {
+        match drive.media {
+            Media.Image { path } => {
+                if std.text.ends_with(path, BUILT_IN) { built_in = true }
+            },
+            Media.None => {},
+        }
+    }
+    if built_in { plan.files.push(BUILT_IN.clone()) }
+    plan
+}
+
+// Whether that file is outside the folder where the app keeps the machines that it made
+// itself, which is the case for those that agents made.
+pub fn own_file(dir: str, file: str) -> bool {
+    if dir.is_empty() { return true }
+    let prefix = if std.text.ends_with(dir, "/") { dir.clone() } else { "$dir/" }
+    !std.text.starts_with(file, prefix)
+}
+
+// Android ends apps that take too much memory, and with them everything that runs in them.
+pub fn memory_refusal(used: u64, wanted: u64, most: u64) -> Option<str> {
+    if used == 0 || used + wanted <= most + most / 4 { return Option.None }
+    Option.Some("The machines that run have $used MB of memory. Another $wanted MB are more than this device can spare. Shut one of them down first, or give this one less.")
+}
+
+// What the app and the engine agree about a machine that runs: nothing, a change when it
+// is off, or only its name while it runs.
+@derive(Eq)
+pub enum Agreement {
+    Keep,
+    // It would have to be waited for. When it is done, that is news, and this happens again.
+    Wait,
+    Edit { name: str, ram: u64, cpus: u32 },
+    Rename { name: str },
+}
+
+// What a machine is doing, which decides what may be changed on it.
+@derive(Copy, Eq)
+pub enum MachineState {
+    Off,
+    Suspended,
+    Running,
+    // The engine is in the middle of something with it.
+    Busy,
+}
+
+// What has to happen for the library and the configuration of a machine to say the same.
+// `before` is what both said when they were last compared.
+pub fn agreement(theirs: Machine, before: Machine, machine: Machine, state: MachineState) -> Agreement {
+    if theirs == before && machine == before { return .Keep }
+    if state == MachineState.Busy { return .Wait }
+    let wanted = machine.joined(theirs, before)
+    if wanted == theirs { return .Keep }
+    if state == MachineState.Off {
+        return .Edit { name: wanted.name.clone(), ram: wanted.ram, cpus: wanted.cpus }
+    }
+    // The hardware of one that runs or is suspended stays as it is, but its name may change.
+    if wanted.name != theirs.name { return .Rename { name: wanted.name.clone() } }
+    .Keep
+}
+
+// Whether the files of a machine are still there.
+@derive(Copy, Eq)
+pub enum Presence {
+    Here,
+    Gone,
+}
+
+// Whether a machine of the library has lost its files, and nobody has it open.
+pub fn is_lost(open: bool, file: Option<str>, presence: Presence) -> bool {
+    if open { return false }
+    match file {
+        Option.Some(_) => presence == Presence.Gone,
+        Option.None => false,
+    }
+}
+
+// Whether the library knows as much as the configuration, which is written after it
+// whenever something changes.
+pub fn library_is_older(library_written: Option<u64>, file_written: Option<u64>) -> bool {
+    match library_written {
+        Option.None => file_written.is_some(),
+        Option.Some(at) => match file_written {
+            Option.Some(theirs) => at < theirs,
+            Option.None => false,
+        },
+    }
+}
+
+// Whether a machine is one whose configuration is a file of its own, which is how those
+// that agents made look after Android ended the app before the library heard of them.
+pub fn is_machine_file(name: str) -> bool {
+    std.text.ends_with(name, ".ftvm")
+}
+
+// The name of a file without what kind it is.
+pub fn stem(name: str) -> str {
+    let at = name.len()
+    while at > 0 {
+        at -= 1
+        if name.byte(at) == 46 {
+            if at == 0 { return name.clone() }
+            return name[0..at].clone()
+        }
+    }
+    name.clone()
+}
+
+// The name that a file gets beside one that is already there: `Leg.qcow2`,
+// `Leg 2.qcow2`, `Leg 3.qcow2`.
+pub fn place_name(name: str, nth: u64) -> str {
+    if nth <= 1 { return name.clone() }
+    let pair = std.text.rsplit_once(name, ".") catch { std.NotFound { .. } => std.text.Pair { before: name.clone(), after: "" } }
+    "${pair.before} $nth.${pair.after}"
+}
+
+// A place for a new file in the folder that all spaces have in common, where the file
+// manager of Android shows it too.
+pub fn place_for(name: str, taken: Vec<str>) -> str {
+    let nth = 1u64
+    while true {
+        let candidate = place_name(name, nth)
+        if !taken.contains(candidate.clone()) { return candidate }
+        nth += 1
+    }
+    name.clone()
+}
+
+// What is said when somebody shares something that is neither a machine nor a disk.
+pub fn kind_of_message() -> str {
+    "Choose an OVA machine, virtual disk or ISO. Installation media end in .iso, and disks in .qcow2, .vmdk, .vhdx, .vdi or .img."
+}
+
+// What a file is that somebody shares with the app.
+pub fn kind_of(start: [u8]) -> Result<Image, str> {
+    match image_of(start) {
+        Option.Some(image) => Result.Ok(image),
+        Option.None => Result.Err(kind_of_message()),
+    }
+}
+
+// Where an installation image goes while it is copied, and afterwards.
+pub fn import_partial(id: str) -> str {
+    "$id.partial"
+}
+
+// Where a machine is that somebody shares, while it arrives.
+pub fn arrived_name(id: str, kind: str) -> str {
+    "$id.$kind"
+}
+
+// --- What is done to a machine ------------------------------------------------------------------
+
+// What is done to a machine that is off.
+@derive(Eq)
+pub enum Offline {
+    Snapshot(str),
+    RenameSnapshot(str, str),
+    DeleteSnapshot(str),
+    Grow(u64),
+    Discard,
+    Delete,
+    Export { to: str },
+    Duplicate(str),
+}
+
+// What is done to a machine that runs.
+@derive(Copy, Eq)
+pub enum Live {
+    Pause,
+    Resume,
+    Restart,
+    ShutDown,
+    Suspend,
+    PowerOff,
+    Snapshot,
+}
+
+// What came of it, which the app shows.
+@derive(Eq)
+pub enum Report {
+    Done(str),
+    Failed(str),
+    Deleted(str),
+    Exported(str),
+    Duplicated(str),
+}
+
+pub fn Report.text(r: Report) -> str {
+    match r {
+        .Done(text) => text.clone(),
+        .Failed(why) => why.clone(),
+        .Deleted(id) => "The machine $id is gone.",
+        .Exported(to) => "It is in $to.",
+        .Duplicated(id) => "The copy is $id.",
+    }
+}
+
+// Whether a machine has the disk that growing or exporting needs.
+@derive(Copy, Eq)
+pub enum DiskState {
+    Disk,
+    NoDisk,
+}
+
+// A suspended machine cannot be copied, and a disk is needed to grow or export one.
+pub fn offline_report(work: Offline, disk: DiskState, state: MachineState) -> Report {
+    match work {
+        .Snapshot(_) => Report.Done("The snapshot is taken."),
+        .RenameSnapshot(_, _) => Report.Done(""),
+        .DeleteSnapshot(_) => Report.Done("The snapshot is deleted."),
+        .Grow(_) => {
+            if disk == DiskState.NoDisk { return Report.Failed(needs_disk()) }
+            Report.Done("The disk is larger now. The guest has to grow its partition to use the space.")
+        },
+        .Discard => Report.Done("It starts fresh the next time."),
+        .Delete => Report.Done("The machine is deleted."),
+        .Export { to } => {
+            if disk == DiskState.NoDisk { return Report.Failed(needs_disk()) }
+            Report.Exported(to.clone())
+        },
+        .Duplicate(name) => {
+            if state == MachineState.Suspended {
+                return Report.Failed("A suspended machine cannot be copied. Start it and shut it down, or discard its saved state.")
+            }
+            Report.Duplicated(name.clone())
+        },
+    }
+}
+
+pub fn live_report(work: Live) -> Report {
+    match work {
+        .Restart => Report.Done("Restarted."),
+        .ShutDown => Report.Done("The guest was asked to shut down."),
+        .Pause => Report.Done(""),
+        .Resume => Report.Done(""),
+        .Suspend => Report.Done(""),
+        .PowerOff => Report.Done(""),
+        .Snapshot => Report.Done("The snapshot is taken."),
+    }
+}
+
+// What a machine that starts is given, or nothing when it is suspended and goes on where
+// it was. `wanted` is for its screen.
+pub fn boot_edits(state: MachineState, has_session: bool, width: u32, height: u32,
+                  wanted: (u32, u32)) -> Option<(u32, u32)> {
+    if has_session { return Option.None }
+    // A suspended machine continues with the hardware that it was suspended with.
+    if state == MachineState.Off && wanted.0 != 0 && (width, height) != wanted {
+        return Option.Some(wanted)
+    }
+    Option.None
+}
+
+pub fn needs_disk() -> str {
+    "It has no disk."
+}
+
+// --- The window of the app ----------------------------------------------------------------------
+
+// The keys of Android that stay Android's: volume and the camera button.
+pub fn android_key(code: u32) -> bool {
+    (code >= 24 && code <= 26) || code == 164
+}
+
+// Shift, and Caps Lock, choose the letter.
+pub fn shift_meta() -> u32 {
+    1 | 64 | 128
+}
+
+pub fn caps_lock_meta() -> u32 {
+    1048576
+}
+
+// The right Alt key makes the third letter of a key.
+pub fn right_alt_meta() -> u32 {
+    2 | 32
+}
+
+// The letter of a key, and whether it is the third one that the right Alt makes.
+pub fn letter_of(usual: Option<u32>, third: Option<u32>, meta: u32) -> (Option<u32>, bool) {
+    let makes_third = meta & right_alt_meta() == right_alt_meta()
+    match third {
+        Option.Some(letter) if makes_third && Option.Some(letter) != usual => {
+            (Option.Some(letter), true)
+        },
+        _ => (usual, false),
+    }
+}
+
+// What the bars, the camera and the keyboard cover.
+@derive(Copy, Eq)
+pub struct Metrics {
+    // Pixels for each unit of Android.
+    pub dp: f32 = 0.0,
+    pub safe: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub keyboard: i32 = 0,
+}
+
+// What the density of the screen is, in pixels for each unit of Android.
+pub fn density(dots: Option<u32>, fallback: f32) -> f32 {
+    match dots {
+        Option.Some(dpi) => dpi.to_f32() / 160.0,
+        Option.None => fallback,
+    }
+}
+
+// What is free of the window: the bars of the system, the cut-out of the display and the
+// keyboard, as Android says them for each version.
+pub fn measure(w: i32, h: i32, insets: Option<[i32; 5]>, content: Option<Rect>,
+               sdk: u32, dp: f32) -> Metrics {
+    let metrics = Metrics { dp: dp }
+    if insets is .Some(edges) {
+        if edges.len() == 5 && sdk >= 30 {
+            let (left, top, right, bottom) = (edges[0], edges[1], edges[2], edges[3])
+            metrics.safe = Rect.new(left, top, w - left - right, h - top - bottom)
+            metrics.keyboard = edges[4]
+            return metrics
+        }
+        if edges.len() == 5 {
+            let there = match content { Option.Some(rect) => rect, Option.None => Rect {} }
+            if there.h > 0 {
+                let (left, top, right) = (edges[0], edges[1], edges[2])
+                let start = if top > there.y { top } else { there.y }
+                metrics.safe = Rect.new(left, start, w - left - right, there.bottom() - start)
+                metrics.keyboard = 0
+                return metrics
+            }
+        }
+    }
+    if content is .Some(rect) {
+        if rect.w > 0 && rect.h > 0 {
+            metrics.safe = rect
+            metrics.keyboard = 0
+            return metrics
+        }
+    }
+    // Nothing is known, so room is left for a status bar and for a bar to navigate with.
+    metrics.safe = Rect.new(0, (28.0 * dp).to_i32(), w, h - (76.0 * dp).to_i32())
+    metrics.keyboard = 0
+    metrics
+}
+
+// What a notification of a question says: who asks, and what about.
+pub fn question_title(who: str, label: str) -> str {
+    "$who: $label"
+}
+
+// What a notification adds when the question is longer than it can show, so that nobody
+// allows what they have not seen.
+pub fn question_hint(detail: str) -> str {
+    let is_short = std.text.char_count(detail) <= 300 && std.text.lines(detail).len() <= 6
+    if is_short { return "" }
+    "This is long. Open EmuPilot to read all of it, and to allow it.\n"
+}
+
+// What somebody sees of an agent while it works.
+pub fn work_line(who: str, what: str, asks: bool) -> str {
+    if asks { return "$who: $what ?" }
+    "$who: $what"
+}
+
+// What the notification says about everything that runs.
+pub fn running_text(what: Vec<str>) -> str {
+    if what.is_empty() { return "" }
+    "Running: ${std.text.join(what, ", ")}."
+}
+
+// How often the network is looked at, in seconds: more often while something runs.
+pub fn described_every(idle: bool) -> u64 {
+    if idle { 60 } else { 10 }
+}
+
+// Whether the clipboard is still the old one of Android, which the app copies itself.
+pub fn open_clipboard(sdk: u32) -> bool {
+    sdk < 29
+}
+
+// Whether Android has to be asked about notifications before the app shows any.
+pub fn wants_notifications(sdk: u32) -> bool {
+    sdk >= 33
+}
+
+// What a file that somebody shared is called in the intent, and whether that is still the
+// same pick.
+pub fn shared_identity(link: str, pick: Option<str>) -> str {
+    match pick {
+        Option.Some(which) => "$link:$which",
+        Option.None => link.clone(),
+    }
+}
+
+// Only what Android grants is read. A path that came with the request is never opened.
+pub fn shared_readable(link: str) -> Result<(), str> {
+    if !std.text.starts_with(link, "content:") {
+        return Result.Err("This app cannot read what was shared. Share the file from a file manager.")
+    }
+    Result.Ok(())
+}
+
+// What the app knows of this device, which spaces are told: where names are looked up,
+// which zone it is in, and which folder it shares.
+@derive(Eq)
+pub struct DeviceFacts {
+    pub dns: str = "",
+    pub zone: str = "",
+    pub shares: Vec<str> = [],
+}
+
+pub fn device_facts(dns: Option<str>, zone: Option<str>, files: bool) -> DeviceFacts {
+    let facts = DeviceFacts { dns: "", zone: "", shares: [] }
+    if dns is .Some(one) { facts.dns = one.clone() }
+    if zone is .Some(one) { facts.zone = one.clone() }
+    if files {
+        // The card of the device is the same folder in all spaces.
+        facts.shares.push("/sdcard")
+    }
+    facts
+}
+
+// What the app shows of a program in a space: its words, and whether it is in a terminal.
+pub fn program_hint(terminal: bool) -> str {
+    if terminal { "It runs in a terminal." } else { "" }
+}
+
+// What the app says of a display that is still starting.
+pub fn display_starting() -> str {
+    "The desktop is still starting."
+}
+
+// What a window says that lost its display.
+pub fn display_gone() -> str {
+    "This display is gone, with everything on it."
+}
+
+// What agents hear when the app is not open on the device, so no terminal can be shown.
+pub fn no_window() -> str {
+    "The app is not open on the device, so it cannot show a terminal. Run this without `terminal`."
+}
+
+// What is said of a shared file that is no longer there.
+pub fn shared_gone() -> str {
+    "The shared file is no longer there. Share it again."
+}
+
+// What the app says of agents that were stopped from the notification.
+pub fn agents_stopped() -> str {
+    "They were stopped from the notification."
+}
+
+// What the app says when nobody can be asked for a permission.
+pub fn may_not_yet() -> str {
+    "EmuPilot may not do that yet. Open it on the device, so that Android can ask about it."
+}
+
+// What an agent hears that a permission was asked for, and is not answered yet.
+pub fn asked_about_permission() -> str {
+    "Android asks whoever holds the device whether EmuPilot may do that. Try again when they have answered."
+}
+
+// --- For the benchmark ------------------------------------------------------------------------------------
+
+// What the machines, their files and the window of the app do, for the benchmark.
+pub fn host_cli() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // What a machine starts with.
+    std.sys.Stdio.write_out("package=${roms().len()}|${pc_firmware().len()}|${arm_firmware().len()}|${kernel_files().len()}|${names_file()}\n")?
+    let x64 = VmConfig { arch: .X86_64 }
+    let arm = VmConfig { arch: .Aarch64, way_to_start: Boot.code(.Kernel) }
+    let disk = VmConfig { arch: .Aarch64, way_to_start: Boot.code(.Disk) }
+    std.sys.Stdio.write_out("copy x64=${copy_plan(x64).files.len()}|${copy_plan(x64).names}\n")?
+    std.sys.Stdio.write_out("copy arm=${copy_plan(arm).files.len()}|${copy_plan(disk).files.len()}\n")?
+    let drives: Vec<MediaDrive> = []
+    drives.push(MediaDrive.disc("sata0", Media.Image { path: "/m/$BUILT_IN" }))
+    let with_disc = VmConfig { arch: .Aarch64, way_to_start: Boot.code(.Media), drives: drives }
+    std.sys.Stdio.write_out("copy built=${copy_plan(with_disc).files.len()}\n")?
+
+    // Where a machine's files are, and what the app and the engine agree about them.
+    std.sys.Stdio.write_out("own=${own_file("/app", "/app/One/One.ftvm")}|${own_file("/app", "/sdcard/One.ftvm")}\n")?
+    std.sys.Stdio.write_out("older=${library_is_older(Option.Some(1), Option.Some(2))}|${library_is_older(Option.Some(2), Option.Some(1))}|${library_is_older(Option.None, Option.Some(1))}\n")?
+    std.sys.Stdio.write_out("memory=${memory_refusal(0, 4096, 4096).is_none()}|${memory_refusal(4096, 4096, 4096).is_none()}|${memory_refusal(4096, 4096, 8192).is_none()}\n")?
+    let refusal = memory_refusal(3000, 4000, 4096)
+    std.sys.Stdio.write_out("memory=${refusal ?? "ok"}\n")?
+    let one = Machine { id: "1", name: "One", ram: 256, cpus: 1, ..Machine.blank("One", false) }
+    let as_agent = Machine { ram: 512, cpus: 2, ..one.clone() }
+    let agreed = agreement(one, one, as_agent, MachineState.Off)
+    match agreed {
+        .Edit { name, ram, cpus } => std.sys.Stdio.write_out("agree=edit $name $ram $cpus\n")?,
+        .Wait => std.sys.Stdio.write_out("agree=wait\n")?,
+        .Rename { name } => std.sys.Stdio.write_out("agree=rename $name\n")?,
+        .Keep => std.sys.Stdio.write_out("agree=keep\n")?,
+    }
+    match agreement(one, one, as_agent, MachineState.Busy) {
+        .Wait => std.sys.Stdio.write_out("agree=wait\n")?,
+        _ => std.sys.Stdio.write_out("agree=other\n")?,
+    }
+    let renamed = Machine { name: "Leg", ..one.clone() }
+    match agreement(one, one, renamed, MachineState.Running) {
+        .Rename { name } => std.sys.Stdio.write_out("agree=rename $name\n")?,
+        _ => std.sys.Stdio.write_out("agree=other\n")?,
+    }
+    match agreement(one, one, one, MachineState.Off) {
+        .Keep => std.sys.Stdio.write_out("agree=keep\n")?,
+        _ => std.sys.Stdio.write_out("agree=other\n")?,
+    }
+    // One whose files are gone is no machine, unless it is open.
+    std.sys.Stdio.write_out("lost=${is_lost(false, Option.Some("/nowhere/Far.ftvm"), Presence.Gone)}|${is_lost(true, Option.Some("/nowhere/Far.ftvm"), Presence.Gone)}|${is_lost(false, Option.None, Presence.Gone)}\n")?
+    std.sys.Stdio.write_out("machine=${is_machine_file("One.ftvm")}|${is_machine_file("One.qcow2")}|${stem("Leg.qcow2")}|${stem("Leg")}\n")?
+
+    // A place for a new file, beside the ones that are there.
+    let taken: Vec<str> = []
+    taken.push("Leg.qcow2")
+    taken.push("Leg 2.qcow2")
+    std.sys.Stdio.write_out("place=${place_for("Leg.qcow2", taken)}|${place_name("Leg", 2)}|${import_partial("abc")}|${arrived_name("abc", "ova")}\n")?
+    // What a shared file is.
+    let qcow2: [u8] = [0x51, 0x46, 0x49, 0xfb, 0, 0, 0, 3]
+    std.sys.Stdio.write_out("kind=${ok_text(match kind_of(qcow2) { Result.Ok(image) => Result.Ok(Image.label(image)), Result.Err(why) => Result.Err(why) })}\n")?
+    std.sys.Stdio.write_out("kind=${ok_text(match kind_of([0, 0]) { Result.Ok(image) => Result.Ok(Image.label(image)), Result.Err(why) => Result.Err(why) })}\n")?
+
+    // What is done to a machine that is off, and to one that runs.
+    let works: [Offline; 8] = [
+        .Snapshot("Here"), .RenameSnapshot("1", "There"), .DeleteSnapshot("1"),
+        .Grow(2), .Discard, .Delete, .Export { to: "/shared/Leg.qcow2" }, .Duplicate("Leg 2"),
+    ]
+    for work in works {
+        std.sys.Stdio.write_out("offline=${Report.text(offline_report(work, DiskState.Disk, MachineState.Off))}\n")?
+    }
+    std.sys.Stdio.write_out("offline=${Report.text(offline_report(.Grow(2), DiskState.NoDisk, MachineState.Off))}\n")?
+    std.sys.Stdio.write_out("offline=${Report.text(offline_report(.Duplicate("Copy"), DiskState.Disk, MachineState.Suspended))}\n")?
+    for work in [Live.Pause, Live.Resume, Live.Restart, Live.ShutDown, Live.Suspend, Live.PowerOff, Live.Snapshot] {
+        std.sys.Stdio.write_out("live=${Report.text(live_report(work))}\n")?
+    }
+    std.sys.Stdio.write_out("boot=${boot_edits(MachineState.Off, false, 800u32, 600u32, (1024u32, 768u32)) ?? (0u32, 0u32)}|${boot_edits(MachineState.Off, true, 800u32, 600u32, (1024u32, 768u32)).is_none()}\n")?
+    std.sys.Stdio.write_out("boot=${boot_edits(MachineState.Running, false, 800u32, 600u32, (1024u32, 768u32)).is_none()}|${needs_disk()}|${kind_of_message()}\n")?
+
+    // What keys and touches do.
+    std.sys.Stdio.write_out("androidkey=${android_key(24)}|${android_key(164)}|${android_key(29)}\n")?
+    let (letter, third) = letter_of(Option.Some(97u32), Option.Some(64u32), 2 | 32)
+    std.sys.Stdio.write_out("letter=${letter ?? 0}|$third\n")?
+    let (plain, third) = letter_of(Option.Some(97u32), Option.Some(64u32), 1)
+    std.sys.Stdio.write_out("letter=${plain ?? 0}|$third\n")?
+    std.sys.Stdio.write_out("metas=${shift_meta()}|${caps_lock_meta()}|${right_alt_meta()}\n")?
+
+    // What is free of the window.
+    std.sys.Stdio.write_out("dp=${density(Option.Some(480), 2.5)}|${density(Option.None, 2.5)}\n")?
+    let edges: [i32; 5] = [10, 20, 10, 30, 400]
+    let modern = measure(1000, 2000, Option.Some(edges), Option.None, 34, 2.5)
+    std.sys.Stdio.write_out("measure=${modern.safe.x},${modern.safe.y} ${modern.safe.w}x${modern.safe.h}|${modern.keyboard}\n")?
+    let older = measure(1000, 2000, Option.Some(edges), Option.Some(Rect.new(0, 40, 1000, 1900)), 29, 2.5)
+    std.sys.Stdio.write_out("measure=${older.safe.y} ${older.safe.h}|${older.keyboard}\n")?
+    let content = measure(1000, 2000, Option.None, Option.Some(Rect.new(0, 50, 1000, 1800)), 34, 2.5)
+    std.sys.Stdio.write_out("measure=${content.safe.y} ${content.safe.h}|${content.keyboard}\n")?
+    let nothing = measure(1000, 2000, Option.None, Option.None, 34, 2.5)
+    std.sys.Stdio.write_out("measure=${nothing.safe.y} ${nothing.safe.h}|${nothing.keyboard}|${nothing.dp}\n")?
+
+    // What the app shows of agents and of the device.
+    std.sys.Stdio.write_out("title=${question_title("Claude", "Run a command")}|${question_hint("short") == ""}\n")?
+    let long = ""
+    let i = 0u64
+    while i < 400 { long.push("x"); i += 1 }
+    std.sys.Stdio.write_out("hint=${question_hint(long).len() > 0}|${work_line("Claude", "make", true)}|${work_line("Claude", "make", false)}\n")?
+    let running: Vec<str> = []
+    running.push("debian")
+    running.push("Lab")
+    std.sys.Stdio.write_out("running=${running_text(running)}|${running_text(Vec.new<str>()) == ""}\n")?
+    std.sys.Stdio.write_out("often=${described_every(true)}|${described_every(false)}|${open_clipboard(28)}|${wants_notifications(33)}\n")?
+    std.sys.Stdio.write_out("shared=${shared_identity("content://a", Option.Some("1"))}|${ok_text(match shared_readable("content://a") { Result.Ok(_) => Result.Ok("read"), Result.Err(why) => Result.Err(why) })}\n")?
+    std.sys.Stdio.write_out("shared=${ok_text(match shared_readable("/sdcard/a") { Result.Ok(_) => Result.Ok("read"), Result.Err(why) => Result.Err(why) })}\n")?
+    let facts = device_facts(Option.Some("9.9.9.9"), Option.Some("UTC"), true)
+    let without = device_facts(Option.None, Option.None, false)
+    std.sys.Stdio.write_out("facts=${facts.dns}|${facts.zone}|${facts.shares.len()}|${without.shares.len()}\n")?
+    std.sys.Stdio.write_out("${program_hint(true)}|${program_hint(false)}|${display_starting()}|${display_gone()}\n")?
+    std.sys.Stdio.write_out("${no_window()}|${shared_gone()}|${agents_stopped()}\n")?
+    std.sys.Stdio.write_out("${may_not_yet()}|${asked_about_permission()}\n")?
+}
+
+test "the package has all that machines start with" {
+    let all = roms()
+    assert all.len() == 17
+    // Nothing twice, or QEMU would be told about one file in two ways.
+    let seen: Vec<str> = []
+    for name in all.clone() {
+        assert !seen.contains(name.clone())
+        seen.push(name.clone())
+    }
+    for name in ["keymaps/en-us", "vgabios-virtio.bin", "efi-virtio.rom", "bios-256k.bin"] {
+        assert all.contains(name.clone())
+    }
+    assert pc_firmware().len() == 3 && arm_firmware().len() == 2 && kernel_files().len() == 2
+    assert pc_firmware().contains("edk2-x86_64-code.fd")
+    assert arm_firmware().contains("edk2-aarch64-code.fd")
+    assert kernel_files()[0] == "vmlinuz-lts"
+    // Android has no /etc/resolv.conf, so QEMU of the package looks into the machine.
+    assert names_file() == ".resolv.conf"
+}
+
+test "a machine starts with what its system needs" {
+    // A PC has its own firmware, and never the kernel of the package.
+    let x64 = copy_plan(VmConfig { arch: .X86_64, way_to_start: Boot.code(.Kernel) })
+    assert x64.files.len() == 20 && x64.names
+    assert x64.files.contains("edk2-x86_64-code.fd") && !x64.files.contains("vmlinuz-lts")
+    // One of ARM that starts with the kernel needs it as well.
+    let arm = copy_plan(VmConfig { arch: .Aarch64, way_to_start: Boot.code(.Kernel) })
+    assert arm.files.len() == 21
+    assert arm.files.contains("vmlinuz-lts") && arm.files.contains("initramfs-lts")
+    assert arm.files.contains("edk2-aarch64-code.fd") && !arm.files.contains("edk2-x86_64-code.fd")
+    // One that starts from a disk has nothing more to find.
+    let disk = copy_plan(VmConfig { arch: .Aarch64, way_to_start: Boot.code(.Disk) })
+    assert disk.files.len() == 19 && !disk.files.contains("vmlinuz-lts")
+    // The Alpine that comes with the app is a file of the package as well.
+    let drives: Vec<MediaDrive> = []
+    drives.push(MediaDrive.disc("sata0", Media.Image { path: "/m/$BUILT_IN" }))
+    let built = copy_plan(VmConfig { arch: .Aarch64, drives: drives })
+    assert built.files.len() == 22 && built.files.contains(BUILT_IN)
+}
+
+test "what either side changes reaches the other" {
+    let one = Machine { id: "1", name: "One", ram: 256, cpus: 1, ..Machine.blank("One", false) }
+    // Nothing happened since the last time.
+    assert agreement(one, one, one, MachineState.Off) == .Keep
+    // The app changes one thing, and an agent another.
+    let theirs = Machine { ram: 512, cpus: 2, ..one.clone() }
+    let agreed = agreement(one, one, theirs, MachineState.Off)
+    match agreed {
+        .Edit { name, ram, cpus } => assert name == "One" && ram == 512 && cpus == 2,
+        _ => assert false,
+    }
+    // What the engine does not take is not shown as if it had.
+    assert agreement(one, one, Machine { ram: 1, ..one.clone() }, MachineState.Off)
+        == .Edit { name: "One", ram: 1, cpus: 1 }
+    // A machine that runs is not waited for: when it is done, that is news.
+    assert agreement(one, one, theirs, MachineState.Busy) == .Wait
+    // Nothing about the hardware changes while it runs, but its name does.
+    let renamed = Machine { name: "Leg", ..one.clone() }
+    assert agreement(one, one, renamed, MachineState.Running) == .Rename { name: "Leg" }
+    // Both sides changed the same thing, so there is nothing to carry over.
+    assert agreement(theirs, theirs, theirs, MachineState.Off) == .Keep
+    // What the library heard of last is what both said.
+    assert agreement(theirs, one, one, MachineState.Off) == .Keep
+
+    // Where a machine keeps its configuration.
+    assert !own_file("/app", "/app/One/One.ftvm")
+    assert own_file("/app", "/sdcard/One.ftvm")
+    assert own_file("", "/sdcard/One.ftvm")
+    // The library is written before the configuration, so only the later one knows more.
+    assert library_is_older(Option.Some(1), Option.Some(2))
+    assert !library_is_older(Option.Some(2), Option.Some(1))
+    assert !library_is_older(Option.Some(2), Option.Some(2))
+    assert !library_is_older(Option.Some(2), Option.None)
+    // A machine that the library has not heard of yet has no library file.
+    assert library_is_older(Option.None, Option.Some(1))
+    assert !library_is_older(Option.None, Option.None)
+    // Those that agents made are found again after Android ended the app.
+    assert is_machine_file("One.ftvm") && !is_machine_file("One.qcow2") && !is_machine_file("One")
+    assert stem("Leg.qcow2") == "Leg" && stem("Leg") == "Leg" && stem(".hidden") == ".hidden"
+}
+
+test "a machine whose files are gone is no machine" {
+    assert is_lost(false, Option.Some("/nowhere/Far.ftvm"), Presence.Gone)
+    // One that is open belongs to the engine, whatever the library says.
+    assert !is_lost(true, Option.Some("/nowhere/Far.ftvm"), Presence.Gone)
+    assert !is_lost(false, Option.Some("/app/Far.ftvm"), Presence.Here)
+    assert !is_lost(false, Option.None, Presence.Gone)
+}
+
+test "machines that run have what the device can spare" {
+    // Nothing else runs, so nothing is in the way.
+    assert memory_refusal(0, 8192, 4096).is_none()
+    // A quarter more than the device has is still within what it can spare.
+    assert memory_refusal(4096, 1024, 4096).is_none()
+    assert memory_refusal(1024, 4096, 4096).is_none()
+    assert memory_refusal(4096, 4096, 4096).is_some()
+    let why = memory_refusal(4096, 4097, 4096) ?? ""
+    assert why.contains("have 4096 MB of memory")
+    assert why.contains("Another 4097 MB are more than this device can spare")
+    assert why.contains("Shut one of them down first")
+    assert memory_refusal(3000, 4000, 4096).is_some()
+}
+
+test "what is done to a machine says what came of it" {
+    let taken = Report.text(offline_report(.Snapshot("Here"), DiskState.Disk, MachineState.Off))
+    assert taken == "The snapshot is taken."
+    assert Report.text(offline_report(.RenameSnapshot("1", "There"), DiskState.Disk, MachineState.Off)).is_empty()
+    assert Report.text(offline_report(.DeleteSnapshot("1"), DiskState.Disk, MachineState.Off)) == "The snapshot is deleted."
+    assert Report.text(offline_report(.Grow(2), DiskState.Disk, MachineState.Off)).contains("The disk is larger now")
+    assert Report.text(offline_report(.Discard, DiskState.Disk, MachineState.Off)) == "It starts fresh the next time."
+    assert Report.text(offline_report(.Export { to: "/shared/Leg.qcow2" }, DiskState.Disk, MachineState.Off)) == "It is in /shared/Leg.qcow2."
+    assert Report.text(offline_report(.Grow(2), DiskState.NoDisk, MachineState.Off)) == needs_disk()
+    assert Report.text(offline_report(.Export { to: "/x" }, DiskState.NoDisk, MachineState.Off)) == needs_disk()
+    // A suspended machine cannot be copied, because its memory is a file of its own.
+    assert Report.text(offline_report(.Duplicate("Leg 2"), DiskState.Disk, MachineState.Off)) == "The copy is Leg 2."
+    assert Report.text(offline_report(.Duplicate("Leg 2"), DiskState.Disk, MachineState.Suspended)).contains("cannot be copied")
+    assert Report.text(offline_report(.Delete, DiskState.Disk, MachineState.Off)).contains("is deleted")
+    assert Report.text(Report.Deleted("1")).contains("is gone")
+
+    assert Report.text(live_report(.Pause)).is_empty()
+    assert Report.text(live_report(.Restart)) == "Restarted."
+    assert Report.text(live_report(.ShutDown)) == "The guest was asked to shut down."
+    assert Report.text(live_report(.Snapshot)) == "The snapshot is taken."
+    let failed = Report.text(Report.Failed("Why."))
+    assert failed == "Why."
+
+    // A suspended machine continues with the hardware it was suspended with.
+    assert boot_edits(MachineState.Off, false, 800, 600, (1024, 768)) == Option.Some((1024u32, 768u32))
+    assert boot_edits(MachineState.Off, false, 1024, 768, (1024, 768)).is_none()
+    assert boot_edits(MachineState.Off, false, 800, 600, (0, 0)).is_none()
+    // One that runs is not changed, and one that is suspended goes on where it was.
+    assert boot_edits(MachineState.Running, false, 800, 600, (1024, 768)).is_none()
+    assert boot_edits(MachineState.Suspended, true, 800, 600, (1024, 768)).is_none()
+}
+
+test "a place for a new file beside the ones that are there" {
+    assert place_name("Leg.qcow2", 1) == "Leg.qcow2"
+    assert place_name("Leg.qcow2", 2) == "Leg 2.qcow2"
+    assert place_name("Leg.qcow2", 3) == "Leg 3.qcow2"
+    // A name without what kind it is keeps the dot that Rust writes there.
+    assert place_name("Leg", 2) == "Leg 2."
+    let taken: Vec<str> = []
+    assert place_for("Leg.qcow2", taken) == "Leg.qcow2"
+    taken.push("Leg.qcow2")
+    assert place_for("Leg.qcow2", taken) == "Leg 2.qcow2"
+    taken.push("Leg 2.qcow2")
+    assert place_for("Leg.qcow2", taken) == "Leg 3.qcow2"
+    assert import_partial("abc") == "abc.partial"
+    assert arrived_name("abc", "ova") == "abc.ova"
+    // What a shared file is, or why it is nothing that the app can use.
+    let qcow2: [u8] = [0x51, 0x46, 0x49, 0xfb, 0, 0, 0, 3]
+    assert ok_text(match kind_of(qcow2) { Result.Ok(i) => Result.Ok(Image.label(i)), Result.Err(w) => Result.Err(w) }) == "disk"
+    let image: [u8] = [0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert ok_text(match kind_of(image) { Result.Ok(i) => Result.Ok(Image.label(i)), Result.Err(w) => Result.Err(w) }).contains("Choose an OVA")
+    assert kind_of_message().contains("qcow2, .vmdk, .vhdx, .vdi or .img")
+}
+
+test "the window leaves room for the bars and the keyboard" {
+    // Since Android 11 the bars of the system, the cut-out and the keyboard are told apart.
+    let edges: [i32; 5] = [10, 20, 10, 30, 400]
+    let modern = measure(1000, 2000, Option.Some(edges), Option.None, 34, 2.5)
+    assert modern.safe == Rect.new(10, 20, 980, 1950)
+    assert modern.keyboard == 400 && modern.dp == 2.5
+    // Before that, the window ends where the keyboard begins, and the content says where
+    // that is.
+    let older = measure(1000, 2000, Option.Some(edges), Option.Some(Rect.new(0, 40, 1000, 1900)), 29, 2.5)
+    assert older.safe == Rect.new(10, 40, 980, 1900)
+    assert older.keyboard == 0
+    // Without insets, what Android says is the content is free.
+    let content = measure(1000, 2000, Option.None, Option.Some(Rect.new(0, 50, 1000, 1800)), 34, 2.5)
+    assert content.safe == Rect.new(0, 50, 1000, 1800) && content.keyboard == 0
+    // Nothing is known, so room is left for a status bar and for a bar to navigate with.
+    let nothing = measure(1000, 2000, Option.None, Option.None, 34, 2.5)
+    assert nothing.safe == Rect.new(0, 70, 1000, 1810) && nothing.keyboard == 0
+    let empty = measure(1000, 2000, Option.None, Option.Some(Rect.new(0, 0, 0, 0)), 34, 2.5)
+    assert empty.safe.y == 70
+    // An answer that is not five numbers is no answer.
+    let odd = measure(1000, 2000, Option.None, Option.Some(Rect.new(0, 50, 1000, 1800)), 34, 2.5)
+    assert odd.safe.h == 1800
+    assert density(Option.Some(480), 2.5) == 3.0
+    assert density(Option.None, 2.5) == 2.5
+    assert density(Option.Some(320), 2.5) == 2.0
+}
+
+test "the third letter comes from the right alt" {
+    // Shift and Caps Lock choose the letter; the right Alt makes the third one.
+    assert shift_meta() == 193 && caps_lock_meta() == 1048576 && right_alt_meta() == 34
+    let (letter, third) = letter_of(Option.Some(97u32), Option.Some(64u32), right_alt_meta())
+    assert letter == Option.Some(64u32) && third
+    // Without the right Alt it is the usual one.
+    let (letter, third) = letter_of(Option.Some(97u32), Option.Some(64u32), shift_meta())
+    assert letter == Option.Some(97u32) && !third
+    // A third letter that is the same as the usual one is no third one.
+    let (letter, third) = letter_of(Option.Some(97u32), Option.Some(97u32), right_alt_meta())
+    assert letter == Option.Some(97u32) && !third
+    let (letter, third) = letter_of(Option.Some(97u32), Option.None, right_alt_meta())
+    assert letter == Option.Some(97u32) && !third
+    let (letter, third) = letter_of(Option.None, Option.Some(64u32), shift_meta())
+    assert letter.is_none() && !third
+    // The volume and the camera button stay Android's.
+    assert android_key(24) && android_key(25) && android_key(26) && android_key(164)
+    assert !android_key(23) && !android_key(27) && !android_key(66)
+}
+
+test "the app says what agents do" {
+    assert question_title("Claude Code", "Run a command in a space (debian)") ==
+        "Claude Code: Run a command in a space (debian)"
+    assert question_hint("short") == ""
+    // Nobody should allow what they have not seen.
+    assert question_hint("one\ntwo\nthree\nfour\nfive\nsix\nseven").contains("This is long")
+    let wide = ""
+    let i = 0u64
+    while i < 301 { wide.push("x"); i += 1 }
+    assert question_hint(wide).contains("Open EmuPilot")
+    assert work_line("Claude", "make", true) == "Claude: make ?"
+    assert work_line("Claude", "make", false) == "Claude: make"
+    assert running_text(Vec.new<str>()).is_empty()
+    let what: Vec<str> = []
+    what.push("debian")
+    what.push("Lab")
+    assert running_text(what) == "Running: debian, Lab."
+    // Rights are often given on a computer while somebody watches the screen.
+    assert described_every(true) == 60 && described_every(false) == 10
+    assert open_clipboard(28) && !open_clipboard(29)
+    assert wants_notifications(33) && !wants_notifications(32)
+    // Picking the same image twice is intentional. Resuming the same activity is not.
+    assert shared_identity("content://a", Option.None) == "content://a"
+    assert shared_identity("content://a", Option.Some("1")) == "content://a:1"
+    // Only what Android grants is read.
+    assert shared_readable("content://a").is_ok()
+    let unreadable = ok_text(match shared_readable("/sdcard/a") { Result.Ok(_) => Result.Ok("read"), Result.Err(why) => Result.Err(why) })
+    assert unreadable.contains("file manager")
+    // Spaces are told where names are looked up, which zone it is, and which folder it shares.
+    let facts = device_facts(Option.Some("9.9.9.9"), Option.Some("UTC"), true)
+    assert facts.dns == "9.9.9.9" && facts.zone == "UTC" && facts.shares.len() == 1
+    assert facts.shares[0] == "/sdcard"
+    let without = device_facts(Option.None, Option.None, false)
+    assert without.dns.is_empty() && without.zone.is_empty() && without.shares.is_empty()
+    // What the app says of a display, a shared file and the rights.
+    assert program_hint(true).contains("terminal") && program_hint(false).is_empty()
+    assert display_starting().contains("still starting")
+    assert display_gone().contains("gone")
+    assert no_window().contains("without `terminal`")
+    assert shared_gone().contains("Share it again")
+    assert agents_stopped().contains("notification")
+    assert may_not_yet().contains("Open it on the device")
+    assert asked_about_permission().contains("Try again when they have answered")
+}

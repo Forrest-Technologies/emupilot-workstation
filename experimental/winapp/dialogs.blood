@@ -1,0 +1,2168 @@
+namespace winapp
+
+// Portable core of crates/app/src/dialogs/mod.rs, about.rs, agents.rs, preferences.rs,
+// networks.rs, download.rs and transfer.rs: dialog state, validation, form-field building,
+// formatting and every decision the Win32 dialogs make.
+//
+// Left in Rust, because they are Win32 only: DialogBoxIndirectParamW/DlgProc, GetDlgItem,
+// SendMessage, the modal message loop, HWND owner windows, FileDialog (pick_one/pick_files),
+// clipboard access, ShellExecuteW, CreateNewConsole for ssh.exe, the worker threads behind
+// with_progress/with_vm, and every message box behind ask/confirm/show_error.
+//
+// Shared with earlier modules: Form/OK/CANCEL/Event (form.blood), Icon/Media/Network/Power/
+// MediaDrive/file_name/numbered/network_summary/host_disc_drives (menus.blood), Permission,
+// Grant, Folder, Rules, Question/answer (agents.blood), folded (theme.blood), bit/APP_NAME
+// (main.blood), Ask (updates.blood).
+
+// ---------------------------------------------------------------------------------------------
+// Shared model types of the virtual machine dialogs.
+
+@derive(Copy, Eq)
+pub enum Arch {
+    Aarch64,
+    X86_64,
+}
+
+pub fn Arch.label(arch: Arch) -> str {
+    match arch {
+        .Aarch64 => "ARM64",
+        .X86_64 => "x64",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Firmware {
+    Bios,
+    Uefi,
+    UefiSecure,
+}
+
+// dialogs/mod.rs: firmware_choices.
+pub fn firmware_choices(arch: Arch) -> Vec<(Firmware, str)> {
+    match arch {
+        .Aarch64 => [(Firmware.Uefi, "UEFI")].to_vec(),
+        .X86_64 => [
+            (Firmware.Bios, "BIOS"),
+            (Firmware.Uefi, "UEFI"),
+            (Firmware.UefiSecure, "UEFI with Secure Boot"),
+        ].to_vec(),
+    }
+}
+
+pub fn firmware_label(arch: Arch, firmware: Firmware) -> str {
+    let choices = firmware_choices(arch)
+    let at: u64 = 0
+    while at < choices.len() {
+        if choices[at].0 == firmware {
+            return choices[at].1.clone()
+        }
+        at += 1
+    }
+    ""
+}
+
+// app/shell.rs formatting helpers.
+pub fn memory_text(mib: u64) -> str {
+    if mib >= 1024 && mib % 1024 == 0 {
+        "${mib / 1024} GB"
+    } else {
+        "$mib MB"
+    }
+}
+
+// One decimal place, as Rust's {:.1} prints positive values.
+pub fn one_decimal(tenths: u64) -> str {
+    let whole = tenths / 10
+    let digit = tenths % 10
+    if digit == 0 { "$whole" } else { "$whole.$digit" }
+}
+
+pub fn size_text(bytes: u64) -> str {
+    // gib = bytes / 2^30; round to tenths once.
+    let tenths = (bytes * 10 + (1u64 << 29)) >> 30
+    if tenths >= 10 {
+        "${one_decimal(tenths)} GB"
+    } else {
+        "${bytes >> 20} MB"
+    }
+}
+
+pub fn media_text(media: Media) -> str {
+    match media {
+        .Empty => "Empty",
+        .Image(path) => file_name(path),
+        .HostDrive(letter) => "Drive $letter",
+    }
+}
+
+pub fn bit_byte(value: bool) -> str {
+    bit(value)
+}
+
+pub fn absolute_path(path: str) -> bool {
+    if path.len() >= 3 {
+        let first = path.byte(0)
+        let drive = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+        let sep = path.byte(2) == 0x5C || path.byte(2) == 0x2F
+        if drive && path.byte(1) == 0x3A && sep {
+            return true
+        }
+    }
+    path.len() >= 2 && path.byte(0) == 0x5C && path.byte(1) == 0x5C
+}
+
+fn trim_quotes(text: str) -> str {
+    let trimmed = std.text.trim(text)
+    let start: u64 = 0
+    let end = trimmed.len()
+    while start < end && trimmed.byte(start) == 0x22 {
+        start += 1
+    }
+    while end > start && trimmed.byte(end - 1) == 0x22 {
+        end -= 1
+    }
+    std.text.trim(trimmed[start..end])
+}
+
+// dialogs/mod.rs: path_from. Accepts paths as people paste them, including Explorer's quotes.
+pub fn path_from(text: str) -> Result<str, str> {
+    let trimmed = trim_quotes(text)
+    if !absolute_path(trimmed) {
+        return .Err("Enter a complete path that starts with a drive letter.")
+    }
+    .Ok(trimmed.clone())
+}
+
+pub fn path_parent(path: str) -> str {
+    let end = path.len()
+    while end > 0 {
+        let b = path.byte(end - 1)
+        if b != 0x5C && b != 0x2F { break }
+        end -= 1
+    }
+    while end > 0 {
+        let b = path.byte(end - 1)
+        if b == 0x5C || b == 0x2F { break }
+        end -= 1
+    }
+    if end == 0 { return "" }
+    // Keep the root slash of / and C:\.
+    if end == 1 && (path.byte(0) == 0x5C || path.byte(0) == 0x2F) {
+        return path[0..1].clone()
+    }
+    if end >= 2 && path.byte(end - 1) == 0x5C && end == 3 && path.byte(1) == 0x3A {
+        return path[0..3].clone()
+    }
+    path[0..end - 1].clone()
+}
+
+pub fn path_join(parent: str, name: str) -> str {
+    if parent.is_empty() {
+        return name.clone()
+    }
+    if name.is_empty() {
+        return parent.clone()
+    }
+    let last = parent.byte(parent.len() - 1)
+    if last == 0x5C || last == 0x2F {
+        return "$parent$name"
+    }
+    let sep = if parent.contains("\\") || (parent.len() >= 2 && parent.byte(1) == 0x3A) {
+        "\\"
+    } else if parent.starts_with("/") {
+        "/"
+    } else {
+        "\\"
+    }
+    "$parent$sep$name"
+}
+
+fn valid_utf16_units(text: str) -> u64 {
+    let units: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        let cp = std.text.scalar_at(text, pos)
+        units += if cp > 65535 { 2 } else { 1 }
+        pos += std.text.scalar_len(text.byte(pos))
+    }
+    units
+}
+
+fn escaped_control(cp: u32) -> str {
+    match cp {
+        9u32 => "\\t",
+        10u32 => "\\n",
+        13u32 => "\\r",
+        34u32 => "\\\"",
+        39u32 => "\\'",
+        92u32 => "\\\\",
+        _ => {
+            if cp >= 32 && cp < 127 {
+                return std.text.from_scalar(cp)
+            }
+            let hex = std.text.fmt_hex_u64(cp.to_u64(), 0)
+            "\\u{$hex}"
+        },
+    }
+}
+
+// emupilot_core::model::validate_name. Empty when the name is fine, else the message.
+pub fn name_problem(name: str) -> str {
+    let trimmed = std.text.trim(name)
+    if trimmed.is_empty() {
+        return "Enter a name for the virtual machine."
+    }
+    if trimmed.len() != name.len() || name.ends_with(".") {
+        return "The name cannot start or end with a space, or end with a period."
+    }
+    if std.text.char_count(name) > 80 {
+        return "The name is too long. Use 80 characters or fewer."
+    }
+    let bad = false
+    let bad_cp: u32 = 0
+    let pos: u64 = 0
+    let forbidden = "<>:\"/\\|?*"
+    while pos < name.len() {
+        let cp = std.text.scalar_at(name, pos)
+        let control = cp < 32 || (cp >= 127 && cp < 160)
+        if !bad && (control || forbidden.contains(std.text.from_scalar(cp))) {
+            bad = true
+            bad_cp = cp
+        }
+        pos += std.text.scalar_len(name.byte(pos))
+    }
+    if bad {
+        let text = escaped_control(bad_cp)
+        return "The name cannot contain the character '$text'."
+    }
+    let dot = std.text.find(name, ".") ?? name.len()
+    let stem = std.text.upper(name[0..dot])
+    let numbered = stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.byte(3) >= 48u8 && stem.byte(3) <= 57u8
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || numbered {
+        return "'$name' is reserved by Windows. Choose another name."
+    }
+    ""
+}
+
+pub fn validate_name(name: str) -> Result<(), str> {
+    let problem = name_problem(name)
+    if !problem.is_empty() {
+        return .Err(problem)
+    }
+    .Ok(())
+}
+
+// emupilot_tools_proto::is_plain_name.
+pub fn is_plain_name(name: str) -> bool {
+    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") {
+        return false
+    }
+    if valid_utf16_units(name) > 255 {
+        return false
+    }
+    let forbidden = "\\/:*?\"<>|"
+    let pos = name.len()
+    let i: u64 = 0
+    while i < pos {
+        let cp = std.text.scalar_at(name, i)
+        if cp < 32 || (cp >= 127 && cp < 160) || forbidden.contains(std.text.from_scalar(cp)) {
+            return false
+        }
+        i += std.text.scalar_len(name.byte(i))
+    }
+    let dot = std.text.find(name, ".") ?? name.len()
+    let stem = std.text.trim_end(std.text.upper(name[0..dot]))
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" {
+        return false
+    }
+    if stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) {
+        let last = stem.byte(3)
+        if (last >= 48u8 && last <= 57u8) || last == 0xB9 || last == 0xB2 || last == 0xB3 {
+            return false
+        }
+    }
+    true
+}
+
+// emupilot_core::model::is_valid_mac.
+pub fn is_valid_mac(mac: str) -> bool {
+    let parts = mac.split(":")
+    if parts.len() != 6 {
+        return false
+    }
+    let at: u64 = 0
+    while at < parts.len() {
+        let part = parts[at]
+        if part.len() != 2
+            || !std.text.is_ascii_hexdigit(part.byte(0))
+            || !std.text.is_ascii_hexdigit(part.byte(1))
+        {
+            return false
+        }
+        at += 1
+    }
+    // A unicast address has a zero in the low bit of its first octet.
+    let first = hex_value(parts[0].byte(0)) * 16 + hex_value(parts[0].byte(1))
+    (first & 1) == 0
+}
+
+fn hex_value(byte: u8) -> u8 {
+    if byte >= 48u8 && byte <= 57u8 { byte - 48u8 }
+    else if byte >= 97u8 && byte <= 102u8 { byte - 87u8 }
+    else { byte - 55u8 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dialog field state. A portable stand-in for form::Dlg: the values and enable/show flags the
+// Win32 callback reads and writes, without any HWND or control messages.
+
+@derive(Eq)
+pub struct Fields {
+    pub texts: Vec<(u16, str)> = [],
+    pub flags: Vec<(u16, bool)> = [],
+    pub choices: Vec<(u16, u64)> = [],
+    pub radios: Vec<(u16, u64)> = [],
+    pub shows: Vec<(u16, bool)> = [],
+    pub enables: Vec<(u16, bool)> = [],
+}
+
+pub fn Fields.new() -> Fields {
+    Fields {}
+}
+
+pub fn Fields.set_text(mut f: Fields, id: u16, value: str) {
+    let at: u64 = 0
+    while at < f.texts.len() {
+        if f.texts[at].0 == id {
+            f.texts[at].1 = value.clone()
+            return
+        }
+        at += 1
+    }
+    f.texts.push((id, value.clone()))
+}
+
+pub fn Fields.text(f: Fields, id: u16) -> str {
+    let at: u64 = 0
+    while at < f.texts.len() {
+        if f.texts[at].0 == id {
+            return f.texts[at].1.clone()
+        }
+        at += 1
+    }
+    ""
+}
+
+pub fn Fields.number(f: Fields, id: u16) -> Option<u64> {
+    number(f.text(id))
+}
+
+pub fn Fields.set_checked(mut f: Fields, id: u16, on: bool) {
+    let at: u64 = 0
+    while at < f.flags.len() {
+        if f.flags[at].0 == id {
+            f.flags[at].1 = on
+            return
+        }
+        at += 1
+    }
+    f.flags.push((id, on))
+}
+
+pub fn Fields.checked(f: Fields, id: u16) -> bool {
+    let at: u64 = 0
+    while at < f.flags.len() {
+        if f.flags[at].0 == id {
+            return f.flags[at].1
+        }
+        at += 1
+    }
+    false
+}
+
+pub fn Fields.select(mut f: Fields, id: u16, index: u64) {
+    let at: u64 = 0
+    while at < f.choices.len() {
+        if f.choices[at].0 == id {
+            f.choices[at].1 = index
+            return
+        }
+        at += 1
+    }
+    f.choices.push((id, index))
+}
+
+pub fn Fields.clear_choice(mut f: Fields, id: u16) {
+    let kept = Vec.new<(u16, u64)>()
+    let at: u64 = 0
+    while at < f.choices.len() {
+        if f.choices[at].0 != id {
+            kept.push(f.choices[at])
+        }
+        at += 1
+    }
+    f.choices = kept
+}
+
+pub fn Fields.selected(f: Fields, id: u16) -> Option<u64> {
+    let at: u64 = 0
+    while at < f.choices.len() {
+        if f.choices[at].0 == id {
+            return .Some(f.choices[at].1)
+        }
+        at += 1
+    }
+    .None
+}
+
+pub fn Fields.set_radio(mut f: Fields, id: u16, index: u64) {
+    let at: u64 = 0
+    while at < f.radios.len() {
+        if f.radios[at].0 == id {
+            f.radios[at].1 = index
+            return
+        }
+        at += 1
+    }
+    f.radios.push((id, index))
+}
+
+pub fn Fields.radio(f: Fields, id: u16) -> u64 {
+    let at: u64 = 0
+    while at < f.radios.len() {
+        if f.radios[at].0 == id {
+            return f.radios[at].1
+        }
+        at += 1
+    }
+    0
+}
+
+pub fn Fields.show(mut f: Fields, id: u16, on: bool) {
+    let at: u64 = 0
+    while at < f.shows.len() {
+        if f.shows[at].0 == id {
+            f.shows[at].1 = on
+            return
+        }
+        at += 1
+    }
+    f.shows.push((id, on))
+}
+
+pub fn Fields.shown(f: Fields, id: u16) -> bool {
+    let at: u64 = 0
+    while at < f.shows.len() {
+        if f.shows[at].0 == id {
+            return f.shows[at].1
+        }
+        at += 1
+    }
+    true
+}
+
+pub fn Fields.enable(mut f: Fields, id: u16, on: bool) {
+    let at: u64 = 0
+    while at < f.enables.len() {
+        if f.enables[at].0 == id {
+            f.enables[at].1 = on
+            return
+        }
+        at += 1
+    }
+    f.enables.push((id, on))
+}
+
+pub fn Fields.enabled(f: Fields, id: u16) -> bool {
+    let at: u64 = 0
+    while at < f.enables.len() {
+        if f.enables[at].0 == id {
+            return f.enables[at].1
+        }
+        at += 1
+    }
+    true
+}
+
+// What stops a page from being left, and the control that is wrong.
+@derive(Eq)
+pub struct Refusal {
+    pub id: u16 = 0,
+    pub message: str = "",
+}
+
+pub fn refusal(id: u16, message: str) -> Refusal {
+    Refusal { id: id, message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// dialogs/mod.rs: progress and prompt dialogs.
+
+@derive(Eq)
+pub struct Progress {
+    pub percent: Option<f32> = .None,
+    pub label: str = "",
+    pub cancelled: bool = false,
+}
+
+pub fn Progress.new() -> Progress {
+    Progress {}
+}
+
+pub fn Progress.set(mut p: Progress, percent: f32) {
+    p.percent = .Some(percent)
+}
+
+pub fn Progress.set_label(mut p: Progress, text: str) {
+    p.label = text.clone()
+}
+
+pub fn Progress.is_cancelled(p: Progress) -> bool {
+    p.cancelled
+}
+
+pub const PROGRESS_LABEL: u16 = 10
+pub const PROGRESS_BAR: u16 = 11
+
+// wait() builds this form: 230 wide, 62 tall with Cancel, 42 without.
+pub fn progress_form(title: str, can_cancel: bool) -> Form {
+    let form = Form.new(title.clone(), 230, if can_cancel { 62 } else { 42 })
+    form.text(PROGRESS_LABEL, title, 8, 8, 214, 10)
+    form.progress(PROGRESS_BAR, 8, 22, 214)
+    if can_cancel {
+        form.button(CANCEL, "Cancel", 172, 42, 50)
+    }
+    form
+}
+
+// Event::Cancel on the progress dialog: the job notices and stops by itself.
+pub fn progress_cancel(p: Progress, can_cancel: bool) -> Progress {
+    let out = p.clone()
+    if !can_cancel {
+        return out
+    }
+    out.cancelled = true
+    out.label = "Cancelling..."
+    out
+}
+
+// Whether the timer closes the dialog with code 1.
+pub fn progress_done(finished: bool) -> Option<i16> {
+    if finished { .Some(1) } else { .None }
+}
+
+// prompt() builds this form and trims the accepted text.
+pub const PROMPT_EDIT: u16 = 10
+
+pub fn prompt_form(title: str, label: str) -> Form {
+    let form = Form.new(title.clone(), 220, 62)
+    form.label(label, 8, 8, 200, 9)
+    form.edit(PROMPT_EDIT, 8, 18, 204)
+    form.ok_cancel("OK")
+    form
+}
+
+pub fn prompt_result(code: Option<i16>, text: str, accepted: bool) -> Option<str> {
+    if code == .Some(1) && accepted {
+        .Some(std.text.trim(text).clone())
+    } else if code == .Some(1) {
+        .Some(std.text.trim(text).clone())
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// dialogs/about.rs: About, keyboard shortcuts, SSH and renaming.
+
+pub const ABOUT_ICON: u16 = 20
+pub const ABOUT_TEXT: u16 = 10
+pub const ABOUT_LINK: u16 = 11
+
+priv fn about_text(version: str, is_release: bool, qemu: Option<str>, whpx: bool, cpus: u32, memory_mib: u64) -> str {
+    let qemu_text = match qemu {
+        .Some(version_text) => version_text,
+        .None => "not installed",
+    }
+    let release = if is_release { "" } else { ", not from a release" }
+    let acceleration = if whpx { "available" } else { "turned off in Windows Features" }
+    let memory = size_text(memory_mib << 20)
+    "Version $version$release\n\nQEMU: $qemu_text\nHardware acceleration: $acceleration\nProcessors: $cpus\nMemory: $memory"
+}
+
+pub fn about_form() -> Form {
+    let form = Form.new("About $APP_NAME", 250, 138)
+    form.icon(ABOUT_ICON, .App, 12, 12, 32)
+    form.label(APP_NAME, 56, 12, 180, 10)
+    form.text(ABOUT_TEXT, "", 56, 24, 186, 66)
+    form.link(ABOUT_LINK, "Virtual machines run on <a>QEMU</a>, free software under the GNU GPL.", 56, 94, 186, 20)
+    form.button(OK, "OK", 193, 118, 50)
+    form
+}
+
+@derive(Eq)
+pub struct ShortcutLine {
+    pub keys: str = "",
+    pub meaning: str = "",
+}
+
+@derive(Eq)
+pub struct ShortcutGroup {
+    pub title: str = "",
+    pub lines: Vec<ShortcutLine> = [],
+}
+
+fn split_pipe(line: str) -> (str, str) {
+    let at = std.text.find(line, "|") ?? line.len()
+    if at == line.len() {
+        (line.clone(), "")
+    } else {
+        (line[0..at].clone(), line[at + 1..line.len()].clone())
+    }
+}
+
+fn split_lines(text: str) -> Vec<str> {
+    let lines = text.lines()
+    let out = Vec.new<str>()
+    let at: u64 = 0
+    while at < lines.len() {
+        out.push(lines[at].clone())
+        at += 1
+    }
+    out
+}
+
+fn shortcut_group(title: str, body: str) -> ShortcutGroup {
+    let raw = split_lines(body)
+    let lines = Vec.new<ShortcutLine>()
+    let at: u64 = 0
+    while at < raw.len() {
+        let (keys, meaning) = split_pipe(raw[at])
+        lines.push(ShortcutLine { keys: keys, meaning: meaning })
+        at += 1
+    }
+    ShortcutGroup { title: title.clone(), lines: lines }
+}
+
+pub fn shortcut_groups() -> Vec<ShortcutGroup> {
+    let anywhere = "Ctrl+Alt|Return the keyboard and pointer to this computer\nCtrl+Alt+Enter|Enter or leave full screen\nCtrl+Alt+Insert|Send Ctrl+Alt+Del to the guest\nCtrl+Alt+Left, Right|Show the previous or next tab\nCtrl+Alt+Print Screen|Capture the guest's screen"
+    let guest = "Ctrl+G|Send keyboard and pointer to the guest\nCtrl+N, Ctrl+O|New or open virtual machine\nCtrl+B|Power on\nCtrl+Shift+P|Pause or continue\nCtrl+D|Virtual machine settings\nCtrl+M|Snapshot manager\nCtrl+I|Inspect the hardware\nCtrl+Tab, Ctrl+W|Next tab, close tab\nF9|Show or hide the library\nF2|Rename in the library"
+    [shortcut_group("Anywhere", anywhere), shortcut_group("While the guest does not have the keyboard", guest)].to_vec()
+}
+
+// Height of the shortcuts form: 18 + 11 lines per group, 26 for the frame.
+pub fn shortcuts_height(groups: Vec<ShortcutGroup>) -> i16 {
+    let height: i16 = 26
+    let at: u64 = 0
+    while at < groups.len() {
+        height += 18 + 11 * groups[at].lines.len().to_i16()
+        at += 1
+    }
+    height
+}
+
+pub fn shortcuts_form() -> Form {
+    let groups = shortcut_groups()
+    let height = shortcuts_height(groups)
+    let form = Form.new("Keyboard Shortcuts", 290, height)
+    let y: i16 = 8
+    let at: u64 = 0
+    while at < groups.len() {
+        let group = groups[at]
+        form.group(group.title, 6, y, 278)
+        y += 11
+        let line_at: u64 = 0
+        while line_at < group.lines.len() {
+            let line = group.lines[line_at]
+            form.label(line.keys, 14, y, 90, 9)
+            form.label(line.meaning, 106, y, 172, 9)
+            y += 11
+            line_at += 1
+        }
+        y += 7
+        at += 1
+    }
+    form.button(OK, "Close", 233, height - 20, 50)
+    form
+}
+
+pub fn rename_form() -> Form {
+    prompt_form("Rename Virtual Machine", "&Name:")
+}
+
+@derive(Eq)
+pub struct SshTarget {
+    pub user: str = "",
+    pub address: str = "",
+    pub port: u16 = 22,
+}
+
+pub fn ssh_form() -> Form {
+    let form = Form.new("Connect with SSH", 220, 98)
+    form.label("&User name in the guest:", 8, 8, 200, 9)
+    form.edit(10, 8, 18, 204)
+    form.label("&Address:", 8, 38, 140, 9)
+    form.combo_edit(11, 8, 48, 140)
+    form.label("&Port:", 156, 38, 50, 9)
+    form.number_field(12, 156, 48, 56)
+    form.ok_cancel("Connect")
+    form
+}
+
+// These end up on a command line, so only what such names can consist of is let through.
+pub fn ssh_plain(text: str, extra: str) -> bool {
+    if text.is_empty() || text.starts_with("-") {
+        return false
+    }
+    let pos: u64 = 0
+    while pos < text.len() {
+        let cp = std.text.scalar_at(text, pos)
+        let letter = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+            || (cp >= 48 && cp <= 57) || cp >= 128
+        let allowed = extra.contains(std.text.from_scalar(cp))
+        if !letter && !allowed {
+            return false
+        }
+        pos += std.text.scalar_len(text.byte(pos))
+    }
+    true
+}
+
+pub fn ssh_validate(user_text: str, address_text: str, port_text: str) -> Result<SshTarget, Refusal> {
+    ssh_target(user_text, address_text, port_text)
+}
+
+pub fn ssh_target(user: str, address: str, port_text: str) -> Result<SshTarget, Refusal> {
+    let trimmed_user = std.text.trim(user)
+    let trimmed_address = std.text.trim(address)
+    if !ssh_plain(trimmed_user, "._-") {
+        return .Err(refusal(10, "Enter the name of a user in the guest."))
+    }
+    if !ssh_plain(trimmed_address, ".:-") {
+        return .Err(refusal(11, "Enter an address or a host name."))
+    }
+    let port = match number(port_text) {
+        .Some(p) if p >= 1 && p <= 65535 => p.to_u16(),
+        _ => return .Err(refusal(12, "Enter a port between 1 and 65535.")),
+    }
+    .Ok(SshTarget { user: trimmed_user.clone(), address: trimmed_address.clone(), port: port })
+}
+
+pub fn ssh_command(target: SshTarget) -> str {
+    "ssh.exe -p ${target.port} -l ${target.user} -- ${target.address}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// dialogs/agents.rs: how an AI agent is connected with this application.
+
+pub const AGENT_PROGRAM: u16 = 10
+pub const AGENT_WHAT_TO_DO: u16 = 11
+pub const AGENT_TEXT: u16 = 12
+pub const AGENT_COPY: u16 = 13
+
+pub const AGENT_NAME: str = "emupilot-workstation"
+
+@derive(Copy, Eq)
+pub enum AgentProgramKind {
+    ClaudeCode,
+    ClaudeOthers,
+    Codex,
+    Code,
+}
+
+@derive(Eq)
+pub struct AgentProgram {
+    pub name: str = "",
+    pub what_to_do: str = "",
+    pub kind: AgentProgramKind = .ClaudeCode,
+}
+
+pub fn agent_programs() -> Vec<AgentProgram> {
+    [
+        AgentProgram {
+            name: "Claude Code",
+            what_to_do: "Run this in a terminal. The virtual machines are then available in all of your projects.",
+            kind: .ClaudeCode,
+        },
+        AgentProgram {
+            name: "Claude Desktop, Cursor and most others",
+            what_to_do: "Add this to the program's MCP configuration (claude_desktop_config.json, .cursor\\mcp.json, ...), then restart it. If there are servers in it already, only add the part inside \"mcpServers\".",
+            kind: .ClaudeOthers,
+        },
+        AgentProgram {
+            name: "Codex",
+            what_to_do: "Add this to config.toml in the folder .codex of your user folder.",
+            kind: .Codex,
+        },
+        AgentProgram {
+            name: "Visual Studio Code",
+            what_to_do: "Choose \"MCP: Open User Configuration\" from the command palette and add this. If there are servers in it already, only add the part inside \"servers\".",
+            kind: .Code,
+        },
+    ].to_vec()
+}
+
+fn pretty_claude(exe: str) -> str {
+    let quoted = std.json.encode(exe)
+    "{\n  \"mcpServers\": {\n    \"$AGENT_NAME\": {\n      \"command\": $quoted,\n      \"args\": [\n        \"mcp\"\n      ]\n    }\n  }\n}"
+}
+
+fn pretty_code(exe: str) -> str {
+    let quoted = std.json.encode(exe)
+    "{\n  \"servers\": {\n    \"$AGENT_NAME\": {\n      \"type\": \"stdio\",\n      \"command\": $quoted,\n      \"args\": [\n        \"mcp\"\n      ]\n    }\n  }\n}"
+}
+
+pub fn agent_program_text(kind: AgentProgramKind, exe: str) -> str {
+    match kind {
+        .ClaudeCode => "claude mcp add --scope user $AGENT_NAME \"$exe\" mcp",
+        .ClaudeOthers => pretty_claude(exe),
+        .Codex => "[mcp_servers.$AGENT_NAME]\ncommand = '$exe'\nargs = [\"mcp\"]\ntool_timeout_sec = 600",
+        .Code => pretty_code(exe),
+    }
+}
+
+pub fn agents_form() -> Form {
+    let form = Form.new("Connect an AI Agent", 330, 224)
+    form.label("Agents that speak the Model Context Protocol (MCP) can create virtual machines, look at their screens, use them like you do, run programs in them and study how they work. You are asked before one does so for the first time. EmuPilot Workstation starts by itself when an agent needs it.", 8, 8, 314, 36)
+    form.label("&Program:", 8, 51, 40, 9)
+    form.combo(AGENT_PROGRAM, 50, 49, 180)
+    form.text(AGENT_WHAT_TO_DO, "", 8, 70, 314, 28)
+    form.read_only_memo(AGENT_TEXT, 8, 100, 314, 94)
+    form.button(AGENT_COPY, "&Copy", 8, 204, 60)
+    form.button(OK, "Close", 272, 204, 50)
+    form
+}
+
+// Event::Init: fill the program box and show the selected program's text.
+pub fn agent_show(fields: Fields, program_index: Option<u64>, exe: str) -> Fields {
+    let out = fields.clone()
+    let programs = agent_programs()
+    let index = match program_index {
+        .Some(i) => i,
+        .None => 0,
+    }
+    let safe = if index < programs.len() { index } else { 0 }
+    let program = programs[safe]
+    out.set_text(AGENT_WHAT_TO_DO, program.what_to_do)
+    out.set_text(AGENT_TEXT, agent_program_text(program.kind, exe))
+    out.set_text(AGENT_COPY, "&Copy")
+    out
+}
+
+pub fn agent_copied(fields: Fields) -> Fields {
+    let out = fields.clone()
+    out.set_text(AGENT_COPY, "Copied")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// dialogs/download.rs: the Windows driver disc and ready-made systems.
+
+pub const VIRTIO_ISO_URL: str =
+    "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+
+pub fn drivers_prompt() -> Ask {
+    Ask {
+        title: "Download the Windows guest drivers?",
+        detail: "Windows guests need the VirtIO drivers for networking, display and EmuPilot Tools. They are published by the Fedora project and signed by Red Hat.\n\nAbout 850 MB are downloaded once from:\n$VIRTIO_ISO_URL",
+        buttons: ["Download", "Not Now"].to_vec(),
+        default: 0,
+    }
+}
+
+pub fn drivers_download_label(size: u64) -> str {
+    "Downloading Windows guest drivers: ${size >> 20} MB"
+}
+
+pub fn drivers_disc_ok(label: Option<str>) -> bool {
+    match label {
+        .Some(text) => std.text.ascii_lower_str(text).starts_with("virtio-win"),
+        .None => false,
+    }
+}
+
+pub fn drivers_bad_disc() -> str {
+    "The downloaded file is not the driver disc. Check your internet connection."
+}
+
+pub fn system_title(name: str) -> str {
+    "Downloading $name"
+}
+
+pub fn system_percent(bytes: u64, total_megabytes: u64) -> f32 {
+    let megabytes = (bytes / 1_000_000).to_f32()
+    let total = if total_megabytes == 0 { 1.0 } else { total_megabytes.to_f32() }
+    let percent = megabytes / total * 100.0
+    if percent > 99.0 { 99.0 } else { percent }
+}
+
+pub fn system_progress_label(name: str, bytes: u64, total_megabytes: u64) -> str {
+    let megabytes = bytes / 1_000_000
+    "Downloading $name: $megabytes of about $total_megabytes MB"
+}
+
+// ---------------------------------------------------------------------------------------------
+// dialogs/transfer.rs: looking around in a guest's folders, and copying files.
+
+pub const PATH: u16 = 10
+pub const UP: u16 = 11
+pub const FILES: u16 = 12
+pub const HIDDEN: u16 = 13
+pub const STATE: u16 = 14
+pub const FETCH: u16 = 15
+pub const SEND_FILES: u16 = 16
+pub const SEND_FOLDER: u16 = 17
+
+@derive(Eq)
+pub struct GuestFile {
+    pub name: str = "",
+    pub folder: bool = false,
+    pub size: u64 = 0,
+    pub modified: i64 = 0,
+    pub hidden: bool = false,
+}
+
+@derive(Eq)
+pub struct Place {
+    pub path: str = "",
+    pub entries: Vec<GuestFile> = [],
+}
+
+pub fn join_guest(folder: str, name: str) -> str {
+    let sep = if folder.contains("\\") && !folder.contains("/") { "\\" } else { "/" }
+    if folder.ends_with("/") || folder.ends_with("\\") {
+        "$folder$name"
+    } else {
+        "$folder$sep$name"
+    }
+}
+
+// The folder a folder is in. In Windows the empty path stands for all drives.
+pub fn above(path: str) -> str {
+    let end = path.len()
+    while end > 0 {
+        let b = path.byte(end - 1)
+        if b != 0x2F && b != 0x5C { break }
+        end -= 1
+    }
+    let bare = path[0..end]
+    let slash: Option<u64> = .None
+    let at = end
+    while at > 0 {
+        let b = bare.byte(at - 1)
+        if b == 0x2F || b == 0x5C {
+            slash = .Some(at - 1)
+            break
+        }
+        at -= 1
+    }
+    match slash {
+        .Some(pos) if pos == 0 || (pos >= 1 && bare.byte(pos - 1) == 0x3A) => bare[0..pos + 1].clone(),
+        .Some(pos) => bare[0..pos].clone(),
+        .None if path.starts_with("/") => "/",
+        .None => "",
+    }
+}
+
+// The chain of parents every folder leads up to, ending before the path repeats itself.
+pub fn above_chain(from: str) -> Vec<str> {
+    let path = from.clone()
+    let all = Vec.new<str>()
+    while true {
+        let next = above(path)
+        if next == path {
+            return all
+        }
+        all.push(next.clone())
+        path = next
+    }
+    all
+}
+
+pub fn Place.below(place: Place, name: str) -> str {
+    if place.path.is_empty() {
+        name.clone()
+    } else {
+        join_guest(place.path, name)
+    }
+}
+
+// transfer.rs: size_text counts in the ranges files usually have.
+pub fn transfer_size_text(bytes: u64) -> str {
+    if bytes < 1024 {
+        "$bytes bytes"
+    } else if bytes < 0x10_0000 {
+        "${(bytes + 512) / 1024} KB"
+    } else if bytes < 0x4000_0000 {
+        // {:.1} MB = round to tenths of a MiB.
+        let tenths = (bytes * 10 + (1u64 << 19)) >> 20
+        "${tenths / 10}.${tenths % 10} MB"
+    } else {
+        let tenths = (bytes * 10 + (1u64 << 29)) >> 30
+        "${tenths / 10}.${tenths % 10} GB"
+    }
+}
+
+pub fn transfer_count(files: u64, bytes: u64) -> str {
+    let what = if files == 1 { "1 file" } else { "$files files".clone() }
+    "$what with ${transfer_size_text(bytes)}"
+}
+
+pub fn transfer_progress_label(files: u64, total_files: u64, name: str) -> str {
+    let number = if files + 1 < total_files { files + 1 } else { total_files }
+    "$number of $total_files: $name"
+}
+
+// One row of the file list: icon, name, size, modified text.
+pub fn transfer_row(entry: GuestFile) -> (Icon, Vec<str>) {
+    let icon = if entry.folder { Icon.Folder } else { Icon.File }
+    let size = if entry.folder { "" } else { transfer_size_text(entry.size) }
+    (icon, [entry.name.clone(), size, ""].to_vec())
+}
+
+// The indices of the entries to show, hiding what starts with a dot unless asked.
+pub fn transfer_shown(place: Place, show_hidden: bool) -> Vec<u64> {
+    let shown = Vec.new<u64>()
+    let at: u64 = 0
+    while at < place.entries.len() {
+        let entry = place.entries[at]
+        let hidden = entry.hidden || entry.name.starts_with(".")
+        if show_hidden || !hidden {
+            shown.push(at)
+        }
+        at += 1
+    }
+    shown
+}
+
+// transfer.rs buttons(): drives can be opened, but neither copied nor added to.
+pub fn transfer_enable(fields: Fields, place: Place, chosen: bool) -> Fields {
+    let out = fields.clone()
+    let folder = !place.path.is_empty()
+    out.enable(FETCH, chosen && folder)
+    out.enable(SEND_FILES, folder)
+    out.enable(SEND_FOLDER, folder)
+    out.enable(UP, folder && above(place.path) != place.path)
+    out
+}
+
+pub fn transfer_form(title: str) -> Form {
+    let form = Form.new("$title - Transfer files", 360, 268)
+    form.label("&Folder in the guest:", 8, 10, 72, 9)
+    form.edit(PATH, 82, 8, 184)
+    form.button(OK, "&Open", 270, 7, 38)
+    form.button(UP, "&Up", 314, 7, 38)
+    form.files(FILES, 8, 28, 344, 176)
+    form.text(STATE, "", 8, 209, 262, 9)
+    form.check(HIDDEN, "Show &hidden", 290, 208, 62)
+    form.button(FETCH, "Copy to This &Computer...", 8, 244, 100)
+    form.button(SEND_FILES, "Send F&iles...", 114, 244, 60)
+    form.button(SEND_FOLDER, "&Send Folder...", 180, 244, 64)
+    form.label("Files can also be copied and pasted, or dropped on the guest's screen.", 8, 226, 344, 9)
+    form.button(CANCEL, "Close", 302, 244, 50)
+    form
+}
+
+// Enter: a path that was typed, or the folder that is chosen.
+pub fn transfer_open_target(place: Place, chosen: Vec<GuestFile>, typed: str) -> str {
+    let trimmed = std.text.trim(typed)
+    if chosen.len() == 1 && chosen[0].folder && trimmed == place.path {
+        return place.below(chosen[0].name)
+    }
+    trimmed.clone()
+}
+
+pub fn transfer_empty_text(place: Place) -> str {
+    if place.entries.is_empty() { "This folder is empty." } else { "" }.clone()
+}
+
+// free_name of emupilot_tools_proto/transfer.rs: a.txt, a (2).txt, ... without case.
+pub fn free_transfer_name(name: str, taken: Vec<str>) -> str {
+    if !taken_contains_ci(taken, name) {
+        return name.clone()
+    }
+    let dot = std.text.rfind(name, ".") ?? name.len()
+    let split = if dot > 0 { dot } else { name.len() }
+    let stem = name[0..split]
+    let extension = name[split..name.len()]
+    let number: u64 = 2
+    while true {
+        let candidate = "$stem ($number)$extension"
+        if !taken_contains_ci(taken, candidate) {
+            return candidate
+        }
+        number += 1
+    }
+    name.clone()
+}
+
+fn taken_contains_ci(taken: Vec<str>, name: str) -> bool {
+    let at: u64 = 0
+    while at < taken.len() {
+        if std.text.eq_ignore_ascii_case(taken[at], name) {
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+pub fn is_guest_plain(name: str) -> bool {
+    is_plain_name(name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// dialogs/networks.rs: the Virtual Network Editor.
+
+pub const NAT_BASE: u16 = 10
+pub const NAT_FIRST: u16 = 11
+pub const HOST_BASE: u16 = 12
+pub const HOST_FIRST: u16 = 13
+pub const SEGMENTS: u16 = 14
+pub const ADD: u16 = 15
+pub const RENAME: u16 = 16
+pub const REMOVE: u16 = 17
+pub const DEFAULTS: u16 = 18
+
+@derive(Eq)
+pub struct Subnet {
+    pub base: str = "192.168.80.0",
+    pub dhcp_first: u64 = 128,
+}
+
+pub fn valid_ipv4(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    let at: u64 = 0
+    while at < parts.len() {
+        let part = parts[at]
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.byte(0) == 48u8) {
+            return false
+        }
+        let value: u64 = 0
+        let i: u64 = 0
+        while i < part.len() {
+            let b = part.byte(i)
+            if b < 48u8 || b > 57u8 {
+                return false
+            }
+            value = value * 10 + b.to_u64() - 48
+            i += 1
+        }
+        if value > 255 {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+fn octet(text: str, index: u64) -> u64 {
+    let parts = text.split(".")
+    if index >= parts.len() {
+        return 0
+    }
+    std.num.parse_u64(parts[index]) ?? 0
+}
+
+pub fn Subnet.cidr(s: Subnet) -> str {
+    "${s.base}/24"
+}
+
+pub fn Subnet.dhcp_start(s: Subnet) -> str {
+    let parts = s.base.split(".")
+    if parts.len() != 4 {
+        return ""
+    }
+    "${parts[0]}.${parts[1]}.${parts[2]}.${s.dhcp_first}"
+}
+
+pub fn subnet_parse(base_text: str, dhcp_text: str) -> Result<Subnet, str> {
+    let base = std.text.trim(base_text)
+    if !valid_ipv4(base) {
+        return .Err("'$base_text' is not a valid subnet address.")
+    }
+    let first_octet = octet(base, 0)
+    let second_octet = octet(base, 1)
+    let private = first_octet == 10 || (first_octet == 192 && second_octet == 168)
+        || (first_octet == 172 && second_octet >= 16 && second_octet <= 31)
+    if !private || octet(base, 3) != 0 {
+        return .Err("Use a private subnet address that ends in .0, such as 192.168.80.0.")
+    }
+    let text = std.text.trim(dhcp_text)
+    if text.is_empty() {
+        return .Err("The first DHCP address must be between 4 and 239.")
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .Err("The first DHCP address must be between 4 and 239.")
+        }
+        i += 1
+    }
+    let first = std.num.parse_u64(text) ?? 0
+    if first < 4 || first > 239 {
+        return .Err("The first DHCP address must be between 4 and 239.")
+    }
+    .Ok(Subnet { base: base.clone(), dhcp_first: first })
+}
+
+@derive(Eq)
+pub struct Networks {
+    pub nat: Subnet = Subnet {},
+    pub host_only: Subnet = Subnet { base: "192.168.81.0" },
+    pub segments: Vec<str> = [],
+}
+
+pub fn Networks.new() -> Networks {
+    Networks {}
+}
+
+@derive(Eq)
+pub struct NetworkEntry {
+    pub base: str = "",
+    pub first: str = "",
+}
+
+pub fn networks_validate(nat: NetworkEntry, host_entry: NetworkEntry) -> Result<(Subnet, Subnet), Refusal> {
+    let nat_subnet = match subnet_parse(nat.base, nat.first) {
+        .Ok(subnet) => subnet,
+        .Err(message) => return .Err(refusal(NAT_BASE, message)),
+    }
+    let host = match subnet_parse(host_entry.base, host_entry.first) {
+        .Ok(subnet) => subnet,
+        .Err(message) => return .Err(refusal(HOST_BASE, message)),
+    }
+    if nat_subnet.base == host.base {
+        return .Err(refusal(HOST_BASE, "NAT and host-only need different subnet addresses."))
+    }
+    .Ok((nat_subnet, host))
+}
+
+// check_segment of networks.rs. `existing` holds the other segment names.
+pub fn check_segment(name: str, existing: Vec<str>) -> Result<(), str> {
+    if name.is_empty() || std.text.char_count(name) > 60 {
+        return .Err("Enter a name with up to 60 characters.")
+    }
+    let at: u64 = 0
+    while at < existing.len() {
+        if std.text.eq_ignore_ascii_case(existing[at], name) {
+            return .Err("There is already a LAN segment with this name.")
+        }
+        at += 1
+    }
+    .Ok(())
+}
+
+// A default name that is not in use yet: LAN Segment 1, 2, ...
+pub fn suggest_segment(segments: Vec<str>) -> str {
+    let n: u64 = 1
+    while true {
+        let candidate = "LAN Segment $n"
+        let at: u64 = 0
+        let taken = false
+        while at < segments.len() {
+            if segments[at] == candidate {
+                taken = true
+                break
+            }
+            at += 1
+        }
+        if !taken {
+            return candidate
+        }
+        n += 1
+    }
+    ""
+}
+
+// What a segment is called after the renames made in this dialog.
+pub fn current_name(name: str, renamed: Vec<(str, str)>) -> str {
+    let value = name.clone()
+    let at: u64 = 0
+    while at < renamed.len() {
+        if value == renamed[at].0 {
+            value = renamed[at].1.clone()
+        }
+        at += 1
+    }
+    value
+}
+
+@derive(Eq)
+pub struct VmNetwork {
+    pub name: str = "",
+    pub segments: Vec<Network> = [],
+}
+
+// users(): the virtual machines whose adapters use this LAN segment after the renames.
+pub fn segment_users(segment: str, renamed: Vec<(str, str)>, vms: Vec<VmNetwork>) -> Vec<str> {
+    let users = Vec.new<str>()
+    let at: u64 = 0
+    while at < vms.len() {
+        let vm = vms[at]
+        let uses = false
+        let nic_at: u64 = 0
+        while nic_at < vm.segments.len() {
+            match vm.segments[nic_at] {
+                .LanSegment(name) => {
+                    if current_name(name, renamed) == segment {
+                        uses = true
+                        break
+                    }
+                },
+                _ => {},
+            }
+            nic_at += 1
+        }
+        if uses {
+            users.push(vm.name.clone())
+        }
+        at += 1
+    }
+    users
+}
+
+pub fn segment_users_detail(users: Vec<str>) -> str {
+    "Choose another network for these virtual machines first:\n\n${std.text.join(users, "\n")}"
+}
+
+pub fn subnet_rows(networks: Networks) -> Vec<(str, str)> {
+    [
+        (networks.nat.base.clone(), "${networks.nat.dhcp_first}"),
+        (networks.host_only.base.clone(), "${networks.host_only.dhcp_first}"),
+    ].to_vec()
+}
+
+pub fn segment_rows(segments: Vec<str>, renamed: Vec<(str, str)>, vms: Vec<VmNetwork>) -> Vec<(str, str)> {
+    let rows = Vec.new<(str, str)>()
+    let at: u64 = 0
+    while at < segments.len() {
+        let name = segments[at]
+        let users = std.text.join(segment_users(name, renamed, vms), ", ")
+        rows.push((name.clone(), users))
+        at += 1
+    }
+    rows
+}
+
+pub fn segment_rename_check(name: str, old: str, existing: Vec<str>) -> Result<(), str> {
+    if name == old { .Ok(()) } else { check_segment(name, existing) }
+}
+
+pub fn networks_form() -> Form {
+    let form = Form.new("Virtual Network Editor", 300, 250)
+    form.group("NAT", 8, 6, 284)
+    form.label("Guests share the network connection of this computer.", 16, 17, 268, 9)
+    form.label("Subnet address:", 16, 32, 60, 9)
+    form.edit(NAT_BASE, 78, 30, 70)
+    form.label("mask 255.255.255.0", 152, 32, 66, 9)
+    form.label("DHCP from:", 219, 32, 38, 9)
+    form.number_field(NAT_FIRST, 258, 30, 26)
+    form.label("The first three addresses belong to this computer and its services.", 16, 46, 268, 9)
+    form.group("Host-only", 8, 64, 284)
+    form.label("Guests can reach this computer and each other, but nothing beyond.", 16, 75, 268, 9)
+    form.label("Subnet address:", 16, 90, 60, 9)
+    form.edit(HOST_BASE, 78, 88, 70)
+    form.label("mask 255.255.255.0", 152, 90, 66, 9)
+    form.label("DHCP from:", 219, 90, 38, 9)
+    form.number_field(HOST_FIRST, 258, 88, 26)
+    form.label("The first three addresses belong to this computer and its services.", 16, 104, 268, 9)
+    form.group("LAN segments", 8, 122, 284)
+    form.label("Private networks between guests, without this computer.", 16, 133, 268, 9)
+    form.list(SEGMENTS, 16, 145, 206, 54)
+    form.button(ADD, "&Add...", 228, 145, 56)
+    form.button(RENAME, "Re&name...", 228, 162, 56)
+    form.button(REMOVE, "&Remove", 228, 179, 56)
+    form.label("Changes take effect the next time a virtual machine is powered on.", 8, 214, 284, 9)
+    form.button(DEFAULTS, "Restore &Defaults", 8, 230, 72)
+    form.ok_cancel("OK")
+    form
+}
+
+
+
+pub fn networks_sync_buttons(fields: Fields) -> Fields {
+    let out = fields.clone()
+    let chosen = out.selected(SEGMENTS).is_some()
+    out.enable(RENAME, chosen)
+    out.enable(REMOVE, chosen)
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// dialogs/preferences.rs: preferences for the whole application, one page per subject.
+
+pub const PREFERENCES_PAGES: u16 = 9
+pub const PREF_FOLDER: u16 = 10
+pub const PREF_BROWSE: u16 = 11
+pub const PREF_REOPEN: u16 = 12
+pub const PREF_ON_CLOSE: u16 = 13
+pub const PREF_UPDATE: u16 = 14
+pub const PREF_PREVIEWS: u16 = 15
+pub const PREF_GRAB_KEY: u16 = 20
+pub const PREF_GRAB_CLICK: u16 = 21
+pub const PREF_GRAB_MOTION: u16 = 22
+pub const PREF_AGENTS: u16 = 30
+pub const PREF_CONNECT: u16 = 31
+pub const PREF_OPERATE: u16 = 32
+pub const PREF_HARDWARE: u16 = 33
+pub const PREF_CREATE: u16 = 34
+pub const PREF_DELETE: u16 = 35
+pub const PREF_FOLDERS: u16 = 36
+pub const PREF_FORGET: u16 = 37
+pub const PREF_QEMU: u16 = 40
+pub const PREF_QEMU_BROWSE: u16 = 41
+pub const PREF_QEMU_STATE: u16 = 42
+pub const PREF_DRIVERS: u16 = 43
+pub const PREF_DOWNLOAD: u16 = 44
+
+pub const PREF_RIGHTS: [u16; 4] = [PREF_OPERATE, PREF_HARDWARE, PREF_CREATE, PREF_DELETE]
+
+@derive(Copy, Eq)
+pub enum OnClose {
+    Ask,
+    RunInBackground,
+    PowerOff,
+}
+
+pub fn OnClose.label(value: OnClose) -> str {
+    match value {
+        .Ask => "Ask what to do",
+        .RunInBackground => "Keep them running in the background",
+        .PowerOff => "Power them off",
+    }
+}
+
+pub fn on_close_choices() -> Vec<(OnClose, str)> {
+    [
+        (OnClose.Ask, "Ask what to do"),
+        (OnClose.RunInBackground, "Keep them running in the background"),
+        (OnClose.PowerOff, "Power them off"),
+    ].to_vec()
+}
+
+pub fn preference_names() -> Vec<(Icon, str)> {
+    [
+        (Icon.Home, "Workspace"),
+        (Icon.Keys, "Input"),
+        (Icon.Agent, "AI Agents"),
+        (Icon.Settings, "QEMU and Drivers"),
+    ].to_vec()
+}
+
+@derive(Eq)
+pub struct Prefs {
+    pub vm_folder: Option<str> = .None,
+    pub qemu_dir: Option<str> = .None,
+    pub reopen_tabs: bool = true,
+    pub update: bool = true,
+    pub update_to_previews: Option<bool> = .None,
+    pub on_close: OnClose = .Ask,
+    pub grab_on_key: bool = true,
+    pub grab_on_click: bool = true,
+    pub grab_on_motion: bool = true,
+    pub agents: Rules = Rules {},
+    pub networks: Networks = Networks {},
+}
+
+pub fn Prefs.new() -> Prefs {
+    Prefs {}
+}
+
+// Prefs::vm_folder: the configured folder, or USERPROFILE\Virtual Machines (C:\ by default).
+pub fn Prefs.vm_folder(p: Prefs, home: str) -> str {
+    match p.vm_folder {
+        .Some(folder) => folder.clone(),
+        .None => path_join(home, "Virtual Machines"),
+    }
+}
+
+pub fn Prefs.qemu_text(p: Prefs) -> str {
+    match p.qemu_dir {
+        .Some(folder) => folder.clone(),
+        .None => "",
+    }
+}
+
+pub fn preference_permissions() -> Vec<Permission> {
+    [Permission.Allow, Permission.Ask, Permission.Deny].to_vec()
+}
+
+pub fn permission_index(permission: Permission) -> u64 {
+    let all = preference_permissions()
+    let at: u64 = 0
+    while at < all.len() {
+        if all[at] == permission {
+            return at
+        }
+        at += 1
+    }
+    1
+}
+
+pub fn permission_at(index: u64) -> Permission {
+    let all = preference_permissions()
+    if index < all.len() { all[index] } else { all[1] }
+}
+
+pub fn preferences_form() -> Form {
+    let x: i16 = 112
+    let w: i16 = 250
+    let form = Form.new("Preferences", 370, 238)
+    form.names(PREFERENCES_PAGES, 8, 8, 96, 200)
+
+    form.page(0)
+    form.group("Virtual machines", x, 6, w)
+    form.label("Default &location for new virtual machines:", x + 8, 18, 230, 9)
+    form.edit(PREF_FOLDER, x + 8, 29, 176)
+    form.button(PREF_BROWSE, "B&rowse...", x + 190, 28, 52)
+    form.group("Start and end", x, 56, w)
+    form.check(PREF_REOPEN, "Open the tabs from last time when the app &starts", x + 8, 70, 230)
+    form.label("&When closing with virtual machines still running:", x + 8, 86, 230, 9)
+    form.combo(PREF_ON_CLOSE, x + 8, 97, 150)
+    form.group("Updates", x, 124, w)
+    form.check(PREF_UPDATE, "&Update the app from its releases on GitHub", x + 8, 137, 234)
+    form.check(PREF_PREVIEWS, "Also &get previews", x + 8, 151, 234)
+
+    form.page(1)
+    form.group("Keyboard and mouse", x, 6, w)
+    form.check(PREF_GRAB_MOTION, "Give the guest the keyboard while the &pointer is over it", x + 8, 20, 234)
+    form.check(PREF_GRAB_CLICK, "Give the guest keyboard and pointer on mouse &click", x + 8, 35, 234)
+    form.check(PREF_GRAB_KEY, "Give the guest the keyboard on &key press", x + 8, 50, 234)
+    form.label("Press Ctrl+Alt to give keyboard and pointer back to this computer at any time.", x, 76, w, 18)
+
+    form.page(2)
+    form.check(PREF_AGENTS, "Let AI a&gents on this computer use virtual machines", x, 8, 180)
+    form.button(PREF_CONNECT, "Co&nnect...", x + 190, 6, 60)
+    form.group("What they may do", x, 26, w)
+    form.label("&Use and change virtual machines:", x + 8, 40, 134, 9)
+    form.combo(PREF_OPERATE, x + 146, 38, 96)
+    form.label("Reach their &hardware and firmware:", x + 8, 56, 134, 9)
+    form.combo(PREF_HARDWARE, x + 146, 54, 96)
+    form.label("Create &new ones:", x + 8, 72, 134, 9)
+    form.combo(PREF_CREATE, x + 146, 70, 96)
+    form.label("&Delete them:", x + 8, 88, 134, 9)
+    form.combo(PREF_DELETE, x + 146, 86, 96)
+    form.label("Each virtual machine can have its own rules in its settings.", x, 111, w, 9)
+    form.label("&Files and folders of this computer they may use:", x, 126, w, 9)
+    form.list(PREF_FOLDERS, x, 137, w, 54)
+    form.button(PREF_FORGET, "&Remove", x + 190, 194, 60)
+
+    form.page(3)
+    form.group("QEMU", x, 6, w)
+    form.label("&Folder (leave empty to find it automatically):", x + 8, 18, 230, 9)
+    form.edit(PREF_QEMU, x + 8, 29, 176)
+    form.button(PREF_QEMU_BROWSE, "Br&owse...", x + 190, 28, 52)
+    form.text(PREF_QEMU_STATE, "", x + 8, 48, 234, 9)
+    form.group("Windows guest drivers", x, 70, w)
+    form.text(PREF_DRIVERS, "", x + 8, 84, 176, 26)
+    form.button(PREF_DOWNLOAD, "&Download...", x + 190, 84, 52)
+
+    form.unpage()
+    form.ok_cancel("OK")
+    form
+}
+
+pub fn prefs_fill_fields(prefs: Prefs, home: str) -> Fields {
+    let fields = Fields.new()
+    fields.set_text(PREF_FOLDER, prefs.vm_folder(home))
+    fields.set_checked(PREF_REOPEN, prefs.reopen_tabs)
+    fields.set_checked(PREF_UPDATE, prefs.update)
+    let choices = on_close_choices()
+    let at: u64 = 0
+    while at < choices.len() {
+        if choices[at].0 == prefs.on_close {
+            fields.select(PREF_ON_CLOSE, at)
+        }
+        at += 1
+    }
+    fields.set_checked(PREF_GRAB_CLICK, prefs.grab_on_click)
+    fields.set_checked(PREF_GRAB_KEY, prefs.grab_on_key)
+    fields.set_checked(PREF_GRAB_MOTION, prefs.grab_on_motion)
+    fields.set_checked(PREF_AGENTS, prefs.agents.enabled)
+    fields.select(PREF_OPERATE, permission_index(prefs.agents.operate))
+    fields.select(PREF_HARDWARE, permission_index(prefs.agents.hardware))
+    fields.select(PREF_CREATE, permission_index(prefs.agents.create))
+    fields.select(PREF_DELETE, permission_index(prefs.agents.delete))
+    fields.set_text(PREF_QEMU, prefs.qemu_text())
+    fields
+}
+
+pub fn prefs_folders_rows(folders: Vec<Folder>) -> Vec<(str, str)> {
+    let rows = Vec.new<(str, str)>()
+    let at: u64 = 0
+    while at < folders.len() {
+        let folder = folders[at]
+        let access = if folder.write { "Read and write" } else { "Read" }
+        rows.push((folder.path.clone(), access.clone()))
+        at += 1
+    }
+    rows
+}
+
+pub fn prefs_sync_agents(fields: Fields) -> Fields {
+    let out = fields.clone()
+    let on = out.checked(PREF_AGENTS)
+    let at: u64 = 0
+    while at < PREF_RIGHTS.len() {
+        out.enable(PREF_RIGHTS[at], on)
+        at += 1
+    }
+    out.enable(PREF_FORGET, out.selected(PREF_FOLDERS).is_some())
+    out
+}
+
+pub fn prefs_sync_updates(fields: Fields) -> Fields {
+    let out = fields.clone()
+    out.enable(PREF_PREVIEWS, out.checked(PREF_UPDATE))
+    out
+}
+
+pub fn drivers_state(size: Option<u64>) -> (str, bool) {
+    match size {
+        .Some(bytes) => ("The VirtIO driver disc is ready to use (${size_text(bytes)}).".clone(), false),
+        .None => ("The VirtIO driver disc is not on this computer yet. Automated setup and EmuPilot Tools need it.", true),
+    }
+}
+
+@derive(Eq)
+pub struct QemuInfo {
+    pub version: str = "",
+    pub dir: str = "",
+}
+
+// show_qemu: the line under the QEMU folder box.
+pub fn prefs_show_qemu(text: str, lookup: Option<QemuInfo>) -> str {
+    let trimmed = std.text.trim(text)
+    if !trimmed.is_empty() {
+        if path_from(trimmed).is_err() {
+            return "Enter a complete path."
+        }
+    }
+    match lookup {
+        .Some(qemu) => "QEMU ${qemu.version} found in ${qemu.dir}",
+        .None => "QEMU was not found there.",
+    }
+}
+
+@derive(Eq)
+pub struct PrefsCheck {
+    pub qemu_error: str = "",
+}
+
+pub fn prefs_apply(
+    prefs: Prefs,
+    fields: Fields,
+    folders: Vec<Folder>,
+    previews: bool,
+    check: PrefsCheck,
+) -> Result<(Prefs, bool), Refusal> {
+    let folder = match path_from(fields.text(PREF_FOLDER)) {
+        .Ok(folder) => folder,
+        .Err(message) => return .Err(refusal(PREF_FOLDER, message)),
+    }
+    let qemu_text = std.text.trim(fields.text(PREF_QEMU))
+    let qemu: Option<str> = if qemu_text.is_empty() {
+        Option.None
+    } else {
+        match path_from(qemu_text) {
+            .Ok(path) => Option.Some(path),
+            .Err(message) => return .Err(refusal(PREF_QEMU, message)),
+        }
+    }
+    if qemu is .Some(path) && (!check.qemu_error.is_empty() || path.is_empty()) {
+        let message = if check.qemu_error.is_empty() { "QEMU was not found there." } else { check.qemu_error }
+        return .Err(refusal(PREF_QEMU, message))
+    }
+    let on_close = match fields.selected(PREF_ON_CLOSE) {
+        .Some(index) if index < on_close_choices().len() => on_close_choices()[index].0,
+        _ => OnClose.Ask,
+    }
+    let next_previews = fields.checked(PREF_PREVIEWS)
+    let next_update = fields.checked(PREF_UPDATE)
+    let keep = Vec.new<Folder>()
+    let at: u64 = 0
+    while at < prefs.agents.folders.len() {
+        let old = prefs.agents.folders[at]
+        let in_dialog = folders.contains(old.clone())
+        let was_there = prefs.agents.folders.contains(old.clone())
+        if in_dialog || !was_there {
+            keep.push(old.clone())
+        }
+        at += 1
+    }
+    // Anything the dialog still shows is kept, including folders added by an agent meanwhile.
+    let at: u64 = 0
+    while at < folders.len() {
+        if !keep.contains(folders[at].clone()) {
+            keep.push(folders[at].clone())
+        }
+        at += 1
+    }
+    let agents = Rules {
+        enabled: fields.checked(PREF_AGENTS),
+        operate: permission_at(fields.selected(PREF_OPERATE) ?? 1),
+        hardware: permission_at(fields.selected(PREF_HARDWARE) ?? 1),
+        create: permission_at(fields.selected(PREF_CREATE) ?? 1),
+        delete: permission_at(fields.selected(PREF_DELETE) ?? 1),
+        machines: prefs.agents.machines.clone(),
+        folders: keep,
+    }
+    let update_to_previews: Option<bool> = if next_previews != previews {
+        Option.Some(next_previews)
+    } else {
+        prefs.update_to_previews
+    }
+    let out = Prefs {
+        vm_folder: .Some(folder),
+        qemu_dir: qemu,
+        reopen_tabs: fields.checked(PREF_REOPEN),
+        update: next_update,
+        update_to_previews: update_to_previews,
+        on_close: on_close,
+        grab_on_key: fields.checked(PREF_GRAB_KEY),
+        grab_on_click: fields.checked(PREF_GRAB_CLICK),
+        grab_on_motion: fields.checked(PREF_GRAB_MOTION),
+        agents: agents,
+        networks: prefs.networks.clone(),
+    }
+    let forget_updates = (next_update, next_previews) != (prefs.update, previews)
+    .Ok((out, forget_updates))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests mirroring the Rust validation, formatting and state behavior.
+
+priv fn dialogs_scenario_0() {
+    assert absolute_path("C:\\Users\\me")
+    assert absolute_path("d:/images/linux.iso")
+    assert absolute_path("\\\\server\\share")
+    assert absolute_path("C:\\")
+    assert !absolute_path("Users\\me")
+    assert !absolute_path("")
+    assert path_from("  \"C:\\Users\\me\\vm\"  ") == .Ok("C:\\Users\\me\\vm")
+    assert path_from("  C:\\Apps\\qemu  ") == .Ok("C:\\Apps\\qemu")
+    assert path_from("relative\\path").is_err()
+    assert path_parent("C:\\Users\\me") == "C:\\Users"
+    assert path_parent("/home/me") == "/home"
+    assert path_join("C:\\Users", "me") == "C:\\Users\\me"
+}
+test "dialog paths accept quoted Explorer paths and reject relative ones" {
+    dialogs_scenario_0()
+}
+
+priv fn dialogs_scenario_1() {
+    let arm = firmware_choices(.Aarch64)
+    assert arm.len() == 1 && arm[0].0 == .Uefi && arm[0].1 == "UEFI"
+    let x64 = firmware_choices(.X86_64)
+    assert x64.len() == 3
+    assert x64[0] == (.Bios, "BIOS")
+    assert x64[1] == (.Uefi, "UEFI")
+    assert x64[2] == (.UefiSecure, "UEFI with Secure Boot")
+    assert firmware_label(.X86_64, .UefiSecure) == "UEFI with Secure Boot"
+    assert firmware_label(.Aarch64, .Bios).is_empty()
+    assert Arch.Aarch64.label() == "ARM64" && Arch.X86_64.label() == "x64"
+}
+test "firmware choices match the architecture" {
+    dialogs_scenario_1()
+}
+
+priv fn dialogs_scenario_2() {
+    assert validate_name("Windows 11").is_ok()
+    assert validate_name("Mac Studio").is_ok()
+    assert validate_name(" Com0.img") == .Err("The name cannot start or end with a space, or end with a period.")
+    assert validate_name("").is_err()
+    assert name_problem("") == "Enter a name for the virtual machine."
+    assert name_problem("name.") == "The name cannot start or end with a space, or end with a period."
+    assert name_problem("a".repeat(81)) == "The name is too long. Use 80 characters or fewer."
+    assert name_problem("a".repeat(80)).is_empty()
+    assert name_problem("bad/name") == "The name cannot contain the character '/'."
+    assert name_problem("Com0.img").contains("reserved by Windows")
+    assert name_problem("LPT1").contains("reserved by Windows")
+    assert name_problem("CON").contains("reserved by Windows")
+    assert name_problem("console").is_empty()
+}
+test "virtual machine names are validated the way Windows needs" {
+    dialogs_scenario_2()
+}
+
+priv fn dialogs_scenario_3() {
+    assert is_plain_name("report.txt")
+    assert is_plain_name("a b.txt")
+    assert !is_plain_name("")
+    assert !is_plain_name("bad/name")
+    assert !is_plain_name("bad:name")
+    assert !is_plain_name("trailing.")
+    assert !is_plain_name("trailing ")
+    assert !is_plain_name("COM1.txt")
+    assert !is_plain_name("NUL")
+    assert is_valid_mac("52:54:00:af:22:3C")
+    assert is_valid_mac("52:54:00:12:34:56")
+    assert !is_valid_mac("53:54:00:af:22:3C")
+    assert !is_valid_mac("52:54:00:af:22")
+    assert !is_valid_mac("zz:54:00:af:22:3c")
+}
+test "plain guest file names and MAC addresses" {
+    dialogs_scenario_3()
+}
+
+priv fn dialogs_scenario_4() {
+    let f = Fields.new()
+    f.set_text(10, "hello")
+    f.set_text(10, "world")
+    assert f.text(10) == "world"
+    assert f.text(11).is_empty()
+    f.set_checked(12, true)
+    assert f.checked(12)
+    f.select(13, 2)
+    assert f.selected(13) == .Some(2)
+    f.set_radio(14, 1)
+    assert f.radio(14) == 1
+    f.show(15, false)
+    assert !f.shown(15) && f.shown(16)
+    f.enable(17, false)
+    assert !f.enabled(17) && f.enabled(18)
+    f.set_text(20, "  42 ")
+    assert f.number(20) == .Some(42)
+    f.clear_choice(13)
+    assert f.selected(13).is_none()
+}
+test "form fields keep values and show/enable flags" {
+    dialogs_scenario_4()
+}
+
+priv fn dialogs_scenario_5() {
+    let form = progress_form("Doing work", true)
+    assert form.title == "Doing work" && form.size == [230, 62]
+    assert form.fields[2].id == PROGRESS_LABEL
+    assert form.fields[2].rect == [8, 8, 214, 10]
+    assert form.fields[3].id == PROGRESS_BAR
+    assert form.fields[4].id == CANCEL && form.fields[4].rect == [172, 42, 50, 14]
+    let plain = progress_form("Doing work", false)
+    assert plain.size == [230, 42]
+    assert plain.fields.len() == 4
+    let p = Progress.new()
+    p.set(25.0)
+    p.set_label("Reading")
+    assert p.percent == .Some(25.0) && p.label == "Reading"
+    let cancelled = progress_cancel(p, true)
+    assert cancelled.is_cancelled() && cancelled.label == "Cancelling..."
+    assert !progress_cancel(Progress.new(), false).is_cancelled()
+    assert progress_done(true) == .Some(1) && progress_done(false).is_none()
+    let prompt = prompt_form("Rename", "&Name:")
+    assert prompt.title == "Rename" && prompt.size == [220, 62]
+    assert prompt.fields[3].id == PROMPT_EDIT && prompt.fields[3].rect == [8, 18, 204, 13]
+    assert prompt_result(.Some(1), "  new name  ", true) == .Some("new name")
+    assert prompt_result(.Some(0), "new", true).is_none()
+}
+test "progress and prompt dialogs have the Rust geometry" {
+    dialogs_scenario_5()
+}
+
+priv fn dialogs_scenario_6() {
+    let text = about_text("0.0.28", true, .Some("11.0.0"), true, 8, 16384)
+    assert text == "Version 0.0.28\n\nQEMU: 11.0.0\nHardware acceleration: available\nProcessors: 8\nMemory: 16 GB"
+    let dev = about_text("0.0.28", false, .None, false, 4, 4096)
+    assert dev.contains("Version 0.0.28, not from a release")
+    assert dev.contains("QEMU: not installed")
+    assert dev.contains("turned off in Windows Features")
+    assert dev.contains("Memory: 4 GB")
+    let form = about_form()
+    assert form.title == "About EmuPilot Workstation" && form.size == [250, 138]
+    assert form.fields[2].id == ABOUT_ICON && form.fields[2].class == "Static"
+    assert form.fields[4].id == ABOUT_TEXT && form.fields[5].id == ABOUT_LINK
+    assert form.icons.len() == 1 && form.icons[0].1 == .App && form.icons[0].2 == 32
+    let groups = shortcut_groups()
+    assert groups.len() == 2 && groups[0].title == "Anywhere"
+    assert groups[0].lines[0].keys == "Ctrl+Alt"
+    assert groups[0].lines[0].meaning == "Return the keyboard and pointer to this computer"
+    assert groups[1].lines.len() == 10
+    let height = shortcuts_height(groups)
+    assert height == 26 + 18 + 11 * 5 + 18 + 11 * 10
+    let shortcuts = shortcuts_form()
+    assert shortcuts.title == "Keyboard Shortcuts" && shortcuts.size[1] == height
+    assert shortcuts.fields[0].rect == [9, -HEADER, 254, HEADER]
+    assert rename_form().title == "Rename Virtual Machine"
+}
+test "about and shortcuts describe the app" {
+    dialogs_scenario_6()
+}
+
+priv fn dialogs_scenario_7() {
+    assert ssh_plain("alice", "._-")
+    assert ssh_plain("alice.smith_1", "._-")
+    assert !ssh_plain("", "._-")
+    assert !ssh_plain("-oProxyCommand", ".:-")
+    assert !ssh_plain("a b", "._-")
+    assert ssh_plain("server.example-1", ".:-")
+    let target = ssh_target(" alice ", "192.168.1.5", "2222").ok() ?? SshTarget {}
+    assert target.user == "alice" && target.address == "192.168.1.5" && target.port == 2222
+    assert ssh_command(target) == "ssh.exe -p 2222 -l alice -- 192.168.1.5"
+    let bad_user = ssh_validate("bad user", "host", "22")
+    assert bad_user.is_err()
+    let bad_address = ssh_validate("alice", "bad host", "22")
+    assert bad_address.is_err()
+    let bad_port = ssh_validate("alice", "host", "70000")
+    assert bad_port.is_err()
+    assert ssh_validate("alice", "host", "0").is_err()
+    let form = ssh_form()
+    assert form.title == "Connect with SSH" && form.size == [220, 98]
+    assert form.fields[3].id == 10 && form.fields[5].id == 11 && form.fields[7].id == 12
+}
+test "ssh fields are checked before they reach a command line" {
+    dialogs_scenario_7()
+}
+
+priv fn dialogs_scenario_8() {
+    let exe = "C:\\Program Files\\EmuPilot Workstation\\emupilot-workstation.exe"
+    let programs = agent_programs()
+    assert programs.len() == 4
+    let claude = agent_program_text(.ClaudeCode, exe)
+    assert claude.ends_with("emupilot-workstation \"C:\\Program Files\\EmuPilot Workstation\\emupilot-workstation.exe\" mcp")
+    let others = agent_program_text(.ClaudeOthers, exe)
+    assert others.contains("\"mcpServers\"") && others.contains("\"command\": \"C:\\\\Program Files")
+    let codex = agent_program_text(.Codex, exe)
+    assert codex.contains("command = 'C:\\Program Files\\EmuPilot Workstation\\emupilot-workstation.exe'")
+    assert codex.contains("tool_timeout_sec = 600")
+    let code = agent_program_text(.Code, exe)
+    assert code.contains("\"servers\"") && code.contains("\"type\": \"stdio\"")
+    let form = agents_form()
+    assert form.title == "Connect an AI Agent" && form.size == [330, 224]
+    assert form.fields[4].id == AGENT_PROGRAM
+    let fields = agent_show(Fields.new(), .Some(1), exe)
+    assert fields.text(AGENT_WHAT_TO_DO).contains("MCP configuration")
+    assert fields.text(AGENT_TEXT).contains("mcpServers")
+    assert fields.text(AGENT_COPY) == "&Copy"
+    assert agent_copied(fields).text(AGENT_COPY) == "Copied"
+}
+test "agent instructions keep paths in every format" {
+    dialogs_scenario_8()
+}
+
+priv fn dialogs_scenario_9() {
+    let ask = drivers_prompt()
+    assert ask.title == "Download the Windows guest drivers?"
+    assert ask.buttons == ["Download", "Not Now"]
+    assert ask.default == 0
+    assert ask.detail.contains(VIRTIO_ISO_URL) && ask.detail.contains("850 MB")
+    assert drivers_download_label(3 << 20) == "Downloading Windows guest drivers: 3 MB"
+    assert drivers_disc_ok(.Some("virtio-win-0.1.285"))
+    assert !drivers_disc_ok(.Some("Other"))
+    assert !drivers_disc_ok(.None)
+    assert system_title("Debian 13") == "Downloading Debian 13"
+    assert system_percent(0, 100) == 0.0
+    assert system_percent(50_000_000, 100) == 50.0
+    assert system_percent(500_000_000, 100) == 99.0
+    assert system_progress_label("Debian 13", 5_000_000, 430) == "Downloading Debian 13: 5 of about 430 MB"
+    assert drivers_state(.Some(1 << 30)).0.contains("ready to use")
+    let missing = drivers_state(.None)
+    assert missing.1 && missing.0.contains("not on this computer")
+}
+test "downloads show progress and reject a captive portal page" {
+    dialogs_scenario_9()
+}
+
+priv fn dialogs_scenario_10() {
+    assert above_chain("C:\\Users\\me") == ["C:\\Users", "C:\\", ""]
+    assert above_chain("/home/me/") == ["/home", "/"]
+    assert above_chain("\\\\server\\share\\a") == ["\\\\server\\share", "\\\\server", "\\", ""]
+    assert above_chain("").is_empty() && above_chain("/").is_empty()
+    let place = Place { path: "", entries: [] }
+    assert place.below("C:\\") == "C:\\"
+    let place = Place { path: "C:\\Users", entries: [] }
+    assert place.below("me") == "C:\\Users\\me"
+    assert join_guest("/home/me", "a.txt") == "/home/me/a.txt"
+    assert join_guest("/home/me/", "a.txt") == "/home/me/a.txt"
+    assert join_guest("C:\\Users", "a.txt") == "C:\\Users\\a.txt"
+    assert transfer_size_text(0) == "0 bytes"
+    assert transfer_size_text(1023) == "1023 bytes"
+    assert transfer_size_text(1536) == "2 KB"
+    assert transfer_size_text(3 << 19) == "1.5 MB"
+    assert transfer_size_text(3 << 30) == "3.0 GB"
+    assert transfer_count(1, 3 << 19) == "1 file with 1.5 MB"
+    assert transfer_count(3, 2048) == "3 files with 2 KB"
+    assert transfer_progress_label(1, 3, "b.txt") == "2 of 3: b.txt"
+    assert transfer_progress_label(5, 3, "c.txt") == "3 of 3: c.txt"
+    let row = transfer_row(GuestFile { name: "a", folder: true, size: 5, modified: 0, hidden: false })
+    assert row.0 == .Folder && row.1 == ["a", "", ""]
+    let row = transfer_row(GuestFile { name: "b", folder: false, size: 3 << 19, modified: 0, hidden: false })
+    assert row.0 == .File && row.1[1] == "1.5 MB"
+    let folder = Place { path: "C:\\Users", entries: [
+        GuestFile { name: "visible", folder: false, size: 1, modified: 0, hidden: false },
+        GuestFile { name: ".secret", folder: false, size: 1, modified: 0, hidden: true },
+    ] }
+    assert transfer_shown(folder, false) == [0u64]
+    assert transfer_shown(folder, true) == [0u64, 1]
+    let enabled = transfer_enable(Fields.new(), folder, true)
+    assert enabled.enabled(FETCH) && enabled.enabled(SEND_FILES) && enabled.enabled(UP)
+    let root = Place { path: "", entries: [] }
+    let disabled = transfer_enable(Fields.new(), root, true)
+    assert !disabled.enabled(FETCH) && !disabled.enabled(SEND_FILES) && !disabled.enabled(UP)
+    let form = transfer_form("Windows 11")
+    assert form.title == "Windows 11 - Transfer files" && form.size == [360, 268]
+    let chosen = [GuestFile { name: "docs", folder: true, size: 0, modified: 0, hidden: false }]
+    assert transfer_open_target(folder, chosen.to_vec(), "C:\\Users") == "C:\\Users\\docs"
+    assert transfer_open_target(folder, chosen.to_vec(), "D:\\data") == "D:\\data"
+    assert transfer_open_target(folder, [], "  D:\\data  ") == "D:\\data"
+    assert transfer_empty_text(root) == "This folder is empty."
+    assert free_transfer_name("a.txt", ["a.txt", "A (2).TXT"]) == "a (3).txt"
+    assert free_transfer_name("a.txt", ["b.txt"]) == "a.txt"
+}
+test "transfer folders walk up and format sizes like the dialog" {
+    dialogs_scenario_10()
+}
+
+priv fn dialogs_scenario_11() {
+    let subnet = subnet_parse("192.168.80.0", "128").ok() ?? Subnet {}
+    assert subnet.cidr() == "192.168.80.0/24"
+    assert subnet.dhcp_start() == "192.168.80.128"
+    for (base, first) in [
+        ("8.8.8.0", "128"), ("192.168.80.5", "128"), ("x", "128"),
+        ("10.0.0.0", "2"), ("10.0.0.0", "300"), ("10.0.0.0", ""),
+    ] {
+        assert subnet_parse(base, first).is_err()
+    }
+    assert subnet_parse(" 172.31.1.0 ", " 4 ").is_ok()
+    assert subnet_parse("10.0.0.0", "239").is_ok()
+    assert subnet_parse("172.15.0.0", "4").is_err()
+    assert subnet_parse("172.32.0.0", "4").is_err()
+    let bad = networks_validate(NetworkEntry { base: "192.168.80.0", first: "128" }, NetworkEntry { base: "192.168.81.0", first: "128" })
+    assert bad.is_ok()
+    let same = networks_validate(NetworkEntry { base: "192.168.80.0", first: "128" }, NetworkEntry { base: "192.168.80.0", first: "128" })
+    assert same.is_err()
+    assert check_segment("Lab", []).is_ok()
+    assert check_segment("", []).is_err()
+    assert check_segment("a".repeat(61), []).is_err()
+    assert check_segment("lab", ["LAB"]) == .Err("There is already a LAN segment with this name.")
+    assert suggest_segment(["LAN Segment 1", "LAN Segment 2"]) == "LAN Segment 3"
+    let pairs = [("a", "b"), ("b", "c")].to_vec()
+    assert current_name("a", pairs) == "c"
+    assert current_name("x", pairs) == "x"
+    let swap = [("a", "t"), ("b", "a"), ("t", "b")].to_vec()
+    assert current_name("a", swap) == "b" && current_name("b", swap) == "a"
+    let vms = [
+        VmNetwork { name: "alpha", segments: [Network.LanSegment("b")].to_vec() },
+        VmNetwork { name: "beta", segments: [Network.LanSegment("x")].to_vec() },
+    ]
+    let users = segment_users("b", [("a", "b")].to_vec(), vms.to_vec())
+    assert users == ["alpha"]
+    assert segment_users_detail(users).contains("alpha")
+    let rows = segment_rows(["b"].to_vec(), [("a", "b")].to_vec(), vms.to_vec())
+    assert rows[0].0 == "b" && rows[0].1 == "alpha"
+    let form = networks_form()
+    assert form.title == "Virtual Network Editor" && form.size == [300, 250]
+    assert form.fields[5].id == NAT_BASE && form.fields[8].id == NAT_FIRST
+    assert form.fields[13].id == HOST_BASE && form.fields[16].id == HOST_FIRST
+    let synced = networks_sync_buttons(Fields.new())
+    assert !synced.enabled(RENAME) && !synced.enabled(REMOVE)
+    let selected = Fields.new()
+    selected.select(SEGMENTS, 0)
+    let synced = networks_sync_buttons(selected)
+    assert synced.enabled(RENAME) && synced.enabled(REMOVE)
+    assert networks_sync_buttons(Fields.new()).selected(SEGMENTS).is_none()
+    assert segment_rename_check("b", "b", []).is_ok()
+    assert segment_rename_check("b", "a", ["b"]).is_err()
+}
+test "subnets, segments and renames follow the network editor" {
+    dialogs_scenario_11()
+}
+
+priv fn dialogs_scenario_12() {
+    let prefs = Prefs.new()
+    assert prefs.vm_folder("C:\\Users\\me") == "C:\\Users\\me\\Virtual Machines"
+    assert prefs.vm_folder("C:\\") == "C:\\Virtual Machines"
+    let custom = Prefs { vm_folder: .Some("D:\\VMs"), ..Prefs.new() }
+    assert custom.vm_folder("C:\\") == "D:\\VMs"
+    assert prefs.qemu_text().is_empty()
+    assert on_close_choices()[0].0 == .Ask && on_close_choices()[1].0 == .RunInBackground
+    assert OnClose.PowerOff.label() == "Power them off"
+    assert preference_names()[2].0 == .Agent
+    let form = preferences_form()
+    assert form.title == "Preferences" && form.size == [370, 238]
+    assert form.fields[2].id == PREFERENCES_PAGES
+    assert form.fields[5].id == PREF_FOLDER
+    let fields = prefs_fill_fields(prefs, "C:\\Users\\me")
+    assert fields.text(PREF_FOLDER) == "C:\\Users\\me\\Virtual Machines"
+    assert fields.checked(PREF_REOPEN) && fields.checked(PREF_UPDATE)
+    assert fields.checked(PREF_AGENTS)
+    assert fields.selected(PREF_OPERATE) == .Some(1)
+    assert permission_index(.Allow) == 0 && permission_index(.Deny) == 2
+    assert permission_at(9) == .Ask && permission_at(0) == .Allow
+    assert prefs_folders_rows([Folder { path: "C:\\work", write: true }])[0].1 == "Read and write"
+    assert prefs_folders_rows([Folder { path: "C:\\books", write: false }])[0].1 == "Read"
+    let synced = prefs_sync_updates(fields)
+    assert synced.enabled(PREF_PREVIEWS)
+    let mut_fields = fields.clone()
+    mut_fields.set_checked(PREF_UPDATE, false)
+    assert !prefs_sync_updates(mut_fields).enabled(PREF_PREVIEWS)
+    assert prefs_show_qemu("C:\\QEMU", .Some(QemuInfo { version: "11.0", dir: "C:\\QEMU" })) == "QEMU 11.0 found in C:\\QEMU"
+    assert prefs_show_qemu("relative", .Some(QemuInfo {})) == "Enter a complete path."
+    assert prefs_show_qemu("", .None) == "QEMU was not found there."
+    let apply_fields = prefs_fill_fields(prefs, "C:\\Users\\me")
+    apply_fields.set_checked(PREF_PREVIEWS, false)
+    apply_fields.select(PREF_ON_CLOSE, 2)
+    apply_fields.select(PREF_OPERATE, 0)
+    let applied = prefs_apply(prefs, apply_fields, prefs.agents.folders, true, PrefsCheck {}).ok() ?? (Prefs.new(), false)
+    assert applied.0.on_close == .PowerOff
+    assert applied.0.agents.operate == .Allow
+    assert applied.0.update_to_previews == .Some(false)
+    assert applied.1
+    let invalid = prefs_apply(prefs, Fields.new(), Vec.new<Folder>(), true, PrefsCheck {})
+    assert invalid.is_err()
+    let with_qemu = fields.clone()
+    with_qemu.set_text(PREF_QEMU, "C:\\QEMU")
+    assert prefs_apply(prefs, with_qemu, Vec.new<Folder>(), true, PrefsCheck { qemu_error: "QEMU was not found there." }).is_err()
+    let folder = Folder { path: "C:\\shared", write: false }
+    let prefs_with_folder = Prefs { agents: Rules { folders: [folder.clone()].to_vec(), ..Rules.new() }, ..prefs.clone() }
+    let applied = prefs_apply(prefs_with_folder, fields, [folder.clone()].to_vec(), true, PrefsCheck {}).ok() ?? (Prefs.new(), false)
+    assert applied.0.agents.folders.len() == 1
+    let applied = prefs_apply(prefs_with_folder, fields, Vec.new<Folder>(), true, PrefsCheck {}).ok() ?? (Prefs.new(), false)
+    assert applied.0.agents.folders.is_empty()
+    let added = Folder { path: "D:\\later", write: true }
+    let prefs_old = Prefs { agents: Rules { folders: [folder.clone()].to_vec(), ..Rules.new() }, ..prefs.clone() }
+    let applied = prefs_apply(prefs_old, prefs_fill_fields(Prefs.new(), "C:\\"), [folder.clone(), added].to_vec(), true, PrefsCheck {}).ok() ?? (Prefs.new(), false)
+    assert applied.0.agents.folders.len() == 2 && applied.0.agents.folders[1].path == "D:\\later"
+}
+test "preferences validate paths, keep folders and follow previews" {
+    dialogs_scenario_12()
+}
+
+// Exercises the small helpers the dialogs share but the scenarios above do not need.
+priv fn dialogs_extra() -> str {
+    let fields = Fields.new()
+    fields.set_checked(PREF_AGENTS, true)
+    fields.select(PREF_FOLDERS, 0)
+    let synced = prefs_sync_agents(fields)
+    let networks = Networks.new()
+    let rows = subnet_rows(networks)
+    let plain = is_guest_plain("notes.txt")
+    let bad_disc = drivers_bad_disc()
+    "${bit_byte(true)}:${bit(plain)}:${rows.len()}:${synced.enabled(PREF_OPERATE)}:${PREF_RIGHTS[0]}:$bad_disc"
+}
+
+pub fn dialogs_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    dialogs_scenario_0()
+    dialogs_scenario_1()
+    dialogs_scenario_2()
+    dialogs_scenario_3()
+    dialogs_scenario_4()
+    dialogs_scenario_5()
+    dialogs_scenario_6()
+    dialogs_scenario_7()
+    dialogs_scenario_8()
+    dialogs_scenario_9()
+    dialogs_scenario_10()
+    dialogs_scenario_11()
+    dialogs_scenario_12()
+    let extra = dialogs_extra()
+    let seed = std.num.parse_u64(std.text.trim(word ?? "0")) ?? 0u64
+    let subnet = subnet_parse("192.168.80.0", "128").ok() ?? Subnet {}
+    let text = "dialogs:$seed:${subnet.cidr()}:${subnet.dhcp_start()}:${transfer_size_text(3 << 30)}:${agent_programs().len()}:${shortcut_groups().len()}:$extra"
+    std.sys.Stdio.write_out("$text\n")?
+}

@@ -1,4 +1,43 @@
 namespace tools
 
-// Portable mirror of crates/tools/src/tracker.rs. Windows-only integration (registry, COM, Win32,
-// console, services) is stubbed for macOS/Linux; portable logic tests live in the other modules.
+// Guest window tracker visibility, cloaked/tool-window skip rules, and rect validation.
+// Mirrors crates/tools/src/tracker.rs (Win32 EnumWindows/DwmGetWindowAttribute stay OS-side).
+
+@derive(Copy)
+pub struct WindowFlags {
+    visible: bool = false,
+    cloaked: bool = false,
+    tool_window: bool = false,
+    minimized: bool = false,
+}
+
+@derive(Copy, Eq)
+pub struct TrackedRect {
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+}
+
+pub fn tracker_keep_window(flags: WindowFlags, rect: TrackedRect, class_name: str) -> bool {
+    if !flags.visible || flags.cloaked || flags.tool_window || flags.minimized {
+        return false
+    }
+    if rect.w <= 0 || rect.h <= 0 {
+        return false
+    }
+    if class_name == "Progman" || class_name == "WorkerW" || class_name == "Shell_TrayWnd" {
+        return false
+    }
+    true
+}
+
+test "tracker window filter matches tools/tracker.rs" {
+    let ok_flags = WindowFlags { visible: true }
+    let ok_rect = TrackedRect { x: 10, y: 10, w: 640, h: 480 }
+    assert tracker_keep_window(ok_flags, ok_rect, "Notepad")
+    assert !tracker_keep_window(WindowFlags { visible: true, cloaked: true }, ok_rect, "Notepad")
+    assert !tracker_keep_window(WindowFlags { visible: true, tool_window: true }, ok_rect, "Notepad")
+    assert !tracker_keep_window(ok_flags, TrackedRect { w: 0, h: 480 }, "Notepad")
+    assert !tracker_keep_window(ok_flags, ok_rect, "Shell_TrayWnd")
+}
