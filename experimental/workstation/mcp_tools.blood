@@ -4,13 +4,14 @@ pub fn mcp_tools_names() -> Vec<str> {
     let names = Vec.new<str>()
     for n in ["computer", "read_screen", "act_on", "windows", "wait_for", "clipboard",
               "run_command", "background_command", "read_file", "write_file", "list_files", "copy_files",
-              "processor", "memory", "devices", "firmware", "trace"] {
+              "processor", "memory", "devices", "firmware", "trace",
+              "explore", "adjust", "teach", "extract"] {
         names.push(n.clone())
     }
     move names
 }
 
-pub fn mcp_tools_count() -> u64 { 17 }
+pub fn mcp_tools_count() -> u64 { 21 }
 
 pub fn mcp_tool_action(name: str) -> Option<emupilot.AgentAction> {
     match name {
@@ -20,6 +21,8 @@ pub fn mcp_tool_action(name: str) -> Option<emupilot.AgentAction> {
         "write_file" => .Some(.Operate), "list_files" => .Some(.Operate), "copy_files" => .Some(.Operate),
         "processor" => .Some(.Hardware), "memory" => .Some(.Hardware), "devices" => .Some(.Hardware),
         "firmware" => .Some(.Hardware), "trace" => .Some(.Hardware),
+        "explore" => .Some(.Hardware), "adjust" => .Some(.Hardware), "teach" => .Some(.Hardware),
+        "extract" => .Some(.Hardware),
         _ => .None,
     }
 }
@@ -34,7 +37,10 @@ pub fn mcp_tool_title(name: str) -> str {
         "list_files" => "List a folder in the guest", "copy_files" => "Copy files",
         "processor" => "Examine and control the processors", "memory" => "Examine and change memory",
         "devices" => "Examine and control devices", "firmware" => "Examine and change the firmware",
-        "trace" => "Record what the hardware does", _ => ""
+        "trace" => "Record what the hardware does",
+        "explore" => "Look around in the machine by names", "adjust" => "Change the machine by names",
+        "teach" => "Teach names of a system", "extract" => "Take programs and data out of memory",
+        _ => ""
     }
 }
 
@@ -1106,6 +1112,10 @@ pub fn mcp_tools_dispatch_preview(name: str, args_json: str) -> Result<str, str>
         "devices" => (norm_devices(cursor, name)),
         "firmware" => (norm_firmware(cursor, name)),
         "trace" => (norm_trace(cursor, name)),
+        "explore" => (norm_explore(cursor, name)),
+        "adjust" => (norm_adjust(cursor, name)),
+        "teach" => (norm_teach(cursor, name)),
+        "extract" => (norm_extract(cursor, name)),
         _ => .Err("There is no tool '$name'."),
     }
 }
@@ -1229,7 +1239,8 @@ test "permission classification covers all tools" {
 }
 
 test "tool count and names" {
-    assert mcp_tools_names().len() == 17
+    assert mcp_tools_names().len() == 21
+    assert mcp_tools_count() == 21
 }
 
 test "dispatch rejects unknown tool and bad json" {

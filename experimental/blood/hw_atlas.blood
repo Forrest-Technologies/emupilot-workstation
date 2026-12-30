@@ -1,0 +1,633 @@
+namespace emupilot
+
+/// A contiguous piece of a field, moving from a bit in a register to a bit in the displayed number.
+@derive(Copy) pub struct HwBitPiece {
+    from: u64,
+    width: u64,
+    to: u64,
+}
+
+priv fn hw_piece_fits(piece: HwBitPiece, bytes: u64) -> bool {
+    piece.from <= bytes * 8 && piece.width <= bytes * 8 - piece.from &&
+        piece.to <= 64 && piece.width <= 64 - piece.to
+}
+
+fn hw_atlas_bits(raw: [u8], pieces: [HwBitPiece]) -> Option<u64> {
+    if raw.len() > 16 { return .None }
+    let value = 0u64
+    for p in pieces {
+        if !hw_piece_fits(p, raw.len()) { return .None }
+        for i in 0..p.width {
+            let from = p.from + i
+            let bit = (raw[from / 8].to_u64() >> (from % 8)) & 1
+            value |= bit << (p.to + i)
+        }
+    }
+    .Some(value)
+}
+
+pub struct HwAtlasEdit {
+    before: Vec<u8>,
+    after: Vec<u8>,
+    mask: Vec<u8>,
+}
+
+/// Prepare a masked change. Out-of-range values and conflicting pieces are rejected.
+fn hw_atlas_plan(raw: [u8], pieces: [HwBitPiece], value: u64) -> Option<HwAtlasEdit> {
+    if raw.len() > 16 { return .None }
+    let before = Vec.new<u8>()
+    let after = Vec.new<u8>()
+    let mask = Vec.new<u8>()
+    for b in raw { before.push(b); after.push(b); mask.push(0) }
+    let representable = 0u64
+    for p in pieces {
+        if !hw_piece_fits(p, raw.len()) { return .None }
+        for i in 0..p.width {
+            let from = p.from + i
+            let index = from / 8
+            let bit = (1u64 << (from % 8)).to_u8()
+            let selected = if value >> (p.to + i) & 1 == 0 { 0u8 } else { bit }
+            if mask[index] & bit != 0 && after[index] & bit != selected { return .None }
+            mask[index] |= bit
+            after[index] = after[index] & ~bit | selected
+            representable |= 1u64 << (p.to + i)
+        }
+    }
+    if value & ~representable != 0 { return .None }
+    .Some(HwAtlasEdit { before, after, mask })
+}
+
+/// Apply or undo an edit if the affected bits still match. Unrelated bits come from the current bytes.
+fn hw_atlas_merge(edit: HwAtlasEdit, current: [u8], undo: bool) -> Option<Vec<u8>> {
+    if current.len() != edit.mask.len() || current.len() != edit.before.len() || current.len() != edit.after.len() {
+        return .None
+    }
+    let merged = Vec.new<u8>()
+    for i in 0..current.len() {
+        let bitmask = edit.mask[i]
+        let expected = if undo { edit.after[i] } else { edit.before[i] }
+        let wanted = if undo { edit.before[i] } else { edit.after[i] }
+        if current[i] & bitmask != expected & bitmask { return .None }
+        merged.push(current[i] & ~bitmask | wanted & bitmask)
+    }
+    .Some(merged)
+}
+
+pub struct HwAtlasChange {
+    id: u64,
+    path: str,
+    edit: HwAtlasEdit,
+    undone_by: Option<u64> = .None,
+}
+
+/// Prepare replay against a fresh window. Record an undo only after the caller writes the bytes.
+fn hw_atlas_replay(change: HwAtlasChange, current: [u8], undo: bool) -> Option<Vec<u8>> {
+    if change.undone_by.is_some() { return .None }
+    hw_atlas_merge(change.edit, current, undo)
+}
+
+fn HwAtlasChange.mark_undone(mut change: HwAtlasChange, id: u64) -> bool {
+    if id <= change.id || change.undone_by.is_some() { return false }
+    change.undone_by = .Some(id)
+    true
+}
+
+@derive(Copy) pub struct HwAtlasPart {
+    physical: u64,
+    length: u64,
+}
+
+/// Resolve a byte span in a logical window that may cross discontiguous physical pages.
+fn hw_atlas_window(parts: [HwAtlasPart], offset: u64, length: u64) -> Option<Vec<HwAtlasPart>> {
+    let out = Vec.new<HwAtlasPart>()
+    let skip = offset
+    let left = length
+    if left == 0 { return .Some(out) }
+    for part in parts {
+        if skip >= part.length { skip -= part.length; continue }
+        let span = std.num.min(left, part.length - skip)
+        let top = 0xffffffffffffffffu64
+        if part.physical > top - skip || part.physical + skip > top - (span - 1) { return .None }
+        out.push(HwAtlasPart { physical: part.physical + skip, length: span })
+        left -= span
+        if left == 0 { return .Some(out) }
+        skip = 0
+    }
+    .None
+}
+
+pub struct HwAtlasSymbol {
+    address: u64,
+    size: u64,
+    name: str,
+}
+
+/// Lines in nm, nm -S, System.map, or kallsyms format.
+fn hw_atlas_symbols(text: str) -> Vec<HwAtlasSymbol> {
+    let symbols = Vec.new<HwAtlasSymbol>()
+    for line in text.split("\n") {
+        let words = Vec.new<str>()
+        for word in line.replace("\t", " ").split(" ") {
+            if !word.trim().is_empty() { words.push(word.trim()) }
+        }
+        if words.len() < 3 { continue }
+        let address = hw_atlas_hex(words[0]) ?? { continue }
+        let sized = words[1].len() != 1 || (words.len() >= 4 && words[2].len() == 1 && hw_atlas_hex(words[1]) is .Some(_))
+        if sized && words.len() < 4 { continue }
+        let size = if sized { hw_atlas_hex(words[1]) ?? { continue } } else { 0 }
+        let kind = if sized { words[2].clone() } else { words[1].clone() }
+        let name = if sized { words[3].clone() } else { words[2].clone() }
+        if kind.len() != 1 || kind == "U" || kind == "w" || kind == "v" ||
+            kind == "a" || kind == "A" || kind == "N" || name.starts_with("$") { continue }
+        symbols.push(HwAtlasSymbol { address, size, name })
+    }
+    symbols
+}
+
+@derive(Copy) struct HwElfSections {
+    wide: bool,
+    at: u64,
+    stride: u64,
+    count: u64,
+    names: u64,
+}
+
+priv fn hw_elf_sections(elf: [u8]) -> Option<HwElfSections> {
+    if elf.len() < 52 || std.bytes.load_u32_le(elf, 0) != 0x464c457f || elf[5] != 1 { return .None }
+    let wide = elf[4] == 2
+    if (!wide && elf[4] != 1) || (wide && elf.len() < 64) { return .None }
+    let at = if wide { std.bytes.load_u64_le(elf, 40) } else { std.bytes.load_u32_le(elf, 32).to_u64() }
+    let fields = if wide { 58 } else { 46 }
+    let stride = std.bytes.load_u16_le(elf, fields).to_u64()
+    let count = std.bytes.load_u16_le(elf, fields + 2).to_u64()
+    let names = std.bytes.load_u16_le(elf, fields + 4).to_u64()
+    let minimum = if wide { 64 } else { 40 }
+    if at > elf.len() || count == 0 || stride < minimum || stride * count > elf.len() - at { return .None }
+    .Some(HwElfSections { wide, at, stride, count, names })
+}
+
+priv fn hw_elf_payload(elf: [u8], sections: HwElfSections, index: u64) -> Option<(u64, u64)> {
+    if index >= sections.count { return .None }
+    let at = sections.at + sections.stride * index
+    let (start, size) = if sections.wide {
+        (std.bytes.load_u64_le(elf, at + 24), std.bytes.load_u64_le(elf, at + 32))
+    } else {
+        (std.bytes.load_u32_le(elf, at + 16).to_u64(), std.bytes.load_u32_le(elf, at + 20).to_u64())
+    }
+    if start > elf.len() || size > elf.len() - start || size > 1073741824 { return .None }
+    .Some((start, start + size))
+}
+
+/// Find an ELF section such as .BTF by name.
+fn hw_atlas_elf_section(elf: [u8], wanted: str) -> Option<(u64, u64)> {
+    let sections = hw_elf_sections(elf) ?? { return .None }
+    let (start, end) = hw_elf_payload(elf, sections, sections.names) ?? { return .None }
+    let names = elf[start..end]
+    for i in 0..sections.count {
+        let entry = sections.at + sections.stride * i
+        let name = hw_atlas_cstring(names, std.bytes.load_u32_le(elf, entry).to_u64()) ?? { continue }
+        if name == wanted { return hw_elf_payload(elf, sections, i) }
+    }
+    .None
+}
+
+fn hw_atlas_elf_symbols(elf: [u8]) -> Option<Vec<HwAtlasSymbol>> {
+    let sections = hw_elf_sections(elf) ?? { return .None }
+    let chosen = sections.count
+    for i in 0..sections.count {
+        let at = sections.at + sections.stride * i
+        let kind = std.bytes.load_u32_le(elf, at + 4)
+        if kind == 2 { chosen = i; break }
+        if kind == 11 && chosen == sections.count { chosen = i }
+    }
+    let symbols = Vec.new<HwAtlasSymbol>()
+    if chosen == sections.count { return .Some(symbols) }
+    let at = sections.at + sections.stride * chosen
+    let link = std.bytes.load_u32_le(elf, at + (if sections.wide { 40 } else { 24 })).to_u64()
+    let (names_at, names_end) = hw_elf_payload(elf, sections, link) ?? { return .None }
+    let names = elf[names_at..names_end]
+    let (start, end) = hw_elf_payload(elf, sections, chosen) ?? { return .None }
+    let size = if sections.wide { 24 } else { 16 }
+    for i in 0..(end - start) / size {
+        let entry = start + i * size
+        let info = elf[entry + (if sections.wide { 4 } else { 12 })]
+        let section = std.bytes.load_u16_le(elf, entry + (if sections.wide { 6 } else { 14 }))
+        if info & 15 > 2 || section == 0 || section == 0xfff1 { continue }
+        let name = hw_atlas_cstring(names, std.bytes.load_u32_le(elf, entry).to_u64()) ?? { continue }
+        if name.is_empty() || name.starts_with("$") { continue }
+        let (address, span) = if sections.wide {
+            (std.bytes.load_u64_le(elf, entry + 8), std.bytes.load_u64_le(elf, entry + 16))
+        } else {
+            (std.bytes.load_u32_le(elf, entry + 4).to_u64(), std.bytes.load_u32_le(elf, entry + 8).to_u64())
+        }
+        symbols.push(HwAtlasSymbol { name, address, size: span })
+    }
+    .Some(symbols)
+}
+
+priv fn hw_atlas_hex(text: str) -> Option<u64> {
+    if text.starts_with("0x") || text.starts_with("0X") {
+        return hex_u64(text[2..text.len()])
+    }
+    hex_u64(text)
+}
+
+fn hw_atlas_symbol_at(symbols: Vec<HwAtlasSymbol>, address: u64, slide: u64) -> Option<(str, u64)> {
+    let unshifted = if address >= slide { address - slide } else { (0xffffffffffffffffu64 - slide) + address + 1 }
+    let best = symbols.len()
+    for i in 0..symbols.len() {
+        let candidate = symbols[i]
+        if candidate.address > unshifted { continue }
+        if best == symbols.len() || candidate.address > symbols[best].address ||
+            (candidate.address == symbols[best].address &&
+                ((candidate.size > 0 && symbols[best].size == 0) ||
+                 ((candidate.size == 0) == (symbols[best].size == 0) && candidate.name.len() < symbols[best].name.len()))) {
+            best = i
+        }
+    }
+    if best == symbols.len() { return .None }
+    let s = symbols[best]
+    let delta = unshifted - s.address
+    if (s.size > 0 && delta < s.size) || (s.size == 0 && s.address != 0 && delta < 1048576) {
+        return .Some((s.name.clone(), delta))
+    }
+    .None
+}
+
+priv fn hw_atlas_number(text: str) -> Option<u64> {
+    let plain = text.replace("_", "").replace("`", "").replace("'", "")
+    if plain.starts_with("0x") || plain.starts_with("0X") { return hw_atlas_hex(plain) }
+    if plain.ends_with("h") { return hex_u64(plain[0..plain.len() - 1]) }
+    if plain.is_empty() { return .None }
+    let value = 0u64
+    for i in 0..plain.len() {
+        let digit = plain.byte(i)
+        if digit < 48 || digit > 57 || value > (0xffffffffffffffffu64 - (digit.to_u64() - 48)) / 10 {
+            if plain.len() >= 8 { return hex_u64(plain) }
+            return .None
+        }
+        value = value * 10 + (digit.to_u64() - 48)
+    }
+    .Some(value)
+}
+
+/// Add or subtract numbers and names. Longest symbol wins when a name contains a sign.
+fn hw_atlas_address(text: str, symbols: Map<str, u64>) -> Option<u64> {
+    let rest = text.trim()
+    let sum = 0u64
+    let minus = false
+    while !rest.is_empty() {
+        let ends = Vec.new<u64>()
+        for i in 0..rest.len() {
+            if rest.byte(i) == 43 || rest.byte(i) == 45 { ends.push(i) }
+        }
+        ends.push(rest.len())
+        let end = ends[0]
+        let term_text = rest[0..end].trim()
+        let value: Option<u64> = if !term_text.is_empty() && term_text.byte(0) >= 48 && term_text.byte(0) <= 57 {
+            hw_atlas_number(term_text)
+        } else { .None }
+        if value is .None {
+            let index = ends.len()
+            while index > 0 {
+                index -= 1
+                let candidate = ends[index]
+                let name = rest[0..candidate].trim()
+                if name.is_empty() { continue }
+                let number = symbols.get(name) ?? { continue }
+                end = candidate
+                value = .Some(number)
+                break
+            }
+        }
+        let term = value ?? { hw_atlas_number(term_text) ?? { return .None } }
+        if minus {
+            sum = if sum >= term { sum - term } else { (0xffffffffffffffffu64 - term) + sum + 1 }
+        } else { sum = hw_wrapping_add(sum, term) }
+        if end == rest.len() { return .Some(sum) }
+        minus = rest.byte(end) == 45
+        rest = rest[end + 1..rest.len()].trim()
+    }
+    .None
+}
+
+@derive(Copy) pub struct HwAtlasRange {
+    start: u64,
+    last: u64,
+    rights: HwPageRights,
+}
+
+fn hw_atlas_page_ranges(scheme: HwPageScheme, entries: Map<u64, u64>, start: u64, last: u64, limit: u64)
+    -> (Vec<HwAtlasRange>, bool) {
+    let ranges = Vec.new<HwAtlasRange>()
+    let at = start
+    let visited = 0u64
+    while at <= last && visited < 100000 {
+        visited += 1
+        let skip = 4096 - (at & 4095)
+        if hw_translate(scheme, at, entries) is .Some(mapping) {
+            skip = mapping.left
+            let end = at + std.num.min(skip - 1, last - at)
+            let r = mapping.rights
+            let count = ranges.len()
+            let joined = false
+            if count > 0 {
+                let previous = ranges[count - 1]
+                if previous.last == at - 1 && previous.rights.write == r.write &&
+                    previous.rights.user == r.user && previous.rights.execute == r.execute {
+                    ranges[count - 1].last = end
+                    joined = true
+                }
+            }
+            if !joined {
+                if count >= limit { return (ranges, true) }
+                ranges.push(HwAtlasRange { start: at, last: end, rights: r })
+            }
+        } else {
+            let steps = hw_page_walk(scheme, at, entries)
+            if steps.len() > 0 {
+                let step = steps[steps.len() - 1]
+                let boundary = if step.entry & 1 == 0 { step.shift } else if step.shift > 12 { step.shift - 9 } else { 12 }
+                let size = 1u64 << boundary
+                skip = size - (at & (size - 1))
+            }
+        }
+        if skip - 1 >= last - at { return (ranges, false) }
+        at += skip
+    }
+    (ranges, at <= last)
+}
+
+pub struct HwAtlasMember {
+    name: str,
+    shape: u64,
+    at: u64,
+    bits: u64,
+}
+
+pub enum HwAtlasShape {
+    Unknown,
+    Number { bytes: u64, signed: bool },
+    Letter,
+    Truth { bytes: u64 },
+    Pointer { to: u64, bytes: u64 },
+    Array { of: u64, count: u64 },
+    Structure { bytes: u64, members: Vec<HwAtlasMember> },
+    Choice { bytes: u64, values: Vec<(u64, str)> },
+    Alias { to: u64 },
+}
+
+pub struct HwAtlasType {
+    name: str,
+    shape: HwAtlasShape,
+}
+
+priv fn hw_atlas_cstring(bytes: [u8], at: u64) -> Option<str> {
+    if at >= bytes.len() { return .None }
+    let end = at
+    while end < bytes.len() && bytes[end] != 0 { end += 1 }
+    if end == bytes.len() { return .None }
+    .Some(std.text.from_utf8_lossy(bytes[at..end]))
+}
+
+/// Little-endian BTF type section. Index zero is the implicit void type.
+fn hw_atlas_btf(bytes: [u8], pointer_bytes: u64) -> Option<Vec<HwAtlasType>> {
+    if pointer_bytes != 4 && pointer_bytes != 8 { return .None }
+    if bytes.len() < 24 || std.bytes.load_u16_le(bytes, 0) != 0xeb9f || bytes[2] != 1 { return .None }
+    let header = std.bytes.load_u32_le(bytes, 4).to_u64()
+    if header < 24 || header > bytes.len() { return .None }
+    let start = header + std.bytes.load_u32_le(bytes, 8).to_u64()
+    let end = start + std.bytes.load_u32_le(bytes, 12).to_u64()
+    let strings = header + std.bytes.load_u32_le(bytes, 16).to_u64()
+    let strings_end = strings + std.bytes.load_u32_le(bytes, 20).to_u64()
+    if end > bytes.len() || strings_end > bytes.len() || strings == strings_end || bytes[strings] != 0 { return .None }
+    let names = bytes[strings..strings_end]
+    let types = Vec.new<HwAtlasType>()
+    types.push(HwAtlasType { name: "", shape: .Unknown })
+    let at = start
+    while at < end {
+        if end - at < 12 { return .None }
+        let name = hw_atlas_cstring(names, std.bytes.load_u32_le(bytes, at).to_u64()) ?? { return .None }
+        let info = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let len = std.bytes.load_u32_le(bytes, at + 8).to_u64()
+        let kind = (info >> 24) & 31
+        let count = info & 65535
+        let extra = match kind {
+            1 | 14 | 17 => 4,
+            3 => 12,
+            4 | 5 | 15 | 19 => 12 * count,
+            6 | 13 => 8 * count,
+            2 | 7 | 8 | 9 | 10 | 11 | 12 | 16 | 18 => 0,
+            _ => { return .None },
+        }
+        at += 12
+        if extra > end - at { return .None }
+        let shape: HwAtlasShape = match kind {
+            1 => {
+                let flags = std.bytes.load_u32_le(bytes, at).to_u64() >> 24
+                if flags & 4 != 0 { .Truth { bytes: len } }
+                else if len == 1 && (flags & 2 != 0 || name == "char") { .Letter }
+                else { .Number { bytes: len, signed: flags & 1 != 0 } }
+            },
+            2 => .Pointer { to: len, bytes: pointer_bytes },
+            3 => .Array { of: std.bytes.load_u32_le(bytes, at).to_u64(),
+                          count: std.bytes.load_u32_le(bytes, at + 8).to_u64() },
+            4 | 5 => {
+                let members = Vec.new<HwAtlasMember>()
+                for i in 0..count {
+                    let m = at + i * 12
+                    let member = hw_atlas_cstring(names, std.bytes.load_u32_le(bytes, m).to_u64()) ?? { return .None }
+                    let offset = std.bytes.load_u32_le(bytes, m + 8).to_u64()
+                    let (bit_at, bits): (u64, u64) = if info >> 31 != 0 { (offset & 0xffffff, offset >> 24) } else { (offset, 0) }
+                    members.push(HwAtlasMember { name: member, shape: std.bytes.load_u32_le(bytes, m + 4).to_u64(),
+                        at: bit_at, bits })
+                }
+                .Structure { bytes: len, members }
+            },
+            6 | 19 => {
+                let values = Vec.new<(u64, str)>()
+                let width = if kind == 6 { 8 } else { 12 }
+                for i in 0..count {
+                    let m = at + i * width
+                    let label = hw_atlas_cstring(names, std.bytes.load_u32_le(bytes, m).to_u64()) ?? { return .None }
+                    let low = std.bytes.load_u32_le(bytes, m + 4).to_u64()
+                    let value = if width == 12 { low | (std.bytes.load_u32_le(bytes, m + 8).to_u64() << 32) }
+                        else if info >> 31 != 0 && low >> 31 != 0 { low | 0xffffffff00000000 }
+                        else { low }
+                    values.push((value, label))
+                }
+                .Choice { bytes: len, values }
+            },
+            8 | 9 | 10 | 11 | 18 => .Alias { to: len },
+            _ => .Unknown,
+        }
+        types.push(HwAtlasType { name, shape })
+        at += extra
+    }
+    .Some(types)
+}
+
+priv fn hw_atlas_resolve(types: Vec<HwAtlasType>, id: u64) -> Option<u64> {
+    let index = id
+    for _ in 0..64 {
+        if index >= types.len() { return .None }
+        if types[index].shape is .Alias { to } { index = to }
+        else { return .Some(index) }
+    }
+    .None
+}
+
+priv fn hw_atlas_shape_bytes(types: Vec<HwAtlasType>, id: u64, depth: u64) -> Option<u64> {
+    if depth >= 64 { return .None }
+    let index = hw_atlas_resolve(types, id) ?? { return .None }
+    match types[index].shape {
+        .Number { bytes, .. } | .Truth { bytes } | .Pointer { bytes, .. } |
+            .Structure { bytes, .. } | .Choice { bytes, .. } => .Some(bytes),
+        .Letter => .Some(1),
+        .Array { of, count } => {
+            let bytes = hw_atlas_shape_bytes(types, of, depth + 1) ?? { return .None }
+            if bytes == 0 || count > 0xffffffffffffffffu64 / bytes { return .None }
+            .Some(count * bytes)
+        },
+        _ => .None,
+    }
+}
+
+@derive(Copy) pub struct HwAtlasLocation {
+    address: u64,
+    bit: u64,
+    width: u64,
+    shape: u64,
+}
+
+/// Resolve dot-separated members and array indexes. Pointer values are keyed by the address storing the pointer.
+fn hw_atlas_walk(types: Vec<HwAtlasType>, root: HwAtlasLocation, path: str, pointers: Map<u64, u64>)
+    -> Option<HwAtlasLocation> {
+    let location = root
+    if path.is_empty() { return .Some(location) }
+    let steps = 0u64
+    for name in path.split(".") {
+        steps += 1
+        if name.is_empty() || steps > 1024 { return .None }
+        let id = hw_atlas_resolve(types, location.shape) ?? { return .None }
+        let shape = id
+        if types[id].shape is .Pointer { to, .. } {
+            if location.bit != 0 { return .None }
+            location.address = pointers.get(location.address) ?? { return .None }
+            if location.address == 0 { return .None }
+            shape = hw_atlas_resolve(types, to) ?? { return .None }
+        }
+        if types[shape].shape is .Structure { members, .. } {
+            let found = for member in members {
+                if member.name != name { continue }
+                if member.at > 0xffffffffffffffffu64 - location.bit { return .None }
+                let bits = location.bit + member.at
+                if location.address > 0xffffffffffffffffu64 - bits / 8 { return .None }
+                location = HwAtlasLocation { address: location.address + bits / 8,
+                    bit: bits % 8, width: member.bits, shape: member.shape }
+                break true
+            } else { false }
+            if !found { return .None }
+        } else if types[shape].shape is .Array { of, count } {
+            if location.bit != 0 { return .None }
+            let index = hw_atlas_number(name) ?? { return .None }
+            let stride = hw_atlas_shape_bytes(types, of, 0) ?? { return .None }
+            if index >= count || stride == 0 || index > (0xffffffffffffffffu64 - location.address) / stride {
+                return .None
+            }
+            location = HwAtlasLocation { address: location.address + stride * index, bit: 0, width: 0, shape: of }
+        } else { return .None }
+    }
+    .Some(location)
+}
+
+test "Atlas masked edits preserve neighboring bits and detect stale writes" {
+    let pieces = [HwBitPiece { from: 12, width: 2, to: 0 }]
+    let plan = hw_atlas_plan([255, 15], pieces, 2) ?? { fail std.Malformed { at: 0 } }
+    assert plan.after[0] == 255 && plan.after[1] == 47 && plan.mask[1] == 48
+    let changed = hw_atlas_merge(plan, [0, 64], false) ?? { fail std.Malformed { at: 1 } }
+    assert changed[0] == 0 && changed[1] == 96
+    assert hw_atlas_merge(plan, [0, 32], false) is .None
+    let change = HwAtlasChange { id: 1, path: "flags.mode", edit: plan }
+    let restored = hw_atlas_replay(change, changed, true) ?? { fail std.Malformed { at: 3 } }
+    assert restored[0] == 0 && restored[1] == 64
+    assert change.mark_undone(2)
+    assert hw_atlas_replay(change, changed, true) is .None
+    assert hw_atlas_bits(changed, pieces) is .Some(2)
+    let parts = [HwAtlasPart { physical: 0x1ff0, length: 16 }, HwAtlasPart { physical: 0x9000, length: 16 }]
+    let window = hw_atlas_window(parts, 15, 3) ?? { fail std.Malformed { at: 2 } }
+    assert window[0].physical == 0x1fff && window[1].length == 2
+}
+
+test "Atlas symbols and typed pointer walks resolve offsets" {
+    let symbols = hw_atlas_symbols("1000 40 T tick\n2000 D ticks\n")
+    let (name, offset) = hw_atlas_symbol_at(symbols, 0x1018, 0) ?? { fail std.Malformed { at: 0 } }
+    assert name == "tick" && offset == 24
+    let lookup = Map.new<str, u64>()
+    lookup.insert("init-task", 0x1000)
+    assert hw_atlas_address("init-task + 0x10 - 8", lookup) is .Some(0x1008)
+    let types = Vec.new<HwAtlasType>()
+    types.push(HwAtlasType { name: "head", shape: .Pointer { to: 1, bytes: 8 } })
+    let members = Vec.new<HwAtlasMember>()
+    members.push(HwAtlasMember { name: "value", shape: 2, at: 12, bits: 2 })
+    types.push(HwAtlasType { name: "node", shape: .Structure { bytes: 2, members } })
+    let pointers = Map.new<u64, u64>()
+    pointers.insert(0x1000, 0x2000)
+    let root = HwAtlasLocation { address: 0x1000, bit: 0, width: 0, shape: 0 }
+    let field = hw_atlas_walk(types, root, "value", pointers) ?? { fail std.Malformed { at: 1 } }
+    assert field.address == 0x2001 && field.bit == 4 && field.width == 2
+    assert hw_atlas_btf([0], 8) is .None
+}
+
+test "Atlas ranges join neighboring pages with the same rights" {
+    let entries = Map.new<u64, u64>()
+    entries.insert(0x1000, 0x2007)
+    entries.insert(0x2000, 0x3007)
+    entries.insert(0x3000, 0x4007)
+    entries.insert(0x4000, 0x8007)
+    entries.insert(0x4008, 0xa007)
+    let scheme = hw_x86_scheme(0x80000000, 0x1000, 0, 0xc00) ?? { fail std.Malformed { at: 0 } }
+    let (ranges, truncated) = hw_atlas_page_ranges(scheme, entries, 0, 0x2fff, 1)
+    assert !truncated && ranges.len() == 1 && ranges[0].last == 0x1fff
+}
+
+test "Atlas decodes BTF integer and ELF32 symbol sections" {
+    let btf: [u8] = [
+        159, 235, 1, 0, 24, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 5, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0, 32, 0, 0, 1, 0, 105, 110, 116, 0,
+    ]
+    let types = hw_atlas_btf(btf, 8) ?? { fail std.Malformed { at: 0 } }
+    assert types.len() == 2 && types[1].name == "int"
+    assert types[1].shape is .Number { bytes: 4, signed: true }
+
+    let elf = Vec.filled<u8>(200, 0)
+    elf[0] = 127
+    elf[1] = 69
+    elf[2] = 76
+    elf[3] = 70
+    elf[4] = 1
+    elf[5] = 1
+    elf[32] = 52
+    elf[46] = 40
+    elf[48] = 3
+    elf[50] = 1
+    elf[108] = 172
+    elf[112] = 6
+    elf[132] = 1
+    elf[136] = 2
+    elf[148] = 184
+    elf[152] = 16
+    elf[156] = 1
+    elf[173] = 46
+    elf[174] = 66
+    elf[175] = 84
+    elf[176] = 70
+    elf[184] = 1
+    elf[189] = 16
+    elf[192] = 4
+    elf[196] = 2
+    elf[198] = 1
+    assert hw_atlas_elf_section(elf, ".BTF") is .Some((184, 200))
+    let symbols = hw_atlas_elf_symbols(elf) ?? { fail std.Malformed { at: 1 } }
+    assert symbols.len() == 1 && symbols[0].address == 0x1000 && symbols[0].name == ".BTF"
+}

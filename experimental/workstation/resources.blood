@@ -74,8 +74,82 @@ struct UsageJob {
     disks: Vec<emupilot.DiskChoice> = [],
 }
 
+priv fn firmware_offline_action(action: str) -> bool {
+    action == "set_variable" || action == "delete_variable" || action == "add_acpi_table" ||
+        action == "remove_acpi_table" || action == "set_config_file" || action == "remove_config_file" ||
+        action == "use_image" || action == "use_standard_image" || action == "set_identity" ||
+        action == "set_all_levels"
+}
+
+priv fn execute_mcp_tool(s: State, q: AgentRequest, sessions: Vec<Live>) -> str {
+    if !s.agents.enabled || q.generation != s.permissions_epoch || s.agents.decide(q.action, q.machine) == .Deny {
+        return tool_failure(q.rpc_id, "Permission was not granted.")
+    }
+    let found: Option<u64> = .None
+    for i in 0..s.machines.len() {
+        let m = s.machines[i]
+        if m.id == q.machine && m.path == q.path && m.name == q.name {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        return tool_failure(q.rpc_id, "The virtual machine is no longer available.")
+    }
+    let m = s.machines[idx]
+    let live_session = for session in sessions {
+        if session.vm.path == m.path { break true }
+    } else { false }
+    let norm_args = mcp_child(std.json.Cursor.new(q.args), "arguments")
+    if q.tool == "wait_for" {
+        let ev = norm_args.str_or("event", "") ?? ""
+        if ev == "powered_off" && !m.power.is_live() {
+            return mcp_complete(q.rpc_id, "\"content\":[{\"type\":\"text\",\"text\":\"The virtual machine is powered off.\"}],\"isError\":false")
+        }
+    }
+    if q.tool == "firmware" {
+        let op = norm_args.str_or("action", "") ?? ""
+        if firmware_offline_action(op) {
+            if m.power.is_live() {
+                return tool_failure(q.rpc_id, "Power off the virtual machine before changing its firmware.")
+            }
+            return tool_failure(q.rpc_id, "Tool 'firmware' ($op) is validated for '${m.name}', but offline firmware modification is not yet available in this experimental build.")
+        }
+        if !m.power.is_live() {
+            return tool_failure(q.rpc_id, "The virtual machine is not powered on. Start it with set_power.")
+        }
+        return tool_failure(q.rpc_id, "Tool 'firmware' ($op) is validated for '${m.name}', but live firmware inspection is not yet available in this experimental build.")
+    }
+    if !m.power.is_live() {
+        return tool_failure(q.rpc_id, "The virtual machine is not powered on. Start it with set_power.")
+    }
+    if q.action == .Hardware {
+        let op = norm_args.str_or("action", "") ?? ""
+        let needs_tcg = (q.tool == "processor" && op == "set_register") ||
+            (q.tool == "adjust" && op == "set") ||
+            (q.tool == "extract" && (op == "unpack" || op == "catch"))
+        if needs_tcg && !m.emulated {
+            return tool_failure(q.rpc_id, "This requires emulated processors (change_vm, emulate).")
+        }
+        let session_note = if live_session { "" } else { " (no active session)" }
+        return tool_failure(q.rpc_id, "Tool '${q.tool}' is validated for '${m.name}'$session_note, but live hardware inspection is not yet available in this experimental build.")
+    }
+    let needs_tools = q.tool == "read_screen" || q.tool == "act_on" || q.tool == "windows" || q.tool == "clipboard"
+    let needs_guest = q.tool == "run_command" || q.tool == "read_file" || q.tool == "write_file" ||
+        q.tool == "list_files" || q.tool == "copy_files"
+    if needs_tools && !m.tools_ready {
+        return tool_failure(q.rpc_id, "EmuPilot Tools is not running in '${m.name}'. Install EmuPilot Tools in the guest to use ${q.tool}.")
+    }
+    if needs_guest && !m.tools_ready && !m.agent_ready {
+        return tool_failure(q.rpc_id, "EmuPilot Tools is not running in '${m.name}'. Install EmuPilot Tools in the guest to use ${q.tool}.")
+    }
+    let session_note = if live_session { "" } else { " (no active session)" }
+    tool_failure(q.rpc_id, "Tool '${q.tool}' is validated for '${m.name}'$session_note, but live execution is not yet available in this experimental build.")
+}
+
 fn answer_resource(s: State, mut client: Conversation, reply: str, mut sessions: Vec<Live>, mut screen: ScreenJob, mut usage: UsageJob, now: u64, measured: bool = false) -> str needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
     let .Some(q) = client.approved.take() else { return reply.clone() }
+    if q.part == "tool" { return execute_mcp_tool(s, q, sessions) }
     let uri = std.json.encode(q.uri)
     let fields = ""
     let settings = q.part == "settings"

@@ -159,6 +159,50 @@ fn input_brief(args: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed
     text
 }
 
+priv fn call_mcp_tool(s: State, mut client: Conversation, id: str, name: str, action: emupilot.AgentAction, params: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    if !s.agents.enabled {
+        return tool_failure(id, "The user has turned off the use of virtual machines by agents, in the preferences of EmuPilot Workstation.")
+    }
+    let args_text = if params.opt_field("arguments")? is .Some(args) {
+        std.text.from_utf8_slice(args.raw()?)?
+    } else { "{}" }
+    let preview = match mcp_tools_dispatch_preview(name, args_text) {
+        .Ok(v) => v,
+        .Err(reason) => return tool_failure(id, reason),
+    }
+    let norm_args = mcp_child(std.json.Cursor.new(preview), "arguments")
+    if name == "background_command" {
+        if norm_args.opt_field("command")? is .Some(cmd_id) && !(cmd_id.kind()? is .Null) {
+            let num = cmd_id.as_u64() ?? 0
+            return tool_failure(id, "There is no command $num.")
+        }
+        let op = norm_args.str_or("action", "read") ?? "read"
+        if op != "read" { return tool_failure(id, "Say which `command`.") }
+        return mcp_complete(id, "\"content\":[{\"type\":\"text\",\"text\":\"No command was started yet.\"}],\"isError\":false")
+    }
+    let label = norm_args.opt_str("vm")? ?? ""
+    let index = match resolve_agent_vm(s, label) {
+        .Ok(i) => i,
+        .Err(reason) => return tool_failure(id, reason),
+    }
+    let m = s.machines[index]
+    let policy = s.agents.decide(action, m.id)
+    if policy == .Deny {
+        return tool_failure(id, "Permission was not granted.")
+    }
+    let q = AgentRequest {
+        ticket: 0, generation: s.permissions_epoch, caller: client.caller.clone(),
+        machine: m.id.clone(), name: m.name.clone(), path: m.path.clone(),
+        part: "tool", uri: "", rpc_id: id.clone(), until: 0,
+        action, tool: name.clone(), args: move preview,
+    }
+    if policy == .Ask {
+        client.question = .Some(move q)
+        return ""
+    }
+    answer_read(s, mut client, q, true)
+}
+
 fn mcp_dispatch(s: State, mut client: Conversation, line: [u8]) -> str fails { std.json.Bad, std.Malformed } {
     let root = std.json.Cursor.new(line)
     let check = root
@@ -217,7 +261,12 @@ fn mcp_dispatch(s: State, mut client: Conversation, line: [u8]) -> str fails { s
         "tools/call" => {
             let name = params.str_or("name", "") ?? ""
             if name == "get_vm" { return get_settings(s, mut client, id, params)? }
-            if name != "list_vms" { return mcp_error(id, -32602, "There is no tool '$name'.") }
+            if name != "list_vms" {
+                if mcp_tool_action(name) is .Some(action) {
+                    return call_mcp_tool(s, mut client, id, name, action, params)?
+                }
+                return mcp_error(id, -32602, "There is no tool '$name'.")
+            }
             let invalid = if s.agents.enabled { inventory_error(params)? } else { "" }
             let msg = if !invalid.is_empty() { invalid.clone() } else if s.agents.enabled { "{\"virtual_machines\":${mcp_inventory(s, false)}}" }
                 else { "The user has turned off the use of virtual machines by agents, in the preferences of EmuPilot Workstation." }
@@ -275,4 +324,85 @@ test "MCP readiness respects paused Tools, TCG, and the Windows guest agent exce
     assert json.field("commands")?.as_str()? == "ready (EmuPilot Tools)"
     assert json.field("emulated")?.as_bool()? && json.field("running")?.as_str()? == "Windows 11"
     assert summary.contains("192.168.2.2")
+}
+
+test "Live MCP tool routing enforces permissions, disabled access, and validation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = State {}
+        let id = "00000000000000000000000000000001"
+        s.machines.push(Machine { id, name: "Studio", path: "/one", status: "", guest: "alpine-arm64" })
+        let sessions = Vec.new<Live>()
+        defer sessions.drain_with { move live => live.close() }
+        let screen = ScreenJob {}
+        let usage = UsageJob {}
+
+        // tools/list must remain read-only inventory for check-window.py parity.
+        let list_reply = answer_agent(s, r#"{"id":1,"method":"tools/list"}"#)
+        assert list_reply.contains("\"list_vms\"") && list_reply.contains("\"get_vm\"") && !list_reply.contains("\"computer\"")
+
+        // Unknown tool still yields JSON-RPC -32602.
+        assert answer_agent(s, r#"{"id":2,"method":"tools/call","params":{"name":"no_such_tool"}}"#).contains("-32602")
+
+        // background_command without command succeeds immediately; with action!=read or unknown id fails as tool error.
+        let bg_ok = answer_agent(s, r#"{"id":3,"method":"tools/call","params":{"name":"background_command","arguments":{}}}"#)
+        assert bg_ok.contains("\"isError\":false") && bg_ok.contains("No command was started yet.")
+        let bg_bad_act = answer_agent(s, r#"{"id":4,"method":"tools/call","params":{"name":"background_command","arguments":{"action":"stop"}}}"#)
+        assert bg_bad_act.contains("\"isError\":true") && bg_bad_act.contains("Say which `command`.")
+        let bg_missing = answer_agent(s, r#"{"id":5,"method":"tools/call","params":{"name":"background_command","arguments":{"command":9}}}"#)
+        assert bg_missing.contains("\"isError\":true") && bg_missing.contains("There is no command 9.")
+
+        // Invalid tool arguments return tool error (isError: true) without prompting.
+        let c_bad = Conversation {}
+        let bad_args = mcp_dispatch(s, mut c_bad, r#"{"id":6,"method":"tools/call","params":{"name":"run_command","arguments":{"command":""}}}"#)?
+        assert c_bad.question.is_none() && bad_args.contains("\"isError\":true")
+
+        // Default Ask policy queues a permission question with the right AgentAction.
+        let c_ask = Conversation {}
+        let ask_op = mcp_dispatch(s, mut c_ask, r#"{"id":7,"method":"tools/call","params":{"name":"run_command","arguments":{"vm":"Studio","command":"uname -a"}}}"#)?
+        assert ask_op.is_empty()
+        let .Some(q_op) = c_ask.question.take() else { assert false; return }
+        assert q_op.part == "tool" && q_op.tool == "run_command" && q_op.action == .Operate
+        assert answer_read(s, mut c_ask, q_op, false).contains("Permission was not granted.")
+
+        // Hardware tool uses AgentAction.Hardware; Deny blocks even when Operate is Allow.
+        s.agents.operate = .Allow
+        s.agents.hardware = .Deny
+        let hw_deny = answer_agent(s, r#"{"id":8,"method":"tools/call","params":{"name":"explore","arguments":{"vm":"Studio"}}}"#)
+        assert hw_deny.contains("\"isError\":true") && hw_deny.contains("Permission was not granted.")
+
+        // Allow + powered off: wait_for powered_off succeeds; run_command reports powered off.
+        let c_wait = Conversation {}
+        let wait_reply = mcp_dispatch(s, mut c_wait, r#"{"id":9,"method":"tools/call","params":{"name":"wait_for","arguments":{"vm":"Studio","event":"powered_off"}}}"#)?
+        let wait_done = answer_resource(s, mut c_wait, wait_reply, mut sessions, mut screen, mut usage, 1)
+        assert wait_done.contains("\"isError\":false") && wait_done.contains("powered off")
+
+        let c_off = Conversation {}
+        let off_reply = mcp_dispatch(s, mut c_off, r#"{"id":10,"method":"tools/call","params":{"name":"run_command","arguments":{"vm":"Studio","command":"id"}}}"#)?
+        let off_done = answer_resource(s, mut c_off, off_reply, mut sessions, mut screen, mut usage, 1)
+        assert off_done.contains("\"isError\":true") && off_done.contains("not powered on")
+
+        // Running VM without EmuPilot Tools reports missing Tools; non-emulated hardware set_register reports TCG requirement.
+        s.machines[0].power = .Running
+        s.agents.hardware = .Allow
+        let c_tools = Conversation {}
+        let tools_reply = mcp_dispatch(s, mut c_tools, r#"{"id":11,"method":"tools/call","params":{"name":"read_screen","arguments":{"vm":"Studio"}}}"#)?
+        let tools_done = answer_resource(s, mut c_tools, tools_reply, mut sessions, mut screen, mut usage, 1)
+        assert tools_done.contains("\"isError\":true") && tools_done.contains("EmuPilot Tools is not running")
+
+        let c_tcg = Conversation {}
+        let tcg_reply = mcp_dispatch(s, mut c_tcg, r#"{"id":12,"method":"tools/call","params":{"name":"processor","arguments":{"vm":"Studio","action":"set_register","register":"rax","value":1}}}"#)?
+        let tcg_done = answer_resource(s, mut c_tcg, tcg_reply, mut sessions, mut screen, mut usage, 1)
+        assert tcg_done.contains("\"isError\":true") && tcg_done.contains("emulated processors")
+
+        // Firmware offline action on a running VM reports power-off requirement.
+        let c_fw = Conversation {}
+        let fw_reply = mcp_dispatch(s, mut c_fw, r#"{"id":13,"method":"tools/call","params":{"name":"firmware","arguments":{"vm":"Studio","action":"set_variable","name":"BootOrder"}}}"#)?
+        let fw_done = answer_resource(s, mut c_fw, fw_reply, mut sessions, mut screen, mut usage, 1)
+        assert fw_done.contains("\"isError\":true") && fw_done.contains("Power off the virtual machine")
+
+        // Disabled agent access rejects all tools.
+        s.agents.enabled = false
+        let disabled = answer_agent(s, r#"{"id":14,"method":"tools/call","params":{"name":"background_command","arguments":{}}}"#)
+        assert disabled.contains("\"isError\":true") && disabled.contains("turned off")
+    }
 }

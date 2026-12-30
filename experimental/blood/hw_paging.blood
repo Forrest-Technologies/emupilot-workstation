@@ -1,0 +1,539 @@
+namespace emupilot
+
+@derive(Copy) pub struct HwPageScheme {
+    root: u64,
+    bits: u64,
+    arm: bool,
+    wide: bool,
+    nx: bool,
+}
+
+@derive(Copy) pub struct HwPageRights {
+    write: bool,
+    user: bool,
+    execute: bool,
+}
+
+@derive(Copy) pub struct HwPageStep {
+    shift: u64,
+    at: u64,
+    entry: u64,
+    page: bool,
+}
+
+@derive(Copy) pub struct HwTranslation {
+    physical: u64,
+    left: u64,
+    rights: HwPageRights,
+}
+
+fn hw_x86_scheme(cr0: u64, cr3: u64, cr4: u64, efer: u64) -> Option<HwPageScheme> {
+    if cr0 & (1u64 << 31) == 0 || efer & (1u64 << 10) == 0 { return .None }
+    let bits = if cr4 & (1u64 << 12) == 0 { 48 } else { 57 }
+    .Some(HwPageScheme { root: cr3 & 0x000ffffffffff000, bits, arm: false, wide: false, nx: efer & 0x800 != 0 })
+}
+
+/// ARM64 translation with a 4 KiB granule, including the LPA2 address layout.
+fn hw_arm_scheme(ttbr: u64, bits: u64, wide: bool) -> Option<HwPageScheme> {
+    if bits < 13 || bits > 52 || (bits > 48 && !wide) { return .None }
+    let root = if wide { (ttbr & 0x0000ffffffffffc0) | ((ttbr >> 2 & 15) << 48) }
+        else { ttbr & 0x0000fffffffffffe }
+    .Some(HwPageScheme { root, bits, arm: true, wide, nx: true })
+}
+
+priv fn hw_page_frame(scheme: HwPageScheme, entry: u64) -> u64 {
+    if scheme.wide { return (entry & 0x0003fffffffff000) | ((entry >> 8 & 3) << 50) }
+    if scheme.arm { entry & 0x0000fffffffff000 } else { entry & 0x000ffffffffff000 }
+}
+
+/// Entries are keyed by physical address, with each value decoded from eight little-endian bytes.
+fn hw_page_walk(scheme: HwPageScheme, address: u64, entries: Map<u64, u64>) -> Vec<HwPageStep> {
+    let steps = Vec.new<HwPageStep>()
+    if scheme.bits < 13 || scheme.bits > 57 { return steps }
+    if !scheme.arm {
+        let high = address >> (scheme.bits - 1)
+        if high != 0 && high != (0xffffffffffffffffu64 >> (scheme.bits - 1)) { return steps }
+    }
+    let shift = 12 + ((scheme.bits - 13) / 9) * 9
+    let bits = scheme.bits - shift
+    let table = scheme.root
+    while true {
+        let index = (address >> shift) & ((1u64 << bits) - 1)
+        let at = table + index * 8
+        let entry = entries.get(at) ?? { break }
+        let present = entry & 1 != 0
+        let page = present && if scheme.arm {
+            if shift == 12 { entry & 2 != 0 } else { shift <= 30 && entry & 2 == 0 }
+        } else {
+            shift == 12 || (shift <= 30 && entry & 128 != 0)
+        }
+        steps.push(HwPageStep { at, shift, entry, page })
+        if page || !present || shift == 12 { break }
+        if scheme.arm && entry & 2 == 0 { break }
+        if !scheme.arm && shift > 30 && entry & 128 != 0 { break }
+        table = hw_page_frame(scheme, entry)
+        shift -= 9
+        bits = 9
+    }
+    steps
+}
+
+fn hw_translate(scheme: HwPageScheme, address: u64, entries: Map<u64, u64>) -> Option<HwTranslation> {
+    let rights = HwPageRights { write: true, user: true, execute: true }
+    for step in hw_page_walk(scheme, address, entries) {
+        let e = step.entry
+        if scheme.arm {
+            rights.write = rights.write && e & (1u64 << (if step.page { 7 } else { 62 })) == 0
+            rights.user = rights.user && (if step.page { e & 64 != 0 } else { e & (1u64 << 61) == 0 })
+            let xn = if !step.page { 59 } else if e & 64 != 0 { 54 } else { 53 }
+            rights.execute = rights.execute && e & (1u64 << xn) == 0
+        } else {
+            rights.write = rights.write && e & 2 != 0
+            rights.user = rights.user && e & 4 != 0
+            rights.execute = rights.execute && (!scheme.nx || e >> 63 == 0)
+        }
+        if step.page {
+            let size = 1u64 << step.shift
+            let inside = address & (size - 1)
+            let physical = (hw_page_frame(scheme, e) & ~(size - 1)) + inside
+            return .Some(HwTranslation { physical, left: size - inside, rights })
+        }
+    }
+    .None
+}
+
+/// The next table suggested by a candidate ARM64 top page. Check the returned address against the RAM map.
+fn hw_arm_top(page: [u8], address: u64) -> Option<u64> {
+    let at = (address >> 39 & 511) * 8
+    if page.len() < at + 8 { return .None }
+    let entry = std.bytes.load_u64_le(page, at)
+    if entry & 3 != 3 { return .None }
+    .Some(entry & 0x0000fffffffff000)
+}
+
+pub struct HwAcpiTable {
+    signature: str,
+    revision: u8,
+    oem: str,
+    content: Vec<u8>,
+}
+
+priv fn hw_acpi_signature(bytes: [u8]) -> bool {
+    for c in bytes {
+        if !(c >= 65 && c <= 90) && !(c >= 48 && c <= 57) { return false }
+    }
+    true
+}
+
+/// QEMU's ACPI blob may have padding and may precede firmware checksum fixups.
+fn hw_acpi_tables(bytes: [u8]) -> Vec<HwAcpiTable> {
+    let tables = Vec.new<HwAcpiTable>()
+    let at = 0u64
+    while bytes.len() - at >= 36 {
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        if size < 36 || !hw_acpi_signature(bytes[at..at + 4]) { at += 1; continue }
+        if size > bytes.len() - at { break }
+        let signature = std.text.from_utf8_lossy(bytes[at..at + 4])
+        let vendor = std.text.from_utf8_lossy(bytes[at + 10..at + 16]).trim()
+        let product = std.text.from_utf8_lossy(bytes[at + 16..at + 24]).trim()
+        let oem = "$vendor $product".trim()
+        let content = Vec.new<u8>()
+        for b in bytes[at..at + size] { content.push(b) }
+        tables.push(HwAcpiTable { signature, revision: bytes[at + 8], oem, content })
+        at += size
+    }
+    tables
+}
+
+fn hw_acpi_checksum(table: [u8]) -> bool {
+    if table.len() < 36 || std.bytes.load_u32_le(table, 4).to_u64() != table.len() { return false }
+    let sum = 0u64
+    for b in table { sum = (sum + b.to_u64()) & 255 }
+    sum == 0
+}
+
+fn hw_acpi_xsdt_addresses(table: [u8]) -> Option<Vec<u64>> {
+    if !hw_acpi_checksum(table) || (table.len() - 36) % 8 != 0 ||
+        std.text.from_utf8_lossy(table[0..4]) != "XSDT" { return .None }
+    let addresses = Vec.new<u64>()
+    let at = 36u64
+    while at < table.len() {
+        addresses.push(std.bytes.load_u64_le(table, at))
+        at += 8
+    }
+    .Some(addresses)
+}
+
+pub struct HwSmbiosEntry {
+    kind: u8,
+    handle: u16,
+    formatted: Vec<u8>,
+    strings: Vec<str>,
+}
+
+/// SMBIOS structure stream, including the string sets after each formatted area.
+fn hw_smbios_entries(bytes: [u8]) -> Option<Vec<HwSmbiosEntry>> {
+    let entries = Vec.new<HwSmbiosEntry>()
+    let at = 0u64
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { return .None }
+        let length = bytes[at + 1].to_u64()
+        if length < 4 || length > bytes.len() - at { return .None }
+        let end = at + length
+        let scan = end
+        let start = end
+        let strings = Vec.new<str>()
+        while bytes.len() - scan >= 2 {
+            if bytes[scan] == 0 {
+                if scan > start { strings.push(std.text.from_utf8_lossy(bytes[start..scan])) }
+                if bytes[scan + 1] == 0 { break }
+                start = scan + 1
+            }
+            scan += 1
+        }
+        if bytes.len() - scan < 2 { return .None }
+        let kind = bytes[at]
+        let formatted = Vec.new<u8>()
+        for b in bytes[at..end] { formatted.push(b) }
+        entries.push(HwSmbiosEntry { kind, handle: std.bytes.load_u16_le(bytes, at + 2), formatted, strings })
+        if kind == 127 { break }
+        at = scan + 2
+    }
+    .Some(entries)
+}
+
+pub struct HwFirmwareVariable {
+    name: str,
+    vendor: (u64, u64),
+    attributes: u32,
+    data: Vec<u8>,
+    proof: Vec<u8>,
+}
+
+priv fn hw_firmware_name(bytes: [u8]) -> str {
+    let text = Vec.new<u8>()
+    let at = 0u64
+    while bytes.len() - at >= 2 {
+        let cp = std.bytes.load_u16_le(bytes, at).to_u64()
+        at += 2
+        if cp == 0 { break }
+        let scalar = cp
+        if cp >= 0xd800 && cp <= 0xdfff {
+            scalar = 0xfffd
+            if cp < 0xdc00 && bytes.len() - at >= 2 {
+                let low = std.bytes.load_u16_le(bytes, at).to_u64()
+                if low >= 0xdc00 && low <= 0xdfff {
+                    scalar = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00
+                    at += 2
+                }
+            }
+        }
+        if scalar < 128 {
+            text.push(scalar.to_u8())
+        } else {
+            if scalar >= 0x10000 {
+                text.push((0xf0 | (scalar >> 18)).to_u8())
+                text.push((0x80 | (scalar >> 12 & 63)).to_u8())
+            } else if scalar >= 0x800 {
+                text.push((0xe0 | (scalar >> 12)).to_u8())
+            }
+            if scalar >= 0x800 { text.push((0x80 | (scalar >> 6 & 63)).to_u8()) }
+            else { text.push((0xc0 | (scalar >> 6)).to_u8()) }
+            text.push((0x80 | (scalar & 63)).to_u8())
+        }
+    }
+    std.text.from_utf8_lossy(text)
+}
+
+/// EDK II variables in a flash volume. Vendor IDs are kept in EFI's little-endian byte layout.
+fn hw_firmware_variables(chip: [u8]) -> Option<Vec<HwFirmwareVariable>> {
+    if chip.len() < 50 || std.text.from_utf8_lossy(chip[40..44]) != "_FVH" { return .None }
+    let header = std.bytes.load_u16_le(chip, 48).to_u64()
+    if header + 28 > chip.len() { return .None }
+    let first = std.bytes.load_u64_le(chip, header)
+    let second = std.bytes.load_u64_le(chip, header + 8)
+    let auth = first == 0x439a947baaf32c78 && second == 0x9277c34e142e80a1
+    if !auth && !(first == 0x41643275ddcf3616 && second == 0x7dfe7f7085feb698) { return .None }
+    let size = std.bytes.load_u32_le(chip, header + 16).to_u64()
+    if size < 28 || size > chip.len() - header { return .None }
+    let end = header + size
+    let span = if auth { 60 } else { 32 }
+    let found = Vec.new<HwFirmwareVariable>()
+    let at = header + 28
+    while at <= end && end - at >= span {
+        if std.bytes.load_u16_le(chip, at) != 0x55aa { break }
+        let tail = at + span - 24
+        let names = std.bytes.load_u32_le(chip, tail).to_u64()
+        let length = std.bytes.load_u32_le(chip, tail + 4).to_u64()
+        let name_at = at + span
+        if names > end - name_at || length > end - name_at - names { break }
+        let data_at = name_at + names
+        let after = data_at + length
+        let state = chip[at + 2]
+        if state == 0x3f || state == 0x3e {
+            let name = hw_firmware_name(chip[name_at..data_at])
+            let vendor = (std.bytes.load_u64_le(chip, tail + 8), std.bytes.load_u64_le(chip, tail + 16))
+            let data = Vec.new<u8>()
+            for b in chip[data_at..after] { data.push(b) }
+            let proof = Vec.new<u8>()
+            if auth { for b in chip[at + 8..at + 36] { proof.push(b) } }
+            let v = HwFirmwareVariable { name, vendor, attributes: std.bytes.load_u32_le(chip, at + 4), data, proof }
+            let i = 0u64
+            while i < found.len() {
+                if found[i].name == v.name && found[i].vendor.0 == v.vendor.0 && found[i].vendor.1 == v.vendor.1 { break }
+                i += 1
+            }
+            if i == found.len() { found.push(v) }
+            else if state == 0x3f { found[i] = v }
+        }
+        at = (after + 3) & ~3u64
+    }
+    .Some(found)
+}
+
+@derive(Copy) pub enum HwProbeBus { Memory, Port }
+
+/// Formats one QTest bus access. A missing value is a read.
+fn hw_probe_access(bus: HwProbeBus, address: u64, width: u64, value: Option<u64>) -> Option<str> {
+    let port = match bus { .Port => true, .Memory => false }
+    if port && (address > 65535 || width == 8) { return .None }
+    let suffix = match width { 1 => "b", 2 => "w", 4 => "l", 8 => "q", _ => { return .None } }
+    let at = std.text.fmt_hex_u64(address, 0)
+    if value is .Some(v) {
+        let verb = if port { "out" } else { "write" }
+        return .Some("$verb${suffix} 0x$at 0x${std.text.fmt_hex_u64(v, 0)}\n")
+    }
+    let verb = if port { "in" } else { "read" }
+    .Some("$verb${suffix} 0x$at\n")
+}
+
+/// QTest transfers are at most 48 KiB per command. A caller advances by the chunk length.
+fn hw_probe_memory(address: u64, length: u64, write: Option<[u8]>) -> Option<str> {
+    if length == 0 || length > 49152 || address > 0xffffffffffffffffu64 - (length - 1) { return .None }
+    let at = std.text.fmt_hex_u64(address, 0)
+    let size = std.text.fmt_hex_u64(length, 0)
+    if write is .Some(bytes) {
+        if bytes.len() != length { return .None }
+        return .Some("b64write 0x$at 0x$size ${std.text.from_utf8_lossy(encode(bytes))}\n")
+    }
+    .Some("b64read 0x$at 0x$size\n")
+}
+
+/// QEMU requires the caller to verify that the device line exists before issuing the command.
+fn hw_probe_irq(device: str, line: u32, high: bool) -> Option<str> {
+    if device.is_empty() { return .None }
+    for i in 0..device.len() {
+        if device.byte(i) <= 32 || device.byte(i) == 127 { return .None }
+    }
+    let signal: u64 = if high { 1 } else { 0 }
+    .Some("set_irq_in $device unnamed-gpio-in $line $signal\n")
+}
+
+pub enum HwProbeReply {
+    Irq,
+    Ok { payload: str },
+    Refused { message: str },
+}
+
+fn hw_probe_reply(line: str) -> HwProbeReply {
+    let trimmed = line.trim()
+    let end = std.text.find_byte_in(trimmed, 0, trimmed.len(), 32)
+    let word = trimmed[0..end].clone()
+    let rest = if end == trimmed.len() { "" } else { trimmed[end + 1..trimmed.len()].clone() }
+    match word {
+        "IRQ" => .Irq,
+        "OK" => .Ok { payload: rest },
+        _ => .Refused { message: rest },
+    }
+}
+
+pub linear struct HwProbe {
+    fd: std.os.Fd,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+fn HwProbe.close(move probe: HwProbe) needs { std.sys.Net } {
+    let HwProbe { fd, .. } = move probe
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reuse an existing QTest channel or attach one to the VM over QMP.
+fn hw_probe_open(mut vm: Vm, path: str) -> HwProbe needs { std.sys.Unix, std.sys.Net }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let connected = try std.sys.Unix.connect(path)
+    let fd = match move connected {
+        .Ok(fd) => move fd,
+        .Err(_) => {
+            let quoted = std.json.encode(path.replace("\\", "/"))
+            let backend = "{\"type\":\"socket\",\"data\":{\"addr\":{\"type\":\"unix\",\"data\":{\"path\":$quoted}},\"server\":true,\"wait\":false}}"
+            let _ = vm.execute("chardev-add", "{\"id\":\"probe\",\"backend\":$backend}")?
+            let _ = try { vm.execute("object-add", "{\"qom-type\":\"qtest\",\"id\":\"probe\",\"chardev\":\"probe\",\"log\":\"none\"}")? } catch {
+                err => {
+                    let _ = vm.execute("chardev-remove", "{\"id\":\"probe\"}")?
+                    fail err
+                },
+            }
+            std.sys.Unix.connect(path)?
+        },
+    }
+    let probe = HwProbe { fd: move fd }
+    errdefer probe.close()
+    std.sys.Net.set_nonblocking(probe.fd, true)?
+    move probe
+}
+
+priv fn hw_probe_retry(error: std.sys.IoError) -> bool {
+    match error.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn hw_probe_deadline(start: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() - start >= 10000000000 {
+        fail std.sys.IoError { kind: .TimedOut, path: "QTest" }
+    }
+}
+
+/// Execute one formatted command over the bus. Keep bytes belonging to subsequent replies.
+fn HwProbe.ask(mut probe: HwProbe, command: str) -> HwProbeReply needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    if !command.ends_with("\n") || command.len() > 65600 { fail std.Malformed { at: command.len() } }
+    let message = std.bytes.Bytes.new()
+    message.push_str(command)
+    let start = std.sys.Clock.now()
+    let sent = 0u64
+    while sent < message.len() {
+        hw_probe_deadline(start)?
+        let n = try { std.sys.Net.send_from(probe.fd, message, sent)? } catch {
+            err => {
+                if !hw_probe_retry(err) { fail err }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            },
+        }
+        if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "QTest" } }
+        sent += n
+    }
+    let scanned = 0u64
+    while true {
+        hw_probe_deadline(start)?
+        let end = std.bytes.find_byte(probe.pending, scanned, probe.pending.len(), 10)
+        if end < probe.pending.len() {
+            let line = std.text.from_utf8_lossy(probe.pending.view_of()[0..end])
+            probe.pending.consume(end + 1)
+            scanned = 0
+            let reply = hw_probe_reply(line)
+            if reply is .Irq { continue }
+            return reply
+        }
+        scanned = probe.pending.len()
+        if scanned >= 65600 { fail std.Malformed { at: scanned } }
+        let count = try { std.sys.Net.recv_upto(probe.fd, mut probe.pending, 65600 - scanned)? } catch {
+            err => {
+                if !hw_probe_retry(err) { fail err }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            },
+        }
+        if count == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "QTest" } }
+    }
+    fail std.Malformed { at: scanned }
+}
+
+fn hw_probe_number(reply: HwProbeReply) -> Option<u64> {
+    if reply is .Ok { payload } {
+        let digits = payload.trim()
+        if digits.starts_with("0x") { return hex_u64(digits[2..digits.len()]) }
+        return hex_u64(digits)
+    }
+    .None
+}
+
+fn hw_probe_bytes(reply: HwProbeReply, length: u64) -> Option<Vec<u8>> {
+    if reply is .Ok { payload } {
+        let data = decode(std.bytes.of_str(payload.trim())) ?? { return .None }
+        if data.len() == length { return .Some(data) }
+    }
+    .None
+}
+
+test "Hardware paging translates x86 large pages and ARM64 leaves" {
+    let memory = Map.new<u64, u64>()
+    memory.insert(0x1000, 0x2007)
+    memory.insert(0x2000, 0x3007)
+    memory.insert(0x3000, 0x800085)
+    let pc = (hw_x86_scheme(0x80000000, 0x1000, 0, 0xc00) ?? { fail std.Malformed { at: 0 } })
+    let large = (hw_translate(pc, 0x789, memory) ?? { fail std.Malformed { at: 0 } })
+    assert large.physical == 0x800789 && large.left == 0x1ff877
+    assert !large.rights.write && large.rights.user
+    assert hw_translate(pc, 0x800000000000, memory) is .None
+    memory.insert(0x1000, 0x2003)
+    memory.insert(0x2000, 0x3003)
+    memory.insert(0x3000, 0x4003)
+    memory.insert(0x4000, 0x90743)
+    let arm = (hw_arm_scheme(0x1000, 48, false) ?? { fail std.Malformed { at: 0 } })
+    let small = (hw_translate(arm, 0x789, memory) ?? { fail std.Malformed { at: 0 } })
+    assert small.physical == 0x90789 && small.left == 0x877
+}
+
+test "Hardware firmware and QTest reject truncated input" {
+    assert hw_firmware_name([65, 0, 61, 216, 0, 222, 0, 0]) == "A😀"
+    assert hw_firmware_variables([0, 0]) is .None
+    assert hw_acpi_tables([0, 0]).len() == 0
+    assert hw_smbios_entries([1, 4, 0, 0, 0]) is .None
+    let smbios = (hw_smbios_entries([1, 4, 0, 0, 65, 0, 0]) ?? { fail std.Malformed { at: 0 } })
+    assert smbios[0].strings[0] == "A"
+    assert (hw_probe_access(.Port, 0x3f8, 1, .Some(65)) ?? { fail std.Malformed { at: 0 } }) == "outb 0x3f8 0x41\n"
+    assert hw_probe_access(.Port, 0, 8, .None) is .None
+    assert (hw_probe_memory(0x1000, 1, .Some([65])) ?? { fail std.Malformed { at: 0 } }) == "b64write 0x1000 0x1 QQ==\n"
+    assert hw_probe_reply("IRQ raise 1\r\n") is .Irq
+    assert hw_probe_irq("/machine/pic", 4, true) is .Some("set_irq_in /machine/pic unnamed-gpio-in 4 1\n")
+    assert hw_probe_irq("device\nreset", 4, false) is .None
+    assert hw_probe_number(hw_probe_reply("OK 0x123")) is .Some(0x123)
+    let memory = hw_probe_bytes(hw_probe_reply("OK QQ=="), 1) ?? { fail std.Malformed { at: 0 } }
+    assert memory[0] == 65
+    assert hw_probe_bytes(hw_probe_reply("OK QQ=="), 2) is .None
+    assert hw_arm_top([0, 0, 0], 0) is .None
+    assert hw_acpi_xsdt_addresses([0, 0]) is .None
+}
+
+test "Hardware firmware decodes UEFI flash records and checks ACPI roots" {
+    let flash = Vec.filled<u8>(128, 0)
+    flash[40] = 95
+    flash[41] = 70
+    flash[42] = 86
+    flash[43] = 72
+    flash[48] = 52
+    let guid: [u8] = [22, 54, 207, 221, 117, 50, 100, 65, 152, 182, 254, 133, 112, 127, 254, 125]
+    for i in 0..guid.len() { flash[52 + i] = guid[i] }
+    flash[68] = 76
+    flash[80] = 170
+    flash[81] = 85
+    flash[82] = 63
+    flash[84] = 7
+    flash[88] = 4
+    flash[92] = 1
+    flash[112] = 88
+    flash[116] = 42
+    let variables = hw_firmware_variables(flash) ?? { fail std.Malformed { at: 0 } }
+    assert variables.len() == 1 && variables[0].name == "X"
+    assert variables[0].attributes == 7 && variables[0].data[0] == 42
+
+    let acpi = Vec.filled<u8>(44, 0)
+    acpi[0] = 88
+    acpi[1] = 83
+    acpi[2] = 68
+    acpi[3] = 84
+    acpi[4] = 44
+    acpi[8] = 1
+    acpi[9] = 110
+    acpi[37] = 34
+    let tables = hw_acpi_tables(acpi)
+    assert tables.len() == 1 && tables[0].signature == "XSDT"
+    let pointers = hw_acpi_xsdt_addresses(acpi) ?? { fail std.Malformed { at: 1 } }
+    assert pointers.len() == 1 && pointers[0] == 0x2200
+    acpi[9] = 0
+    assert hw_acpi_xsdt_addresses(acpi) is .None
+}

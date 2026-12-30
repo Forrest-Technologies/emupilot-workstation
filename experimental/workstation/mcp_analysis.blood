@@ -1,0 +1,365 @@
+namespace workstation
+
+// ---------- normalizers: atlas (explore, adjust, teach) & extract ----------
+
+fn explore_action_enum_ok(s: str) -> bool { enum_list_ok(s, ["look", "find", "mark", "compare", "changes"]) }
+fn adjust_action_enum_ok(s: str) -> bool { enum_list_ok(s, ["preview", "set", "undo"]) }
+fn teach_action_enum_ok(s: str) -> bool { enum_list_ok(s, ["symbols", "structures", "types", "linux", "list", "forget"]) }
+fn extract_action_enum_ok(s: str) -> bool { enum_list_ok(s, ["programs", "unpack", "identify", "save", "catch", "areas", "functions"]) }
+fn extract_form_enum_ok(s: str) -> bool { enum_list_ok(s, ["program", "unpacked", "raw", "dump", "hex", "c", "rust", "python", "base64", "strings", "code"]) }
+
+fn norm_explore(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json = "null"
+    let action = "look"
+    let path_json = "null"
+    let text_json = "null"
+    let name = "mark"
+    let paths_json = "[]"
+    let touch = false
+    let limit: u32 = 60
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key = f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { vm_json = "null" } else { vm_json = std.json.encode(jstr(f.value)?) }
+            },
+            "action" => {
+                let s = jstr(f.value)?
+                if !explore_action_enum_ok(s) { return .Err(wrong(tool, "action", "action", f.value)) }
+                action = s
+            },
+            "path" => { path_json = loose_norm(f.value) },
+            "text" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { text_json = "null" } else { text_json = std.json.encode(jstr(f.value)?) }
+            },
+            "name" => { name = jstr(f.value)? },
+            "paths" => { paths_json = str_array_norm(f.value, tool, "paths")? },
+            "touch" => { touch = jbool(f.value)? },
+            "limit" => { limit = jint_u32(f.value)? },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    let args_json = "{\"vm\":$vm_json,\"action\":${std.json.encode(action)},\"path\":$path_json,\"text\":$text_json,\"name\":${std.json.encode(name)},\"paths\":$paths_json,\"touch\":$touch,\"limit\":$limit}"
+    .Ok(ok_preview(tool, args_json))
+}
+
+priv fn norm_wanted(v: std.json.Cursor, tool: str) -> Result<str, str> {
+    let k = v.kind() ?? { return .Err(wrong(tool, "changes", "object", v)) }
+    if k != .Object { return .Err(wrong(tool, "changes", "object", v)) }
+    let path = ""
+    let has_path = false
+    let value_json = "null"
+    let iter = v
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key = f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "path" => { path = jstr(f.value)?; has_path = true },
+            "value" => { value_json = loose_norm(f.value) },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_path { return .Err(missing(tool, "path")) }
+    .Ok("{\"path\":${std.json.encode(path)},\"value\":$value_json}")
+}
+
+fn norm_adjust(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json = "null"
+    let action = ""
+    let has_action = false
+    let changes_arr = Vec.new<str>()
+    let why_json = "null"
+    let id_json = "null"
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key = f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { vm_json = "null" } else { vm_json = std.json.encode(jstr(f.value)?) }
+            },
+            "action" => {
+                let s = jstr(f.value)?
+                if !adjust_action_enum_ok(s) { return .Err(wrong(tool, "action", "action", f.value)) }
+                action = s
+                has_action = true
+            },
+            "changes" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { changes_arr.clear() }
+                else if k != .Array { return .Err(wrong(tool, "changes", "[change, ...]", f.value)) }
+                else {
+                    let it = f.value
+                    while (try it.next_elem()) is .Ok(.Some(e)) {
+                        let item = match norm_wanted(e, tool) { .Ok(v) => v, .Err(err) => return .Err(err) }
+                        changes_arr.push(item)
+                    }
+                }
+            },
+            "why" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { why_json = "null" } else { why_json = std.json.encode(jstr(f.value)?) }
+            },
+            "id" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { id_json = "null" } else { id_json = "${jint_u32(f.value)?}" }
+            },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_action { return .Err(missing(tool, "action")) }
+    let changes_json = "[${std.text.join(changes_arr, ",")}]"
+    let args_json = "{\"vm\":$vm_json,\"action\":${std.json.encode(action)},\"changes\":$changes_json,\"why\":$why_json,\"id\":$id_json}"
+    .Ok(ok_preview(tool, args_json))
+}
+
+fn norm_teach(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json = "null"
+    let action = ""
+    let has_action = false
+    let file_json = "null"
+    let text_json = "null"
+    let name_json = "null"
+    let slide_json = "null"
+    let anchor_json = "null"
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key = f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { vm_json = "null" } else { vm_json = std.json.encode(jstr(f.value)?) }
+            },
+            "action" => {
+                let s = jstr(f.value)?
+                if !teach_action_enum_ok(s) { return .Err(wrong(tool, "action", "action", f.value)) }
+                action = s
+                has_action = true
+            },
+            "file" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { file_json = "null" } else { file_json = std.json.encode(jstr(f.value)?) }
+            },
+            "text" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { text_json = "null" } else { text_json = std.json.encode(jstr(f.value)?) }
+            },
+            "name" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { name_json = "null" } else { name_json = std.json.encode(jstr(f.value)?) }
+            },
+            "slide" => { slide_json = loose_norm(f.value) },
+            "anchor" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { anchor_json = "null" } else { anchor_json = std.json.encode(jstr(f.value)?) }
+            },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_action { return .Err(missing(tool, "action")) }
+    let args_json = "{\"vm\":$vm_json,\"action\":${std.json.encode(action)},\"file\":$file_json,\"text\":$text_json,\"name\":$name_json,\"slide\":$slide_json,\"anchor\":$anchor_json}"
+    .Ok(ok_preview(tool, args_json))
+}
+
+fn norm_extract(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let vm_json = "null"
+    let action = ""
+    let has_action = false
+    let program_json = "null"
+    let address_json = "null"
+    let length_json = "null"
+    let physical = false
+    let cpu: u32 = 0
+    let module_json = "null"
+    let containing_json = "null"
+    let form_json = "null"
+    let entry_json = "null"
+    let name_json = "null"
+    let timeout_seconds: u32 = 60
+    let iter = args
+    while (try iter.next_field()) is .Ok(.Some(f)) {
+        let key = f.key_str() ?? { return .Err("The input is not right: invalid JSON.") }
+        match key {
+            "vm" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { vm_json = "null" } else { vm_json = std.json.encode(jstr(f.value)?) }
+            },
+            "action" => {
+                let s = jstr(f.value)?
+                if !extract_action_enum_ok(s) { return .Err(wrong(tool, "action", "action", f.value)) }
+                action = s
+                has_action = true
+            },
+            "program" => { program_json = loose_norm(f.value) },
+            "address" => { address_json = loose_norm(f.value) },
+            "length" => { length_json = loose_norm(f.value) },
+            "physical" => { physical = jbool(f.value)? },
+            "cpu" => { cpu = jint_u32(f.value)? },
+            "module" => { module_json = loose_norm(f.value) },
+            "containing" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { containing_json = "null" } else { containing_json = std.json.encode(jstr(f.value)?) }
+            },
+            "as" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { form_json = "null" }
+                else {
+                    let s = jstr(f.value)?
+                    if !extract_form_enum_ok(s) { return .Err(wrong(tool, "as", "form", f.value)) }
+                    form_json = std.json.encode(s)
+                }
+            },
+            "form" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { form_json = "null" }
+                else {
+                    let s = jstr(f.value)?
+                    if !extract_form_enum_ok(s) { return .Err(wrong(tool, "form", "form", f.value)) }
+                    form_json = std.json.encode(s)
+                }
+            },
+            "entry" => { entry_json = loose_norm(f.value) },
+            "name" => {
+                let k = f.value.kind() ?? { return .Err("value") }
+                if k == .Null { name_json = "null" } else { name_json = std.json.encode(jstr(f.value)?) }
+            },
+            "timeout_seconds" => { timeout_seconds = jint_u32(f.value)? },
+            _ => return .Err(unknown(tool, key)),
+        }
+    }
+    if !has_action { return .Err(missing(tool, "action")) }
+    let args_json = "{\"vm\":$vm_json,\"action\":${std.json.encode(action)},\"program\":$program_json,\"address\":$address_json,\"length\":$length_json,\"physical\":$physical,\"cpu\":$cpu,\"module\":$module_json,\"containing\":$containing_json,\"as\":$form_json,\"entry\":$entry_json,\"name\":$name_json,\"timeout_seconds\":$timeout_seconds}"
+    .Ok(ok_preview(tool, args_json))
+}
+
+// ---------- sources (matching crates/mcp/src/tools/sources.rs) ----------
+
+pub fn source_name_of(link: str) -> str {
+    let end = link.len()
+    for i in 0..link.len() {
+        let b = link.byte(i)
+        if b == 63 || b == 35 { end = i; break }
+    }
+    while end > 0 && link.byte(end - 1) == 47 { end -= 1 }
+    let start = end
+    while start > 0 && link.byte(start - 1) != 47 { start -= 1 }
+    let last = link[start..end].clone()
+    if last.ends_with(".xz") { last = last[0..last.len() - 3].clone() }
+    else if last.ends_with(".gz") { last = last[0..last.len() - 3].clone() }
+    else if last.ends_with(".zst") { last = last[0..last.len() - 4].clone() }
+    let clean = ""
+    let idx: u64 = 0
+    while idx < last.len() {
+        let c = std.text.scalar_at(last, idx)
+        idx += std.text.scalar_len(last.byte(idx))
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            c == 46 || c == 45 || c == 95
+        std.text.push_scalar(mut clean, if ok { c } else { 95 })
+    }
+    let trim: u64 = 0
+    while trim < clean.len() && clean.byte(trim) == 46 { trim += 1 }
+    let trimmed = clean[trim..clean.len()].clone()
+    if trimmed.is_empty() { return "image" }
+    if trimmed.len() > 80 { return trimmed[trimmed.len() - 80..trimmed.len()].clone() }
+    trimmed
+}
+
+pub fn source_check_html(bytes: [u8]) -> Result<bool, str> {
+    let limit = std.num.min(bytes.len(), 512)
+    let text = std.text.from_utf8_lossy(bytes[0..limit]).trim_start()
+    let folded = ""
+    let i: u64 = 0
+    while i < text.len() && folded.len() < 16 {
+        let c = std.text.scalar_at(text, i)
+        i += std.text.scalar_len(text.byte(i))
+        std.text.push_scalar(mut folded, if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    if folded.starts_with("<!doctype") || folded.starts_with("<html") {
+        return .Err("The link leads to a web page and not to a file. Find the link that the page has for the download.")
+    }
+    .Ok(true)
+}
+
+pub fn source_validate(text: str) -> Result<str, str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Err("Source path or link is empty.") }
+    if trimmed.starts_with("http://") {
+        return .Err("Only https links are used, because anybody on the way could change what comes over http.")
+    }
+    if trimmed.starts_with("https://") {
+        for i in 0..trimmed.len() {
+            let b = trimmed.byte(i)
+            if b <= 32 || b == 127 { return .Err("This is no link: $trimmed") }
+        }
+        let name = source_name_of(trimmed)
+        return .Ok("{\"kind\":\"https\",\"url\":${std.json.encode(trimmed)},\"name\":${std.json.encode(name)}}")
+    }
+    .Ok("{\"kind\":\"file\",\"path\":${std.json.encode(trimmed)}}")
+}
+
+// ---------- tests ----------
+
+test "explore validates defaults, loose path, and enum" {
+    let v = match mcp_tools_dispatch_preview("explore", "{}") { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert v.contains("\"action\":\"look\"") && v.contains("\"name\":\"mark\"") && v.contains("\"limit\":60")
+    let v2 = match mcp_tools_dispatch_preview("explore", r#"{"action":"find","path":4096,"text":"page fault","paths":["cpu0/cr4"],"touch":true,"limit":10}"#) {
+        .Ok(s) => s, .Err(_) => { assert false; return }
+    }
+    assert v2.contains("\"path\":\"4096\"") && v2.contains("\"touch\":true") && v2.contains("\"limit\":10")
+    assert mcp_tools_dispatch_preview("explore", r#"{"action":"bad"}"#).is_err()
+    assert mcp_tools_dispatch_preview("explore", r#"{"extra":1}"#).is_err()
+}
+
+test "adjust validates required action, changes array, and wanted fields" {
+    assert mcp_tools_dispatch_preview("adjust", "{}").is_err()
+    assert mcp_tools_dispatch_preview("adjust", r#"{"action":"bad"}"#).is_err()
+    assert mcp_tools_dispatch_preview("adjust", r#"{"action":"set","changes":[{"value":1}]}"#).is_err()
+    assert mcp_tools_dispatch_preview("adjust", r#"{"action":"set","changes":[{"path":"cpu0/cr4","extra":1}]}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("adjust", r#"{"action":"set","changes":[{"path":"cpu0/pages/0x1000/writable","value":"on"}],"why":"test"}"#) {
+        .Ok(s) => s, .Err(_) => { assert false; return }
+    }
+    assert v.contains("\"action\":\"set\"") && v.contains("\"why\":\"test\"")
+    let u = match mcp_tools_dispatch_preview("adjust", r#"{"action":"undo","id":3}"#) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert u.contains("\"id\":3")
+}
+
+test "teach validates required action and loose slide" {
+    assert mcp_tools_dispatch_preview("teach", "{}").is_err()
+    assert mcp_tools_dispatch_preview("teach", r#"{"action":"unknown"}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("teach", r#"{"action":"symbols","file":"/tmp/vmlinux","slide":4096,"anchor":"_start=0x100000"}"#) {
+        .Ok(s) => s, .Err(_) => { assert false; return }
+    }
+    assert v.contains("\"slide\":\"4096\"") && v.contains("\"anchor\":\"_start=0x100000\"")
+}
+
+test "extract validates action, loose addresses, and form enum" {
+    assert mcp_tools_dispatch_preview("extract", "{}").is_err()
+    assert mcp_tools_dispatch_preview("extract", r#"{"action":"save","as":"bad"}"#).is_err()
+    let v = match mcp_tools_dispatch_preview("extract", r#"{"action":"save","program":42,"address":"0x140000000","as":"program","timeout_seconds":120}"#) {
+        .Ok(s) => s, .Err(_) => { assert false; return }
+    }
+    assert v.contains("\"program\":\"42\"") && v.contains("\"as\":\"program\"") && v.contains("\"timeout_seconds\":120")
+}
+
+test "sources name_of, html check, and url validation match Rust" {
+    assert source_name_of("https://x.org/a/FreeBSD-15.0.qcow2.xz?a=b/c") == "FreeBSD-15.0.qcow2"
+    assert source_name_of("https://x.org/a%20b/..%2Fetc/") == "_2Fetc"
+    assert source_name_of("https://x.org") == "x.org"
+    assert source_name_of("https:///") == "https_"
+    let long = "https://x/"
+    for _ in 0..500 { long.push("a") }
+    assert source_name_of(long).len() == 80
+    assert source_check_html("  <!DOCTYPE html><html>").is_err()
+    assert source_check_html("\n<HTML>").is_err()
+    let magic: Vec<u8> = [81, 70, 73, 251]
+    assert source_check_html(magic.view_of()).is_ok()
+    assert source_validate("http://example.com/a.iso").is_err()
+    assert source_validate("https://example.com/has space.iso").is_err()
+    assert source_validate("   ").is_err()
+    let ok_url = match source_validate("https://x.org/disk.qcow2.zst") { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert ok_url.contains("\"kind\":\"https\"") && ok_url.contains("\"name\":\"disk.qcow2\"")
+    let ok_file = match source_validate("/tmp/disk.raw") { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert ok_file.contains("\"kind\":\"file\"")
+}

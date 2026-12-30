@@ -1,0 +1,229 @@
+namespace emupilot
+
+pub struct HwTraceEvent {
+    name: str,
+    enabled: bool,
+}
+
+fn hw_trace_events(reply: str) -> Vec<HwTraceEvent> fails { std.json.Bad } {
+    let events = Vec.new<HwTraceEvent>()
+    let cursor = std.json.Cursor.new(reply)
+    while cursor.next_elem()? is .Some(item) {
+        let state = item.field("state")?.as_str()?
+        if state != "unavailable" {
+            let name = item.field("name")?.as_str()?.clone()
+            events.push(HwTraceEvent { name, enabled: state == "enabled" })
+        }
+    }
+    events
+}
+
+pub struct HwTraceCommand {
+    command: str,
+    arguments: str,
+}
+
+pub struct HwCapturePlan {
+    start: Vec<HwTraceCommand>,
+    stop: Vec<HwTraceCommand>,
+}
+
+priv fn hw_trace_monitor(line: str) -> HwTraceCommand {
+    HwTraceCommand { command: "human-monitor-command", arguments: "{\"command-line\":${std.json.encode(line)}}" }
+}
+
+priv fn hw_trace_file(path: str) -> Option<str> {
+    if path.is_empty() || path.contains("\"") || path.contains("\n") || path.contains("\r") || path.contains("\0") {
+        return .None
+    }
+    .Some(path.replace("\\", "/"))
+}
+
+/// Build the QMP start/cleanup pair for an event log or a log redirected to a tap.
+fn hw_event_capture(path: str, windows: bool, patterns: Vec<str>, items: Vec<str>) -> Option<HwCapturePlan> {
+    if patterns.len() == 0 && items.len() == 0 { return .None }
+    let available = ["guest_errors", "unimp", "invalid_mem", "mmu", "int", "cpu_reset",
+        "in_asm", "exec", "nochain", "cpu", "pcall"]
+    for item in items {
+        let known = for option in available {
+            if item == option { break true }
+        } else { false }
+        if !known { return .None }
+    }
+    let file = hw_trace_file(path) ?? { return .None }
+    let start = Vec.new<HwTraceCommand>()
+    let stop = Vec.new<HwTraceCommand>()
+    start.push(hw_trace_monitor("logfile \"$file\""))
+    if items.len() > 0 { start.push(hw_trace_monitor("log ${std.text.join(items, ",")}")) }
+    for pattern in patterns {
+        if pattern.len() <= 2 { return .None }
+        let name = std.json.encode(pattern)
+        start.push(HwTraceCommand { command: "trace-event-set-state",
+            arguments: "{\"name\":$name,\"enable\":true,\"ignore-unavailable\":true}" })
+        stop.push(HwTraceCommand { command: "trace-event-set-state",
+            arguments: "{\"name\":$name,\"enable\":false,\"ignore-unavailable\":true}" })
+    }
+    let nowhere = if windows { "NUL" } else { "/dev/null" }
+    stop.push(hw_trace_monitor("log none"))
+    stop.push(hw_trace_monitor("logfile \"$nowhere\""))
+    .Some(HwCapturePlan { start, stop })
+}
+
+fn hw_packet_capture(path: str, nic: str) -> Option<HwCapturePlan> {
+    let file = hw_trace_file(path) ?? { return .None }
+    if nic.is_empty() { return .None }
+    let start = Vec.new<HwTraceCommand>()
+    let stop = Vec.new<HwTraceCommand>()
+    start.push(HwTraceCommand { command: "object-add",
+        arguments: "{\"qom-type\":\"filter-dump\",\"id\":\"packets\",\"netdev\":${std.json.encode(nic)},\"file\":${std.json.encode(file)}}" })
+    stop.push(HwTraceCommand { command: "object-del", arguments: "{\"id\":\"packets\"}" })
+    .Some(HwCapturePlan { start, stop })
+}
+
+fn hw_capture_full(bytes: u64) -> bool { bytes > 536870912 }
+
+/// The caller owns pipe reads. Keep the incomplete final line for the next read.
+fn hw_tap_lines(bytes: [u8]) -> (Vec<str>, u64) {
+    let lines = Vec.new<str>()
+    let start = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] == 10 {
+            let end = if i > start && bytes[i - 1] == 13 { i - 1 } else { i }
+            lines.push(std.text.from_utf8_lossy(bytes[start..end]))
+            start = i + 1
+        }
+    }
+    (lines, start)
+}
+
+fn hw_x86_code_width(efer: u64, cs_flags: u64) -> u64 {
+    if efer & 0x400 != 0 && cs_flags & 0x200000 != 0 { 64 }
+    else if cs_flags & 0x400000 != 0 { 32 }
+    else { 16 }
+}
+
+priv fn hw_tail_register(name: str, register: u64) -> str {
+    if register == 31 { name.clone() } else { "$name, x$register" }
+}
+
+priv fn hw_tlbi(op1: u64, m: u64, op2: u64, register: u64) -> Option<str> {
+    let (range, who) = match m {
+        1 => (false, "os"), 2 => (true, "is"), 3 => (false, "is"),
+        5 => (true, "os"), 6 => (true, ""), 7 => (false, ""),
+        _ => { return .None },
+    }
+    let level: u64 = match op1 { 0 => 1, 4 => 2, 6 => 3, _ => { return .None } }
+    let what = match op2 {
+        0 => {
+            if range { return .None }
+            if level == 1 { "vmalle1" } else { "alle$level" }
+        },
+        1 => "vae$level",
+        2 => { if level != 1 || range { return .None }; "aside1" },
+        3 => { if level != 1 { return .None }; "vaae1" },
+        4 => { if level != 2 || range { return .None }; "alle1" },
+        5 => "vale$level",
+        6 => { if level != 2 || range { return .None }; "vmalls12e1" },
+        7 => { if level != 1 { return .None }; "vaale1" },
+        _ => { return .None },
+    }
+    let prefix = if range { "r" } else { "" }
+    .Some(hw_tail_register("tlbi $prefix${what}$who", register))
+}
+
+priv fn hw_arm_maintenance(word: u64) -> Option<str> {
+    if word & 0xfff80000 != 0xd5080000 { return .None }
+    let op1 = word >> 16 & 7
+    let n = word >> 12 & 15
+    let m = word >> 8 & 15
+    let op2 = word >> 5 & 7
+    let register = word & 31
+    if n == 8 { return hw_tlbi(op1, m, op2, register) }
+    if n != 7 { return .None }
+    let name = match (op1, m, op2) {
+        (0, 1, 0) => "ic ialluis", (0, 5, 0) => "ic iallu", (3, 5, 1) => "ic ivau",
+        (0, 6, 1) => "dc ivac", (0, 6, 2) => "dc isw", (0, 10, 2) => "dc csw",
+        (0, 14, 2) => "dc cisw", (3, 4, 1) => "dc zva", (3, 10, 1) => "dc cvac",
+        (3, 11, 1) => "dc cvau", (3, 12, 1) => "dc cvap", (3, 14, 1) => "dc civac",
+        (0, 8, 0) => "at s1e1r", (0, 8, 1) => "at s1e1w", (0, 8, 2) => "at s1e0r",
+        (0, 8, 3) => "at s1e0w", (4, 8, 0) => "at s1e2r", (4, 8, 1) => "at s1e2w",
+        (4, 8, 4) => "at s12e1r", (4, 8, 5) => "at s12e1w",
+        _ => { return .None },
+    }
+    .Some(hw_tail_register(name, register))
+}
+
+pub struct HwInstructionWord {
+    text: str,
+    target: Option<u64>,
+}
+
+fn hw_wrapping_add(a: u64, b: u64) -> u64 {
+    let high = 0xffffffffffffffffu64
+    if b <= high - a { a + b } else { b - (high - a) - 1 }
+}
+
+/// Fixed-width ARM64 system and direct branch instructions. Unknown words retain their machine encoding.
+fn hw_arm_instruction(address: u64, word: u32) -> HwInstructionWord {
+    let value = word.to_u64()
+    if hw_arm_maintenance(value) is .Some(text) { return HwInstructionWord { text, target: .None } }
+    if value & 0x7c000000 == 0x14000000 {
+        let offset = (value & 0x3ffffff) << 2
+        let delta = if offset & 0x8000000 == 0 { offset } else { offset | 0xfffffffff0000000 }
+        let target = hw_wrapping_add(address, delta)
+        let name = if value >> 31 == 0 { "b" } else { "bl" }
+        return HwInstructionWord { text: "$name 0x${std.text.fmt_hex_u64(target, 0)}", target: .Some(target) }
+    }
+    let text = match value {
+        0xd503201f => "nop",
+        0xd65f03c0 => "ret",
+        _ => ".inst 0x${std.text.fmt_hex_u64(value, 8)}",
+    }
+    HwInstructionWord { text, target: .None }
+}
+
+fn hw_instruction_line(address: u64, bytes: [u8], arm: bool, text: str, symbol: Option<str>) -> str {
+    let encoded = ""
+    if arm && bytes.len() == 4 {
+        encoded.push(std.text.fmt_hex_u64(std.bytes.load_u32_le(bytes, 0).to_u64(), 8))
+    } else {
+        for i in 0..bytes.len() {
+            if i > 0 { encoded.push(" ") }
+            encoded.push(std.text.fmt_hex_u64(bytes[i].to_u64(), 2))
+        }
+        while encoded.len() < 23 { encoded.push(" ") }
+    }
+    let space = std.text.find_byte_in(text, 0, text.len(), 32)
+    let mnemonic = text[0..space].clone()
+    let line = "0x${std.text.fmt_hex_u64(address, 0)}:  $encoded  $mnemonic"
+    if space < text.len() {
+        let length = mnemonic.len()
+        while length < 8 { line.push(" "); length += 1 }
+        line.push(" ")
+        line.push(text[space + 1..text.len()])
+    }
+    if symbol is .Some(name) { line.push("  <$name>") }
+    line
+}
+
+test "Trace plans stop events and taps preserve incomplete lines" {
+    let events = hw_trace_events("[{\"name\":\"seen\",\"state\":\"enabled\"},{\"name\":\"skip\",\"state\":\"unavailable\"}]")?
+    assert events.len() == 1 && events[0].enabled
+    let patterns = Vec.new<str>()
+    patterns.push("pci_*")
+    let plan = (hw_event_capture("event.log", false, patterns, Vec.new<str>()) ?? { fail std.Malformed { at: 0 } })
+    assert plan.start.len() == 2 && plan.stop.len() == 3
+    assert (hw_packet_capture("net.pcap", "nic0") ?? { fail std.Malformed { at: 0 } }).start[0].command == "object-add"
+    assert !hw_capture_full(536870912) && hw_capture_full(536870913)
+    let (lines, consumed) = hw_tap_lines([97, 13, 10, 98, 10, 99])
+    assert lines.len() == 2 && lines[0] == "a" && lines[1] == "b" && consumed == 5
+}
+
+test "Code listings retain ARM bytes and use absolute branch targets" {
+    let branch = hw_arm_instruction(0x1000, 0x17ffffff)
+    assert (branch.target ?? { fail std.Malformed { at: 0 } }) == 0xffc && branch.text == "b 0xffc"
+    assert hw_arm_instruction(0, 0xd508871f).text == "tlbi vmalle1"
+    assert hw_x86_code_width(0x400, 0x200000) == 64
+    assert hw_instruction_line(0x1000, [255, 255, 255, 23], true, branch.text, .Some("target"))
+        == "0x1000:  17ffffff  b        0xffc  <target>"
+}
