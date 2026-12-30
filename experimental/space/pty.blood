@@ -1,0 +1,90 @@
+namespace space
+
+// Terminal size, helper command argv construction, and killed exit code rules.
+// Mirrors crates/space/src/pty.rs (Linux /dev/ptmx, ioctl, setsid, termios hooks stay OS-side).
+
+pub const PTY_KILLED_CODE: i32 = 137
+
+@derive(Copy, Eq)
+pub struct PtySize {
+    rows: u16 = 24,
+    columns: u16 = 80,
+}
+
+pub struct PtyStart {
+    helper: str = "",
+    shelf: str = "",
+    space_name: str = "",
+    user: Option<str> = .None,
+    folder: Option<str> = .None,
+    words: Vec<str> = [],
+}
+
+pub fn pty_build_argv(start: PtyStart, terminal: bool) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push(start.helper.clone())
+    args.push("--shelf")
+    args.push(start.shelf.clone())
+    args.push("run")
+    if terminal {
+        args.push("--terminal")
+    }
+    args.push("--linger")
+    if start.user is .Some(u) {
+        args.push("--user")
+        args.push(u.clone())
+    }
+    if start.folder is .Some(f) {
+        args.push("--folder")
+        args.push(f.clone())
+    }
+    args.push(start.space_name.clone())
+    args.push("--")
+    let i: u64 = 0
+    while i < start.words.len() {
+        args.push(start.words[i].clone())
+        i += 1
+    }
+    args
+}
+
+pub fn pty_exit_status(report: str, killed: bool) -> i32 {
+    let trimmed = report.trim()
+    if !trimmed.is_empty() {
+        let ok = true
+        let acc: u64 = 0
+        let i: u64 = 0
+        while i < trimmed.len() {
+            let b = trimmed.byte(i)
+            if b >= 48u8 && b <= 57u8 && acc <= 100_000_000 {
+                acc = acc * 10 + (b - 48u8).to_u64()
+            } else {
+                ok = false
+                break
+            }
+            i += 1
+        }
+        if ok {
+            return acc.to_i32()
+        }
+    }
+    if killed { PTY_KILLED_CODE } else { 125 }
+}
+
+test "pty argv and exit status match space/pty.rs" {
+    let s = PtyStart {
+        helper: "/usr/bin/emupilot-space",
+        shelf: "/data/spaces",
+        space_name: "alpine",
+        user: .Some("dev"),
+        folder: .Some("/work"),
+        words: ["sh", "-l"],
+    }
+    let argv = pty_build_argv(s, true)
+    assert argv.len() == 14 && argv[4] == "--terminal" && argv[6] == "--user" && argv[7] == "dev" && argv[12] == "sh"
+    assert pty_exit_status("0\n", false) == 0
+    assert pty_exit_status("", true) == PTY_KILLED_CODE
+    assert pty_exit_status("", false) == 125
+    let sz = PtySize { rows: 40, columns: 120 }
+    assert sz.rows == 40 && sz.columns == 120
+}

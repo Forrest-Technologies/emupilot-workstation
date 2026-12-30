@@ -1,4 +1,46 @@
 namespace tools
 
-// Portable mirror of crates/tools/src/service.rs. Windows-only integration (registry, COM, Win32,
-// console, services) is stubbed for macOS/Linux; portable logic tests live in the other modules.
+// Windows service lifecycle state machine and session-change handling.
+// Mirrors crates/tools/src/service.rs (Win32 SCM/WTSQueryUserToken/CreateProcessAsUserW stay OS-side).
+
+pub const SERVICE_NAME: str = "EmuPilotTools"
+pub const SERVICE_DISPLAY_NAME: str = "EmuPilot Guest Tools"
+
+@derive(Copy, Eq)
+pub enum ServiceState {
+    Stopped,
+    StartPending,
+    Running,
+    StopPending,
+}
+
+@derive(Copy, Eq)
+pub enum ServiceControl {
+    Start,
+    Stop,
+    Shutdown,
+    SessionLogon,
+    SessionLogoff,
+}
+
+pub fn service_transition(state: ServiceState, control: ServiceControl) -> ServiceState {
+    match control {
+        .Start => .Running,
+        .Stop | .Shutdown => .StopPending,
+        .SessionLogon | .SessionLogoff => state,
+    }
+}
+
+pub fn service_spawn_helper(state: ServiceState, active_session: Option<u32>) -> bool {
+    state == .Running && active_session.is_some()
+}
+
+test "service state transitions match tools/service.rs" {
+    assert SERVICE_NAME == "EmuPilotTools" && SERVICE_DISPLAY_NAME == "EmuPilot Guest Tools"
+    assert service_transition(.StartPending, .Start) == .Running
+    assert service_transition(.Running, .Stop) == .StopPending
+    assert service_transition(.Running, .SessionLogon) == .Running
+    assert service_spawn_helper(.Running, .Some(1))
+    assert !service_spawn_helper(.StopPending, .Some(1))
+    assert !service_spawn_helper(.Running, .None)
+}

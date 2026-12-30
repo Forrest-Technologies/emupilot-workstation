@@ -1,0 +1,56 @@
+namespace space
+
+// `on phone` MCP CLI helper: tool short-name matching, help detection, boolean parsing, and socket path.
+// Mirrors crates/space/src/phone.rs (UnixStream transport stays OS-side).
+
+pub const PHONE_PROTOCOL_VERSION: str = "2026-07-28"
+pub const PHONE_CLIENT_NAME: str = "on phone"
+
+pub fn phone_socket_path(shelf_dir: str) -> str {
+    "$shelf_dir/.phone"
+}
+
+pub fn phone_short_name(tool_name: str) -> str {
+    if tool_name.starts_with("phone_") {
+        return tool_name[6..tool_name.len()].clone()
+    }
+    tool_name.clone()
+}
+
+pub fn phone_wants_help(word: str) -> bool {
+    word == "-h" || word == "--help" || word == "help"
+}
+
+pub fn phone_parse_bool(text: str) -> Option<bool> {
+    match text.lower() {
+        "on" | "yes" | "true" | "1" => .Some(true),
+        "off" | "no" | "false" | "0" => .Some(false),
+        _ => .None,
+    }
+}
+
+pub fn phone_normalize_arg(word: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < word.len() {
+        if word.byte(i) == 45u8 {
+            out = "${out}_"
+        } else {
+            out = "$out${word[i..i + 1]}"
+        }
+        i += 1
+    }
+    out
+}
+
+test "phone CLI rules match space/phone.rs" {
+    assert phone_socket_path("/data/spaces") == "/data/spaces/.phone"
+    assert phone_short_name("phone_see") == "see"
+    assert phone_short_name("list_vms") == "list_vms"
+    assert phone_wants_help("--help") && phone_wants_help("-h") && phone_wants_help("help") && !phone_wants_help("see")
+    assert phone_parse_bool("ON") == .Some(true) && phone_parse_bool("yes") == .Some(true)
+    assert phone_parse_bool("off") == .Some(false) && phone_parse_bool("0") == .Some(false)
+    assert phone_parse_bool("maybe").is_none()
+    assert phone_normalize_arg("take-photo") == "take_photo"
+    assert PHONE_PROTOCOL_VERSION == "2026-07-28" && PHONE_CLIENT_NAME == "on phone"
+}

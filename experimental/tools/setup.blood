@@ -1,4 +1,28 @@
 namespace tools
 
-// Portable mirror of crates/tools/src/setup.rs. Windows-only integration (registry, COM, Win32,
-// console, services) is stubbed for macOS/Linux; portable logic tests live in the other modules.
+// Guest Tools installer/uninstaller CLI mode parsing.
+// Mirrors crates/tools/src/setup.rs (Win32 OpenSCManagerW/CreateServiceW/DeleteService stay OS-side).
+
+@derive(Copy, Eq)
+pub enum SetupMode {
+    Run,
+    Install,
+    Uninstall,
+    Session,
+}
+
+pub fn setup_parse_arg(arg: str) -> SetupMode {
+    match arg {
+        "--install" | "install" => .Install,
+        "--uninstall" | "uninstall" => .Uninstall,
+        "--session" | "session" => .Session,
+        _ => .Run,
+    }
+}
+
+test "setup CLI parsing matches tools/setup.rs" {
+    assert setup_parse_arg("--install") == .Install
+    assert setup_parse_arg("uninstall") == .Uninstall
+    assert setup_parse_arg("--session") == .Session
+    assert setup_parse_arg("") == .Run
+}

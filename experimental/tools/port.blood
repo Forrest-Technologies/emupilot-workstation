@@ -1,4 +1,31 @@
 namespace tools
 
-// Portable mirror of crates/tools/src/port.rs. Windows-only integration (registry, COM, Win32,
-// console, services) is stubbed for macOS/Linux; portable logic tests live in the other modules.
+// Virtio-serial port frame header bounds and reconnect backoff rules.
+// Mirrors crates/tools/src/port.rs (Win32 SetupDi/CreateFileW/OVERLAPPED I/O stays OS-side).
+
+pub const PORT_NAME: str = "org.emupilot.tools.0"
+pub const PORT_MAX_FRAME: u32 = 33_554_432
+pub const PORT_MIN_BACKOFF_MS: u64 = 250
+pub const PORT_MAX_BACKOFF_MS: u64 = 5000
+
+pub fn port_frame_valid(length: u32) -> bool {
+    length > 0 && length <= PORT_MAX_FRAME
+}
+
+pub fn port_next_backoff(current_ms: u64) -> u64 {
+    if current_ms < PORT_MIN_BACKOFF_MS {
+        return PORT_MIN_BACKOFF_MS
+    }
+    let doubled = current_ms * 2
+    if doubled > PORT_MAX_BACKOFF_MS { PORT_MAX_BACKOFF_MS } else { doubled }
+}
+
+test "port frame bounds and backoff match tools/port.rs" {
+    assert PORT_NAME == "org.emupilot.tools.0"
+    assert !port_frame_valid(0)
+    assert port_frame_valid(1024)
+    assert !port_frame_valid(PORT_MAX_FRAME + 1)
+    assert port_next_backoff(0) == 250
+    assert port_next_backoff(250) == 500
+    assert port_next_backoff(4000) == 5000
+}

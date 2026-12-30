@@ -1,4 +1,76 @@
 namespace tools
 
-// Portable mirror of crates/tools/src/controls.rs. Windows-only integration (registry, COM, Win32,
-// console, services) is stubbed for macOS/Linux; portable logic tests live in the other modules.
+// UI Automation control roles, container filtering, visibility, and text shortening.
+// Mirrors crates/tools/src/controls.rs (Win32 IUIAutomation COM calls stay OS-side).
+
+pub const CONTROLS_KEPT: u64 = 4
+pub const CONTROLS_LONGEST_TEXT: u64 = 2000
+pub const CONTROLS_PATIENCE_MS: u32 = 15000
+
+pub fn role_of(kind: u64) -> str {
+    match kind {
+        0 => "button", 1 => "calendar", 2 => "check box", 3 => "combo box", 4 => "edit",
+        5 => "link", 6 => "image", 7 => "list item", 8 => "list", 9 => "menu",
+        10 => "menu bar", 11 => "menu item", 12 => "progress bar", 13 => "radio button",
+        14 => "scroll bar", 15 => "slider", 16 => "spinner", 17 => "status bar",
+        18 => "tabs", 19 => "tab", 20 => "text", 21 => "tool bar", 22 => "tooltip",
+        23 => "tree", 24 => "tree item", 25 => "custom", 26 => "group", 27 => "thumb",
+        28 => "data grid", 29 => "data item", 30 => "document", 31 => "split button",
+        32 => "window", 33 => "pane", 34 => "header", 35 => "header item", 36 => "table",
+        37 => "title bar", 38 => "separator", 39 => "semantic zoom", 40 => "app bar",
+        _ => "custom",
+    }
+}
+
+pub fn is_container(role: str) -> bool {
+    match role {
+        "custom" | "group" | "pane" | "window" | "image" | "header" | "title bar" | "semantic zoom" | "app bar" | "tool bar" => true,
+        _ => false,
+    }
+}
+
+pub fn shorten_control_text(text: str) -> str {
+    let t = text.trim()
+    if t.len() <= CONTROLS_LONGEST_TEXT {
+        return t.clone()
+    }
+    "${t[0..CONTROLS_LONGEST_TEXT]}..."
+}
+
+pub fn in_sight(offscreen: bool, w: i32, h: i32) -> bool {
+    !offscreen && w > 0 && h > 0
+}
+
+pub fn skip_role(role: str) -> bool {
+    role == "scroll bar" || role == "thumb" || role == "separator"
+}
+
+pub struct ControlNode {
+    role: str = "",
+    name: str = "",
+    value: str = "",
+    parent: str = "",
+}
+
+pub fn telling(node: ControlNode) -> bool {
+    if is_container(node.role) {
+        return !node.name.is_empty() || !node.value.is_empty()
+    }
+    if node.role == "text" {
+        return !node.name.is_empty() && node.name != node.parent
+    }
+    true
+}
+
+test "controls roles, visibility, and telling match tools/controls.rs" {
+    assert role_of(0) == "button" && role_of(40) == "app bar" && role_of(100) == "custom"
+    assert is_container("pane") && !is_container("button")
+    assert skip_role("thumb") && !skip_role("button")
+    assert in_sight(false, 10, 10) && !in_sight(true, 10, 10) && !in_sight(false, 0, 10)
+    assert !telling(ControlNode { role: "pane" })
+    assert telling(ControlNode { role: "pane", name: "Main" })
+    assert !telling(ControlNode { role: "text", name: "OK", parent: "OK" })
+    assert telling(ControlNode { role: "text", name: "OK", parent: "Dialog" })
+    assert shorten_control_text("  hello  ") == "hello"
+    assert CONTROLS_KEPT == 4 && CONTROLS_PATIENCE_MS == 15000
+}

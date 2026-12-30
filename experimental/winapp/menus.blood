@@ -51,6 +51,19 @@ pub enum Icon {
     Close,
     RestoreDown,
     Minimize,
+    App,
+    Home,
+    Agent,
+    Memory,
+    Usb,
+    Sound,
+    Display,
+    Serial,
+    Computer,
+    SharedFolder,
+    Snapshot,
+    YouAreHere,
+    File,
 }
 
 // emupilot_core::prefs::Stretch. `Actual` is Stretch::None (one guest pixel per screen pixel) and

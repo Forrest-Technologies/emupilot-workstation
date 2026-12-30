@@ -1,0 +1,75 @@
+namespace space
+
+// Low-level Linux/Android sys constants, pointer untagging (TBI), storage headroom check, and xattr owner parsing.
+// Mirrors crates/space/src/sys.rs (Linux syscalls, ioctls, and process_vm_readv/writev stay OS-side).
+
+pub const SYS_AT_EACCESS: i32 = 0x200
+pub const SYS_TIOCSPTLCK: u32 = 0x4004_5431
+pub const SYS_TIOCGPTN: u32 = 0x8004_5430
+pub const SYS_TIOCGSID: u32 = 0x5429
+pub const SYS_LEAST_FREE_BYTES: u64 = 209_715_200
+pub const SYS_OWNER_XATTR: str = "user.emupilot.owner"
+
+pub fn sys_unmark_addr(address: u64) -> u64 {
+    address & 0x00FF_FFFF_FFFF_FFFFu64
+}
+
+pub fn sys_has_room(available: u64, needed: u64) -> bool {
+    if available < SYS_LEAST_FREE_BYTES {
+        return false
+    }
+    available - SYS_LEAST_FREE_BYTES >= needed
+}
+
+priv fn parse_dec_u32(s: str) -> Option<u32> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48u8).to_u64()
+        if acc > 4_294_967_295u64 {
+            return .None
+        }
+        i += 1
+    }
+    .Some(acc.to_u32())
+}
+
+pub fn sys_parse_owner(text: str) -> Option<(u32, u32)> {
+    let trimmed = text.trim()
+    let colon: Option<u64> = .None
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte(i) == 58u8 {
+            colon = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(pos) = colon else { return .None }
+    let .Some(uid) = parse_dec_u32(trimmed[0..pos]) else { return .None }
+    let .Some(gid) = parse_dec_u32(trimmed[pos + 1..trimmed.len()]) else { return .None }
+    .Some((uid, gid))
+}
+
+pub fn sys_format_owner(uid: u32, gid: u32) -> str {
+    "$uid:$gid"
+}
+
+test "sys untagging, room headroom, and xattr owner parsing match space/sys.rs" {
+    assert sys_unmark_addr(0xB400_007F_1234_5678u64) == 0x0000_007F_1234_5678u64
+    assert !sys_has_room(SYS_LEAST_FREE_BYTES - 1, 0)
+    assert sys_has_room(SYS_LEAST_FREE_BYTES + 1024, 1024)
+    assert !sys_has_room(SYS_LEAST_FREE_BYTES + 1023, 1024)
+    assert sys_parse_owner("1000:1000") == .Some((1000, 1000))
+    assert sys_parse_owner("bad").is_none()
+    assert sys_format_owner(0, 0) == "0:0"
+    assert SYS_AT_EACCESS == 0x200 && SYS_TIOCSPTLCK == 0x4004_5431 && SYS_TIOCGPTN == 0x8004_5430 && SYS_TIOCGSID == 0x5429
+    assert SYS_OWNER_XATTR == "user.emupilot.owner"
+}

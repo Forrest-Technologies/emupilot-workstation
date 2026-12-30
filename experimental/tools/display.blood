@@ -1,4 +1,37 @@
 namespace tools
 
-// Portable mirror of crates/tools/src/display.rs. Windows-only integration (registry, COM, Win32,
-// console, services) is stubbed for macOS/Linux; portable logic tests live in the other modules.
+// Guest display resolution clamping, alignment, and mode selection.
+// Mirrors crates/tools/src/display.rs (Win32 EnumDisplaySettingsW/ChangeDisplaySettingsExW stay OS-side).
+
+pub const DISPLAY_MIN_WIDTH: u32 = 320
+pub const DISPLAY_MIN_HEIGHT: u32 = 240
+pub const DISPLAY_MAX_DIM: u32 = 16384
+
+@derive(Copy, Eq)
+pub struct DisplayMode {
+    width: u32 = 1280,
+    height: u32 = 720,
+    bits_per_pel: u32 = 32,
+}
+
+pub fn display_clamp_size(width: u32, height: u32) -> (u32, u32) {
+    let w = if width < DISPLAY_MIN_WIDTH { DISPLAY_MIN_WIDTH } else if width > DISPLAY_MAX_DIM { DISPLAY_MAX_DIM } else { width }
+    let h = if height < DISPLAY_MIN_HEIGHT { DISPLAY_MIN_HEIGHT } else if height > DISPLAY_MAX_DIM { DISPLAY_MAX_DIM } else { height }
+    ((w & 0xFFFF_FFFEu32), (h & 0xFFFF_FFFEu32))
+}
+
+pub fn display_mode_valid(mode: DisplayMode) -> bool {
+    mode.width >= DISPLAY_MIN_WIDTH
+        && mode.height >= DISPLAY_MIN_HEIGHT
+        && mode.width <= DISPLAY_MAX_DIM
+        && mode.height <= DISPLAY_MAX_DIM
+        && mode.bits_per_pel == 32
+}
+
+test "display mode clamping and validation match tools/display.rs" {
+    assert display_clamp_size(100, 100) == (320, 240)
+    assert display_clamp_size(1921, 1081) == (1920, 1080)
+    assert display_clamp_size(20000, 20000) == (16384, 16384)
+    assert display_mode_valid(DisplayMode { width: 1920, height: 1080, bits_per_pel: 32 })
+    assert !display_mode_valid(DisplayMode { width: 1920, height: 1080, bits_per_pel: 16 })
+}
