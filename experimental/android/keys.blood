@@ -1,0 +1,421 @@
+namespace android
+
+// What the keys of Android mean to a guest: to its keyboard, or to the terminal on its serial line.
+// Mirrors crates/android/src/keys.rs.
+
+@derive(Copy, Eq)
+pub struct Key {
+    scancode: u8 = 0,
+    extended: bool = false,
+}
+
+@derive(Copy, Eq)
+pub struct Press {
+    down: bool = false,
+    code: u32 = 0,
+    scan: u32 = 0,
+    letter: Option<u32> = .None,
+    third: bool = false,
+    shift: bool = false,
+    ctrl: bool = false,
+    alt: bool = false,
+}
+
+@derive(Copy, Eq)
+pub struct Held {
+    shift: bool = false,
+    alt: bool = false,
+    ctrl: bool = false,
+}
+
+@derive(Copy)
+pub struct KeyStroke {
+    scancode: u8 = 0,
+    extended: bool = false,
+    shift: bool = false,
+    ctrl: bool = false,
+    alt: bool = false,
+}
+
+pub fn name(code: u32) -> Option<str> {
+    .Some(match code {
+        19 => "up",
+        20 => "down",
+        21 => "left",
+        22 => "right",
+        57 => "alt",
+        58 => "altr",
+        59 => "shift",
+        60 => "shiftr",
+        61 => "tab",
+        62 => "space",
+        66 => "enter",
+        67 => "backspace",
+        82 => "menu",
+        92 => "pageup",
+        93 => "pagedown",
+        111 => "esc",
+        112 => "delete",
+        113 => "ctrl",
+        114 => "ctrlr",
+        115 => "capslock",
+        116 => "scrolllock",
+        117 => "win",
+        118 => "superr",
+        120 => "printscreen",
+        121 => "pause",
+        122 => "home",
+        123 => "end",
+        124 => "insert",
+        131 => "f1",
+        132 => "f2",
+        133 => "f3",
+        134 => "f4",
+        135 => "f5",
+        136 => "f6",
+        137 => "f7",
+        138 => "f8",
+        139 => "f9",
+        140 => "f10",
+        141 => "f11",
+        142 => "f12",
+        143 => "numlock",
+        160 => "kpenter",
+        _ => return .None,
+    })
+}
+
+pub fn letter(code: u32, shift: bool) -> Option<u32> {
+    let plain: u32 = 0
+    let shifted: u32 = 0
+    let ok: bool = true
+    if code >= 7 && code <= 16 {
+        plain = 48 + (code - 7)
+        shifted = (")!@#$%^&*(").byte((code - 7).to_u64()).to_u32()
+    } else if code >= 29 && code <= 54 {
+        plain = 97 + (code - 29)
+        shifted = 65 + (code - 29)
+    } else if code == 55 { plain = 44; shifted = 60 }
+    else if code == 56 { plain = 46; shifted = 62 }
+    else if code == 62 { plain = 32; shifted = 32 }
+    else if code == 68 { plain = 96; shifted = 126 }
+    else if code == 69 { plain = 45; shifted = 95 }
+    else if code == 70 { plain = 61; shifted = 43 }
+    else if code == 71 { plain = 91; shifted = 123 }
+    else if code == 72 { plain = 93; shifted = 125 }
+    else if code == 73 { plain = 92; shifted = 124 }
+    else if code == 74 { plain = 59; shifted = 58 }
+    else if code == 75 { plain = 39; shifted = 34 }
+    else if code == 76 { plain = 47; shifted = 63 }
+    else if code == 77 { plain = 64; shifted = 64 }
+    else if code == 81 { plain = 43; shifted = 43 }
+    else if code == 17 { plain = 42; shifted = 42 }
+    else if code == 18 { plain = 35; shifted = 35 }
+    else { ok = false }
+    if !ok { return .None }
+    .Some(if shift { shifted } else { plain })
+}
+
+priv fn position(c: u32) -> Option<(u8, bool)> {
+    if c == 32 { return .Some((0x39, false)) }
+    let rows: [(u8, str, str); 4] = [(0x02, "1234567890-=", "!@#$%^&*()_+"), (0x10, "qwertyuiop[]", "QWERTYUIOP{}"), (0x1E, "asdfghjkl;'`", "ASDFGHJKL:\"~"), (0x2B, "\\zxcvbnm,./", "|ZXCVBNM<>?")]
+    for (first, plain, shifted) in rows {
+        for i in 0..plain.len() {
+            if plain.byte(i) == c.to_u8() { return .Some((first + i.to_u8(), false)) }
+        }
+        for i in 0..shifted.len() {
+            if shifted.byte(i) == c.to_u8() { return .Some((first + i.to_u8(), true)) }
+        }
+    }
+    .None
+}
+
+pub fn hardware(scan: u32) -> Option<Key> {
+    if (scan >= 1 && scan <= 83) || (scan >= 86 && scan <= 88) {
+        return .Some(Key { scancode: scan.to_u8(), extended: false })
+    }
+    match scan {
+        96 => .Some(Key { scancode: 0x1C, extended: true }),
+        97 => .Some(Key { scancode: 0x1D, extended: true }),
+        98 => .Some(Key { scancode: 0x35, extended: true }),
+        99 => .Some(Key { scancode: 0x37, extended: true }),
+        100 => .Some(Key { scancode: 0x38, extended: true }),
+        102 => .Some(Key { scancode: 0x47, extended: true }),
+        103 => .Some(Key { scancode: 0x48, extended: true }),
+        104 => .Some(Key { scancode: 0x49, extended: true }),
+        105 => .Some(Key { scancode: 0x4B, extended: true }),
+        106 => .Some(Key { scancode: 0x4D, extended: true }),
+        107 => .Some(Key { scancode: 0x4F, extended: true }),
+        108 => .Some(Key { scancode: 0x50, extended: true }),
+        109 => .Some(Key { scancode: 0x51, extended: true }),
+        110 => .Some(Key { scancode: 0x52, extended: true }),
+        111 => .Some(Key { scancode: 0x53, extended: true }),
+        119 => .Some(Key { scancode: 0x46, extended: true }),
+        125 => .Some(Key { scancode: 0x5B, extended: true }),
+        126 => .Some(Key { scancode: 0x5C, extended: true }),
+        127 => .Some(Key { scancode: 0x5D, extended: true }),
+        _ => .None,
+    }
+}
+
+fn find_named(input: str) -> Option<Key> {
+    let lower = std.text.ascii_lower_str(input.trim())
+    if lower.len() == 1 {
+        let c = lower.byte(0).to_u32()
+        // Only lower letters a-z map directly.
+        if c >= 97 && c <= 122 { return position(c - 32).map(|move pair| Key { scancode: pair.0, extended: false }) }
+        // Single printable letter on top row handled by position lower already.
+    }
+    // Names from machine keys.
+    .Some(match lower {
+        "enter" | "return" => Key { scancode: 0x1C, extended: false },
+        "esc" | "escape" => Key { scancode: 0x01, extended: false },
+        "tab" => Key { scancode: 0x0F, extended: false },
+        "space" | "spacebar" => Key { scancode: 0x39, extended: false },
+        "backspace" => Key { scancode: 0x0E, extended: false },
+        "delete" | "del" => Key { scancode: 0x53, extended: true },
+        "insert" | "ins" => Key { scancode: 0x52, extended: true },
+        "home" => Key { scancode: 0x47, extended: true },
+        "end" => Key { scancode: 0x4F, extended: true },
+        "pageup" | "pgup" | "prior" => Key { scancode: 0x49, extended: true },
+        "pagedown" | "pgdn" | "pgdown" | "next" => Key { scancode: 0x51, extended: true },
+        "up" | "arrowup" => Key { scancode: 0x48, extended: true },
+        "down" | "arrowdown" => Key { scancode: 0x50, extended: true },
+        "left" | "arrowleft" => Key { scancode: 0x4B, extended: true },
+        "right" | "arrowright" => Key { scancode: 0x4D, extended: true },
+        "ctrl" | "control" => Key { scancode: 0x1D, extended: false },
+        "controlr" | "ctrlr" => Key { scancode: 0x1D, extended: true },
+        "shift" => Key { scancode: 0x2A, extended: false },
+        "shiftr" => Key { scancode: 0x36, extended: false },
+        "alt" => Key { scancode: 0x38, extended: false },
+        "altr" | "altgr" => Key { scancode: 0x38, extended: true },
+        "win" | "windows" | "super" => Key { scancode: 0x5B, extended: true },
+        "superr" => Key { scancode: 0x5C, extended: true },
+        "menu" | "apps" => Key { scancode: 0x5D, extended: true },
+        "capslock" => Key { scancode: 0x3A, extended: false },
+        "numlock" => Key { scancode: 0x45, extended: false },
+        "scrolllock" => Key { scancode: 0x46, extended: false },
+        "printscreen" | "print" | "prtsc" => Key { scancode: 0x37, extended: true },
+        "pause" | "break" => Key { scancode: 0x46, extended: true },
+        "kpenter" => Key { scancode: 0x1C, extended: true },
+        _ => return .None,
+    })
+}
+
+pub fn stroke(letter: u32) -> Option<(Key, bool)> {
+    let found: Option<(u8, bool)> = if letter == 13 {
+        .Some((28, false))
+    } else if letter == 9 {
+        .Some((15, false))
+    } else if letter == 8 {
+        .Some((14, false))
+    } else {
+        position(letter)
+    }
+    match found {
+        .Some((scancode, shift)) => .Some((Key { scancode: scancode, extended: false }, shift)),
+        .None => .None,
+    }
+}
+
+pub fn us_layout(text: str) -> Option<Vec<KeyStroke>> {
+    let strokes = Vec.new<KeyStroke>()
+    let content = text.replace("\r\n", "\n")
+    for ch in content.chars() {
+        let c: u32 = ch
+        let sc_shift: Option<(u8, bool)> = if c == 13 || c == 10 { .Some((28, false)) }
+            else if c == 9 { .Some((15u8, false)) }
+            else if c == 8 { .Some((14u8, false)) }
+            else { position(c) }
+        match sc_shift {
+            .Some((scancode, shift)) => strokes.push(KeyStroke { scancode: scancode, extended: false, shift: shift, ctrl: false, alt: false }),
+            .None => return .None,
+        }
+    }
+    .Some(strokes)
+}
+
+pub fn bytes_of(name: str, held: Held, own_arrows: bool) -> Option<Vec<u8>> {
+    let with: u8 = 1 + if held.shift { 1 } else { 0 } + if held.alt { 2 } else { 0 } + if held.ctrl { 4 } else { 0 }
+    let out = Vec.new<u8>()
+    if name == "enter" || name == "kpenter" {
+        if held.alt { out.push(27) }
+        out.push(13)
+        return .Some(out)
+    }
+    if name == "tab" {
+        if held.shift {
+            out.push(27); out.push(91); out.push(90)
+            return .Some(out)
+        }
+        if held.alt { out.push(27) }
+        out.push(9)
+        return .Some(out)
+    }
+    if name == "esc" {
+        if held.alt { out.push(27) }
+        out.push(27)
+        return .Some(out)
+    }
+    if name == "backspace" {
+        if held.alt { out.push(27) }
+        out.push(if held.ctrl { 8 } else { 127 })
+        return .Some(out)
+    }
+    if name == "space" {
+        if held.alt { out.push(27) }
+        out.push(if held.ctrl { 0 } else { 32 })
+        return .Some(out)
+    }
+    let lead: u8 = if own_arrows { 79 } else { 91 }
+    let is_arrow = match name {
+        "up" | "down" | "right" | "left" | "home" | "end" => true,
+        _ => false,
+    }
+    if is_arrow {
+        let letter = match name { "up" => 65, "down" => 66, "right" => 67, "left" => 68, "home" => 72, "end" => 70, _ => 0 }
+        if with == 1 {
+            out.push(27); out.push(lead); out.push(letter)
+        } else {
+            out.push(27); out.push(91); out.push(49); out.push(59); out.push(48 + with); out.push(letter)
+        }
+        return .Some(out)
+    }
+    let number_name: Option<(u8, bool)> = match name { "insert" => .Some((2, true)), "delete" => .Some((3, true)), "pageup" => .Some((5, true)), "pagedown" => .Some((6, true)), _ => .None }
+    match number_name {
+        .Some((code, _)) => {
+            if with == 1 {
+                out.push(27); out.push(91); out.push(48 + code); out.push(126)
+            } else {
+                out.push(27); out.push(91); out.push(48 + code); out.push(59); out.push(48 + with); out.push(126)
+            }
+            return .Some(out)
+        },
+        .None => {},
+    }
+    if name == "insert" { } // already handled
+    // F keys
+    if name.len() >= 2 && name.byte(0) == 102 {
+        let n: u64 = 0
+        let valid: bool = true
+        for i in 1..name.len() {
+            let b = name.byte(i)
+            if b < 48 || b > 57 { valid = false }
+            n = n * 10 + (b - 48).to_u64()
+        }
+        if valid {
+            if n >= 1 && n <= 4 {
+                let letters = [80u8, 81, 82, 83]
+                if with == 1 {
+                    out.push(27); out.push(79); out.push(letters[n - 1])
+                } else {
+                    out.push(27); out.push(91); out.push(49); out.push(59); out.push(48 + with); out.push(letters[n - 1])
+                }
+                return .Some(out)
+            }
+            if n >= 5 && n <= 12 {
+                let codes = [15u8, 17, 18, 19, 20, 21, 23, 24]
+                let code = codes[n - 5]
+                if with == 1 {
+                    out.push(27); out.push(91)
+                    // push code digits
+                    if code >= 10 { out.push(48 + (code / 10)) }
+                    out.push(48 + (code % 10))
+                    out.push(126)
+                } else {
+                    out.push(27); out.push(91)
+                    if code >= 10 { out.push(48 + (code / 10)) }
+                    out.push(48 + (code % 10))
+                    out.push(59); out.push(48 + with); out.push(126)
+                }
+                return .Some(out)
+            }
+        }
+    }
+    .None
+}
+
+pub fn bytes_for(letter: u32, held: Held) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    if held.alt { bytes.push(27) }
+    if held.ctrl && ((letter >= 64 && letter <= 95) || (letter >= 97 && letter <= 122)) {
+        let upper = if letter >= 97 { letter - 32 } else { letter }
+        bytes.push((upper & 31).to_u8())
+    } else if held.ctrl && letter == 32 {
+        bytes.push(0)
+    } else if held.ctrl && letter == 63 {
+        bytes.push(127)
+    } else {
+        if letter <= 0x7f {
+            bytes.push(letter.to_u8())
+        } else if letter <= 0x7ff {
+            bytes.push((0xC0 | (letter >> 6)).to_u8())
+            bytes.push((0x80 | (letter & 0x3F)).to_u8())
+        } else if letter <= 0xffff {
+            bytes.push((0xE0 | (letter >> 12)).to_u8())
+            bytes.push((0x80 | ((letter >> 6) & 0x3F)).to_u8())
+            bytes.push((0x80 | (letter & 0x3F)).to_u8())
+        } else {
+            bytes.push((0xF0 | (letter >> 18)).to_u8())
+            bytes.push((0x80 | ((letter >> 12) & 0x3F)).to_u8())
+            bytes.push((0x80 | ((letter >> 6) & 0x3F)).to_u8())
+            bytes.push((0x80 | (letter & 0x3F)).to_u8())
+        }
+    }
+    bytes
+}
+
+test "keys of a real keyboard keep their place" {
+    assert hardware(30) == .Some(Key { scancode: 0x1E, extended: false })
+    assert hardware(103) == .Some(Key { scancode: 0x48, extended: true })
+    assert hardware(111) == .Some(Key { scancode: 0x53, extended: true })
+    assert hardware(125) == .Some(Key { scancode: 0x5B, extended: true })
+    assert hardware(88) == .Some(Key { scancode: 88, extended: false })
+    assert hardware(240) == .None
+}
+
+test "characters find their key" {
+    assert stroke(97) == .Some((Key { scancode: 0x1E, extended: false }, false))
+    let shifted = stroke(33)
+    assert shifted == .Some((Key { scancode: 0x02, extended: false }, true))
+    let tilde = stroke(126)
+    assert match tilde { .Some((_, s)) => s, .None => false }
+    assert stroke(233) == .None
+    assert letter(8, false) == .Some(49)
+    assert letter(8, true) == .Some(33)
+    assert letter(30, true) == .Some(66)
+}
+
+test "a terminal gets what it expects" {
+    let none = Held { shift: false, alt: false, ctrl: false }
+    let ctrl = Held { shift: false, alt: false, ctrl: true }
+    let alt = Held { shift: false, alt: true, ctrl: false }
+    let out = bytes_for(99, ctrl)
+    assert out == [3]
+    let out2 = bytes_for(120, alt)
+    assert out2 == [27, 120]
+    let out3 = bytes_for(233, none)
+    assert out3.len() == 2
+    let f5 = bytes_of("f5", none, false) ?? Vec.new<u8>()
+    let f1 = bytes_of("f1", none, false) ?? Vec.new<u8>()
+    assert f5 == [27, 91, 49, 53, 126]
+    assert f1 == [27, 79, 80]
+    let up = bytes_of("up", none, false) ?? Vec.new<u8>()
+    let left = bytes_of("left", ctrl, false) ?? Vec.new<u8>()
+    assert up == [27, 91, 65]
+    assert left == [27, 91, 49, 59, 53, 68]
+    let up_own = bytes_of("up", none, true) ?? Vec.new<u8>()
+    assert up_own == [27, 79, 65]
+    let tab_shift = bytes_of("tab", Held { shift: true, alt: false, ctrl: false }, false) ?? Vec.new<u8>()
+    assert tab_shift == [27, 91, 90]
+    let bs_alt = bytes_of("backspace", Held { shift: false, alt: true, ctrl: false }, false) ?? Vec.new<u8>()
+    assert bs_alt == [27, 127]
+    let del = bytes_of("delete", Held { shift: true, alt: true, ctrl: true }, false) ?? Vec.new<u8>()
+    assert del == [27, 91, 51, 59, 56, 126]
+    assert bytes_of("f13", none, false) == .None
+}
+
+test "stroke cartesian" {
+    let got = us_layout("aB \"\r\n")
+    assert got.is_some()
+}

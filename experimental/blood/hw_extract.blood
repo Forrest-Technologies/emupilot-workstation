@@ -1,0 +1,1307 @@
+namespace emupilot
+
+const HW_IMAGE_LIMIT: u64 = 1 << 30
+
+@derive(Copy, Eq)
+pub enum HwImageFormat { Dos, Pe, Elf, MachO }
+
+pub struct HwImageRegion {
+    name: str = "",
+    address: u64,
+    size: u64,
+    offset: u64,
+    stored: u64,
+    flags: u64 = 0,
+}
+
+pub struct HwBinaryImage {
+    format: HwImageFormat,
+    base: u64,
+    length: u64,
+    entry: u64,
+    machine: u64,
+    width: u64,
+    loaded: bool,
+    library: bool,
+    regions: Vec<HwImageRegion> = [],
+    sections: Vec<HwImageRegion> = [],
+    headers: u64 = 0,
+    preferred: u64 = 0,
+    entry_field: Option<u64> = .None,
+    dynamic: Option<u64> = .None,
+}
+
+priv fn hw_extract_number(bytes: [u8], at: u64, width: u64) -> Option<u64> {
+    if at > bytes.len() || width > bytes.len() - at { return .None }
+    match width {
+        1 => .Some(bytes[at].to_u64()),
+        2 => .Some(std.bytes.load_u16_le(bytes, at).to_u64()),
+        4 => .Some(std.bytes.load_u32_le(bytes, at).to_u64()),
+        8 => .Some(std.bytes.load_u64_le(bytes, at)),
+        _ => .None,
+    }
+}
+
+priv fn hw_extract_put(mut bytes: Vec<u8>, at: u64, width: u64, value: u64) {
+    for i in 0..width { bytes[at + i] = (value >> (8 * i) & 255).to_u8() }
+}
+
+priv fn hw_extract_text(bytes: [u8], at: u64, max: u64) -> Option<str> {
+    if at >= bytes.len() { return .None }
+    let end = at + std.num.min(max, bytes.len() - at)
+    let last = at
+    while last < end && bytes[last] != 0 { last += 1 }
+    .Some(std.text.from_utf8_lossy(bytes[at..last]))
+}
+
+priv fn hw_extract_add(a: u64, b: u64) -> Option<u64> {
+    if b > 0xffffffffffffffffu64 - a { .None } else { .Some(a + b) }
+}
+
+priv fn hw_extract_table(bytes: [u8], at: u64, stride: u64, count: u64) -> bool {
+    stride > 0 && at <= bytes.len() && count <= (bytes.len() - at) / stride
+}
+
+priv fn hw_extract_dos(bytes: [u8], base: u64) -> Option<HwBinaryImage> {
+    let last = hw_extract_number(bytes, 2, 2) ?? { return .None }
+    let pages = hw_extract_number(bytes, 4, 2) ?? { return .None }
+    let count = hw_extract_number(bytes, 6, 2) ?? { return .None }
+    let headers = (hw_extract_number(bytes, 8, 2) ?? { return .None }) * 16
+    let relocs = hw_extract_number(bytes, 24, 2) ?? { return .None }
+    if last >= 512 || pages == 0 { return .None }
+    let length = pages * 512 - (if last == 0 { 0 } else { 512 - last })
+    if headers < 28 || headers >= length || length > 655360 ||
+        (count > 0 && (relocs < 28 || relocs + count * 4 > headers)) { return .None }
+    let cs = hw_extract_number(bytes, 22, 2) ?? { return .None }
+    let ip = hw_extract_number(bytes, 20, 2) ?? { return .None }
+    let entry = hw_extract_add(base, headers + ((cs * 16 + ip) & 0xfffff)) ?? { return .None }
+    .Some(HwBinaryImage { format: .Dos, base, length, entry, machine: 0x14c, width: 2,
+        loaded: false, library: false, headers })
+}
+
+@derive(Copy)
+struct HwPeHeader {
+    at: u64,
+    optional: u64,
+    optional_size: u64,
+    width: u64,
+    sections: u64,
+}
+
+priv fn hw_extract_pe_header(bytes: [u8]) -> Option<HwPeHeader> {
+    let at = hw_extract_number(bytes, 60, 4) ?? { return .None }
+    if hw_extract_number(bytes, at, 4) != .Some(0x4550) { return .None }
+    let optional = at + 24
+    let optional_size = hw_extract_number(bytes, at + 20, 2) ?? { return .None }
+    let magic = hw_extract_number(bytes, optional, 2) ?? { return .None }
+    let width: u64 = if magic == 0x20b { 8u64 } else if magic == 0x10b { 4u64 } else { return .None }
+    let minimum = if width == 8 { 112u64 } else { 96u64 }
+    if optional_size < minimum { return .None }
+    let sections = std.num.min(96, hw_extract_number(bytes, at + 6, 2) ?? { return .None })
+    if !hw_extract_table(bytes, optional + optional_size, 40, sections) { return .None }
+    .Some(HwPeHeader { at, optional, optional_size, width, sections })
+}
+
+priv fn hw_extract_pe_directory(bytes: [u8], pe: HwPeHeader, id: u64) -> Option<(u64, u64)> {
+    let relative = if pe.width == 8 { 112u64 } else { 96u64 }
+    let count = hw_extract_number(bytes, pe.optional + relative - 4, 4) ?? { return .None }
+    if id >= std.num.min(count, 16) || relative + 8 * (id + 1) > pe.optional_size { return .None }
+    let at = pe.optional + relative + id * 8
+    let address = hw_extract_number(bytes, at, 4) ?? { return .None }
+    if address == 0 { return .None }
+    .Some((address, hw_extract_number(bytes, at + 4, 4) ?? { return .None }))
+}
+
+priv fn hw_extract_pe(bytes: [u8], base: u64, loaded: bool, pe: HwPeHeader) -> Option<HwBinaryImage> {
+    let headers = hw_extract_number(bytes, pe.optional + 60, 4) ?? { return .None }
+    let size = hw_extract_number(bytes, pe.optional + 56, 4) ?? { return .None }
+    let regions = Vec.new<HwImageRegion>()
+    let file_end = headers
+    for i in 0..pe.sections {
+        let at = pe.optional + pe.optional_size + i * 40
+        let name = hw_extract_text(bytes, at, 8) ?? { return .None }
+        let rva = hw_extract_number(bytes, at + 12, 4) ?? { return .None }
+        let size = hw_extract_number(bytes, at + 8, 4) ?? { return .None }
+        let stored = hw_extract_number(bytes, at + 16, 4) ?? { return .None }
+        let offset = hw_extract_number(bytes, at + 20, 4) ?? { return .None }
+        let flags = hw_extract_number(bytes, at + 36, 4) ?? { return .None }
+        let address = hw_extract_add(base, rva) ?? { return .None }
+        file_end = std.num.max(file_end, offset + stored)
+        regions.push(HwImageRegion { name, address, size: std.num.max(size, stored), offset, stored, flags })
+    }
+    if hw_extract_pe_directory(bytes, pe, 4) is .Some((at, count)) { file_end = std.num.max(file_end, at + count) }
+    let length = if loaded { size } else { file_end }
+    if length == 0 || length > HW_IMAGE_LIMIT { return .None }
+    let entry_field = pe.optional + 16
+    let entry = hw_extract_add(base, hw_extract_number(bytes, entry_field, 4) ?? { return .None }) ?? { return .None }
+    let preferred = hw_extract_number(bytes, pe.optional + (if pe.width == 8 { 24 } else { 28 }), pe.width) ?? { return .None }
+    let machine = hw_extract_number(bytes, pe.at + 4, 2) ?? { return .None }
+    let kind = hw_extract_number(bytes, pe.at + 22, 2) ?? { return .None }
+    let subsystem = hw_extract_number(bytes, pe.optional + 68, 2) ?? { return .None }
+    .Some(HwBinaryImage { format: .Pe, base, length, entry, machine, width: pe.width, loaded,
+        library: kind & 0x2000 != 0 || subsystem == 1, regions: move regions, headers,
+        preferred, entry_field: .Some(entry_field) })
+}
+
+priv fn hw_extract_elf(bytes: [u8], base: u64, loaded: bool) -> Option<HwBinaryImage> {
+    if bytes.len() < 16 || bytes[5] != 1 || bytes[6] != 1 { return .None }
+    let wide = bytes[4] == 2
+    if !wide && bytes[4] != 1 { return .None }
+    let width = if wide { 8 } else { 4 }
+    let table = hw_extract_number(bytes, if wide { 32 } else { 28 }, width) ?? { return .None }
+    let stride = hw_extract_number(bytes, if wide { 54 } else { 42 }, 2) ?? { return .None }
+    let count = std.num.min(64, hw_extract_number(bytes, if wide { 56 } else { 44 }, 2) ?? { return .None })
+    if count > 0 && (stride < (if wide { 56 } else { 32 }) || !hw_extract_table(bytes, table, stride, count)) { return .None }
+    let headers = std.num.max(if wide { 64 } else { 52 }, table + stride * count)
+    if headers > bytes.len() { return .None }
+    let first = 0xffffffffffffffffu64
+    let last: u64 = 0
+    let file_end = headers
+    let loader = false
+    let dynamic: Option<u64> = .None
+    let regions = Vec.new<HwImageRegion>()
+    for i in 0..count {
+        let at = table + stride * i
+        let kind = hw_extract_number(bytes, at, 4) ?? { return .None }
+        if kind == 3 { loader = true }
+        if kind == 2 {
+            dynamic = hw_extract_number(bytes, at + (if wide { 16 } else { 8 }), width)
+        }
+        if kind != 1 { continue }
+        let offset = hw_extract_number(bytes, at + (if wide { 8 } else { 4 }), width) ?? { return .None }
+        let address = hw_extract_number(bytes, at + (if wide { 16 } else { 8 }), width) ?? { return .None }
+        let stored = hw_extract_number(bytes, at + (if wide { 32 } else { 16 }), width) ?? { return .None }
+        let size = hw_extract_number(bytes, at + (if wide { 40 } else { 20 }), width) ?? { return .None }
+        let flags = hw_extract_number(bytes, at + (if wide { 4 } else { 24 }), 4) ?? { return .None }
+        if stored > size { return .None }
+        first = std.num.min(first, address & ~4095u64)
+        last = std.num.max(last, hw_extract_add(address, size) ?? { return .None })
+        file_end = std.num.max(file_end, hw_extract_add(offset, stored) ?? { return .None })
+        regions.push(HwImageRegion { address, size, offset, stored, flags })
+    }
+    let section_at = hw_extract_number(bytes, if wide { 40 } else { 32 }, width) ?? { return .None }
+    let section_stride = hw_extract_number(bytes, if wide { 58 } else { 46 }, 2) ?? { return .None }
+    let section_count = hw_extract_number(bytes, if wide { 60 } else { 48 }, 2) ?? { return .None }
+    let sections = Vec.new<HwImageRegion>()
+    if section_count > 0 {
+        file_end = std.num.max(file_end, hw_extract_add(section_at, section_stride * section_count) ?? { return .None })
+        // Relocatable objects can have sections without PT_LOAD segments.
+        if !loaded && section_stride >= (if wide { 64 } else { 40 }) &&
+            hw_extract_table(bytes, section_at, section_stride, section_count) {
+            let first_name = hw_extract_number(bytes, if wide { 62 } else { 50 }, 2) ?? 0
+            let table_end = section_at + section_stride * section_count
+            let names_at: u64 = 0
+            let names_len: u64 = 0
+            if first_name > 0 && first_name < section_count {
+                let names = section_at + section_stride * first_name
+                names_at = hw_extract_number(bytes, names + (if wide { 24 } else { 16 }), width) ?? 0
+                names_len = hw_extract_number(bytes, names + (if wide { 32 } else { 20 }), width) ?? 0
+                if !hw_extract_table(bytes, names_at, 1, names_len) { names_len = 0 }
+            }
+            for i in 1..std.num.min(section_count, 8192) {
+                let at = section_at + section_stride * i
+                if at >= table_end { break }
+                let kind = hw_extract_number(bytes, at + 4, 4) ?? { return .None }
+                let offset = hw_extract_number(bytes, at + (if wide { 24 } else { 16 }), width) ?? { return .None }
+                let size = hw_extract_number(bytes, at + (if wide { 32 } else { 20 }), width) ?? { return .None }
+                let address = hw_extract_number(bytes, at + (if wide { 16 } else { 12 }), width) ?? { return .None }
+                let flags = hw_extract_number(bytes, at + 8, width) ?? { return .None }
+                let index = hw_extract_number(bytes, at, 4) ?? { return .None }
+                let name = if index < names_len {
+                    hw_extract_text(bytes, names_at + index, std.num.min(512, names_len - index)) ?? ""
+                } else { "" }
+                let stored = if kind == 8 { 0u64 } else { size }
+                if stored != 0 { file_end = std.num.max(file_end, hw_extract_add(offset, stored) ?? { return .None }) }
+                sections.push(HwImageRegion { name, offset, size, stored, address, flags })
+            }
+        }
+    }
+    if regions.is_empty() { first = 0 }
+    if loaded && (last <= first || last - first > HW_IMAGE_LIMIT) { return .None }
+    let length = if loaded { last - first } else { file_end }
+    if length > HW_IMAGE_LIMIT { return .None }
+    let original = hw_extract_number(bytes, 24, width) ?? { return .None }
+    let entry = if loaded && original >= first { hw_extract_add(base, original - first) ?? { return .None } } else { original }
+    if loaded {
+        for i in 0..regions.len() {
+            regions[i].address = hw_extract_add(base, regions[i].address - first) ?? { return .None }
+        }
+    }
+    let kind = hw_extract_number(bytes, 16, 2) ?? { return .None }
+    let machine = hw_extract_number(bytes, 18, 2) ?? { return .None }
+    .Some(HwBinaryImage { format: .Elf, base, length, entry, machine, width, loaded,
+        library: kind != 2 && !(kind == 3 && loader), regions: move regions, sections: move sections,
+        headers, preferred: first,
+        entry_field: .Some(24), dynamic })
+}
+
+priv fn hw_extract_macho(bytes: [u8], base: u64, loaded: bool) -> Option<HwBinaryImage> {
+    let count = hw_extract_number(bytes, 16, 4) ?? { return .None }
+    let commands = hw_extract_number(bytes, 20, 4) ?? { return .None }
+    if commands > 65536 || commands + 32 > bytes.len() || count > commands / 8 { return .None }
+    let headers = 32 + commands
+    let at: u64 = 32
+    let first = 0xffffffffffffffffu64
+    let last: u64 = 0
+    let file_end = headers
+    let entry_field: Option<u64> = .None
+    let original: u64 = 0
+    let regions = Vec.new<HwImageRegion>()
+    let sections = Vec.new<HwImageRegion>()
+    for _ in 0..count {
+        let kind = hw_extract_number(bytes, at, 4) ?? { return .None }
+        let size = hw_extract_number(bytes, at + 4, 4) ?? { return .None }
+        if size < 8 || size > headers - at { return .None }
+        if kind == 0x19 {
+            if size < 72 { return .None }
+            let name = hw_extract_text(bytes, at + 8, 16) ?? { return .None }
+            let address = hw_extract_number(bytes, at + 24, 8) ?? { return .None }
+            let span = hw_extract_number(bytes, at + 32, 8) ?? { return .None }
+            let offset = hw_extract_number(bytes, at + 40, 8) ?? { return .None }
+            let stored = hw_extract_number(bytes, at + 48, 8) ?? { return .None }
+            let flags = hw_extract_number(bytes, at + 60, 4) ?? { return .None }
+            if name != "__PAGEZERO" && span > 0 {
+                first = std.num.min(first, address)
+                last = std.num.max(last, hw_extract_add(address, span) ?? { return .None })
+                file_end = std.num.max(file_end, hw_extract_add(offset, stored) ?? { return .None })
+                regions.push(HwImageRegion { name, address, size: span, offset, stored, flags })
+                let count = hw_extract_number(bytes, at + 64, 4) ?? { return .None }
+                if count > (size - 72) / 80 { return .None }
+                for i in 0..count {
+                    let section = at + 72 + i * 80
+                    let name = hw_extract_text(bytes, section, 16) ?? { return .None }
+                    let address = hw_extract_number(bytes, section + 32, 8) ?? { return .None }
+                    let span = hw_extract_number(bytes, section + 40, 8) ?? { return .None }
+                    let offset = hw_extract_number(bytes, section + 48, 4) ?? { return .None }
+                    let flags = hw_extract_number(bytes, section + 64, 4) ?? { return .None }
+                    let kind = flags & 255
+                    let stored = if kind == 1 || kind == 12 || kind == 18 { 0u64 } else { span }
+                    sections.push(HwImageRegion { name, address, size: span, offset, stored, flags })
+                }
+            }
+        }
+        if kind == 0x80000028 {
+            if size < 24 { return .None }
+            original = hw_extract_number(bytes, at + 8, 8) ?? { return .None }
+            entry_field = .Some(at + 8)
+        }
+        at += size
+    }
+    if at != headers || regions.is_empty() { return .None }
+    let length = if loaded { last - first } else { file_end }
+    if length == 0 || length > HW_IMAGE_LIMIT { return .None }
+    let entry = hw_extract_add(base, original) ?? { return .None }
+    if loaded {
+        for i in 0..regions.len() {
+            regions[i].address = hw_extract_add(base, regions[i].address - first) ?? { return .None }
+        }
+        for i in 0..sections.len() {
+            if sections[i].address < first { return .None }
+            sections[i].address = hw_extract_add(base, sections[i].address - first) ?? { return .None }
+        }
+    }
+    let machine = hw_extract_number(bytes, 4, 4) ?? { return .None }
+    let kind = hw_extract_number(bytes, 12, 4) ?? { return .None }
+    .Some(HwBinaryImage { format: .MachO, base, length, entry, machine, width: 8, loaded,
+        library: kind != 2, regions: move regions, sections: move sections, headers, preferred: first, entry_field })
+}
+
+/// Parse a file or a contiguous snapshot of an already loaded image.
+fn hw_extract_image(bytes: [u8], base: u64, loaded: bool) -> Option<HwBinaryImage> {
+    if hw_extract_number(bytes, 0, 2) == .Some(0x5a4d) {
+        if hw_extract_pe_header(bytes) is .Some(pe) { return hw_extract_pe(bytes, base, loaded, pe) }
+        return hw_extract_dos(bytes, base)
+    }
+    match hw_extract_number(bytes, 0, 4) {
+        .Some(0x464c457f) => hw_extract_elf(bytes, base, loaded),
+        .Some(0xfeedfacf) => hw_extract_macho(bytes, base, loaded),
+        .Some(_) | .None => .None,
+    }
+}
+
+priv fn hw_extract_rva(bytes: [u8], image: HwBinaryImage, rva: u64) -> Option<u64> {
+    if image.loaded || rva < image.headers {
+        return if rva < bytes.len() { .Some(rva) } else { .None }
+    }
+    for part in image.regions {
+        let start = part.address - image.base
+        if rva < start || rva - start >= part.stored { continue }
+        let at = part.offset + rva - start
+        if at < bytes.len() { return .Some(at) }
+    }
+    .None
+}
+
+pub struct HwPeImport {
+    library: str,
+    name: str = "",
+    ordinal: Option<u64> = .None,
+    slot: u64,
+}
+
+fn hw_extract_imports(bytes: [u8], image: HwBinaryImage) -> Option<Vec<HwPeImport>> {
+    if image.format != .Pe { return .None }
+    let pe = hw_extract_pe_header(bytes) ?? { return .None }
+    let found = Vec.new<HwPeImport>()
+    let (table, size) = hw_extract_pe_directory(bytes, pe, 1) ?? { return .Some(found) }
+    let mask = 1u64 << (image.width * 8 - 1)
+    for i in 0..std.num.min(size / 20, 4096) {
+        let at = hw_extract_rva(bytes, image, table + i * 20) ?? { return .None }
+        let lookup = hw_extract_number(bytes, at, 4) ?? { return .None }
+        let name_at = hw_extract_number(bytes, at + 12, 4) ?? { return .None }
+        let iat = hw_extract_number(bytes, at + 16, 4) ?? { return .None }
+        if name_at == 0 && iat == 0 { break }
+        if name_at == 0 || iat == 0 { return .None }
+        let library = hw_extract_text(bytes, hw_extract_rva(bytes, image, name_at) ?? { return .None }, 256) ?? { return .None }
+        for j in 0..65536 {
+            let delta = j * image.width
+            let rva = (if lookup == 0 { iat } else { lookup }) + delta
+            let at = hw_extract_rva(bytes, image, rva) ?? { return .None }
+            let value = hw_extract_number(bytes, at, image.width) ?? { return .None }
+            if value == 0 { break }
+            if found.len() >= 65536 { return .None }
+            let slot = hw_extract_add(image.base, iat + delta) ?? { return .None }
+            if value & mask != 0 {
+                found.push(HwPeImport { library: library.clone(), ordinal: .Some(value & 65535), slot })
+            } else {
+                let name_at = hw_extract_rva(bytes, image, value) ?? { return .None }
+                let name = hw_extract_text(bytes, name_at + 2, 512) ?? { return .None }
+                found.push(HwPeImport { library: library.clone(), name, slot })
+            }
+        }
+    }
+    .Some(found)
+}
+
+pub struct HwImageSymbol {
+    name: str,
+    address: u64,
+    ordinal: Option<u64> = .None,
+    forward: str = "",
+}
+
+priv fn hw_extract_pe_symbols(bytes: [u8], image: HwBinaryImage) -> Option<Vec<HwImageSymbol>> {
+    let pe = hw_extract_pe_header(bytes) ?? { return .None }
+    let symbols = Vec.new<HwImageSymbol>()
+    let (rva, size) = hw_extract_pe_directory(bytes, pe, 0) ?? { return .Some(symbols) }
+    let at = hw_extract_rva(bytes, image, rva) ?? { return .None }
+    let base = hw_extract_number(bytes, at + 16, 4) ?? { return .None }
+    let count = std.num.min(hw_extract_number(bytes, at + 20, 4) ?? { return .None }, 65536)
+    let named = std.num.min(hw_extract_number(bytes, at + 24, 4) ?? { return .None }, 65536)
+    let addresses = hw_extract_number(bytes, at + 28, 4) ?? { return .None }
+    let names = hw_extract_number(bytes, at + 32, 4) ?? { return .None }
+    let ordinals = hw_extract_number(bytes, at + 36, 4) ?? { return .None }
+    let labels = Map.new<u64, str>()
+    for i in 0..named {
+        let offset = hw_extract_rva(bytes, image, names + i * 4) ?? { return .None }
+        let name = hw_extract_number(bytes, offset, 4) ?? { return .None }
+        let offset = hw_extract_rva(bytes, image, ordinals + i * 2) ?? { return .None }
+        let ordinal = hw_extract_number(bytes, offset, 2) ?? { return .None }
+        if ordinal >= count { continue }
+        let offset = hw_extract_rva(bytes, image, name) ?? { return .None }
+        labels.insert(ordinal, hw_extract_text(bytes, offset, 512) ?? { return .None })
+    }
+    for i in 0..count {
+        let at = hw_extract_rva(bytes, image, addresses + i * 4) ?? { return .None }
+        let value = hw_extract_number(bytes, at, 4) ?? { return .None }
+        if value == 0 { continue }
+        let name = labels.get(i) ?? ""
+        let forward = if value >= rva && value - rva < size {
+            let at = hw_extract_rva(bytes, image, value) ?? { return .None }
+            hw_extract_text(bytes, at, std.num.min(512, size - (value - rva))) ?? { return .None }
+        } else { "" }
+        let address = if forward.is_empty() { hw_extract_add(image.base, value) ?? { return .None } } else { 0 }
+        symbols.push(HwImageSymbol { name, address, ordinal: .Some(base + i), forward })
+    }
+    .Some(symbols)
+}
+
+priv fn hw_extract_macho_symbols(bytes: [u8], image: HwBinaryImage) -> Option<Vec<HwImageSymbol>> {
+    let symbols = Vec.new<HwImageSymbol>()
+    let at: u64 = 32
+    while at < image.headers {
+        let kind = hw_extract_number(bytes, at, 4) ?? { return .None }
+        let size = hw_extract_number(bytes, at + 4, 4) ?? { return .None }
+        if size < 8 || size > image.headers - at { return .None }
+        if kind != 2 { at += size; continue }
+        if size < 24 { return .None }
+        let table = hw_extract_number(bytes, at + 8, 4) ?? { return .None }
+        let count = hw_extract_number(bytes, at + 12, 4) ?? { return .None }
+        let names = hw_extract_number(bytes, at + 16, 4) ?? { return .None }
+        let length = hw_extract_number(bytes, at + 20, 4) ?? { return .None }
+        if !hw_extract_table(bytes, table, 16, count) || !hw_extract_table(bytes, names, 1, length) { return .None }
+        for i in 0..std.num.min(count, 1048576) {
+            let record = table + i * 16
+            let kind_bits = bytes[record + 4]
+            if kind_bits & 0xe0 != 0 || kind_bits & 0x0e == 0 { continue }
+            let index = hw_extract_number(bytes, record, 4) ?? { return .None }
+            if index >= length { continue }
+            let name = hw_extract_text(bytes, names + index, std.num.min(length - index, 512)) ?? { return .None }
+            let address = hw_extract_number(bytes, record + 8, 8) ?? { return .None }
+            if !name.is_empty() { symbols.push(HwImageSymbol { name, address }) }
+        }
+        break
+    }
+    .Some(symbols)
+}
+
+priv fn hw_extract_elf_link(image: HwBinaryImage, value: u64) -> Option<u64> {
+    let relative = if value >= image.base && image.base != image.preferred && value - image.base < image.length {
+        value - image.base
+    } else {
+        if value < image.preferred { return .None }
+        value - image.preferred
+    }
+    if relative >= image.length { return .None }
+    .Some(relative)
+}
+
+priv fn hw_extract_elf_hash(bytes: [u8], at: u64, width: u64) -> Option<u64> {
+    let buckets = hw_extract_number(bytes, at, 4) ?? { return .None }
+    let first = hw_extract_number(bytes, at + 4, 4) ?? { return .None }
+    let bloom = hw_extract_number(bytes, at + 8, 4) ?? { return .None }
+    if buckets > 262144 || bloom > 262144 || first > 262144 { return .None }
+    let table = at + 16 + bloom * width
+    let last: u64 = 0
+    for i in 0..buckets {
+        last = std.num.max(last, hw_extract_number(bytes, table + i * 4, 4) ?? { return .None })
+    }
+    if last < first { return .Some(first) }
+    let chains = table + buckets * 4
+    while last < 262144 {
+        let hash = hw_extract_number(bytes, chains + (last - first) * 4, 4) ?? { return .None }
+        last += 1
+        if hash & 1 != 0 { return .Some(last) }
+    }
+    .None
+}
+
+priv fn hw_extract_elf_dynamic_symbols(bytes: [u8], image: HwBinaryImage) -> Option<Vec<HwImageSymbol>> {
+    let symbols = Vec.new<HwImageSymbol>()
+    let va = image.dynamic ?? { return .Some(symbols) }
+    if va < image.preferred { return .None }
+    let at = va - image.preferred
+    let width = image.width
+    let links = Map.new<u64, u64>()
+    for i in 0..256 {
+        let offset = hw_extract_add(at, i * width * 2) ?? { return .None }
+        let kind = hw_extract_number(bytes, offset, width) ?? { return .None }
+        if kind == 0 { break }
+        let value = hw_extract_number(bytes, offset + width, width) ?? { return .None }
+        links.insert(kind, value)
+    }
+    let table = hw_extract_elf_link(image, links.get(6) ?? { return .None }) ?? { return .None }
+    let names = hw_extract_elf_link(image, links.get(5) ?? { return .None }) ?? { return .None }
+    let size = if width == 8 { 24u64 } else { 16u64 }
+    if (links.get(11) ?? size) != size || table >= bytes.len() || names >= bytes.len() { return .None }
+    let names_length = std.num.min(links.get(10) ?? (bytes.len() - names), bytes.len() - names)
+    let count = if (try links.get(4)) is .Ok(sysv) && hw_extract_elf_link(image, sysv) is .Some(hash) {
+        hw_extract_number(bytes, hash + 4, 4) ?? { return .None }
+    } else if (try links.get(0x6ffffef5)) is .Ok(gnu) && hw_extract_elf_link(image, gnu) is .Some(hash) {
+        hw_extract_elf_hash(bytes, hash, width) ?? { return .None }
+    } else {
+        (std.num.max(names, table) - table) / size
+    }
+    for i in 1..std.num.min(262144, std.num.min(count, (bytes.len() - table) / size)) {
+        let at = table + i * size
+        let info = bytes[at + (if width == 8 { 4 } else { 12 })]
+        let section = hw_extract_number(bytes, at + (if width == 8 { 6 } else { 14 }), 2) ?? { continue }
+        let kind = info & 15
+        if section == 0 || (kind > 2 && kind != 10) { continue }
+        let index = hw_extract_number(bytes, at, 4) ?? { continue }
+        if index >= names_length { continue }
+        let value = hw_extract_number(bytes, at + (if width == 8 { 8 } else { 4 }), width) ?? { continue }
+        if value == 0 || value < image.preferred { continue }
+        let address = hw_extract_add(image.base, value - image.preferred) ?? { continue }
+        let name = hw_extract_text(bytes, names + index, std.num.min(512, names_length - index)) ?? { continue }
+        if !name.is_empty() { symbols.push(HwImageSymbol { name, address }) }
+    }
+    .Some(symbols)
+}
+
+fn hw_extract_symbols(bytes: [u8], image: HwBinaryImage) -> Option<Vec<HwImageSymbol>> {
+    match image.format {
+        .Pe => hw_extract_pe_symbols(bytes, image),
+        .MachO => if image.loaded { .None } else { hw_extract_macho_symbols(bytes, image) },
+        .Elf => {
+            if image.loaded { return hw_extract_elf_dynamic_symbols(bytes, image) }
+            let found = hw_atlas_elf_symbols(bytes) ?? { return .None }
+            let symbols = Vec.new<HwImageSymbol>()
+            for item in found { symbols.push(HwImageSymbol { name: item.name.clone(), address: item.address }) }
+            .Some(symbols)
+        },
+        .Dos => .Some([]),
+    }
+}
+
+/// Reassemble loadable regions at their file offsets. A missing source byte
+/// fails extraction. An optional entry points into the captured image.
+fn hw_extract_rebuild(bytes: [u8], image: HwBinaryImage, entry: Option<u64> = .None) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    if !image.loaded {
+        if image.length > bytes.len() || entry.is_some() { return .None }
+        out.push_bytes(bytes[0..image.length])
+        return .Some(out.into_vec())
+    }
+    if image.headers > bytes.len() || image.headers > HW_IMAGE_LIMIT { return .None }
+    let length = image.headers
+    for part in image.regions {
+        let end = hw_extract_add(part.offset, std.num.min(part.stored, part.size)) ?? { return .None }
+        length = std.num.max(length, end)
+    }
+    if length > HW_IMAGE_LIMIT { return .None }
+    out.resize(length, 0)
+    let result = out.into_vec()
+    for part in image.regions {
+        if part.address < image.base { return .None }
+        let at = part.address - image.base
+        let count = std.num.min(part.stored, part.size)
+        if count == 0 { continue }
+        if !hw_extract_table(bytes, at, 1, count) { return .None }
+        for i in 0..count { result[part.offset + i] = bytes[at + i] }
+    }
+    for i in 0..image.headers { result[i] = bytes[i] }
+    if entry is .Some(address) {
+        let field = image.entry_field ?? { return .None }
+        if address < image.base || address - image.base >= image.length { return .None }
+        let offset = address - image.base
+        let value = if image.format == .Elf { hw_extract_add(image.preferred, offset) ?? { return .None } } else { offset }
+        let width = if image.format == .Pe { 4 } else { image.width }
+        if width < 8 && value >= (1u64 << (8 * width)) { return .None }
+        if field > result.len() || width > result.len() - field { return .None }
+        hw_extract_put(mut result, field, width, value)
+    }
+    .Some(move result)
+}
+
+@derive(Copy, Eq)
+pub enum HwPacking { Gzip, Zlib, Zstd, Xz, Lzma, Lz4 }
+
+priv fn hw_extract_packing(bytes: [u8]) -> Option<HwPacking> {
+    if bytes.len() >= 4 && hw_extract_number(bytes, 0, 2) == .Some(0x8b1f) && bytes[2] == 8 && bytes[3] < 32 { return .Some(.Gzip) }
+    if bytes.len() >= 2 && bytes[0] == 0x78 && (bytes[1] == 1 || bytes[1] == 0x5e || bytes[1] == 0x9c || bytes[1] == 0xda) { return .Some(.Zlib) }
+    if bytes.len() >= 6 && bytes[0..6] == [0xfdu8, 55, 122, 88, 90, 0] { return .Some(.Xz) }
+    if bytes.len() >= 13 && bytes[0] == 0x5d && bytes[1] == 0 && bytes[2] == 0 && bytes[4] <= 8 {
+        let size = std.bytes.load_u64_le(bytes, 5)
+        if size == 0xffffffffffffffffu64 || (size > 0 && size < 536870912) { return .Some(.Lzma) }
+    }
+    match hw_extract_number(bytes, 0, 4) {
+        .Some(0xfd2fb528) => .Some(.Zstd),
+        .Some(0x184d2204) | .Some(0x184c2102) => .Some(.Lz4),
+        .Some(_) | .None => .None,
+    }
+}
+
+pub struct HwExtractedStream {
+    bytes: Vec<u8>,
+    consumed: u64,
+}
+
+priv fn hw_extract_gzip(bytes: [u8], options: std.compress.deflate.Options, mut data: Vec<u8>) -> Option<u64> {
+    if bytes.len() < 10 { return .None }
+    let flags = bytes[3]
+    let at: u64 = 10
+    if flags & 4 != 0 {
+        let length = hw_extract_number(bytes, at, 2) ?? { return .None }
+        at += 2 + length
+        if at > bytes.len() { return .None }
+    }
+    for flag in [8u8, 16] {
+        if flags & flag == 0 { continue }
+        while at < bytes.len() && bytes[at] != 0 { at += 1 }
+        if at == bytes.len() { return .None }
+        at += 1
+    }
+    if flags & 2 != 0 {
+        let expected = hw_extract_number(bytes, at, 2) ?? { return .None }
+        if std.hash.crc32(bytes[0..at]).to_u64() & 65535 != expected { return .None }
+        at += 2
+    }
+    let result = std.compress.deflate.inflate_consumed_into(bytes[at..bytes.len()], options, 32768, mut data) ?? { return .None }
+    let tail = at + result.consumed
+    if hw_extract_number(bytes, tail, 4) != .Some(std.hash.crc32(data).to_u64()) ||
+        hw_extract_number(bytes, tail + 4, 4) != .Some(result.written & 0xffffffff) { return .None }
+    .Some(tail + 8)
+}
+
+priv fn hw_extract_lz4_length(bytes: [u8], mut at: u64, initial: u64, limit: u64) -> Option<u64> {
+    if initial != 15 { return .Some(initial) }
+    let length = initial
+    while at < bytes.len() {
+        let byte = bytes[at].to_u64()
+        at += 1
+        length += byte
+        if length > limit { return .None }
+        if byte != 255 { return .Some(length) }
+    }
+    .None
+}
+
+priv fn hw_extract_lz4_block(bytes: [u8], limit: u64, history: u64, mut data: Vec<u8>) -> bool {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let token = bytes[at].to_u64()
+        at += 1
+        let literals = hw_extract_lz4_length(bytes, mut at, token >> 4, limit) ?? { return false }
+        if literals > bytes.len() - at || literals > limit - data.len() { return false }
+        data.push_bytes(bytes[at..at + literals])
+        at += literals
+        if at == bytes.len() { return true }
+        let offset = hw_extract_number(bytes, at, 2) ?? { return false }
+        if offset == 0 || offset > data.len() - history { return false }
+        at += 2
+        let span = hw_extract_lz4_length(bytes, mut at, token & 15, limit) ?? { return false }
+        if span + 4 > limit - data.len() { return false }
+        for _ in 0..span + 4 {
+            let byte = data[data.len() - offset]
+            data.push(byte)
+        }
+    }
+    false
+}
+
+priv fn hw_extract_lz4_legacy(bytes: [u8], limit: u64, mut data: Vec<u8>) -> Option<u64> {
+    // The legacy variant has no trailer. The first incomplete or non-LZ4 block
+    // marks the end of data in a capture.
+    let pos: u64 = 4
+    while pos < bytes.len() {
+        let count = hw_extract_number(bytes, pos, 4) ?? { break }
+        if count == 0 || count > 8421536 || !hw_extract_table(bytes, pos + 4, 1, count) { break }
+        let before = data.len()
+        let block_limit = std.num.min(limit, before + 8388608)
+        if !hw_extract_lz4_block(bytes[pos + 4..pos + 4 + count], block_limit, before, mut data) {
+            data.truncate(before)
+            break
+        }
+        pos += 4 + count
+        if data.len() == limit { break }
+    }
+    if pos == 4 { .None } else { .Some(pos) }
+}
+
+@overflow(wrap)
+priv fn hw_extract_xxh32(bytes: [u8]) -> u32 {
+    let p1 = 0x9e3779b1u32
+    let p2 = 0x85ebca77u32
+    let p3 = 0xc2b2ae3du32
+    let p4 = 0x27d4eb2fu32
+    let p5 = 0x165667b1u32
+    let at: u64 = 0
+    let hash = p5
+    if bytes.len() >= 16 {
+        let a = p1 + p2
+        let b = p2
+        let c = 0u32
+        let d = 0u32 - p1
+        while bytes.len() - at >= 16 {
+            a = (a + std.bytes.load_u32_le(bytes, at) * p2).rotate_left(13) * p1
+            b = (b + std.bytes.load_u32_le(bytes, at + 4) * p2).rotate_left(13) * p1
+            c = (c + std.bytes.load_u32_le(bytes, at + 8) * p2).rotate_left(13) * p1
+            d = (d + std.bytes.load_u32_le(bytes, at + 12) * p2).rotate_left(13) * p1
+            at += 16
+        }
+        hash = a.rotate_left(1) + b.rotate_left(7) + c.rotate_left(12) + d.rotate_left(18)
+    }
+    hash += bytes.len().to_u32()
+    while bytes.len() - at >= 4 {
+        hash = (hash + std.bytes.load_u32_le(bytes, at) * p3).rotate_left(17) * p4
+        at += 4
+    }
+    while at < bytes.len() {
+        hash = (hash + bytes[at].to_u32() * p5).rotate_left(11) * p1
+        at += 1
+    }
+    hash = (hash ^ (hash >> 15)) * p2
+    hash = (hash ^ (hash >> 13)) * p3
+    hash ^ (hash >> 16)
+}
+
+priv fn hw_extract_lz4_frame(bytes: [u8], limit: u64, mut data: Vec<u8>) -> Option<u64> {
+    if bytes.len() < 7 { return .None }
+    let flags = bytes[4]
+    let format = bytes[5]
+    // Only version 1 without an external dictionary can be decoded from RAM alone.
+    if flags >> 6 != 1 || flags & 3 != 0 || format & 0x8f != 0 { return .None }
+    let block_size = match format >> 4 {
+        4 => 65536u64, 5 => 262144u64, 6 => 1048576u64, 7 => 4194304u64,
+        _ => { return .None },
+    }
+    let pos: u64 = 6
+    let content: Option<u64> = .None
+    if flags & 8 != 0 {
+        let size = hw_extract_number(bytes, pos, 8) ?? { return .None }
+        if size > limit { return .None }
+        content = .Some(size)
+        pos += 8
+    }
+    if pos >= bytes.len() || ((hw_extract_xxh32(bytes[4..pos]) >> 8) & 255).to_u8() != bytes[pos] { return .None }
+    pos += 1
+    while true {
+        let block = hw_extract_number(bytes, pos, 4) ?? { return .None }
+        pos += 4
+        if block == 0 { break }
+        let count = block & 0x7fffffff
+        if count == 0 || count > block_size || !hw_extract_table(bytes, pos, 1, count) { return .None }
+        let payload = bytes[pos..pos + count]
+        pos += count
+        if flags & 16 != 0 {
+            if hw_extract_number(bytes, pos, 4) != .Some(hw_extract_xxh32(payload).to_u64()) { return .None }
+            pos += 4
+        }
+        if block & 0x80000000 != 0 {
+            if count > limit - data.len() { return .None }
+            data.push_bytes(payload)
+        } else {
+            let before = data.len()
+            let history = if flags & 32 != 0 { before } else { 0u64 }
+            if !hw_extract_lz4_block(payload, std.num.min(limit, before + block_size), history, mut data) { return .None }
+        }
+    }
+    if content is .Some(size) && size != data.len() { return .None }
+    if flags & 4 != 0 {
+        if hw_extract_number(bytes, pos, 4) != .Some(hw_extract_xxh32(data).to_u64()) { return .None }
+        pos += 4
+    }
+    .Some(pos)
+}
+
+fn hw_extract_unpack(bytes: [u8], limit: u64) -> Option<HwExtractedStream> {
+    let packing = hw_extract_packing(bytes) ?? { return .None }
+    if limit == 0 { return .None }
+    let max = std.num.min(limit, 536870912)
+    let options = std.compress.deflate.Options { max_out: max }
+    let data = Vec.new<u8>()
+    let consumed = match packing {
+        .Gzip => hw_extract_gzip(bytes, options, mut data) ?? { return .None },
+        .Zstd => {
+            let (_, count) = std.compress.zstd.scan_frame(bytes) ?? { return .None }
+            data = std.compress.zstd.decompress(bytes[0..count], max) ?? { return .None }
+            count
+        },
+        .Zlib => {
+            let part = std.compress.deflate.inflate_zlib_consumed_into(bytes, options, mut data) ?? { return .None }
+            part.consumed
+        },
+        .Lz4 => {
+            if hw_extract_number(bytes, 0, 4) == .Some(0x184c2102) {
+                hw_extract_lz4_legacy(bytes, max, mut data) ?? { return .None }
+            } else {
+                hw_extract_lz4_frame(bytes, max, mut data) ?? { return .None }
+            }
+        },
+        .Xz | .Lzma => { return .None },
+    }
+    if data.is_empty() { .None } else { .Some(HwExtractedStream { bytes: move data, consumed }) }
+}
+
+test "Extraction recognizes bounded MZ headers" {
+    let dos = std.bytes.Bytes.new()
+    dos.resize(64, 0)
+    let bytes = dos.into_vec()
+    bytes[0] = 0x4d
+    bytes[1] = 0x5a
+    bytes[4] = 1
+    bytes[8] = 4
+    let image = hw_extract_image(bytes, 0x1000, false) ?? { assert false; return }
+    assert image.format == .Dos && image.length == 512 && image.entry == 0x1040
+    assert hw_extract_rebuild(bytes, image).is_none()
+    bytes[4] = 0
+    assert hw_extract_image(bytes, 0, false).is_none()
+    assert hw_extract_number(bytes, 63, 2).is_none()
+}
+
+test "Extraction rebuilds loaded Mach-O and bounds load commands" {
+    let zero = std.bytes.Bytes.new()
+    zero.resize(4096, 0)
+    let bytes = zero.into_vec()
+    let magic = [0xcfu8, 0xfa, 0xed, 0xfe]
+    for i in 0..4 { bytes[i] = magic[i] }
+    bytes[12] = 2
+    bytes[16] = 1
+    bytes[20] = 72
+    bytes[32] = 0x19
+    bytes[36] = 72
+    bytes[65] = 16
+    bytes[81] = 16
+    let image = hw_extract_image(bytes, 0x1000, true) ?? { assert false; return }
+    assert image.format == .MachO && image.length == 4096 && !image.library
+    let rebuilt = hw_extract_rebuild(bytes, image) ?? { assert false; return }
+    assert rebuilt.len() == 4096 && rebuilt[36] == 72
+    assert hw_extract_symbols(rebuilt, image).is_none()
+    assert hw_extract_imports(rebuilt, image).is_none()
+    bytes[36] = 71
+    assert hw_extract_image(bytes, 0, true).is_none()
+}
+
+test "Extraction recognizes stream signatures and rejects damaged frames" {
+    assert hw_extract_packing([0x78u8, 0x9c]) == .Some(.Zlib)
+    assert hw_extract_packing([0x28u8, 0xb5, 0x2f, 0xfd]) == .Some(.Zstd)
+    assert hw_extract_unpack([0x28u8, 0xb5, 0x2f, 0xfd], 1024).is_none()
+    assert hw_extract_packing([0x78u8, 0x9d]).is_none()
+}
+
+@derive(Copy)
+pub struct HwExtractCall {
+    at: u64,
+    target: u64,
+    indirect: bool,
+    call: bool,
+}
+
+priv fn hw_extract_displaced(base: u64, displacement: u64) -> u64 {
+    if displacement & 0x80000000 == 0 {
+        if displacement > 0xffffffffffffffffu64 - base { return displacement - (0xffffffffffffffffu64 - base) - 1 }
+        return base + displacement
+    }
+    let distance = 0x100000000u64 - displacement
+    if distance > base { return 0xffffffffffffffffu64 - (distance - base) + 1 }
+    base - distance
+}
+
+/// Candidate x86 transfers. Entries are scanned byte by byte and require
+/// instruction-boundary validation before using a candidate to drive a guest.
+fn hw_extract_calls(code: [u8], start: u64, wide: bool) -> Vec<HwExtractCall> {
+    let found = Vec.new<HwExtractCall>()
+    for i in 0..code.len() {
+        let at = hw_extract_add(start, i) ?? { break }
+        let kind = code[i]
+        let direct = kind == 0xe8 || kind == 0xe9
+        let indirect = kind == 0xff && i + 1 < code.len() && (code[i + 1] == 0x15 || code[i + 1] == 0x25)
+        if !direct && !indirect { continue }
+        let width = if indirect { 6u64 } else { 5u64 }
+        let offset = i + width - 4
+        let displacement = hw_extract_number(code, offset, 4) ?? { continue }
+        let next = hw_extract_add(at, width) ?? { continue }
+        let resolved = hw_extract_displaced(next, displacement)
+        let target = if wide { resolved } else if indirect { displacement } else { resolved & 0xffffffff }
+        let call = kind == 0xe8 || (indirect && code[i + 1] == 0x15)
+        found.push(HwExtractCall { at, target, indirect, call })
+    }
+    found
+}
+
+@derive(Copy, Eq)
+pub enum HwPageArrival { Written, FileBacked, Unbacked }
+
+/// Each bit corresponds to one changed 64-byte line of a captured 4 KiB page.
+fn hw_extract_changed_page(old: [u8], current: [u8], arrival: HwPageArrival) -> u64 {
+    if current.len() != 4096 { return 0 }
+    if old.is_empty() { return if arrival != .FileBacked { 0xffffffffffffffffu64 } else { 0 } }
+    if old.len() != 4096 { return 0 }
+    let changed: u64 = 0
+    for i in 0..64 {
+        let at = i * 64
+        if old[at..at + 64] != current[at..at + 64] { changed |= 1u64 << i }
+    }
+    changed
+}
+
+priv fn hw_extract_strings(bytes: [u8], base: u64) -> Vec<(u64, str)> {
+    let found = Vec.new<(u64, str)>()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let narrow = at
+        while narrow < bytes.len() && hw_extract_printable(bytes[narrow]) { narrow += 1 }
+        let wide = at
+        while wide + 1 < bytes.len() && hw_extract_printable(bytes[wide]) && bytes[wide + 1] == 0 { wide += 2 }
+        if wide - at >= 10 {
+            let letters = std.bytes.Bytes.new()
+            for i in 0..(wide - at) / 2 { letters.push_byte(bytes[at + i * 2]) }
+            let address = hw_extract_add(base, at) ?? { break }
+            found.push((address, std.text.from_utf8_lossy(letters.view_of())))
+            at = wide
+        } else if narrow - at >= 5 {
+            let address = hw_extract_add(base, at) ?? { break }
+            found.push((address, std.text.from_utf8_lossy(bytes[at..narrow])))
+            at = narrow
+        } else {
+            at = std.num.max(at + 1, narrow)
+        }
+    }
+    found
+}
+
+priv fn hw_extract_printable(byte: u8) -> bool {
+    byte == 9 || (byte >= 32 && byte < 127)
+}
+
+pub struct HwExtractArtifact {
+    extension: str,
+    length: u64,
+    nested: Option<u64> = .None,
+}
+
+priv fn hw_extract_png(bytes: [u8]) -> Option<u64> {
+    let at: u64 = 8
+    for _ in 0..100000 {
+        if !hw_extract_table(bytes, at, 1, 12) { return .None }
+        let span = std.bytes.load_u32_be(bytes, at).to_u64()
+        if span > bytes.len() - at - 12 { return .None }
+        if bytes[at + 4..at + 8] == [73u8, 69, 78, 68] {
+            if span != 0 { return .None }
+            return .Some(at + 12)
+        }
+        at += 12 + span
+    }
+    .None
+}
+
+priv fn hw_extract_cpio(bytes: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    for _ in 0..1000000 {
+        if !hw_extract_table(bytes, at, 1, 110) || bytes[at..at + 5] != [48u8, 55, 48, 55, 48] ||
+            (bytes[at + 5] != 49 && bytes[at + 5] != 50) { return .None }
+        let size = hex_u64(std.text.from_utf8_lossy(bytes[at + 54..at + 62])) ?? { return .None }
+        let name = hex_u64(std.text.from_utf8_lossy(bytes[at + 94..at + 102])) ?? { return .None }
+        if name == 0 || name > bytes.len() - at - 110 { return .None }
+        let path = at + 110
+        if bytes[path + name - 1] != 0 { return .None }
+        let last = name == 11 && bytes[path..path + 10] == std.bytes.of_str("TRAILER!!!")
+        at = ((path + name + 3) & ~3u64) + ((size + 3) & ~3u64)
+        if at > bytes.len() || at > HW_IMAGE_LIMIT { return .None }
+        if last { return .Some(at) }
+    }
+    .None
+}
+
+fn hw_extract_artifact(bytes: [u8]) -> Option<HwExtractArtifact> {
+    let signature = hw_extract_number(bytes, 0, 4) ?? { return .None }
+    let nested: Option<u64> = .None
+    let (extension, length) = if bytes.len() >= 0x260 && bytes[0x202..0x206] == [72u8, 100, 114, 83] &&
+        hw_extract_number(bytes, 0x1fe, 2) == .Some(0xaa55) {
+        let setup = (std.num.max(1, bytes[0x1f1].to_u64()) + 1) * 512
+        if (hw_extract_number(bytes, 0x206, 2) ?? 0) >= 0x208 {
+            nested = .Some(setup + std.bytes.load_u32_le(bytes, 0x248).to_u64())
+        }
+        ("bzImage", setup + std.bytes.load_u32_le(bytes, 0x1f4).to_u64() * 16)
+    } else if bytes.len() >= 8 && bytes[0..8] == [0x89u8, 80, 78, 71, 13, 10, 26, 10] {
+        ("png", hw_extract_png(bytes) ?? { return .None })
+    } else if signature == 0xedfe0dd0 && bytes.len() >= 8 {
+        ("dtb", std.bytes.load_u32_be(bytes, 4).to_u64())
+    } else if signature == 0x37303730 {
+        ("cpio", hw_extract_cpio(bytes) ?? { return .None })
+    } else if signature == 0x73717368 {
+        ("squashfs", hw_extract_number(bytes, 40, 8) ?? { return .None })
+    } else if hw_extract_number(bytes, 0, 2) == .Some(0x4d42) && hw_extract_number(bytes, 6, 4) == .Some(0) &&
+        hw_extract_number(bytes, 14, 4) == .Some(40) {
+        ("bmp", hw_extract_number(bytes, 2, 4) ?? { return .None })
+    } else if hw_extract_number(bytes, 40, 4) == .Some(0x4856465f) {
+        ("fv", hw_extract_number(bytes, 32, 8) ?? { return .None })
+    } else if hw_extract_number(bytes, 4, 4) == .Some(0x42534f54) {
+        ("bin", hw_extract_number(bytes, 24, 8) ?? { return .None })
+    } else if hw_extract_number(bytes, 56, 4) == .Some(0x644d5241) {
+        ("bin", hw_extract_number(bytes, 16, 8) ?? { return .None })
+    } else if bytes.len() >= 20 && bytes[0..8] == std.bytes.of_str("RSD PTR ") {
+        let length = if bytes[15] >= 2 { hw_extract_number(bytes, 20, 4) ?? { return .None } } else { 20u64 }
+        nested = if bytes[15] >= 2 { hw_extract_number(bytes, 24, 8) } else { hw_extract_number(bytes, 16, 4) }
+        ("bin", length)
+    } else {
+        for b in bytes[0..4] {
+            if !(b >= 65 && b <= 90) && !(b >= 48 && b <= 57) && b != 95 { return .None }
+        }
+        let length = hw_extract_number(bytes, 4, 4) ?? { return .None }
+        if length < 36 || length > 1048576 || length > bytes.len() { return .None }
+        let sum: u64 = 0
+        for b in bytes[0..length] { sum += b.to_u64() }
+        if sum & 255 != 0 { return .None }
+        ("aml", length)
+    }
+    if length == 0 || length > HW_IMAGE_LIMIT { return .None }
+    .Some(HwExtractArtifact { extension, length, nested })
+}
+
+test "Extraction finds terminated compressed data, candidate calls, strings, and changed lines" {
+    let input = std.bytes.of_str("guest image")
+    let data = std.compress.deflate.deflate_zlib(input)
+    let size = data.len()
+    data.push(0)
+    let stream = hw_extract_unpack(data, 4096) ?? { assert false; return }
+    assert stream.consumed == size && stream.bytes.view_of() == input.view_of()
+    assert hw_extract_unpack(data, 2).is_none()
+    let legacy = [2u8, 0x21, 0x4c, 0x18, 6, 0, 0, 0, 0x50, 72, 101, 108, 108, 111, 0xff]
+    let unpacked = hw_extract_unpack(legacy, 4096) ?? { assert false; return }
+    assert unpacked.consumed == 14 && std.text.from_utf8_lossy(unpacked.bytes) == "Hello"
+    let framed = [4u8, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82, 5, 0, 0, 0x80, 72, 101, 108, 108, 111, 0, 0, 0, 0, 0xa5]
+    let unpacked = hw_extract_unpack(framed, 4096) ?? { assert false; return }
+    assert unpacked.consumed == 20 && std.text.from_utf8_lossy(unpacked.bytes) == "Hello"
+    assert hw_extract_xxh32([]) == 0x02cc5d05
+    let gzip = std.compress.gzip.compress(input)
+    let length = gzip.len()
+    gzip.push(0xa5)
+    let inflated = hw_extract_unpack(gzip, 4096) ?? { assert false; return }
+    assert inflated.consumed == length && inflated.bytes.view_of() == input.view_of()
+    let calls = hw_extract_calls([0xe9u8, 0xfb, 0xff, 0xff, 0xff, 0xff, 0x15, 1, 0, 0, 0], 0x1000, true)
+    assert calls.len() == 2 && calls[0].target == 0x1000 && calls[1].target == 0x100c && calls[1].indirect
+    let texts = hw_extract_strings([72u8, 0, 101, 0, 108, 0, 108, 0, 111, 0], 0x100)
+    assert texts.len() == 1 && texts[0] == (0x100u64, "Hello")
+    let blank = std.bytes.Bytes.new()
+    blank.resize(4096, 0)
+    let changed = std.bytes.Bytes.new()
+    changed.resize(4096, 0)
+    let current = changed.into_vec()
+    current[4095] = 1
+    assert hw_extract_changed_page(blank.view_of(), current, .FileBacked) == (1u64 << 63)
+    let dtb = hw_extract_artifact([0xd0u8, 0x0d, 0xfe, 0xed, 0, 0, 0x12, 0x34]) ?? { assert false; return }
+    assert dtb.extension == "dtb" && dtb.length == 0x1234
+}
+
+test "PE extraction maps imports and exports through file section offsets" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(1024, 0)
+    let bytes = buffer.into_vec()
+    hw_extract_put(mut bytes, 0, 2, 0x5a4d)
+    hw_extract_put(mut bytes, 60, 4, 128)
+    hw_extract_put(mut bytes, 128, 4, 0x4550)
+    hw_extract_put(mut bytes, 132, 2, 0x8664)
+    hw_extract_put(mut bytes, 134, 2, 1)
+    hw_extract_put(mut bytes, 148, 2, 240)
+    hw_extract_put(mut bytes, 152, 2, 0x20b)
+    hw_extract_put(mut bytes, 168, 4, 0x1000)
+    hw_extract_put(mut bytes, 208, 4, 0x2000)
+    hw_extract_put(mut bytes, 212, 4, 0x200)
+    hw_extract_put(mut bytes, 260, 4, 16)
+    hw_extract_put(mut bytes, 264, 4, 0x1100)
+    hw_extract_put(mut bytes, 268, 4, 0x50)
+    hw_extract_put(mut bytes, 272, 4, 0x1020)
+    hw_extract_put(mut bytes, 276, 4, 40)
+    hw_extract_put(mut bytes, 400, 4, 0x200)
+    hw_extract_put(mut bytes, 404, 4, 0x1000)
+    hw_extract_put(mut bytes, 408, 4, 0x200)
+    hw_extract_put(mut bytes, 412, 4, 0x200)
+    hw_extract_put(mut bytes, 0x220, 4, 0x1060)
+    hw_extract_put(mut bytes, 0x22c, 4, 0x1050)
+    hw_extract_put(mut bytes, 0x230, 4, 0x1080)
+    hw_extract_put(mut bytes, 0x260, 8, 0x10a0)
+    hw_extract_put(mut bytes, 0x268, 8, 0x8000000000000007)
+    hw_extract_put(mut bytes, 0x310, 4, 1)
+    hw_extract_put(mut bytes, 0x314, 4, 1)
+    hw_extract_put(mut bytes, 0x318, 4, 1)
+    hw_extract_put(mut bytes, 0x31c, 4, 0x1140)
+    hw_extract_put(mut bytes, 0x320, 4, 0x1144)
+    hw_extract_put(mut bytes, 0x324, 4, 0x1148)
+    hw_extract_put(mut bytes, 0x340, 4, 0x100b)
+    hw_extract_put(mut bytes, 0x344, 4, 0x1160)
+    let library = std.bytes.of_str("sample.dll")
+    let label = std.bytes.of_str("function")
+    for i in 0..library.len() { bytes[0x250 + i] = library[i] }
+    for i in 0..label.len() { bytes[0x2a2 + i] = label[i]; bytes[0x360 + i] = label[i] }
+    let image = hw_extract_image(bytes, 0x400000, false) ?? { assert false; return }
+    assert image.format == .Pe && image.entry == 0x401000 && image.length == 1024
+    let imports = hw_extract_imports(bytes, image) ?? { assert false; return }
+    assert imports.len() == 2 && imports[0].library == "sample.dll" && imports[0].name == "function"
+    assert imports[1].ordinal == .Some(7) && imports[1].slot == 0x401088
+    let symbols = hw_extract_symbols(bytes, image) ?? { assert false; return }
+    assert symbols.len() == 1 && symbols[0].name == "function" && symbols[0].address == 0x40100b
+}
+
+test "ELF extraction translates captured load addresses and rewrites the entry" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(4096, 0)
+    let bytes = buffer.into_vec()
+    hw_extract_put(mut bytes, 0, 4, 0x464c457f)
+    bytes[4] = 2
+    bytes[5] = 1
+    bytes[6] = 1
+    hw_extract_put(mut bytes, 16, 2, 2)
+    hw_extract_put(mut bytes, 18, 2, 62)
+    hw_extract_put(mut bytes, 24, 8, 0x400120)
+    hw_extract_put(mut bytes, 32, 8, 64)
+    hw_extract_put(mut bytes, 54, 2, 56)
+    hw_extract_put(mut bytes, 56, 2, 1)
+    hw_extract_put(mut bytes, 64, 4, 1)
+    hw_extract_put(mut bytes, 80, 8, 0x400000)
+    hw_extract_put(mut bytes, 96, 8, 0x300)
+    hw_extract_put(mut bytes, 104, 8, 0x1000)
+    bytes[0x210] = 7
+    let image = hw_extract_image(bytes, 0x500000, true) ?? { assert false; return }
+    assert image.format == .Elf && image.entry == 0x500120 && image.length == 0x1000
+    let file = hw_extract_rebuild(bytes, image, .Some(0x500210)) ?? { assert false; return }
+    assert file.len() == 0x300 && file[0x210] == 7 && std.bytes.load_u64_le(file, 24) == 0x400210
+}
+
+pub struct HwExtractCapture {
+    bytes: Vec<u8>,
+    holes: Vec<(u64, u64)>,
+}
+
+/// Read from ordered guest spans. Missing bytes are zero-filled and reported
+/// as half-open ranges so an extractor can distinguish them from captured zeroes.
+fn hw_extract_capture(spans: [HwGuestSpan], start: u64, count: u64) -> Option<HwExtractCapture> {
+    if count > HW_IMAGE_LIMIT { return .None }
+    let end = hw_extract_add(start, count) ?? { return .None }
+    let holes = Vec.new<(u64, u64)>()
+    let data = std.bytes.Bytes.new()
+    data.resize(count, 0)
+    let bytes = data.into_vec()
+    let at = start
+    for span in spans {
+        if span.address >= end { break }
+        let size = span.bytes.len()
+        let last = hw_extract_add(span.address, size) ?? { return .None }
+        if last <= at { continue }
+        let first = std.num.max(at, span.address)
+        let last = std.num.min(end, last)
+        if at < first { holes.push((at, first)) }
+        for i in 0..last - first { bytes[first - start + i] = span.bytes[first - span.address + i] }
+        at = last
+        if at == end { break }
+    }
+    if at < end { holes.push((at, end)) }
+    .Some(HwExtractCapture { bytes: move bytes, holes: move holes })
+}
+
+pub struct HwDosExtendedImage {
+    bytes: Vec<u8>,
+    has_stub: bool,
+}
+
+priv fn hw_extract_go32(stub: [u8]) -> bool {
+    if stub.len() < 28 || stub.len() > 640 * 1024 || hw_extract_number(stub, 0, 2) != .Some(0x5a4d) { return false }
+    for at in 0..stub.len() - 7 {
+        if stub[at..at + 8] == [103u8, 111, 51, 50, 115, 116, 117, 98] { return true }
+    }
+    false
+}
+
+/// Make a COFF file for a captured DOS protected-mode image. A supplied
+/// go32stub is kept ahead of the COFF image and its declared extent is updated.
+fn hw_extract_dos_extended(stub: [u8], image: [u8], first: u64, entry: u64) -> Option<HwDosExtendedImage> {
+    if first > 0xffffffff || image.len() > 0xffffffff - first || image.len() > (256u64 << 20) ||
+        entry < first || entry - first >= image.len() { return .None }
+    let used = image.len()
+    while used > 1 && image[used - 1] == 0 { used -= 1 }
+    let code = std.num.min(((entry - first) / 4096 + 1) * 4096, used)
+    let end = std.num.max(code, std.num.min((used + 511) & ~511u64, image.len()))
+    let data = end - code
+    let rest = image.len() - end
+    let has_stub = hw_extract_go32(stub)
+    let prefix = if has_stub { (stub.len() + 511) & ~511u64 } else { 0u64 }
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(prefix + 512 + end, 0)
+    let bytes = buffer.into_vec()
+    if has_stub {
+        for i in 0..stub.len() { bytes[i] = stub[i] }
+        hw_extract_put(mut bytes, 2, 2, 0)
+        hw_extract_put(mut bytes, 4, 2, prefix / 512)
+        let added = (prefix - stub.len() + 15) / 16
+        for field in [10u64, 12] {
+            let amount = hw_extract_number(stub, field, 2) ?? { return .None }
+            if amount != 65535 { hw_extract_put(mut bytes, field, 2, amount - std.num.min(amount, added)) }
+        }
+    }
+    for (at, width, value) in [(0u64, 2u64, 0x14cu64), (2, 2, 3), (16, 2, 28), (18, 2, 0x10f),
+        (20, 2, 0x10b), (24, 4, code), (28, 4, data), (32, 4, rest), (36, 4, entry),
+        (40, 4, first), (44, 4, first + code)] {
+        hw_extract_put(mut bytes, prefix + at, width, value)
+    }
+    let regions = [(".text", first, code, 512u64, 0x20u64), (".data", first + code, data, 512 + code, 0x40),
+        (".bss", first + end, rest, 0, 0x80)]
+    let at = prefix + 48
+    for (name, address, size, raw, flags) in regions {
+        for i in 0..name.len() { bytes[at + i] = name.byte(i) }
+        for (field, value) in [(8u64, address), (12, address), (16, size), (20, raw), (36, flags)] {
+            hw_extract_put(mut bytes, at + field, 4, value)
+        }
+        at += 40
+    }
+    for i in 0..end { bytes[prefix + 512 + i] = image[i] }
+    .Some(HwDosExtendedImage { bytes: move bytes, has_stub })
+}
+
+test "Extraction reports sparse capture holes and writes DOS extender COFF headers" {
+    let first: Vec<u8> = [1, 2]
+    let last: Vec<u8> = [3, 4]
+    let spans = [HwGuestSpan { address: 0x1000, bytes: move first }, HwGuestSpan { address: 0x1004, bytes: move last }]
+    let capture = hw_extract_capture(spans, 0x1001, 6) ?? { assert false; return }
+    assert capture.bytes.view_of() == [2u8, 0, 0, 3, 4, 0]
+    assert capture.holes.len() == 2 && capture.holes[0] == (0x1002u64, 0x1004u64)
+    let file = hw_extract_dos_extended([], [0x90u8, 0xc3, 0, 0], 0x1000, 0x1001) ?? { assert false; return }
+    assert !file.has_stub && file.bytes.len() == 516 && file.bytes[512] == 0x90
+    assert hw_extract_number(file.bytes, 0, 2) == .Some(0x14c)
+    assert hw_extract_number(file.bytes, 36, 4) == .Some(0x1001)
+}
+
+@derive(Copy, Eq)
+pub enum HwExtractForm { Raw, Dump, Hex, C, Rust, Python, Base64, Strings }
+
+fn hw_extract_format(form: HwExtractForm, bytes: [u8], address: u64) -> Vec<u8> {
+    if form == .Raw {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(bytes)
+        return data.into_vec()
+    }
+    if form == .Base64 { return encode(bytes) }
+    let output = ""
+    let count = bytes.len()
+    if form == .Strings {
+        for (at, text) in hw_extract_strings(bytes, address) {
+            let label = std.text.fmt_hex_u64(at, 0)
+            output.push("0x$label  $text\n")
+        }
+        return std.bytes.of_str(output)
+    }
+    let label = std.text.fmt_hex_u64(address, 0)
+    match form {
+        .C => output.push("// $count bytes from 0x$label\nstatic const unsigned char memory_${label}[$count] = {\n"),
+        .Rust => {
+            let name = std.text.upper(std.text.fmt_hex_u64(address, 0))
+            output.push("/// $count bytes from 0x$label\npub static MEMORY_$name: [u8; $count] = [\n")
+        },
+        .Python => output.push("# $count bytes from 0x$label\nmemory_$label = (\n"),
+        .Dump | .Hex | .Raw | .Base64 | .Strings => (),
+    }
+    let stride = if form == .Hex { 32u64 } else { 16u64 }
+    let at: u64 = 0
+    while at < count {
+        let end = at + std.num.min(stride, count - at)
+        let row = bytes[at..end]
+        match form {
+            .Dump => {
+                let label = (hw_extract_add(address, at) ?? 0)
+                output.push("${std.text.fmt_hex_u64(label, 16)} ")
+                for i in 0..16 {
+                    output.push(if i == 8 { "  " } else { " " })
+                    if i < row.len() { output.push("${std.text.fmt_hex_u64(row[i].to_u64(), 2)}") } else { output.push("  ") }
+                }
+                output.push("  ")
+                let ascii = std.bytes.Bytes.new()
+                for b in row { ascii.push_byte(if b >= 32 && b < 127 { b } else { 46 }) }
+                output.push(std.text.from_utf8_lossy(ascii.view_of()))
+            },
+            .Hex => { for b in row { output.push(std.text.fmt_hex_u64(b.to_u64(), 2)) } },
+            .Python => {
+                output.push("    b\"")
+                for b in row { output.push("\\x${std.text.fmt_hex_u64(b.to_u64(), 2)}") }
+                output.push("\"")
+            },
+            .C | .Rust => {
+                output.push("    ")
+                for i in 0..row.len() {
+                    if i != 0 { output.push(" ") }
+                    output.push("0x${std.text.fmt_hex_u64(row[i].to_u64(), 2)},")
+                }
+            },
+            .Raw | .Base64 | .Strings => (),
+        }
+        output.push("\n")
+        at = end
+    }
+    match form {
+        .C => output.push("};\n"),
+        .Rust => output.push("];\n"),
+        .Python => output.push(")\n"),
+        .Raw | .Dump | .Hex | .Base64 | .Strings => (),
+    }
+    std.bytes.of_str(output)
+}
+
+test "Extraction formats captured bytes for tools and inspection" {
+    let bytes = [1u8, 0x12, 0xff]
+    assert std.text.from_utf8_lossy(hw_extract_format(.Hex, bytes, 0)) == "0112ff\n"
+    let dump = std.text.from_utf8_lossy(hw_extract_format(.Dump, bytes, 0x1000))
+    assert dump.starts_with("0000000000001000  01 12 ff") && dump.ends_with("...\n")
+    let python = std.text.from_utf8_lossy(hw_extract_format(.Python, bytes, 0x1000))
+    assert python.contains("memory_1000 = (\n    b\"\\x01\\x12\\xff\"\n)\n")
+    let rust = std.text.from_utf8_lossy(hw_extract_format(.Rust, bytes, 0xab))
+    assert rust.contains("pub static MEMORY_AB: [u8; 3] = [\n    0x01, 0x12, 0xff,")
+}

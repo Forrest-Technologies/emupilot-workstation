@@ -77,8 +77,51 @@ jobs:
           name: experimental-blood-${{ matrix.platform }}
           path: ${{ matrix.platform }}.tar.gz
           if-no-files-found: error
+  cross-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macos-x64
+            archive: tar.gz
+          - os: windows-latest
+            platform: windows-x64
+            archive: zip
+          - os: windows-latest
+            platform: windows-arm64
+            archive: zip
+          - os: ubuntu-24.04
+            platform: android-arm64
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - name: Build Blood packages for ${{ matrix.platform }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -B -W error experimental/build-platform.py ${{ matrix.platform }}
+      - name: Stage benchmark tools only
+        shell: bash
+        run: |
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            python3 -c 'import shutil; shutil.make_archive("${{ matrix.platform }}", "zip", "target", "experimental")'
+          else
+            tar -C target -czf ${{ matrix.platform }}.tar.gz experimental
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: experimental-blood-${{ matrix.platform }}
+          path: ${{ matrix.platform }}.${{ matrix.archive }}
+          if-no-files-found: error
   package:
-    needs: [licenses, compare]
+    needs: [licenses, compare, cross-platforms]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
@@ -89,14 +132,20 @@ jobs:
       - name: Add licenses and checksums
         run: |
           mkdir downloads
-          for platform in linux-x64 linux-arm64 macos-arm64; do
+          for platform in linux-x64 linux-arm64 macos-arm64 macos-x64 android-arm64; do
             mkdir "$platform"
             tar -xzf "builds/$platform.tar.gz" -C "$platform"
             cp builds/LICENSES.txt "$platform/experimental/"
             tar -C "$platform" -czf "downloads/experimental-blood-benchmarks-$platform.tar.gz" experimental
           done
+          for platform in windows-x64 windows-arm64; do
+            mkdir "$platform"
+            python3 -c "import zipfile; zipfile.ZipFile('builds/$platform.zip').extractall('$platform')"
+            cp builds/LICENSES.txt "$platform/experimental/"
+            python3 -c "import shutil; shutil.make_archive('downloads/experimental-blood-benchmarks-$platform', 'zip', '$platform', 'experimental')"
+          done
           cd downloads
-          sha256sum -- *.tar.gz > experimental-blood-benchmarks-SHA256SUMS
+          sha256sum -- *.tar.gz *.zip > experimental-blood-benchmarks-SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
           name: experimental-blood-benchmarks

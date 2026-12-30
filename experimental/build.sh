@@ -23,6 +23,14 @@ git rev-parse HEAD >> "$out/toolchains.txt"
     cd experimental/tools
     python3 ../diagnostics.py "$tool/blood" "$out/emupilot-tools"
 )
+(
+    cd experimental/android
+    python3 ../diagnostics.py "$tool/blood" "$out/emupilot-android"
+)
+(
+    cd experimental/winapp
+    python3 ../diagnostics.py "$tool/blood" "$out/emupilot-winapp"
+)
 if [[ $(uname -s) == Darwin ]]; then
     bash experimental/build-window.sh "$tool" "$out"
 fi

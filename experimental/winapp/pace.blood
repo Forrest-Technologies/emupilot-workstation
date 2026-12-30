@@ -1,0 +1,169 @@
+namespace winapp
+
+// Keeps painting in step with the screen. Mirrors crates/app/src/pace.rs:
+// the first change after a rest is painted at once, and those that follow closely
+// share the paint for the next refresh. Also carries the timing budgets agents use
+// in crates/app/src/agents.rs.
+
+// Changes further apart than this are painted as they come. It is a little less than a frame of the fastest
+// guests that keep a pace of their own.
+pub const REST_NS: u64 = 8_000_000
+
+// DwmFlush returning sooner than this means the desktop is not ready for the next picture.
+pub const FLOOR_NS: u64 = 200_000
+
+// Agents give up on a tool after a minute at the earliest.
+pub const AGENT_PATIENCE_MS: u64 = 50_000
+// What came in while the user was refusing something does not lead to another question.
+pub const AGENT_REFUSAL_MS: u64 = 20_000
+// Agents think for a while between two steps.
+pub const AGENT_PRESENCE_MS: u64 = 45_000
+// How recently an agent must have acted for a passing pointer not to disturb it.
+pub const AGENT_ACTING_MS: u64 = 5_000
+pub const LONGEST_LOG: u64 = 1 << 20
+
+@derive(Copy, Eq)
+pub enum Frame {
+    Shown,
+    Queued,
+    Already,
+}
+
+pub struct Pacer {
+    pub waiting: Vec<u64> = [],
+    pub last: Option<u64> = .None,
+    pub started: bool = false,
+    pub notified: bool = false,
+}
+
+pub fn Pacer.new() -> Pacer {
+    Pacer {}
+}
+
+// Called from the threads that hear from QEMU.
+pub fn Pacer.frame_ready(mut p: Pacer, id: u64, now_ns: u64) -> Frame {
+    if p.waiting.contains(id) {
+        return .Already
+    }
+    let recent = match p.last {
+        .Some(last) => std.u64.saturating_sub(now_ns, last) < REST_NS,
+        .None => false,
+    }
+    if !p.waiting.is_empty() || recent {
+        p.waiting.push(id)
+        p.started = true
+        p.notified = true
+        return .Queued
+    }
+    p.last = .Some(now_ns)
+    .Shown
+}
+
+// After the desktop has been put together, takes everyone who waited for this refresh.
+pub fn Pacer.take(mut p: Pacer, now_ns: u64) -> Vec<u64> {
+    let batch = std.mem.take(mut p.waiting)
+    p.last = .Some(now_ns)
+    p.notified = false
+    batch
+}
+
+// A failed DwmFlush or one that returned before 200 us makes the loop sleep REST.
+pub fn should_sleep(flushed: bool, took_ns: u64) -> bool {
+    !flushed || took_ns < FLOOR_NS
+}
+
+pub fn frame_delay(flushed: bool, took_ns: u64) -> u64 {
+    if should_sleep(flushed, took_ns) { REST_NS } else { 0 }
+}
+
+// The agent note is visible when taken or while the agent was seen recently.
+pub fn usage_visible(taken: bool, elapsed_ms: u64) -> bool {
+    taken || elapsed_ms < AGENT_PRESENCE_MS
+}
+
+pub fn agent_acting(taken: bool, acted_age_ms: Option<u64>) -> bool {
+    if taken { return false }
+    match acted_age_ms {
+        .Some(age) => age < AGENT_ACTING_MS,
+        .None => false,
+    }
+}
+
+pub fn refusal_blocks(age_ms: u64) -> bool {
+    age_ms < AGENT_REFUSAL_MS
+}
+
+pub fn log_rollover(len: u64) -> bool {
+    len > LONGEST_LOG
+}
+
+pub fn pace_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let id = std.num.parse_u64(std.text.trim(word ?? "")) ?? 1u64
+    let p = Pacer.new()
+    let first = p.frame_ready(id, 0) == .Shown
+    let queued = p.frame_ready(id + 1, 4_000_000) == .Queued && p.started && p.notified
+    let repeat = p.frame_ready(id + 1, 5_000_000) == .Already && p.waiting.len() == 1
+    let batch = p.take(8_000_000)
+    let took = batch.len() == 1 && batch[0] == id + 1 && p.last is .Some(8_000_000) && !p.notified
+    let close = p.frame_ready(id + 2, 15_999_999) == .Queued
+    let second = p.take(16_000_000)
+    let after = p.frame_ready(id + 3, 24_000_000) == .Shown
+    let sleeps = should_sleep(false, 1_000_000) && should_sleep(true, 199_999) && !should_sleep(true, 200_000)
+    let delay = frame_delay(true, 199_999) == REST_NS && frame_delay(true, 200_000) == 0
+    let visible = usage_visible(false, 44_999) && !usage_visible(false, 45_000) && usage_visible(true, 99_999)
+    let acting = agent_acting(false, .Some(4_999))
+        && !agent_acting(true, .Some(0))
+        && !agent_acting(false, .Some(5_000))
+        && !agent_acting(false, .None)
+    let refused = refusal_blocks(19_999) && !refusal_blocks(20_000)
+    let rolled = log_rollover(LONGEST_LOG + 1) && !log_rollover(LONGEST_LOG)
+    let head = "pace:rest=$REST_NS floor=$FLOOR_NS shown=${bit(first)} queued=${bit(queued)}"
+    let mid = "repeat=${bit(repeat)} batch=${batch.len()} took=${bit(took)} close=${bit(close)} second=${second.len()} after=${bit(after)}"
+    let tail = "sleep=${bit(sleeps)} delay=${bit(delay)} visible=${bit(visible)} acting=${bit(acting)} refused=${bit(refused)} rolled=${bit(rolled)}"
+    let timing = "patience=$AGENT_PATIENCE_MS refusal=$AGENT_REFUSAL_MS presence=$AGENT_PRESENCE_MS acting=$AGENT_ACTING_MS"
+    std.sys.Stdio.write_out("$head $mid $tail $timing longest=$LONGEST_LOG\n")?
+}
+
+test "frames within the rest window share the next refresh" {
+    let p = Pacer.new()
+    assert p.frame_ready(1, 0) == .Shown
+    assert p.last is .Some(0)
+    assert p.frame_ready(2, 4_000_000) == .Queued
+    assert p.started && p.notified && p.waiting.len() == 1
+    assert p.frame_ready(2, 5_000_000) == .Already
+    assert p.waiting.len() == 1
+    let batch = p.take(8_000_000)
+    assert batch.len() == 1 && batch[0] == 2
+    assert p.last is .Some(8_000_000) && p.waiting.is_empty() && !p.notified
+    // Just under 8 ms after the refresh still waits; at 8 ms it paints at once.
+    assert p.frame_ready(3, 15_999_999) == .Queued
+    assert p.take(16_000_000) == [3u64]
+    assert p.frame_ready(4, 24_000_000) == .Shown
+    // A batch that is already waiting makes a new frame join it even after a long rest.
+    assert p.frame_ready(5, 28_000_000) == .Queued
+    assert p.frame_ready(6, 40_000_000) == .Queued
+    assert p.take(48_000_000) == [5u64, 6u64]
+}
+
+test "a failed or quick flush sleeps the rest of the frame" {
+    assert should_sleep(false, 5_000_000)
+    assert should_sleep(true, 199_999)
+    assert !should_sleep(true, 200_000)
+    assert frame_delay(false, 5_000_000) == REST_NS
+    assert frame_delay(true, 199_999) == REST_NS
+    assert frame_delay(true, 200_000) == 0
+    assert frame_delay(true, 5_000_000) == 0
+}
+
+test "agent timing budgets match the app" {
+    assert AGENT_PATIENCE_MS == 50_000 && AGENT_REFUSAL_MS == 20_000
+    assert AGENT_PRESENCE_MS == 45_000 && AGENT_ACTING_MS == 5_000
+    assert LONGEST_LOG == 1_048_576
+    assert usage_visible(true, 99_999) && usage_visible(false, 44_999) && !usage_visible(false, 45_000)
+    assert agent_acting(false, .Some(4_999))
+    assert !agent_acting(true, .Some(0))
+    assert !agent_acting(false, .Some(5_000))
+    assert !agent_acting(false, .None)
+    assert refusal_blocks(19_999) && !refusal_blocks(20_000)
+    assert log_rollover(LONGEST_LOG + 1) && !log_rollover(LONGEST_LOG)
+}

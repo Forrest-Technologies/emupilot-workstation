@@ -788,7 +788,60 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
             }
             std.sys.Stdio.write_out("$bits|$merged|$win|$sym_at|$addr|$sec|$esyms|$ranges|$walked\n")?
         },
-        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|copied|disk-proto|clipboard-proto|net-host|forward|host-env|hw-gdb|shares|update|process|dbus-display|hw-paging|hw-trace|hw-atlas|workspace|settings|catalog|cloud|cloud-cache|cloud-install|cloud-packed|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
+        "hw-extract" => {
+            let bytes = input.view_of()
+            let img = hw_extract_image(bytes, 0x1000u64, false)
+            let img_info = match img {
+                .Some(bi) => {
+                    let imps = hw_extract_imports(bytes, bi).is_some()
+                    let syms = hw_extract_symbols(bytes, bi).is_some()
+                    let reb = hw_extract_rebuild(bytes, bi, .None).is_some()
+                    "$imps|$syms|$reb"
+                },
+                .None => "none",
+            }
+            let unp = hw_extract_unpack(bytes, 65536u64).is_some()
+            let calls = hw_extract_calls(bytes, 0x1000u64, true).len()
+            let chg = hw_extract_changed_page(bytes, bytes, .Written)
+            let art = hw_extract_artifact(bytes).is_some()
+            let cap = hw_extract_capture([], 0x1000u64, 1u64).is_some()
+            let dos = hw_extract_dos_extended(bytes, bytes, 0u64, 0u64).is_some()
+            let fmt = hw_extract_format(.Hex, bytes, 0x1000u64).len()
+            std.sys.Stdio.write_out("$img_info|$unp|$calls|$chg|$art|$cap|$dos|$fmt\n")?
+        },
+        "hw-running" => {
+            let bytes = input.view_of()
+            let dos = hw_running_dos(bytes).len()
+            let temple = hw_running_temple([], 4u64).len()
+            let lnx = hw_running_linux([], [], Map.new<u64, u64>(), 0u64, HwLinuxTaskLayout { comm: 0u64, tgid: 0u64, tasks: 0u64, mm: 0u64, pgd: 0u64 }, 4u64).len()
+            let nt_layouts = hw_running_nt_layouts([], 0u64, 8u64)
+            let nt = if !nt_layouts.is_empty() {
+                hw_running_nt([], [], 0u64, nt_layouts[0].1, 4u64).len()
+            } else { 0 }
+            let stk = hw_running_stack(HwGuestSpace { table: 0u64, spans: [] }, 0u64, bytes).is_some()
+            let desc = hw_running_descriptor(bytes, 0u64, true).is_some()
+            let fp = hw_running_file_pages([], [], Map.new<u64, u64>(), 4096u64, 12u64, 64u64, .None).len()
+            let orig = hw_running_original([]).is_some()
+            let tbls = hw_running_tables([], [], .X64, 4u64).len()
+            std.sys.Stdio.write_out("$dos|$temple|$lnx|$nt|$stk|$desc|$fp|$orig|$tbls\n")?
+        },
+        "packed-writer" => {
+            let path = std.text.trim(input.to_str()?)
+            if !path.is_empty() {
+                let stop = std.sync.Atomic.new(false)
+                let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let sink = packed_sink_begin(fd, 65536u64, false)?
+                let _ = provide { Encoder, Decoder } {
+                    let _ = packed_sink_write(fd, mut sink, 0u64, [1u8, 2u8, 3u8, 4u8], stop)?
+                    let _ = packed_sink_finish(fd, mut sink, stop)?
+                    let _ = packed_sink_compact(fd, fd, stop)?
+                    packed_sink_abandon(fd, mut sink)?
+                }
+            }
+            std.sys.Stdio.write_out("ok\n")?
+        },
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|copied|disk-proto|clipboard-proto|net-host|forward|host-env|hw-gdb|shares|update|process|dbus-display|hw-paging|hw-trace|hw-atlas|hw-extract|hw-running|packed-writer|workspace|settings|catalog|cloud|cloud-cache|cloud-install|cloud-packed|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
     }
 }
 

@@ -1,0 +1,559 @@
+namespace winapp
+
+// Bytes at an address, what has changed about them, and what the user is about to write.
+// Mirrors crates/app/src/inspector/hex.rs and the hex row formatting of inspector/paint.rs.
+
+pub const ROW: u64 = 16
+// How long a byte stands out after it has changed, in milliseconds.
+pub const GLOW_MS: u64 = 2500
+
+// Edits wait here until they are written together, so that a guest never sees half of them.
+pub struct Hex {
+    pub base: u64 = 0,
+    pub bytes: Vec<u8> = [],
+    changed: Vec<Option<u64>> = [],
+    pub cursor: u64 = 0,
+    // Where a selection that ends at the cursor began. It can reach beyond the bytes on display.
+    anchor: Option<u64> = .None,
+    // The first digit of the byte at the cursor is in place.
+    halfway: bool = false,
+    pub staged: Vec<(u64, u8)> = [],
+}
+
+pub fn Hex.staged_get(h: Hex, address: u64) -> Option<u8> {
+    let at: u64 = 0
+    while at < h.staged.len() {
+        let entry = h.staged[at]
+        if entry.0 == address { return .Some(entry.1) }
+        at += 1
+    }
+    .None
+}
+
+pub fn Hex.staged_put(mut h: Hex, address: u64, byte: u8) {
+    let at: u64 = 0
+    while at < h.staged.len() {
+        let entry = h.staged[at]
+        if entry.0 == address {
+            h.staged[at] = (address, byte)
+            return
+        }
+        at += 1
+    }
+    h.staged.push((address, byte))
+    h.staged.sort_by_key { entry => entry.0 }
+}
+
+pub fn Hex.staged_remove(mut h: Hex, address: u64) -> Option<u8> {
+    let at: u64 = 0
+    while at < h.staged.len() {
+        let entry = h.staged[at]
+        if entry.0 == address {
+            let removed = entry.1
+            let move_at = at
+            while move_at + 1 < h.staged.len() {
+                h.staged[move_at] = h.staged[move_at + 1]
+                move_at += 1
+            }
+            h.staged.truncate(h.staged.len() - 1)
+            return .Some(removed)
+        }
+        at += 1
+    }
+    .None
+}
+
+// Takes in what was read. Bytes that were seen before and are different now start to glow.
+pub fn Hex.show(mut h: Hex, base: u64, bytes: Vec<u8>, now_ms: u64) {
+    // Live refresh usually covers exactly the same addresses. Preserve old
+    // highlights and only touch timestamps for bytes that actually changed.
+    if base == h.base && bytes.len() == h.bytes.len() {
+        if h.bytes != bytes {
+            let index: u64 = 0
+            while index < bytes.len() {
+                if h.bytes[index] != bytes[index] {
+                    h.changed[index] = .Some(now_ms)
+                }
+                index += 1
+            }
+            h.bytes = bytes.clone()
+        }
+        return
+    }
+    let old_base = h.base
+    let old_len = h.bytes.len()
+    let changed = Vec.new<Option<u64>>()
+    let index: u64 = 0
+    while index < bytes.len() {
+        let address = std.u64.wrapping_add(base, index)
+        let state: Option<u64> = if address >= old_base && address - old_base < old_len {
+            let at = address - old_base
+            if h.bytes[at] != bytes[index] { .Some(now_ms) } else { h.changed[at] }
+        } else {
+            .None
+        }
+        changed.push(state)
+        index += 1
+    }
+    h.changed = changed
+    h.base = base
+    h.bytes = bytes.clone()
+}
+
+pub fn Hex.select(mut h: Hex, address: u64) {
+    h.cursor = address
+    h.anchor = .None
+    h.halfway = false
+}
+
+// Moves the cursor and selects everything up to there from where it was, or from where that began.
+pub fn Hex.extend(mut h: Hex, address: u64) {
+    if h.anchor is .None {
+        h.anchor = .Some(h.cursor)
+    }
+    h.cursor = address
+    h.halfway = false
+}
+
+pub fn Hex.go(mut h: Hex, address: u64, extend: bool) {
+    if extend { h.extend(address) } else { h.select(address) }
+}
+
+pub fn Hex.mark(mut h: Hex, first: u64, last: u64) {
+    h.select(first)
+    h.extend(last)
+}
+
+// The first and the last address of what is selected, if that is more than the byte at the cursor.
+pub fn Hex.selection(h: Hex) -> Option<(u64, u64)> {
+    match h.anchor {
+        .Some(anchor) => {
+            if anchor == h.cursor {
+                .None
+            } else if anchor < h.cursor {
+                .Some((anchor, h.cursor))
+            } else {
+                .Some((h.cursor, anchor))
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn Hex.clear(mut h: Hex) {
+    h.bytes.clear()
+    h.changed.clear()
+    h.anchor = .None
+    h.discard()
+}
+
+// From 1 for a byte that has just changed down to 0.
+pub fn Hex.glow(h: Hex, index: u64, now_ms: u64) -> f32 {
+    if index >= h.changed.len() {
+        return 0.0
+    }
+    match h.changed[index] {
+        .Some(then) => {
+            let elapsed = std.u64.saturating_sub(now_ms, then)
+            let fraction = elapsed.to_f32() / GLOW_MS.to_f32()
+            let capped = if fraction > 1.0 { 1.0 } else { fraction }
+            1.0 - capped
+        },
+        .None => 0.0,
+    }
+}
+
+pub fn Hex.is_glowing(h: Hex, now_ms: u64) -> bool {
+    let at: u64 = 0
+    while at < h.changed.len() {
+        match h.changed[at] {
+            .Some(then) => {
+                if std.u64.saturating_sub(now_ms, then) < GLOW_MS {
+                    return true
+                }
+            },
+            .None => {},
+        }
+        at += 1
+    }
+    false
+}
+
+// The byte as it will be once the edits are written.
+pub fn Hex.byte(h: Hex, address: u64) -> Option<u8> {
+    if address < h.base { return .None }
+    let index = address - h.base
+    if h.staged_get(address) is .Some(value) {
+        return .Some(value)
+    }
+    if index >= h.bytes.len() {
+        return .None
+    }
+    .Some(h.bytes[index])
+}
+
+// Up to 8 bytes at the cursor as one number, the lowest first.
+pub fn Hex.number(h: Hex, width: u64) -> Option<u64> {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < width {
+        if i >= 8 { return .None }
+        if h.cursor > std.u64.MAX - i { return .None }
+        let address = h.cursor + i
+        let byte = match h.byte(address) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        sum = sum | (byte.to_u64() << (8 * i))
+        i += 1
+    }
+    .Some(sum)
+}
+
+// One hexadecimal digit at the cursor, or at the start of the selection. Returns whether there was a byte to
+// change.
+pub fn Hex.type_digit(mut h: Hex, digit: u8) -> bool {
+    if h.selection() is .Some((first, _)) {
+        if h.byte(first).is_some() {
+            h.select(first)
+        }
+    }
+    let old = match h.byte(h.cursor) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if h.halfway {
+        let at = h.cursor
+        h.staged_put(at, (old & 0xF0) | digit)
+        h.halfway = false
+        if h.cursor < std.u64.MAX {
+            let next = h.cursor + 1
+            if h.byte(next).is_some() {
+                h.cursor = next
+            }
+        }
+    } else {
+        let at = h.cursor
+        h.staged_put(at, (digit << 4) | (old & 0x0F))
+        h.halfway = true
+    }
+    true
+}
+
+// Takes back the edit at the cursor, or the one before it.
+pub fn Hex.erase(mut h: Hex) {
+    if h.staged_remove(h.cursor) is .None {
+        if h.cursor > 0 {
+            let before = h.cursor - 1
+            if h.byte(before).is_some() {
+                h.cursor = before
+                let _ = h.staged_remove(before)
+            }
+        }
+    }
+    h.halfway = false
+}
+
+pub fn Hex.discard(mut h: Hex) {
+    h.staged.clear()
+    h.halfway = false
+}
+
+// The edits as pieces without gaps.
+pub fn Hex.runs(h: Hex) -> Vec<(u64, Vec<u8>)> {
+    let runs = Vec.new<(u64, Vec<u8>)>()
+    let at: u64 = 0
+    while at < h.staged.len() {
+        let entry = h.staged[at]
+        let address = entry.0
+        let byte = entry.1
+        let joined = false
+        if !runs.is_empty() {
+            let last = runs.len() - 1
+            let start = runs[last].0
+            let len = runs[last].1.len()
+            if start <= std.u64.MAX - len && start + len == address {
+                runs[last].1.push(byte)
+                joined = true
+            }
+        }
+        if !joined {
+            let bytes = Vec.new<u8>()
+            bytes.push(byte)
+            runs.push((address, bytes))
+        }
+        at += 1
+    }
+    runs
+}
+
+// How many bytes to give a device at a time: as many as the place and the length allow, up to 4.
+pub fn access_width(address: u64, length: u64) -> u8 {
+    if address % 4 == 0 && length % 4 == 0 {
+        4
+    } else if address % 2 == 0 && length % 2 == 0 {
+        2
+    } else {
+        1
+    }
+}
+
+// The first of several accesses that write `length` bytes at `offset`, each at a multiple of its width.
+pub fn first_access(offset: u64, length: u64) -> u8 {
+    if offset % 4 == 0 && length >= 4 {
+        4
+    } else if offset % 2 == 0 && length >= 2 {
+        2
+    } else {
+        1
+    }
+}
+
+// A fresh view of bytes at 0x1000 with the cursor at the start, as the Rust tests arrange it.
+pub fn Hex.shown(bytes: Vec<u8>, now_ms: u64) -> Hex {
+    let h = Hex {}
+    h.show(0x1000, bytes, now_ms)
+    h.select(0x1000)
+    h
+}
+
+pub fn hex_text(value: u64, width: u64) -> str {
+    let out = ""
+    std.text.push_hex_u64(mut out, value, width)
+    out
+}
+
+// One row of the inspector dump: padded address, hex bytes (with the middle gap), printable text.
+pub fn Hex.dump_row(h: Hex, line: u64, digits: u64) -> str {
+    let out = ""
+    let start = line * ROW
+    if start >= h.bytes.len() { return out }
+    let first = std.u64.wrapping_add(h.base, start)
+    out.push(hex_text(first, digits))
+    out.push("  ")
+    let left = h.bytes.len() - start
+    let span = if left < ROW { left } else { ROW }
+    let i: u64 = 0
+    while i < span {
+        if i == 8 { out.push(" ") }
+        let address = std.u64.wrapping_add(first, i)
+        let value = match h.staged_get(address) {
+            .Some(staged) => staged,
+            .None => h.bytes[start + i],
+        }
+        out.push(hex_text(value.to_u64(), 2))
+        out.push(" ")
+        i += 1
+    }
+    out.push(" ")
+    let j: u64 = 0
+    while j < span {
+        let address = std.u64.wrapping_add(first, j)
+        let value = match h.staged_get(address) {
+            .Some(staged) => staged,
+            .None => h.bytes[start + j],
+        }
+        if value >= 0x20 && value < 0x7F {
+            out.push(std.text.from_scalar(value.to_u32()))
+        } else {
+            out.push(".")
+        }
+        j += 1
+    }
+    out
+}
+
+pub fn Hex.dump(h: Hex, digits: u64) -> Vec<str> {
+    let rows = Vec.new<str>()
+    let line: u64 = 0
+    while line * ROW < h.bytes.len() {
+        rows.push(h.dump_row(line, digits))
+        line += 1
+    }
+    rows
+}
+
+pub fn inspector_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let base = std.num.parse_u64(std.text.trim(word ?? "")) ?? 0x1000u64
+    let bytes = Vec.new<u8>()
+    bytes.push(0x41)
+    bytes.push(0x00)
+    bytes.push(0x7F)
+    let i: u8 = 0
+    while i < 13 {
+        bytes.push(0x30 + i)
+        i += 1
+    }
+    let hex = Hex {}
+    hex.show(base, bytes, 0)
+    hex.select(base)
+    let typed = hex.type_digit(0xA) && hex.type_digit(0xB)
+    let staged_ok = typed && hex.byte(base) is .Some(0xAB) && hex.cursor == base + 1
+    hex.erase()
+    let erased = hex.staged.is_empty() && hex.cursor == base
+    hex.extend(base + 4)
+    hex.extend(base + 0x8000)
+    let selected = match hex.selection() {
+        .Some((first, last)) => first == base && last == base + 0x8000,
+        .None => false,
+    }
+    hex.go(base + 2, false)
+    let gone = hex.selection().is_none() && hex.cursor == base + 2
+    hex.mark(base + 2, base + 5)
+    let marked = match hex.selection() {
+        .Some((first, last)) => first == base + 2 && last == base + 5,
+        .None => false,
+    }
+    let typed_mark = hex.type_digit(7)
+    let began = typed_mark && hex.staged_get(base + 2) is .Some(0x7F) && hex.selection().is_none() && hex.cursor == base + 2
+
+    let edited = Hex.shown(bytes, 0)
+    edited.staged_put(0x1004, 4)
+    edited.staged_put(0x1001, 1)
+    edited.staged_put(0x1002, 2)
+    edited.staged_put(0x1005, 5)
+    let runs = edited.runs()
+    let runs_ok = runs.len() == 2
+        && runs[0].0 == 0x1001
+        && runs[0].1.len() == 2
+        && runs[1].0 == 0x1004
+        && runs[1].1.len() == 2
+    edited.staged_remove(0x1001)
+    let removed = edited.staged_get(0x1001).is_none()
+    edited.discard()
+    let discarded = edited.staged.is_empty()
+
+    let glow = Hex.shown([1u8, 2, 3, 4], 1000)
+    glow.show(0x1000, [1u8, 9, 3, 4], 1000)
+    let half = glow.glow(1, 2250)
+    let glow_ok = glow.glow(0, 1000) == 0.0 && glow.glow(1, 1000) == 1.0 && half > 0.49 && half < 0.51
+    let glowing = glow.is_glowing(1000) && !glow.is_glowing(3500)
+    let shown = Hex.shown([0x78u8, 0x56, 0x34, 0x12], 0)
+    let numbers = shown.number(2) == .Some(0x5678) && shown.number(4) == .Some(0x1234_5678) && shown.number(8).is_none()
+    let widths = access_width(8, 4) == 4
+        && access_width(6, 4) == 2
+        && access_width(5, 2) == 1
+        && first_access(4, 7) == 4
+        && first_access(2, 7) == 2
+        && first_access(1, 7) == 1
+    let clearable = Hex.shown(bytes, 0)
+    clearable.clear()
+    let cleared = clearable.bytes.is_empty() && clearable.changed.is_empty()
+    let dump = hex.dump(8)
+    let dump_ok = dump.len() == 1 && dump[0].starts_with("00001000  41 00 7f 30")
+    let text = hex_text(0xAB, 2) == "ab" && hex_text(0x1B, 4) == "001b"
+    let head = "inspector:base=$base staged=${bit(staged_ok)} erased=${bit(erased)} selected=${bit(selected)} gone=${bit(gone)}"
+    let mid = "marked=${bit(marked)} began=${bit(began)} runs=${runs.len()} runs_ok=${bit(runs_ok)} removed=${bit(removed)} discarded=${bit(discarded)}"
+    let tail = "glow=${bit(glow_ok)} glowing=${bit(glowing)} numbers=${bit(numbers)} widths=${bit(widths)} cleared=${bit(cleared)} dump=${bit(dump_ok)} text=${bit(text)}"
+    std.sys.Stdio.write_out("$head $mid $tail\n")?
+    std.sys.Stdio.write_out("${dump[0]}\n")?
+}
+
+test "refresh preserves existing glow and staged edits" {
+    let h = Hex.shown([1u8, 2, 3], 0)
+    let base = h.base
+    let now_ms: u64 = 1000
+    h.staged_put(base, 9)
+    h.show(base, [1u8, 5, 3], now_ms)
+    let later = now_ms + GLOW_MS / 2
+    h.show(base, [1u8, 5, 3], later)
+    h.show(base, [1u8, 5, 4], later)
+    assert h.glow(1, later) == 0.5
+    assert h.glow(2, later) == 1.0
+    assert h.byte(base) == .Some(9)
+}
+
+test "typing only stages edits" {
+    let hex = Hex.shown([0x11u8, 0x22, 0x33], 0)
+    assert hex.type_digit(0xA)
+    assert hex.byte(0x1000) == .Some(0xA1) && hex.cursor == 0x1000
+    assert hex.type_digit(0xB)
+    assert hex.byte(0x1000) == .Some(0xAB) && hex.cursor == 0x1001
+    assert hex.bytes == [0x11u8, 0x22, 0x33]
+    // What the guest writes meanwhile does not undo an edit.
+    hex.show(0x1000, [0u8, 0, 0], 5000)
+    assert hex.byte(0x1000) == .Some(0xAB) && hex.byte(0x1001) == .Some(0)
+    hex.erase()
+    assert hex.staged.is_empty() && hex.cursor == 0x1000
+    hex.select(0x1003)
+    assert !hex.type_digit(1)
+    hex.select(0xFFF)
+    assert !hex.type_digit(1)
+}
+
+test "a selection goes both ways and beyond what is shown" {
+    let hex = Hex.shown([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0)
+    assert hex.selection().is_none()
+    hex.extend(0x1004)
+    hex.extend(0x9000)
+    assert hex.selection() is .Some((0x1000, 0x9000))
+    hex.extend(0x800)
+    assert hex.selection() is .Some((0x800, 0x1000))
+    hex.extend(0x1000)
+    assert hex.selection().is_none()
+    // Looking elsewhere keeps it, and moving the cursor does not.
+    hex.mark(0x1002, 0x1005)
+    hex.show(0x2000, [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1000)
+    assert hex.selection() is .Some((0x1002, 0x1005))
+    hex.show(0x1000, [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 2000)
+    // Typing begins at its start.
+    assert hex.type_digit(7)
+    assert hex.byte(0x1002) == .Some(0x70) && hex.selection().is_none() && hex.cursor == 0x1002
+}
+
+test "edits are written in pieces" {
+    let hex = Hex.shown([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0)
+    hex.staged_put(0x1004, 4)
+    hex.staged_put(0x1001, 1)
+    hex.staged_put(0x1002, 2)
+    hex.staged_put(0x1005, 5)
+    let runs = hex.runs()
+    assert runs.len() == 2
+    assert runs[0].0 == 0x1001 && runs[0].1 == [1u8, 2]
+    assert runs[1].0 == 0x1004 && runs[1].1 == [4u8, 5]
+    hex.discard()
+    hex.staged_put(std.u64.MAX, 1)
+    let edge = hex.runs()
+    assert edge.len() == 1 && edge[0].0 == std.u64.MAX && edge[0].1 == [1u8]
+}
+
+test "only what was seen before can change" {
+    let now_ms: u64 = 1000
+    let hex = Hex.shown([1u8, 2, 3, 4], now_ms)
+    assert !hex.is_glowing(now_ms)
+    hex.show(0x1000, [1u8, 9, 3, 4], now_ms)
+    assert hex.glow(0, now_ms) == 0.0 && hex.glow(1, now_ms) == 1.0
+    // The glow follows its byte when the view scrolls.
+    hex.show(0x1001, [9u8, 3, 4, 5], now_ms)
+    assert hex.glow(0, now_ms) == 1.0 && hex.glow(3, now_ms) == 0.0
+    assert !hex.is_glowing(now_ms + GLOW_MS)
+}
+
+test "numbers are little endian and need all their bytes" {
+    let hex = Hex.shown([0x78u8, 0x56, 0x34, 0x12], 0)
+    assert hex.number(2) == .Some(0x5678)
+    assert hex.number(4) == .Some(0x1234_5678)
+    assert hex.number(8).is_none()
+    hex.staged_put(0x1000, 0xFF)
+    assert hex.number(2) == .Some(0x56FF)
+}
+
+test "devices are accessed at multiples" {
+    assert access_width(8, 4) == 4
+    assert access_width(6, 4) == 2
+    assert access_width(5, 2) == 1
+    assert access_width(8, 3) == 1
+    assert first_access(4, 7) == 4
+    assert first_access(2, 7) == 2
+    assert first_access(1, 7) == 1
+    assert first_access(4, 1) == 1
+}
+
+test "hex rows show addresses, staged bytes and printable text" {
+    let hex = Hex.shown([0x41u8, 0x00, 0x7F], 0)
+    assert hex.dump_row(0, 8) == "00001000  41 00 7f  A.."
+    hex.staged_put(0x1001, 0x42)
+    assert hex.dump_row(0, 8) == "00001000  41 42 7f  AB."
+    assert hex.dump(8).len() == 1
+    assert hex_text(0xAB, 2) == "ab"
+}

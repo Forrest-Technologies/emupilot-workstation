@@ -1,0 +1,60 @@
+namespace winapp
+
+// Blood 1:1 portable core of the EmuPilot Workstation Windows front end (`crates/winkit`,
+// `crates/app`). Every flag below runs the deterministic logic without any Win32 FFI, so it
+// checks, tests and builds on macOS, Linux and Windows alike.
+
+pub const APP_NAME: str = "EmuPilot Workstation"
+
+// Creation flags tried in order by launch::in_background: first away from any job object,
+// then plain detached when a job does not let go.
+pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000
+pub const DETACHED_PROCESS: u32 = 0x0000_0008
+
+// Starts the app without a window, as crates/app/src/launch.rs builds the command line.
+pub fn background_command(exe: str) -> str {
+    "\"$exe\" --background"
+}
+
+pub fn launch_flags() -> [u32; 2] {
+    [CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS, DETACHED_PROCESS]
+}
+
+pub fn bit(value: bool) -> str {
+    if value { "1" } else { "0" }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    if mode == "--winkit" {
+        winkit_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--theme" {
+        theme_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--keyboard" {
+        keyboard_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--pace" {
+        pace_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--inspector" {
+        inspector_cli(std.sys.Env.arg(1))?
+        return
+    }
+    let flags = launch_flags()
+    let command = background_command("C:\\Program Files\\EmuPilot\\workstation.exe")
+    std.sys.Stdio.write_out("winapp:$APP_NAME flags=${flags[0]},${flags[1]} background=$command\n")?
+}
+
+test "background launch keeps the path quoted and tries breakaway first" {
+    assert background_command("C:\\Apps\\workstation.exe") == "\"C:\\Apps\\workstation.exe\" --background"
+    let flags = launch_flags()
+    assert flags[0] == CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS
+    assert flags[1] == DETACHED_PROCESS
+    assert (flags[0] & DETACHED_PROCESS) != 0
+}
