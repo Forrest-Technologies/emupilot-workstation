@@ -641,7 +641,79 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
             let words = Trap.Run.words(0x1000, 4)
             std.sys.Stdio.write_out("$framed|$words\n")?
         },
-        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|copied|disk-proto|clipboard-proto|net-host|forward|host-env|hw-gdb|workspace|settings|catalog|cloud|cloud-cache|cloud-install|cloud-packed|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
+        "shares" => {
+            let root = std.text.trim(input.to_str()?)
+            let folder = SharedFolder { name: share_name(root, []), path: root.clone() }
+            let prob = share_problem(folder.name, [])
+            let shared = share_upsert(SharedFolders { enabled: true }, folder)
+            let active = shared.active()
+            let found = shared.find(folder.name)
+            let placed = match share_place(shared, folder.name) {
+                .Ok(p) => "${p.is_root()}|${p.writable().is_ok()}|${p.changeable().is_ok()}",
+                .Err(_) => "err",
+            }
+            let removed = share_remove(shared, folder.name)
+            std.sys.Stdio.write_out("$prob|${active.len()}|${found.is_some()}|$placed|${removed.folders.len()}\n")?
+        },
+        "update" => {
+            let current = UpdateVersion.parse(UPDATE_VERSION) ?? UpdateVersion { major: 0, minor: 1, patch: 0 }
+            let text = current.text()
+            let cmp = UpdateVersion.compare(current, current)
+            let preview = update_preview(text)
+            let arch = update_arch("aarch64")
+            let asset = update_asset(text, arch, "macos")
+            let newest = update_newest(input.to_str()?, current, true, arch, "macos")?
+            std.sys.Stdio.write_out("$UPDATE_PAGE|$UPDATE_IS_RELEASE|$text|${cmp == .Equal}|$preview|$asset|${newest.is_some()}\n")?
+        },
+        "process" => {
+            let sig = process_signal_code(15)
+            let pid_s = process_pid_text(1)
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = ["-c", "exit 0"]
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+            defer child.abort()
+            let alive = process_is_alive(mut child)?
+            let waited = process_wait(mut child, 5000000000)?
+            let code = process_exit_code(mut child)
+            let st_code = process_status_code(.Some(.Code { code: code.to_u8() }))
+            let st_text = process_status_text(.Some(.Code { code: code.to_u8() }))
+            let killed = process_kill(mut child)
+            std.sys.Stdio.write_out("$sig|$pid_s|$alive|$waited|$code|$st_code|$st_text|$killed\n")?
+        },
+        "dbus-display" => {
+            let body = DbusBody {}
+            body.u16(1u16)
+            body.u32(DISPLAY_CONSOLE.len().to_u32())
+            body.i32(DISPLAY_BUTTON_LEFT.to_i32())
+            body.str(DISPLAY_I_CONSOLE)
+            body.bytes([1u8, 2u8])
+            body.properties(.None)
+            let msg = DbusMessage.call(DbusTarget { path: DISPLAY_CONSOLE, interface: DISPLAY_I_CONSOLE, member: "RegisterListener", signature: "u" }, body)
+            let _ = DbusMessage.post(DbusTarget { path: DISPLAY_CONSOLE, interface: DISPLAY_I_CONSOLE, member: "Ping", signature: "" }, DbusBody {})
+            let _ = DbusMessage.answer(msg, "", DbusBody {})
+            let wants = msg.wants_reply()
+            let encoded = msg.encode()
+            let (decoded, _) = DbusMessage.decode(encoded.view_of(), 0)?
+            let args = decoded.args()
+            let _ = match try args.u32() { .Ok(v) => v, .Err(_) => 0u32 }
+            let _ = match try args.i32() { .Ok(v) => v, .Err(_) => 0i32 }
+            let _ = match try args.u64() { .Ok(v) => v, .Err(_) => 0u64 }
+            let _ = match try args.str() { .Ok(v) => v.len(), .Err(_) => 0 }
+            let _ = match try args.bytes() { .Ok(v) => v.len(), .Err(_) => 0 }
+            let _ = match try args.properties() { .Ok(v) => v.len(), .Err(_) => 0 }
+            let call = dbus_input_call(DISPLAY_I_KEYBOARD, "Press", "u")?
+            let _ = call.encode(4u32, [30u32])?
+            let fmt = PixelFormat.parse(PIXMAN_X8R8G8B8)?
+            let _ = fmt.is_ours()
+            let _ = fmt.is_swapped()
+            let _ = fmt.convert(0x00112233u32)
+            let _ = fmt.convert_rows([0u8, 0u8, 0u8, 0u8], 4, 1, 1)?
+            let area = display_clip(DisplayArea { x: 0, y: 0, w: 800, h: 600 }, 640, 480) ?? DisplayArea { x: 0, y: 0, w: 1, h: 1 }
+            let ok_size = display_check_size(area.w, area.h).is_ok()
+            let _ = DbusBody {}.into_vec()
+            std.sys.Stdio.write_out("$DBUS_CALL|$DBUS_RETURN|$DBUS_ERROR|$DBUS_SIGNAL|$DBUS_PROPERTIES|$DISPLAY_PATIENCE_NS|$DISPLAY_MAX_DIMENSION|$wants|$ok_size\n")?
+        },
+        _ => std.sys.Stdio.eprintln("usage: blood-bench encode|decode|keys|type|copied|disk-proto|clipboard-proto|net-host|forward|host-env|hw-gdb|shares|update|process|dbus-display|workspace|settings|catalog|cloud|cloud-cache|cloud-install|cloud-packed|draft|packed|media|hardware|vm-arm64|vm-x64|agent|tools|plan|saved|iso|disk|model|problems|library|create|create-disks|attach|import|import-grow|preallocate"),
     }
 }
 

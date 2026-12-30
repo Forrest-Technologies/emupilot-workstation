@@ -1,0 +1,374 @@
+namespace space
+
+// The word and the proofs with which the app and the service that has the rights of `adb` know each
+// other. Mirrors crates/space/src/power.rs: the framing of the messages, the constant-time secrets,
+// the HMAC proofs about one connection, and the record of how somebody starts the service. The
+// socket and the process work is the part of Linux systems.
+
+// Changes whenever the two sides would not understand each other any more.
+pub const VERSION: str = "emupilot power 1"
+
+// Nothing longer than this goes through, so that no one keeps somebody busy for as long as they like.
+pub const LONGEST: u64 = 1048576
+
+// What a message is about.
+priv const KIND_HELLO: u8 = 72
+priv const KIND_WISH: u8 = 87
+priv const KIND_INPUT: u8 = 73
+priv const KIND_SIZE: u8 = 83
+priv const KIND_QUIT: u8 = 81
+priv const KIND_OUTPUT: u8 = 79
+priv const KIND_ERRORS: u8 = 69
+priv const KIND_FAILED: u8 = 70
+priv const KIND_CODE: u8 = 67
+
+pub fn kind_label(kind: u8) -> str {
+    if kind == KIND_HELLO {
+        "hello"
+    } else if kind == KIND_WISH {
+        "wish"
+    } else if kind == KIND_INPUT {
+        "input"
+    } else if kind == KIND_SIZE {
+        "size"
+    } else if kind == KIND_QUIT {
+        "quit"
+    } else if kind == KIND_OUTPUT {
+        "output"
+    } else if kind == KIND_ERRORS {
+        "errors"
+    } else if kind == KIND_FAILED {
+        "failed"
+    } else if kind == KIND_CODE {
+        "code"
+    } else {
+        "unknown"
+    }
+}
+
+// Sends a message in one piece, so that small ones do not wait for each other.
+pub fn frame(kind: u8, data: [u8]) -> Vec<u8> {
+    let message = Vec.new<u8>()
+    message.push_byte(kind)
+    let long = data.len()
+    message.push_byte(long.to_u8())
+    message.push_byte((long >> 8).to_u8())
+    message.push_byte((long >> 16).to_u8())
+    message.push_byte((long >> 24).to_u8())
+    message.push_bytes(data)
+    message
+}
+
+// Where a message goes on, and a colon after the first part of a word.
+priv fn next_colon(word: str) -> Option<u64> {
+    try { word.find(":")? }
+}
+
+// Receives one whole message: a kind, its length, and everything of it. Too long or cut short is
+// nothing at all.
+pub fn unframe(body: [u8]) -> Option<(u8, Vec<u8>)> {
+    if body.len() < 5 { return .None }
+    let length: u64 = 0
+    length = body[1].to_u64() | (body[2].to_u64() << 8) | (body[3].to_u64() << 16) | (body[4].to_u64() << 24)
+    if length > LONGEST { return .None }
+    if body.len() != 5 + length { return .None }
+    let tail = Vec.new<u8>()
+    let at: u64 = 5
+    while at < body.len() {
+        tail.push_byte(body[at])
+        at += 1
+    }
+    .Some((body[0], tail))
+}
+
+// What a command had to say, and how it ended.
+pub struct Answer {
+    code: i64 = 0,
+    output: Vec<u8> = [],
+    errors: Vec<u8> = [],
+}
+
+// What is left after the end of a line.
+priv fn rstrip(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let last = text.byte(end - 1)
+        if last == 32 || last == 9 || last == 10 || last == 13 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    text[0..end].clone()
+}
+
+priv fn spoken(bytes: [u8]) -> str {
+    rstrip(std.text.from_utf8_lossy(bytes))
+}
+
+// The output of a command that did what it should.
+pub fn Answer.text(answer: Answer) -> Result<str, str> {
+    if answer.code != 0 {
+        let said: str = if answer.errors.is_empty() {
+            spoken(answer.output)
+        } else {
+            spoken(answer.errors)
+        }
+        let words = "The command failed with ${answer.code}. $said"
+        return .Err(words)
+    }
+    .Ok(spoken(answer.output))
+}
+
+// An exit number as the service carries it: four bytes in a row, or 125 when nothing said why.
+pub fn code_of(data: [u8]) -> i64 {
+    if data.len() != 4 { return 125 }
+    let value: u64 = 0
+    value = data[0].to_u64() | (data[1].to_u64() << 8) | (data[2].to_u64() << 16) | (data[3].to_u64() << 24)
+    if value >= 2147483648 {
+        return value.to_i64() - 4294967296
+    }
+    value.to_i64()
+}
+
+// Whether two secrets are the same. It takes equally long wherever they differ.
+pub fn same(first: [u8], second: [u8]) -> bool {
+    if first.len() != second.len() { return false }
+    let all: u8 = 0
+    let at: u64 = 0
+    while at < first.len() {
+        all = all | (first[at] ^ second[at])
+        at += 1
+    }
+    all == 0
+}
+
+// HMAC-SHA256 over the parts in a row, the proof of the `seal` in power.rs.
+pub fn seal(key: [u8], parts: Vec<Vec<u8>>) -> [u8; 32] {
+    let all = std.bytes.Bytes.new()
+    for part in parts {
+        all.push_bytes(part)
+    }
+    std.crypto.hmac_sha256(key, all.view_of())
+}
+
+// What the app and its spaces use to talk to the service.
+pub struct Power {
+    port: u64 = 0,
+    secret: str = "",
+    how: str = "",
+}
+
+// What the program of this crate needs behind the word `power` to become the service.
+pub fn Power.word(power: Power) -> str {
+    "${power.port}:${power.secret}"
+}
+
+pub fn Power.parse(word: str) -> Option<Power> {
+    match next_colon(word) {
+        .Some(at) => {
+            let port_text = word[0..at]
+            let secret = word[at + 1..word.len()].clone()
+            let digits: Option<u64> = try { std.num.parse_u64(port_text)? }
+            match digits {
+                .Some(port) => {
+                    if port > 65535 { return .None }
+                    if secret.len() < 32 { return .None }
+                    .Some(Power { port: port, secret: secret })
+                }
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+// The proof is about this one connection, from its beginning to its end, so nobody in between can
+// use it for another one.
+pub fn proof(power: Power, who: str, from: str, app: [u8], service: [u8]) -> [u8; 32] {
+    let about = " $who $from ${power.port} "
+    let parts = Vec.new<Vec<u8>>()
+    parts.push(std.bytes.of_str(VERSION))
+    parts.push(std.bytes.of_str(about))
+    let ours = Vec.new<u8>()
+    for b in app {
+        ours.push_byte(b)
+    }
+    parts.push(ours)
+    let theirs = Vec.new<u8>()
+    for b in service {
+        theirs.push_byte(b)
+    }
+    parts.push(theirs)
+    let key = std.bytes.of_str(power.secret)
+    seal(key, parts)
+}
+
+// What a service says about itself.
+pub struct Service {
+    // The user whose rights it has, which is 2000 for `adb` and 0 for root.
+    user: u32 = 0,
+    // Its own program. It is another one after an update of the app.
+    program: str = "",
+}
+
+// Whether the one who answers has the rights of root, or only those of `adb`.
+pub fn is_root(service: Service) -> bool {
+    service.user == 0
+}
+
+priv fn hex_line(bytes: [u8]) -> str {
+    let hex = ""
+    for b in bytes {
+        std.text.push_hex_u64(mut hex, b.to_u64(), 2)
+    }
+    hex
+}
+
+// What is left of a message that went through once, for the demo of the demo.
+priv fn framing_round_ok(kinds: Vec<u8>) -> bool {
+    let body = std.bytes.of_str("hello world")
+    let good = true
+    for kind in kinds {
+        let wire = frame(kind, body)
+        if wire.len() != 5 + body.len() { good = false }
+        match unframe(wire) {
+            .Some(pair) => {
+                let (came, back) = pair
+                if came != kind { good = false }
+                if back.len() != body.len() { good = false }
+                let at: u64 = 0
+                while at < back.len() {
+                    if back[at] != body[at] { good = false }
+                    at += 1
+                }
+            }
+            .None => { good = false }
+        }
+    }
+    good
+}
+
+priv fn kind_labels(kinds: Vec<u8>) -> str {
+    let words = Vec.new<str>()
+    for kind in kinds {
+        words.push(kind_label(kind))
+    }
+    std.text.join(words, " ")
+}
+
+// Without one, it shows the seal, the framing, the record and the words about the rights. With one
+// word, `--power 4000:...`, it reads a record like the app carries behind the word `power`.
+pub fn power_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match word {
+        .Some(given) => {
+            match Power.parse(given) {
+                .Some(power) => {
+                    let carried = power.word()
+                    std.sys.Stdio.write_out("power:ok port=${power.port} carried=$carried\n")?
+                }
+                .None => { std.sys.Stdio.write_out("power:invalid\n")? }
+            }
+        }
+        .None => {
+            // The proofs that the app and the service exchange first.
+            let power = Power { port: 4000, secret: "0123456789abcdef0123456789abcdef" }
+            let mine = std.bytes.of_str("EmuPilot")
+            let theirs = std.bytes.of_str("service")
+            let about = hex_line(proof(power, "service", "127.0.0.1:47000", mine, theirs))
+            let equal = same(mine, mine.view_of())
+            // One whole message of every kind.
+            let kinds: Vec<u8> = [KIND_HELLO, KIND_WISH, KIND_INPUT, KIND_SIZE, KIND_QUIT, KIND_OUTPUT, KIND_ERRORS, KIND_FAILED, KIND_CODE]
+            let round = framing_round_ok(kinds)
+            let labels = kind_labels(kinds)
+            // The exit number and the words that reach the ones who read.
+            let ending = code_of([3, 0, 0, 0])
+            let failed = Answer { code: 3, output: std.bytes.of_str("xyz"), errors: std.bytes.of_str("bad\n") }
+            let words: str = match failed.text() {
+                .Ok(said) => said,
+                .Err(said) => said,
+            }
+            let again: str = match Power.parse("4000:0123456789abcdef0123456789abcdef") {
+                .Some(found) => found.word(),
+                .None => "?",
+            }
+            let adb = is_root(Service { user: 2000, program: "/x" })
+            let root = is_root(Service { user: 0, program: "/" })
+            std.sys.Stdio.write_out("power:proof=$about same=$equal frame=$round exit=$ending answer=\"$words\" word=$again adb=$adb root=$root kinds=$labels\n")?
+        }
+    }
+}
+
+test "seals are those of the standard" {
+    // RFC 4231, the second test vector.
+    let parts = Vec.new<Vec<u8>>()
+    parts.push(std.bytes.of_str("what do ya want "))
+    parts.push(std.bytes.of_str("for nothing?"))
+    assert hex_line(seal(std.bytes.of_str("Jefe"), parts)) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    // The sixth: a key longer than a block, hashed first.
+    let long = Vec.new<u8>()
+    for again in 0..131 {
+        long.push_byte(0xaa)
+    }
+    let heavy = Vec.new<Vec<u8>>()
+    heavy.push(std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First"))
+    assert hex_line(seal(long, heavy)) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+}
+
+test "messages go in one piece and come back whole" {
+    let kinds: Vec<u8> = [KIND_HELLO, KIND_WISH, KIND_INPUT, KIND_SIZE, KIND_QUIT, KIND_OUTPUT, KIND_ERRORS, KIND_FAILED, KIND_CODE]
+    assert framing_round_ok(kinds)
+    assert kind_labels(kinds) == "hello wish input size quit output errors failed code"
+    // Nothing goes through when it says to be longer than anybody wants to read.
+    assert unframe([72u8, 255, 255, 17, 0]).is_none()
+    assert unframe([72u8, 0, 0, 16, 0]).is_none()
+    assert unframe([72u8, 3]).is_none()
+    match unframe([87u8, 2, 0, 0, 0, 65, 66]) {
+        .Some(pair) => {
+            let (came, tail) = pair
+            assert came == KIND_WISH && tail.len() == 2
+            assert tail[0] == 65 && tail[1] == 66
+        }
+        .None => { assert false }
+    }
+}
+
+test "answers and exit numbers travel the same way" {
+    assert code_of([0u8, 0, 0]) == 125
+    assert code_of([3u8, 0, 0, 0]) == 3
+    assert code_of([255u8, 255, 255, 255]) == -1
+    assert same([1u8, 2, 3], [1u8, 2, 3])
+    assert !same([1u8, 2, 3], [1u8, 2, 4])
+    assert !same([1u8, 2], [1u8, 2, 3])
+    let answer = Answer { code: 0, output: std.bytes.of_str("xyz\n"), errors: [] }
+    match answer.text() {
+        .Ok(said) => { assert said == "xyz" }
+        .Err(_) => { assert false }
+    }
+    let failed = Answer { code: 3, output: std.bytes.of_str("xyz"), errors: std.bytes.of_str("bad\n") }
+    match failed.text() {
+        .Ok(_) => { assert false }
+        .Err(said) => { assert said.ends_with("The command failed with 3. bad") }
+    }
+}
+
+test "the word carries all that is needed" {
+    match Power.parse("4000:0123456789abcdef0123456789abcdef") {
+        .Some(power) => {
+            assert power.port == 4000
+            assert power.word() == "4000:0123456789abcdef0123456789abcdef"
+            // And it can be read back the same way.
+            match Power.parse(power.word()) {
+                .Some(again) => {
+                    assert again.port == power.port
+                    assert again.secret == power.secret
+                    assert again.how.is_empty()
+                }
+                .None => { assert false }
+            }
+        }
+        .None => { assert false }
+    }
+    assert Power.parse("1234:short").is_none() && Power.parse("x").is_none()
+    assert !is_root(Service { user: 2000, program: "/x" }) && is_root(Service { user: 0, program: "/y" })
+}

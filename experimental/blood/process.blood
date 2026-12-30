@@ -1,0 +1,124 @@
+namespace emupilot
+
+// A child process this app started. On Unix a shell reports the signal that ended a program after 128, and a
+// process that is not known to have ended counts as exit code 1.
+
+// Signal `number` as the exit code a shell reports.
+pub fn process_signal_code(number: u8) -> u32 {
+    128 + number.to_u32()
+}
+
+// The exit code a shell would report for `status`. Running or unknown processes answer 1.
+pub fn process_status_code(status: Option<std.sys.Exit>) -> u32 {
+    match status {
+        .Some(.Code { code }) => code.to_u32(),
+        .Some(.Signal { number }) => process_signal_code(number),
+        .Some(.Unknown) | .None => 1,
+    }
+}
+
+// A short description of how a process ended, for logs and messages.
+pub fn process_status_text(status: Option<std.sys.Exit>) -> str {
+    match status {
+        .Some(.Code { code }) => "exited with code ${code.to_u32()}",
+        .Some(.Signal { number }) => "ended by signal ${number.to_u32()}",
+        .Some(.Unknown) => "ended with an unknown status",
+        .None => "is still running",
+    }
+}
+
+// A process id written the way logs and error messages name it.
+pub fn process_pid_text(pid: u32) -> str {
+    "$pid"
+}
+
+// Whether a child that was started earlier is still running.
+pub fn process_is_alive(mut child: std.sys.IoChild) -> bool fails { std.sys.IoError } {
+    child.try_wait()?.is_none()
+}
+
+// Waits up to `timeout_ns` for a child to end. True once it has exited.
+pub fn process_wait(mut child: std.sys.IoChild, timeout_ns: u64) -> bool
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while child.try_wait()?.is_none() {
+        if std.sys.Clock.now() - start >= timeout_ns { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
+// The exit code of a child, read without blocking. 1 when it has not ended or the system cannot say.
+pub fn process_exit_code(mut child: std.sys.IoChild) -> u32 {
+    let status: Option<std.sys.Exit> = match try child.try_wait() {
+        .Ok(value) => value,
+        .Err(_) => .None,
+    }
+    process_status_code(status)
+}
+
+// Ends a child and waits for it. True once it is gone.
+pub fn process_kill(mut child: std.sys.IoChild) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let pid = child.pid().to_u64()
+    match try std.sys.Process.kill(pid, 9) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    match try process_wait(mut child, 5000000000) {
+        .Ok(done) => done,
+        .Err(_) => false,
+    }
+}
+
+test "exit statuses follow shell signal numbering" {
+    assert process_signal_code(0) == 128 && process_signal_code(15) == 143
+    assert process_status_code(.Some(.Code { code: 0 })) == 0
+    assert process_status_code(.Some(.Code { code: 7 })) == 7
+    assert process_status_code(.Some(.Code { code: 255 })) == 255
+    assert process_status_code(.Some(.Signal { number: 15 })) == 143
+    assert process_status_code(.Some(.Signal { number: 9 })) == 137
+    assert process_status_code(.Some(.Unknown)) == 1
+    assert process_status_code(.None) == 1
+    assert process_status_text(.Some(.Code { code: 7 })) == "exited with code 7"
+    assert process_status_text(.Some(.Signal { number: 9 })) == "ended by signal 9"
+    assert process_status_text(.Some(.Unknown)) == "ended with an unknown status"
+    assert process_status_text(.None) == "is still running"
+    assert process_pid_text(4321) == "4321"
+}
+
+test "children are waited for, killed and report their exit code" {
+    provide { std.sys.Host } {
+        {
+            let ok = std.sys.command("/bin/sh")
+            ok.args = ["-c", "exit 7"]
+            let child = std.sys.spawn_io(ok, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+            errdefer child.abort()
+            assert child.pid() > 0
+            assert process_wait(mut child, 5000000000)?
+            assert process_exit_code(mut child) == 7
+            child.abort()
+        }
+        {
+            let signalled = std.sys.command("/bin/sh")
+            signalled.args = ["-c", "kill -TERM $$$$"]
+            let child = std.sys.spawn_io(signalled, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+            errdefer child.abort()
+            assert process_wait(mut child, 5000000000)?
+            assert process_exit_code(mut child) == 143
+            child.abort()
+        }
+        {
+            let sleepy = std.sys.command("/bin/sh")
+            sleepy.args = ["-c", "sleep 60"]
+            let child = std.sys.spawn_io(sleepy, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+            errdefer child.abort()
+            assert process_is_alive(mut child)?
+            assert process_exit_code(mut child) == 1
+            assert !process_wait(mut child, 0)?
+            assert process_kill(mut child)
+            assert !process_is_alive(mut child)?
+            assert process_exit_code(mut child) == 137
+            child.abort()
+        }
+    }
+}
