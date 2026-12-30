@@ -1,4 +1,62 @@
 namespace tools
 
-// Portable mirror of crates/tools/src/apps.rs. Windows-only integration (registry, COM, Win32,
-// console, services) is stubbed for macOS/Linux; portable logic tests live in the other modules.
+// Guest application discovery filtering, deduplication, and packaged identity rules.
+// Mirrors crates/tools/src/apps.rs (Win32 Shell/COM/GDI icon extraction stays OS-side).
+
+pub const PACKAGED_PREFIX: str = "shell:AppsFolder\\"
+pub const MAX_APPS: u64 = 400
+pub const APP_ICON_SIZE: u64 = 48
+
+pub struct GuestApp {
+    name: str = "",
+    folder: str = "",
+    path: str = "",
+}
+
+pub fn app_is_packaged(identity: str) -> bool {
+    identity.starts_with(PACKAGED_PREFIX)
+}
+
+pub fn app_skip_shortcut(name: str) -> bool {
+    name.lower().contains("uninstall")
+}
+
+pub fn app_list_normalize(items: Vec<GuestApp>) -> Vec<GuestApp> {
+    let out = Vec.new<GuestApp>()
+    let i: u64 = 0
+    while i < items.len() {
+        let item = GuestApp { name: items[i].name.clone(), folder: items[i].folder.clone(), path: items[i].path.clone() }
+        if !item.name.is_empty() && !app_skip_shortcut(item.name) {
+            let key_folder = item.folder.lower()
+            let key_name = item.name.lower()
+            let dup = false
+            let j: u64 = 0
+            while j < out.len() {
+                if out[j].folder.lower() == key_folder && out[j].name.lower() == key_name {
+                    dup = true
+                }
+                j += 1
+            }
+            if !dup && out.len() < MAX_APPS {
+                out.push(item)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+test "apps normalization matches tools/apps.rs" {
+    assert app_is_packaged("shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")
+    assert !app_is_packaged("C:\\Windows\\notepad.exe")
+    assert app_skip_shortcut("Uninstall EmuPilot")
+    assert !app_skip_shortcut("Notepad")
+    let apps = app_list_normalize([
+        GuestApp { name: "Notepad", folder: "Accessories", path: "a.lnk" },
+        GuestApp { name: "notepad", folder: "accessories", path: "b.lnk" },
+        GuestApp { name: "Uninstall Foo", folder: "", path: "c.lnk" },
+        GuestApp { name: "", folder: "", path: "d.lnk" },
+        GuestApp { name: "Terminal", folder: "", path: "shell:AppsFolder\\WT!App" },
+    ])
+    assert apps.len() == 2 && APP_ICON_SIZE == 48
+}

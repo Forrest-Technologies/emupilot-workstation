@@ -1,0 +1,695 @@
+namespace winapp
+
+// The console: the guest's screen, and the pointer and keyboard that go to it. Mirrors the
+// portable parts of crates/app/src/console.rs: where the guest picture sits, how the pointer is
+// mapped into it, when it is captured and when it is let go, how wheel motion becomes notches, how
+// cursor shapes are scaled, and the fit and picture-upload rules.
+//
+// Left in Rust, because they are Win32/COM only: RegisterClassExW/CreateWindowExW, HDC/ID2D1Bitmap
+// surfaces, DragAcceptFiles, RegisterRawInputDevices/GetRawInputData, ClipCursor, SetCapture,
+// SetCursor/DestroyCursor, TrackMouseEvent, SetTimer and the WM_* dispatch of procedure().
+//
+// The two rectangles here are shared with bar.blood and menus.blood: `Rect` mirrors gfx::Rect in
+// 96-dpi units, `Area` mirrors a Win32 RECT in physical pixels.
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+}
+
+pub fn Rect.right(r: Rect) -> f32 {
+    r.x + r.w
+}
+
+pub fn Rect.bottom(r: Rect) -> f32 {
+    r.y + r.h
+}
+
+@derive(Copy, Eq)
+pub struct Area {
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+}
+
+pub fn Area.right(a: Area) -> i32 {
+    a.x + a.w
+}
+
+pub fn Area.bottom(a: Area) -> i32 {
+    a.y + a.h
+}
+
+// Whether a point of the screen is inside, half open like the Win32 rectangles the app uses.
+pub fn Area.contains(a: Area, x: i32, y: i32) -> bool {
+    x >= a.x && x < a.right() && y >= a.y && y < a.bottom()
+}
+
+// A guest a few pixels smaller than the window is not magnified: that only blurs it.
+pub const NEAR_ONE: f32 = 1.04
+
+// Below this the guest cannot follow a window, so no new resolution is asked for.
+pub const MIN_FIT_WIDTH: i32 = 320
+pub const MIN_FIT_HEIGHT: i32 = 200
+
+// Title bars and tabs of the guest are at the edge too, so passing by does not bring out the bar.
+pub const BAR_DELAY_MS: u32 = 200
+// The guest is asked to match the console a moment after the window has settled.
+pub const FIT_DELAY_MS: u32 = 300
+
+// Cursor bitmaps are kept between a quarter and four times their size, and never above this.
+pub const SMALLEST_SCALE: f32 = 0.25
+pub const LARGEST_SCALE: f32 = 4.0
+pub const LARGEST_CURSOR: u64 = 256
+
+// Shown while the guest has not described its pointer: it may draw one itself, but a text screen
+// has none.
+pub const DOT_SIZE: u64 = 5
+
+// WHEEL_DELTA.
+pub const NOTCH: i32 = 120
+
+// emupilot_core::display::button bits.
+pub const LEFT: u8 = 1
+pub const MIDDLE: u8 = 2
+pub const RIGHT: u8 = 4
+pub const WHEEL_UP: u8 = 8
+pub const WHEEL_DOWN: u8 = 16
+pub const SIDE: u8 = 32
+pub const EXTRA: u8 = 64
+
+// The mouse buttons the console window reports.
+@derive(Copy, Eq)
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+// The bit a button is sent to the guest as.
+pub fn Button.bit(button: Button) -> u8 {
+    match button {
+        .Left => LEFT,
+        .Middle => MIDDLE,
+        .Right => RIGHT,
+    }
+}
+
+// Where the guest screen is drawn: the whole console for a stretch, otherwise centered at the
+// largest scale that fits.
+pub fn guest_view(cw: f32, ch: f32, guest: (u64, u64), stretch: Stretch) -> Rect {
+    let gw = if guest.0 == 0 { 1.0 } else { guest.0.to_f32() }
+    let gh = if guest.1 == 0 { 1.0 } else { guest.1.to_f32() }
+    let fit = std.f32.min(cw / gw, ch / gh)
+    let scale = match stretch {
+        .Free => return Rect { x: 0.0, y: 0.0, w: cw, h: ch },
+        // Keep the bottom row visible even when the guest cannot follow a window resize.
+        .Actual => std.f32.min(fit, 1.0),
+        .Keep => if fit >= 1.0 && fit < NEAR_ONE { 1.0 } else { fit },
+    }
+    let w = std.f32.round(gw * scale)
+    let h = std.f32.round(gh * scale)
+    Rect { x: std.f32.floor((cw - w) / 2.0), y: std.f32.floor((ch - h) / 2.0), w: w, h: h }
+}
+
+// Where a guest pixel is on screen.
+pub fn cursor_position(view: Rect, guest: (u64, u64), point: (i32, i32)) -> (f32, f32) {
+    let x = view.x + point.0.to_f32() * view.w / guest.0.to_f32()
+    let y = view.y + point.1.to_f32() * view.h / guest.1.to_f32()
+    (x, y)
+}
+
+// The console size at which the guest is shown pixel for pixel, or nothing when the window is too
+// small to ask the guest for anything.
+pub fn fit_guest(area: Area) -> Option<(u64, u64)> {
+    if area.right() < MIN_FIT_WIDTH || area.bottom() < MIN_FIT_HEIGHT {
+        return .None
+    }
+    .Some((area.right().to_u64(), area.bottom().to_u64()))
+}
+
+// display.fit: a width the link can show in whole steps, and a height of whole lines.
+pub fn fit_size(width: u64, height: u64, step: u64) -> (u64, u64) {
+    let wide = if step == 0 { width } else { width - width % step }
+    (wide, height - height % 2)
+}
+
+// What asking the guest for a new size means.
+@derive(Copy, Eq)
+pub struct Fit {
+    // The display driver is asked, which not all of them understand.
+    pub requested: bool = false,
+    // EmuPilot Tools is told as well, for drivers that do not follow the virtual GPU.
+    pub tools: bool = false,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+}
+
+// resize_guest after the link has fitted the size: nothing when the guest is that size already.
+pub fn plan_fit(size: (u64, u64), want: (u64, u64), step: u64, can_resize: bool) -> Option<Fit> {
+    let (width, height) = fit_size(want.0, want.1, step)
+    if size == (width, height) {
+        return .None
+    }
+    .Some(Fit { requested: can_resize, tools: true, width: width, height: height })
+}
+
+// The size of the main window that shows the guest pixel for pixel, kept on the monitor.
+pub fn fit_window(outer: Area, client: Area, work: Area, guest: (u64, u64)) -> Area {
+    let want_w = outer.w - client.right() + guest.0.to_i32()
+    let want_h = outer.h - client.bottom() + guest.1.to_i32()
+    let width = std.num.min(want_w, work.w)
+    let height = std.num.min(want_h, work.h)
+    let x = std.num.max(std.num.min(outer.x, work.right() - width), work.x)
+    let y = std.num.max(std.num.min(outer.y, work.bottom() - height), work.y)
+    Area { x: x, y: y, w: width, h: height }
+}
+
+// Whether the uploaded bitmap still belongs to this surface and this guest size.
+pub fn bitmap_fits(serial: u64, size: (u64, u64), stored: Option<(u64, u64, u64)>) -> bool {
+    match stored {
+        .Some((has_serial, w, h)) => has_serial == serial && (w, h) == size,
+        .None => false,
+    }
+}
+
+// Which part of the frame goes to the video card after this paint. A fresh bitmap takes the whole
+// frame, otherwise only what changed.
+pub fn upload(fits: bool, dirty: Option<Area>, whole: Area) -> Option<Area> {
+    if !fits {
+        return .Some(whole)
+    }
+    match dirty {
+        .Some(part) => .Some(part),
+        .None => .None,
+    }
+}
+
+// A cursor shape as the guest describes it: pixels of 0xAARRGGBB and where its hot spot is.
+@derive(Copy, Eq)
+pub struct Shape {
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub hot_x: u64 = 0,
+    pub hot_y: u64 = 0,
+    pub pixels: u64 = 0,
+}
+
+priv fn scaled_extent(value: u64, scale: f32) -> u64 {
+    let scaled = std.f32.ceil(value.to_f32() * scale).to_u64()
+    if scaled == 0 { 1 } else { scaled }
+}
+
+priv fn hot_spot(value: u64, scale: f32, size: u64) -> u64 {
+    std.num.min((value.to_f32() * scale).to_u64(), size - 1)
+}
+
+// The square bitmap a cursor is drawn into, with its hot spot, or nothing when the shape is
+// incomplete. Icon handles are made from that bitmap in Rust.
+pub fn cursor_icon(shape: Shape, scale: f32) -> Option<(u64, u64, u64)> {
+    if shape.width == 0 || shape.height == 0 || shape.pixels < shape.width * shape.height {
+        return .None
+    }
+    let kept = std.f32.clamp(scale, SMALLEST_SCALE, LARGEST_SCALE)
+    let extent = std.num.max(shape.width, shape.height)
+    let size = std.num.min(scaled_extent(extent, kept), LARGEST_CURSOR)
+    .Some((size, hot_spot(shape.hot_x, kept, size), hot_spot(shape.hot_y, kept, size)))
+}
+
+// The pixels of the dot: a black border, a white inside and a dark edge in between.
+pub fn dot_pixel(index: u64) -> u32 {
+    let column = index % DOT_SIZE
+    let row = index / DOT_SIZE
+    let column_edge = column == 0 || column == DOT_SIZE - 1
+    let row_edge = row == 0 || row == DOT_SIZE - 1
+    match (column_edge, row_edge) {
+        (true, true) => 0,
+        (false, false) => 0xFFFF_FFFF,
+        _ => 0xFF00_0000,
+    }
+}
+
+// Which pointer the console shows.
+@derive(Copy, Eq)
+pub enum Cursor {
+    // Nothing at all, while the pointer is held by the console.
+    Hidden,
+    // The shape the guest described.
+    Guest,
+    // The dot, while the guest has not described one.
+    Dot,
+    Arrow,
+}
+
+// Console::show_cursor. A shape the guest described but that could not be made hides the pointer,
+// as the empty handle does in Rust.
+priv fn cursor_kind(captured: bool, has_input: bool, absolute: bool, has_shape: bool, valid: bool) -> Cursor {
+    if captured {
+        return .Hidden
+    }
+    if has_input && absolute {
+        if !has_shape {
+            return .Dot
+        }
+        if valid {
+            return .Guest
+        }
+        return .Hidden
+    }
+    .Arrow
+}
+
+// Turns wheel motion into whole notches. Touch pads report it in many small steps, and turning back
+// starts at once. Returns what is left over and the notches to send.
+pub fn notches(rest: i32, delta: i32) -> (i32, i32) {
+    let before = if (rest > 0) == (delta > 0) { rest } else { 0 }
+    let total = before + delta
+    (total % NOTCH, total / NOTCH)
+}
+
+// The button a whole notch of the wheel stands for.
+pub fn wheel_bit(count: i32) -> u8 {
+    if count > 0 { WHEEL_UP } else { WHEEL_DOWN }
+}
+
+// A position inside the guest, kept within its pixels.
+pub fn guest_point(v: i32, start: f32, size: f32, limit: u64) -> u64 {
+    if limit == 0 {
+        return 0
+    }
+    let scaled = (v.to_f32() - start) / size * limit.to_f32()
+    let at = if scaled < 0.0 { 0 } else { scaled.to_u64() }
+    std.num.min(at, limit - 1)
+}
+
+// How a position reaches the guest: guests that understand positions get it, the others only
+// motion.
+@derive(Copy, Eq)
+pub enum Pointer {
+    Relative,
+    Absolute,
+}
+
+pub fn pointer_mode(absolute: bool) -> Pointer {
+    if absolute { .Absolute } else { .Relative }
+}
+
+// Raw mice that report a position send it over the whole screen as 0 to 65535. Returns the motion
+// since the last report and the position to remember.
+pub fn absolute_motion(report: (i32, i32), screen: (i32, i32), before: Option<(i32, i32)>) -> ((i32, i32), (i32, i32)) {
+    let now = (across(report.0, screen.0), across(report.1, screen.1))
+    let past = match before {
+        .Some(past) => past,
+        .None => now,
+    }
+    ((now.0 - past.0, now.1 - past.1), now)
+}
+
+priv fn across(report: i32, screen: i32) -> i32 {
+    (report.to_i64() * screen.to_i64() / 65535).to_i32()
+}
+
+// A still pointer says nothing to a guest that only understands motion.
+pub fn moved(motion: (i32, i32)) -> bool {
+    motion.0 != 0 || motion.1 != 0
+}
+
+// The pointer is held in the middle of the console, where it cannot reach another window. Windows
+// forgets the limits whenever windows move, so this is set again after every report.
+pub fn held_pointer(window: Area) -> Area {
+    let x = (window.x + window.right()) / 2
+    let y = (window.y + window.bottom()) / 2
+    Area { x: x, y: y, w: 1, h: 1 }
+}
+
+// What a press of a mouse button does.
+@derive(Copy, Eq)
+pub enum Press {
+    Ignore,
+    // A guest that only understands motion takes the pointer with the first click, and nothing else.
+    TakeMouse,
+    // The buttons that are held afterwards.
+    Deliver(u8),
+}
+
+// Whether a click may take the keyboard: the console has it already, or the preferences allow
+// grabbing it. Asking for the focus afterwards may still fail, which the caller handles.
+priv fn takes_keyboard(has_input: bool, grab_on_click: bool) -> bool {
+    has_input || grab_on_click
+}
+
+// Console::on_button when a button goes down, once the console has the keyboard.
+priv fn press(absolute: bool, captured: bool, bit: u8, held: u8) -> Press {
+    if !absolute && !captured {
+        return .TakeMouse
+    }
+    .Deliver(held | bit)
+}
+
+// The buttons that are held after a release; a button that is not held changes nothing.
+pub fn release(held: u8, bit: u8) -> Option<u8> {
+    if held & bit == 0 {
+        return .None
+    }
+    .Some(held & (bit ^ 0xFF))
+}
+
+// The bit a side button stands for, or nothing when the guest does not know side buttons and the
+// virtual machine has to be told instead.
+priv fn side_button(has_side_buttons: bool, forward: bool) -> Option<u8> {
+    if !has_side_buttons {
+        return .None
+    }
+    .Some(if forward { EXTRA } else { SIDE })
+}
+
+// Whether the pointer left the console for good: another window, or the bar of the full screen, or
+// a button that is still held, keeps the keyboard where it is.
+priv fn leave_matters(under_console: bool, under_bar: bool, captured: bool, held: u8) -> bool {
+    !(under_console || under_bar || captured || held != 0)
+}
+
+// The pointer rests on the upper edge of the full screen, which is where the bar comes out.
+priv fn at_edge(y: i32) -> bool {
+    y <= 1
+}
+
+// Input goes where the pointer is only for guests that understand positions.
+priv fn follows_pointer(absolute: bool, grab_on_motion: bool) -> bool {
+    absolute && grab_on_motion
+}
+
+// A key typed while the console is on screen goes to the guest, unless the key alone changes what
+// Windows does, or the Windows key is held.
+priv fn grabs_key(alone: bool, win_down: bool, grab_on_key: bool) -> bool {
+    !alone && !win_down && grab_on_key
+}
+
+// The guest follows the console's size when its settings say so, and not while its windows are on
+// the desktop.
+priv fn autofits(autofit_guest: bool, in_unity: bool) -> bool {
+    autofit_guest && !in_unity
+}
+
+// The guest has the keyboard while it runs and its windows are inside the console.
+pub fn is_running(power: Power, in_unity: bool) -> bool {
+    power == .Running && !in_unity
+}
+
+// Only the frames of the virtual machine that is shown are painted.
+pub fn repaints(shown: Option<u64>, id: u64) -> bool {
+    match shown {
+        .Some(drawn) => drawn == id,
+        .None => false,
+    }
+}
+
+// What arrives from the display link.
+@derive(Copy, Eq)
+pub enum Signal {
+    Cursor,
+    Resized,
+    Pointer,
+    Other,
+}
+
+// What an event from the display link makes the console do.
+@derive(Copy, Eq)
+pub struct OnDisplay {
+    pub cursor: bool = false,
+    pub repaint: bool = false,
+    // A guest that reports positions does not need a held pointer.
+    pub uncapture: bool = false,
+    pub status: bool = false,
+}
+
+pub fn on_display(signal: Signal, absolute: bool) -> OnDisplay {
+    match signal {
+        .Cursor => OnDisplay { cursor: true },
+        .Resized => OnDisplay { cursor: true, repaint: true },
+        .Pointer => OnDisplay { uncapture: absolute, status: true },
+        .Other => OnDisplay {},
+    }
+}
+
+pub fn console_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let stretch = std.num.parse_u64(std.text.trim(word ?? "")) ?? 1u64
+    let which = match stretch {
+        0 => Stretch.Actual,
+        2 => Stretch.Free,
+        _ => Stretch.Keep,
+    }
+    let view = guest_view(1024.0, 744.0, (1024, 768), which)
+    let fits = view.x >= 0.0
+        && view.y >= 0.0
+        && view.right() <= 1024.0
+        && view.bottom() <= 744.0
+    let (_, bottom) = cursor_position(view, (1024, 768), (0, 767))
+    let bottom_ok = bottom >= view.bottom() - 1.0 && bottom < 744.0
+    let (rest, first) = notches(0, 30)
+    let (rest, second) = notches(rest, 30)
+    let (rest, third) = notches(rest, 30)
+    let (rest, fourth) = notches(rest, 30)
+    let (_, fifth) = notches(rest, 30)
+    let notched = first == 0 && second == 0 && third == 0 && fourth == 1 && fifth == 0
+    let (rest, back) = notches(120, -120)
+    let turned = back == -1 && rest == 0
+    let shape = Shape { width: 16, height: 16, hot_x: 3, hot_y: 4, pixels: 256 }
+    let icon = match cursor_icon(shape, 1.5) {
+        .Some((size, hot_x, hot_y)) => size == 24 && hot_x == 4 && hot_y == 6,
+        .None => false,
+    }
+    let broken = cursor_icon(Shape { width: 16, height: 16, pixels: 200 }, 1.0).is_none()
+    let kinds = cursor_kind(true, true, true, true, true) == .Hidden
+        && cursor_kind(false, true, true, true, true) == .Guest
+        && cursor_kind(false, true, true, false, false) == .Dot
+        && cursor_kind(false, false, true, true, true) == .Arrow
+    let mapped = guest_point(512, 0.0, 1024.0, 1024) == 512
+        && guest_point(-40, 0.0, 1024.0, 1024) == 0
+        && guest_point(4000, 0.0, 1024.0, 1024) == 1023
+    let area = Area { x: 0, y: 0, w: 1024, h: 744 }
+    let fit = match fit_guest(area) {
+        .Some((w, h)) => w == 1024 && h == 744,
+        .None => false,
+    }
+    let too_small = fit_guest(Area { w: 319, h: 199 }).is_none()
+    let sized = fit_size(1025, 769, 8) == (1024, 768) && fit_size(1024, 768, 1) == (1024, 768)
+    let plan = match plan_fit((640, 480), (1025, 769), 8, false) {
+        .Some(plan) => plan.width == 1024 && !plan.requested,
+        .None => false,
+    }
+    let unchanged = plan_fit((1024, 768), (1024, 769), 8, true) == .None
+    let outer = Area { x: 100, y: 80, w: 1100, h: 800 }
+    let client = Area { x: 0, y: 0, w: 1024, h: 744 }
+    let work = Area { x: 0, y: 0, w: 1920, h: 1040 }
+    let window = fit_window(outer, client, work, (1024, 768))
+    let window_ok = window.x == 100 && window.y == 80 && window.w == 1100 && window.h == 824
+    let held = held_pointer(Area { x: 0, y: 0, w: 800, h: 600 })
+    let held_ok = held.x == 400 && held.y == 300 && held.w == 1 && held.h == 1
+    let bits = Button.bit(.Middle) == MIDDLE && Button.bit(.Left) == LEFT
+    let buttons = bits && takes_keyboard(false, true) && !takes_keyboard(false, false)
+        && press(false, false, LEFT, 0) == .TakeMouse
+        && press(true, false, LEFT, 0) == .Deliver(LEFT)
+        && release(LEFT | RIGHT, LEFT) == .Some(RIGHT)
+        && release(RIGHT, LEFT).is_none()
+    let motion = absolute_motion((32767, 65535), (1920, 1080), .None)
+    let motion_ok = motion.0 == (0, 0) && motion.1 == (959, 1080)
+    let signalled = on_display(.Resized, true) == OnDisplay { cursor: true, repaint: true }
+        && on_display(.Pointer, true).uncapture
+        && !on_display(.Pointer, false).uncapture
+    let rules = autofits(true, false)
+        && !autofits(true, true)
+        && follows_pointer(true, true)
+        && !follows_pointer(false, true)
+        && grabs_key(false, false, true)
+        && !grabs_key(true, false, true)
+        && leave_matters(false, false, false, 0)
+        && !leave_matters(true, false, false, 0)
+        && at_edge(0)
+        && !at_edge(4)
+        && side_button(true, true) == .Some(EXTRA)
+        && side_button(false, false).is_none()
+        && repaints(.Some(1), 1)
+        && !repaints(.Some(1), 2)
+        && is_running(.Running, false)
+    let dots = dot_pixel(0) == 0 && dot_pixel(6) == 0xFFFF_FFFF && dot_pixel(1) == 0xFF00_0000
+    let pictures = bitmap_fits(3, (1024, 768), .Some((3, 1024, 768)))
+        && !bitmap_fits(4, (1024, 768), .Some((3, 1024, 768)))
+    let whole = Area { x: 0, y: 0, w: 1024, h: 768 }
+    let part = Area { x: 4, y: 5, w: 10, h: 10 }
+    let parts = upload(false, .None, whole) == .Some(whole)
+        && upload(true, .Some(part), whole) == .Some(part)
+        && upload(true, .None, whole).is_none()
+    let delays = BAR_DELAY_MS == 200 && FIT_DELAY_MS == 300
+    let modes = pointer_mode(true) == .Absolute
+        && pointer_mode(false) == .Relative
+        && moved((0, 1))
+        && !moved((0, 0))
+        && wheel_bit(2) == WHEEL_UP
+        && wheel_bit(-1) == WHEEL_DOWN
+    let head = "console:view=${view.x},${view.y},${view.w},${view.h} inside=${bit(fits)} bottom=${bit(bottom_ok)}"
+    let mid = "notches=${bit(notched)} back=${bit(turned)} icon=${bit(icon)} broken=${bit(broken)} kinds=${bit(kinds)}"
+    let fitline = "pointer=${bit(mapped)} fit=${bit(fit)} small=${bit(too_small)} sized=${bit(sized)} plan=${bit(plan)} unchanged=${bit(unchanged)}"
+    let tail = "window=${bit(window_ok)} held=${bit(held_ok)} buttons=${bit(buttons)} motion=${bit(motion_ok)} signal=${bit(signalled)} dot=${bit(dots)} rules=${bit(rules)} pictures=${bit(pictures)} parts=${bit(parts)} modes=${bit(modes)} delays=${bit(delays)}"
+    std.sys.Stdio.write_out("$head $mid $fitline $tail\n")?
+}
+
+test "the guest bottom stays visible when the console shrinks" {
+    let guest: (u64, u64) = (1024, 768)
+    for stretch in [Stretch.Actual, Stretch.Keep, Stretch.Free] {
+        for size in [(1024.0f32, 744.0f32), (791.0f32, 713.0f32), (1920.0f32, 651.0f32)] {
+            let view = guest_view(size.0, size.1, guest, stretch)
+            assert view.x >= 0.0 && view.y >= 0.0
+            assert view.right() <= size.0 && view.bottom() <= size.1
+            let (_, y) = cursor_position(view, guest, (0, 767))
+            assert y >= view.bottom() - 1.0 && y < size.1
+        }
+    }
+}
+
+test "actual size only scales down" {
+    let guest: (u64, u64) = (1024, 768)
+    assert guest_view(1024.0, 744.0, guest, .Actual) == Rect { x: 16.0, y: 0.0, w: 992.0, h: 744.0 }
+    assert guest_view(1280.0, 900.0, guest, .Actual) == Rect { x: 128.0, y: 66.0, w: 1024.0, h: 768.0 }
+    // Kept aspect ratio fills the window when the guest is smaller.
+    assert guest_view(1280.0, 900.0, guest, .Keep) == Rect { x: 40.0, y: 0.0, w: 1200.0, h: 900.0 }
+    // A guest a few pixels smaller than the window is shown as it is, not blurred.
+    assert guest_view(1024.0, 770.0, guest, .Keep) == Rect { x: 0.0, y: 1.0, w: 1024.0, h: 768.0 }
+    // Free stretch takes everything.
+    assert guest_view(1024.0, 744.0, guest, .Free) == Rect { x: 0.0, y: 0.0, w: 1024.0, h: 744.0 }
+}
+
+test "small steps of a touch pad add up" {
+    let (rest, first) = notches(0, 30)
+    assert first == 0
+    let (rest, second) = notches(rest, 30)
+    let (rest, third) = notches(rest, 30)
+    let (rest, fourth) = notches(rest, 30)
+    let (_, fifth) = notches(rest, 30)
+    assert second == 0 && third == 0 && fourth == 1 && fifth == 0
+    let (rest, back) = notches(120, -120)
+    assert back == -1 && rest == 0
+    let (_, spin) = notches(0, 360)
+    assert spin == 3
+    let (rest, half) = notches(0, -100)
+    assert half == 0
+    let (rest, whole) = notches(rest, -100)
+    assert whole == -1 && rest == -80
+}
+
+test "the cursor is scaled with its hot spot" {
+    let shape = Shape { width: 16, height: 16, hot_x: 3, hot_y: 4, pixels: 256 }
+    assert cursor_icon(shape, 1.0) == .Some((16, 3, 4))
+    assert cursor_icon(shape, 1.5) == .Some((24, 4, 6))
+    // The scale is kept between a quarter and four, and the bitmap stops at 256 pixels.
+    assert cursor_icon(shape, 100.0) == .Some((64, 12, 16))
+    assert cursor_icon(shape, 0.1) == .Some((4, 0, 1))
+    let large = Shape { width: 100, height: 100, hot_x: 0, hot_y: 0, pixels: 10_000 }
+    assert cursor_icon(large, 4.0) == .Some((256, 0, 0))
+    assert cursor_icon(Shape { width: 0, height: 16, pixels: 0 }, 1.0).is_none()
+    assert cursor_icon(Shape { width: 16, height: 16, pixels: 255 }, 1.0).is_none()
+}
+
+test "the pointer is mapped into the guest and kept there" {
+    assert guest_point(0, 0.0, 1024.0, 1024) == 0
+    assert guest_point(512, 0.0, 1024.0, 1024) == 512
+    assert guest_point(1024, 0.0, 1024.0, 1024) == 1023
+    assert guest_point(-100, 0.0, 1024.0, 1024) == 0
+    assert guest_point(9999, 0.0, 1024.0, 1024) == 1023
+    // A view that is offset and scaled maps with it.
+    let view = Rect { x: 16.0, y: 0.0, w: 992.0, h: 744.0 }
+    assert guest_point(16, view.x, view.w, 1024) == 0
+    assert guest_point(1008, view.x, view.w, 1024) == 1023
+    let (_, now) = absolute_motion((32767, 65535), (1920, 1080), .None)
+    assert now == (959, 1080)
+    let (motion, _) = absolute_motion((65535, 0), (1920, 1080), .Some(now))
+    assert motion == (961, -1080)
+    assert moved((1, 0)) && moved((0, -1))
+    assert !moved((0, 0))
+    assert held_pointer(Area { x: 10, y: 20, w: 100, h: 60 }) == Area { x: 60, y: 50, w: 1, h: 1 }
+}
+
+test "buttons are pressed, released and captured" {
+    assert takes_keyboard(true, false) && takes_keyboard(false, true)
+    assert !takes_keyboard(false, false)
+    assert press(false, false, LEFT, 0) == .TakeMouse
+    assert press(true, false, LEFT, 0) == .Deliver(LEFT)
+    assert press(true, false, LEFT, RIGHT) == .Deliver(LEFT | RIGHT)
+    assert release(LEFT | RIGHT, LEFT) == .Some(RIGHT)
+    assert release(RIGHT, LEFT).is_none()
+    assert side_button(true, true) == .Some(EXTRA)
+    assert side_button(true, false) == .Some(SIDE)
+    assert side_button(false, true).is_none()
+    assert wheel_bit(1) == WHEEL_UP && wheel_bit(-2) == WHEEL_DOWN
+    assert leave_matters(false, false, false, 0)
+    assert !leave_matters(true, false, false, 0)
+    assert !leave_matters(false, true, false, 0)
+    assert !leave_matters(false, false, true, 0)
+    assert !leave_matters(false, false, false, LEFT)
+    assert at_edge(0) && at_edge(1) && !at_edge(2)
+    assert grabs_key(false, false, true)
+    assert !grabs_key(true, false, true)
+    assert !grabs_key(false, true, true)
+    assert !grabs_key(false, false, false)
+}
+
+test "fitting the window and the guest follows the monitor" {
+    let area = Area { x: 0, y: 0, w: 1024, h: 744 }
+    assert fit_guest(area) == .Some((1024, 744))
+    assert fit_guest(Area { w: 320, h: 200 }) == .Some((320, 200))
+    assert fit_guest(Area { w: 319, h: 744 }).is_none()
+    assert fit_guest(Area { w: 1024, h: 199 }).is_none()
+    assert fit_size(1025, 769, 8) == (1024, 768)
+    assert fit_size(1024, 768, 16) == (1024, 768)
+    assert fit_size(1000, 769, 1) == (1000, 768)
+    let plan = plan_fit((640, 480), (1025, 769), 8, true)
+    assert plan == .Some(Fit { requested: true, tools: true, width: 1024, height: 768 })
+    assert plan_fit((1024, 768), (1025, 769), 8, true).is_none()
+    // The window grows by what the frame and the title bar need.
+    let outer = Area { x: 100, y: 80, w: 1100, h: 800 }
+    let client = Area { x: 0, y: 0, w: 1024, h: 744 }
+    let work = Area { x: 0, y: 0, w: 1920, h: 1040 }
+    assert fit_window(outer, client, work, (1024, 768)) == Area { x: 100, y: 80, w: 1100, h: 824 }
+    // A guest wider than the monitor is kept inside it.
+    let narrow = Area { x: 0, y: 0, w: 1200, h: 1024 }
+    let window = fit_window(Area { x: 200, y: 0, w: 1100, h: 800 }, client, narrow, (2048, 1536))
+    assert window.w == 1200 && window.h == 1024
+    assert window.x == 0 && window.y == 0
+}
+
+test "pictures are uploaded once they fit and only what changed" {
+    assert bitmap_fits(7, (1024, 768), .Some((7, 1024, 768)))
+    assert !bitmap_fits(8, (1024, 768), .Some((7, 1024, 768)))
+    assert !bitmap_fits(7, (1024, 768), .Some((7, 800, 600)))
+    assert !bitmap_fits(7, (1024, 768), .None)
+    let whole = Area { x: 0, y: 0, w: 1024, h: 768 }
+    assert upload(false, .None, whole) == .Some(whole)
+    let part = Area { x: 4, y: 5, w: 10, h: 10 }
+    assert upload(true, .Some(part), whole) == .Some(part)
+    assert upload(true, .None, whole).is_none()
+}
+
+test "the console only shows a running guest that has not left the console" {
+    assert is_running(.Running, false)
+    assert !is_running(.Running, true)
+    assert !is_running(.Paused, false)
+    assert autofits(true, false) && !autofits(true, true) && !autofits(false, false)
+    assert repaints(.Some(4), 4) && !repaints(.Some(4), 5) && !repaints(.None, 4)
+    assert follows_pointer(true, true) && !follows_pointer(false, true) && !follows_pointer(true, false)
+    assert pointer_mode(true) == .Absolute && pointer_mode(false) == .Relative
+    assert cursor_kind(true, true, true, true, true) == .Hidden
+    assert cursor_kind(false, true, true, true, true) == .Guest
+    assert cursor_kind(false, true, true, true, false) == .Hidden
+    assert cursor_kind(false, true, true, false, false) == .Dot
+    assert cursor_kind(false, true, false, false, false) == .Arrow
+    assert cursor_kind(false, false, true, true, true) == .Arrow
+    assert on_display(.Cursor, true) == OnDisplay { cursor: true }
+    assert on_display(.Other, true) == OnDisplay {}
+    assert on_display(.Pointer, false).uncapture == false
+    assert on_display(.Pointer, true).status
+    assert dot_pixel(0) == 0 && dot_pixel(6) == 0xFFFF_FFFF && dot_pixel(5) == 0xFF00_0000
+}

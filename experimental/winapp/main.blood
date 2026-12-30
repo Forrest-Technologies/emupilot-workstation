@@ -46,6 +46,30 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
         inspector_cli(std.sys.Env.arg(1))?
         return
     }
+    if mode == "--menus" {
+        menus_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--form" {
+        form_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--bar" {
+        bar_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--console" {
+        console_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--updates" {
+        updates_cli(std.sys.Env.arg(1))?
+        return
+    }
+    if mode == "--agents" {
+        agents_cli(std.sys.Env.arg(1))?
+        return
+    }
     let flags = launch_flags()
     let command = background_command("C:\\Program Files\\EmuPilot\\workstation.exe")
     std.sys.Stdio.write_out("winapp:$APP_NAME flags=${flags[0]},${flags[1]} background=$command\n")?

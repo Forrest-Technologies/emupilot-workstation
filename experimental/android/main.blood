@@ -2,6 +2,26 @@ namespace android
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let mode = std.sys.Env.arg(0) ?? ""
+    if mode == "--model" {
+        model_cli()?
+        return
+    }
+    if mode == "--rights" {
+        rights_cli()?
+        return
+    }
+    if mode == "--signs" {
+        signs_cli()?
+        return
+    }
+    if mode == "--windows" {
+        windows_cli()?
+        return
+    }
+    if mode == "--terminal" {
+        terminal_cli()?
+        return
+    }
     if mode == "--keys" {
         let word = std.sys.Env.arg(1) ?? "enter"
         let k = find_named(word) ?? Key { scancode: 0u8, extended: false }
@@ -27,5 +47,12 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let _ = us_layout("a")
     let _ = bytes_of("enter", none, false)
     let _ = bytes_for(65, none)
+    // Keep every portable module reachable from the package entry point as well as its
+    // explicit CLI flag above.
+    model_cli()?
+    rights_cli()?
+    signs_cli()?
+    windows_cli()?
+    terminal_cli()?
     std.sys.Stdio.write_out("android:${sample.scancode}\n")?
 }

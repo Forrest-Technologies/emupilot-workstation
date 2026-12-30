@@ -825,6 +825,25 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
             },
         }
     }
+    if std.sys.Env.arg(0) is .Some(mode) && mode == "--desktop-check" {
+        let target = std.sys.Env.arg(1) ?? "plane"
+        let close_res = close_resolve(CloseContext { active_count: 1 }, .Ask, .Tab { index: 0 })
+        let close_txt = close_dialog_summary(["VM"])
+        let upd_act = update_plan_start(UpdateEnv { is_release: true, user_owned: true, auto_update: true }, .Normal)
+        let upd_ready = update_trial_ready(UPDATE_TRIAL_NS)
+        let upd_msg = update_check_message(UpdateCheck { has_dir: true, manual: true }, .None)
+        let icon = icon_parse(target) ?? .Plane
+        let shapes = icon_shape_count(icon)
+        let kind = transport_classify_line("{\"jsonrpc\":\"2.0\",\"id\":1}\n", true)
+        let inline_flag = transport_should_inline(false, 0)
+        let err_frame = transport_frame_reply(transport_parse_error_json())
+        let c_tag = match close_res { .AskUser => "ask", _ => "other" }
+        let u_tag = match upd_act { .CheckBackground => "bg", _ => "other" }
+        let t_tag = match kind { .Request => "req", _ => "other" }
+        let line = "$c_tag|$u_tag|$upd_ready|$upd_msg|${shapes.rects}:${shapes.polys}:${shapes.circles}|${ICON_BUTTON_SIZE}|$t_tag|$inline_flag|${close_txt.len()}|${err_frame.len()}|$UPDATE_CHECKING_MSG\n"
+        if (try std.sys.Stdio.write_out(line)).is_err() { return 1u8 }
+        return 0u8
+    }
     if std.sys.Env.arg(0) is .Some(mode) && mode == "--mcp-tool" {
         let name = std.sys.Env.arg(1) ?? ""
         if name.is_empty() {

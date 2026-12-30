@@ -1,0 +1,209 @@
+namespace space
+
+// Space configuration, environment, and lifecycle state helpers.
+// Mirrors crates/space/src/space.rs pure helpers. Filesystem and process work stay in Rust.
+
+pub const ANDROID: str = "android"
+pub const PHONE: str = "phone"
+
+@derive(Eq)
+pub struct Share {
+    guest: str = "",
+    host: str = "",
+}
+
+pub struct Space {
+    name: str = "",
+    source: str = "",
+    user: str = "",
+    shell: Vec<str> = [],
+    env: Vec<str> = [],
+    shares: Vec<Share> = [],
+    service: Vec<str> = [],
+    desktop: str = "",
+}
+
+pub struct Device {
+    dns: Vec<str> = [],
+    zone: str = "",
+    shares: Vec<Share> = [],
+    env: Vec<str> = [],
+}
+
+pub const OWN: Vec<str> = [
+    "PATH", "HOME", "SHELL", "USER", "LOGNAME", "MAIL", "PWD", "OLDPWD", "TMPDIR", "ENV",
+    "BASH_ENV", "PS1", "SHLVL", "LD_PRELOAD", "LD_LIBRARY_PATH", "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XAUTHORITY", "ICEAUTHORITY",
+    "SESSION_MANAGER", "DBUS_SESSION_BUS_ADDRESS", "PYTHONHOME", "PYTHONPATH", "PERL5LIB",
+    "GOPATH", "GOROOT", "CARGO_HOME", "RUSTUP_HOME", "VIRTUAL_ENV"
+]
+
+// Names allowed and reserved, as a boolean validity check.
+pub fn check_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    let good_start = {
+        let b = name.byte(0)
+        (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+    }
+    if !good_start { return false }
+    let at: u64 = 0
+    while at < name.len() {
+        let b = name.byte(at)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        if !ok { return false }
+        at += 1
+    }
+    if name == ANDROID || name == PHONE { return false }
+    // powers
+    if name == "adb" || name == "root" { return false }
+    true
+}
+
+pub fn variable_name(variable: str) -> str {
+    let at: Option<u64> = try { variable.find("=")? }
+    match at {
+        .Some(i) => variable[0..i].clone(),
+        .None => variable.clone(),
+    }
+}
+
+pub fn is_own(name: str) -> bool {
+    for o in OWN { if o == name { return true } }
+    false
+}
+
+// Later entries replace earlier ones by variable name.
+pub fn merged_env(all: Vec<str>) -> Vec<str> {
+    let env: Vec<str> = Vec.new<str>()
+    for variable in all {
+        if !variable.contains("=") { continue }
+        let n = variable_name(variable)
+        let found = false
+        let idx: u64 = 0
+        while idx < env.len() {
+            if variable_name(env[idx].clone()) == n {
+                env[idx] = variable.clone()
+                found = true
+                break
+            }
+            idx += 1
+        }
+        if !found { env.push(variable.clone()) }
+    }
+    env
+}
+
+pub fn env_after(space_env: Vec<str>, before: Vec<str>) -> Vec<str> {
+    let env: Vec<str> = Vec.new<str>()
+    for v in before {
+        if !is_own(variable_name(v)) {
+            env.push(v.clone())
+        }
+    }
+    for variable in space_env {
+        let n = variable_name(variable)
+        let present = false
+        for v in env.clone() { if variable_name(v) == n { present = true } }
+        if !present { env.push(variable.clone()) }
+    }
+    env
+}
+
+pub fn is_shell(command: Vec<str>) -> bool {
+    let SHELLS: Vec<str> = ["sh", "bash", "ash", "dash", "zsh", "fish"]
+    if command.len() != 1 { return false }
+    let base = command[0].split("/").get_cloned(command[0].split("/").len() - 1) ?? command[0].clone()
+    for s in SHELLS { if s == base { return true } }
+    false
+}
+
+// Find one time zone in Android's combined tzdata bytes.
+priv fn zone_number_at(all: [u8], at: u64) -> Option<u64> {
+    if at + 4 > all.len() { return .None }
+    .Some(all[at].to_u64() * 16777216 + all[at + 1].to_u64() * 65536 + all[at + 2].to_u64() * 256 + all[at + 3].to_u64())
+}
+
+pub fn zone(all: [u8], name: str) -> Option<Vec<u8>> {
+    if all.len() < 20 { return .None }
+    let list = match zone_number_at(all, 12) { .Some(v) => v, .None => return .None }
+    let zones = match zone_number_at(all, 16) { .Some(v) => v, .None => return .None }
+    if list > all.len() || zones > all.len() || list > zones { return .None }
+    let entries = list
+    while entries + 52 <= zones {
+        let endn = 0u64
+        while endn < 40 && all[entries + endn] != 0 { endn += 1 }
+        let slice = all[entries..entries + endn]
+        // compare bytes to name
+        let same = slice.len() == name.len()
+        let i = 0u64
+        while i < slice.len() && same {
+            if name.len() > i && slice[i] != name.byte(i) { same = false }
+            i += 1
+        }
+        if same && name.len() == slice.len() {
+            let from = zones + (match zone_number_at(all, entries + 40) { .Some(v) => v, .None => return .None })
+            let len = match zone_number_at(all, entries + 44) { .Some(v) => v, .None => return .None }
+            if from + len <= all.len() {
+                let out = Vec.new<u8>()
+                let k = from
+                while k < from + len { out.push(all[k]); k += 1 }
+                return .Some(out)
+            }
+            return .None
+        }
+        entries += 52
+    }
+    .None
+}
+
+pub fn space_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let valid = check_name("debian")
+    let invalid = !check_name("android")
+    let merged = merged_env(["A=1", "A=2", "B=3"])
+    let n = merged.len()
+    let after = env_after(["PATH=/x", "A=b"], ["PATH=/y", "TERM=dumb", "MINE=1", "HOME=/home/you"])
+    let has_path = after.contains("PATH=/x")
+    let own = is_own("PATH")
+    let _ = own
+    let shell = is_shell(["/bin/sh"])
+    let _ = shell
+    let _ = variable_name("A=b")
+    let _ = Share { guest: "", host: "" }
+    let _ = Space { name: "" }
+    let _ = Device { zone: "" }
+    std.sys.Stdio.write_out("space:valid=$valid invalid=$invalid merged=$n env_after_path=$has_path zone_ok=${zone([0u8], "x").is_none()}\n")?
+}
+
+test "names can be typed and are no way out" {
+    for good in ["debian", "a", "kali-rolling", "ubuntu-24.04", "x_1"] {
+        assert check_name(good)
+    }
+    for bad in ["", ".", "..", ".new-x", "-u", "Debian", "a/b", "a b", "android", "adb", "phone"] {
+        assert !check_name(bad)
+    }
+    let long = "x".repeat(33)
+    assert !check_name(long)
+}
+
+test "merged env replaces later" {
+    let m = merged_env(["A=1", "A=2", "B=3"])
+    assert m.len() == 2
+    assert m.contains("A=2")
+    assert m.contains("B=3")
+}
+
+test "env_after drops owned and keeps unique" {
+    let after = env_after(["PATH=/x", "A=b"], ["PATH=/y", "TERM=dumb", "MINE=1", "HOME=/home/you"])
+    assert after.contains("PATH=/x") && after.contains("TERM=dumb") && after.contains("MINE=1") && after.contains("A=b")
+    assert !after.contains("PATH=/y") && !after.contains("HOME=/home/you")
+}
+
+test "zone parses tzdata" {
+    // minimal impossible for full, just function call no crash
+    assert zone([0u8; 10], "X").is_none()
+}
+
+test "is_shell recognizes shells" {
+    assert is_shell(["/bin/sh"])
+    assert !is_shell(["/bin/cat", "file"])
+}

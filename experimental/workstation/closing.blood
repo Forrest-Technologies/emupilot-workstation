@@ -1,0 +1,71 @@
+namespace workstation
+
+// Close-guard policy for tabs and app window when VMs are running.
+// Mirrors crates/desktop/src/closing.rs.
+
+@derive(Copy, Eq)
+pub enum CloseTarget {
+    App,
+    Tab { index: u64 },
+}
+
+@derive(Eq)
+pub enum CloseDecision {
+    CloseNow,
+    AskUser,
+    MinimizeToBackground,
+    PowerOffActive,
+    Blocked { reason: str },
+}
+
+@derive(Copy)
+pub struct CloseContext {
+    busy: bool = false,
+    active_count: u64 = 0,
+    active_transitional: bool = false,
+}
+
+pub fn close_resolve(ctx: CloseContext, policy: OnClose, target: CloseTarget) -> CloseDecision {
+    if ctx.busy {
+        return .Blocked { reason: "Finish the current operation before closing." }
+    }
+    if ctx.active_count == 0 {
+        return .CloseNow
+    }
+    match policy {
+        .Ask => .AskUser,
+        .Background => match target {
+            .Tab { .. } => .CloseNow,
+            .App => .MinimizeToBackground,
+        },
+        .PowerOff => {
+            if ctx.active_transitional {
+                .Blocked { reason: "Wait for machine operations to finish before powering off." }
+            } else {
+                .PowerOffActive
+            }
+        },
+    }
+}
+
+pub fn close_dialog_summary(names: Vec<str>) -> str {
+    let out = "Virtual machines are still running\n"
+    let i: u64 = 0
+    while i < names.len() {
+        out = "$out- ${names[i]}\n"
+        i += 1
+    }
+    "${out}Powering off is like pulling the plug. Unsaved work will be lost."
+}
+
+test "close_resolve matches desktop/closing.rs policy" {
+    assert close_resolve(CloseContext { busy: true, active_count: 1 }, .Ask, .App) == .Blocked { reason: "Finish the current operation before closing." }
+    assert close_resolve(CloseContext {}, .Ask, .App) == .CloseNow
+    assert close_resolve(CloseContext { active_count: 2 }, .Ask, .App) == .AskUser
+    assert close_resolve(CloseContext { active_count: 1 }, .Background, .Tab { index: 0 }) == .CloseNow
+    assert close_resolve(CloseContext { active_count: 1 }, .Background, .App) == .MinimizeToBackground
+    assert close_resolve(CloseContext { active_count: 1, active_transitional: true }, .PowerOff, .App) == .Blocked { reason: "Wait for machine operations to finish before powering off." }
+    assert close_resolve(CloseContext { active_count: 1 }, .PowerOff, .App) == .PowerOffActive
+    let summary = close_dialog_summary(["Alpine", "Debian"])
+    assert summary.contains("Alpine") && summary.contains("pulling the plug")
+}

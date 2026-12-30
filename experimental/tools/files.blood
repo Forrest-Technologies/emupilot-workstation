@@ -1,0 +1,141 @@
+namespace tools
+
+// Dropped host-to-guest file transfer state machine.
+// Mirrors crates/tools/src/files.rs (Win32 SHGetKnownFolderPath/File::create_new hooks stay OS-side).
+
+pub const MAX_OPEN_TRANSFERS: u64 = 16
+
+pub struct OpenTransfer {
+    id: u64 = 0,
+    name: str = "",
+    left: u64 = 0,
+}
+
+@derive(Eq)
+pub enum TransferReply {
+    None,
+    Accepted { id: u64 },
+    Done { id: u64 },
+    Failed { id: u64, reason: str },
+}
+
+pub fn safe_transfer_name(raw: str) -> Option<str> {
+    let name = raw
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = .Some(i)
+        }
+        i += 1
+    }
+    if last_sep is .Some(pos) {
+        name = raw[pos + 1..raw.len()]
+    }
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+pub fn unique_candidate(name: str, attempt: u64) -> str {
+    if attempt <= 1 {
+        return name.clone()
+    }
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == 46u8 {
+            dot = .Some(i)
+        }
+        i += 1
+    }
+    match dot {
+        .Some(at) if at > 0 => {
+            let stem = name[0..at]
+            let ext = name[at..name.len()]
+            "$stem ($attempt)$ext"
+        },
+        _ => "$name ($attempt)",
+    }
+}
+
+pub struct Transfers {
+    open: Vec<OpenTransfer> = [],
+}
+
+pub fn transfer_start(mut t: Transfers, id: u64, name: str, size: u64) -> TransferReply {
+    let .Some(clean) = safe_transfer_name(name) else {
+        return .Failed { id: id, reason: "The file has no usable name." }
+    }
+    if t.open.len() >= MAX_OPEN_TRANSFERS {
+        return .Failed { id: id, reason: "Too many files are being copied at once." }
+    }
+    t.open.push(OpenTransfer { id: id, name: clean, left: size })
+    .Accepted { id: id }
+}
+
+pub fn transfer_write(mut t: Transfers, id: u64, chunk_len: u64) -> TransferReply {
+    let i: u64 = 0
+    while i < t.open.len() {
+        if t.open[i].id == id {
+            if chunk_len > t.open[i].left {
+                transfer_cancel(mut t, id)
+                return .Failed { id: id, reason: "The file changed while it was copied." }
+            }
+            t.open[i].left -= chunk_len
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn transfer_end(mut t: Transfers, id: u64) -> TransferReply {
+    let i: u64 = 0
+    while i < t.open.len() {
+        if t.open[i].id == id {
+            let left = t.open[i].left
+            transfer_cancel(mut t, id)
+            if left == 0 {
+                return .Done { id: id }
+            }
+            return .Failed { id: id, reason: "The file did not arrive completely." }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn transfer_cancel(mut t: Transfers, id: u64) {
+    let kept = Vec.new<OpenTransfer>()
+    let i: u64 = 0
+    while i < t.open.len() {
+        if t.open[i].id != id {
+            kept.push(OpenTransfer { id: t.open[i].id, name: t.open[i].name.clone(), left: t.open[i].left })
+        }
+        i += 1
+    }
+    t.open = kept
+}
+
+test "files transfer state machine matches tools/files.rs" {
+    assert safe_transfer_name("..\\a.txt") == .Some("a.txt")
+    assert safe_transfer_name("..").is_none()
+    assert unique_candidate("a.txt", 1) == "a.txt"
+    assert unique_candidate("a.txt", 2) == "a (2).txt"
+    assert unique_candidate("empty", 3) == "empty (3)"
+    let t = Transfers {}
+    assert transfer_start(mut t, 1, "a.txt", 5) == .Accepted { id: 1 }
+    assert transfer_write(mut t, 1, 3) == .None
+    assert transfer_write(mut t, 1, 2) == .None
+    assert transfer_end(mut t, 1) == .Done { id: 1 }
+    assert transfer_start(mut t, 4, "short", 9) == .Accepted { id: 4 }
+    assert transfer_write(mut t, 4, 1) == .None
+    assert transfer_end(mut t, 4) == .Failed { id: 4, reason: "The file did not arrive completely." }
+    assert transfer_start(mut t, 5, "long", 1) == .Accepted { id: 5 }
+    assert transfer_write(mut t, 5, 3) == .Failed { id: 5, reason: "The file changed while it was copied." }
+    assert transfer_start(mut t, 6, "..", 1) == .Failed { id: 6, reason: "The file has no usable name." }
+}

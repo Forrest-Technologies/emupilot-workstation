@@ -1,0 +1,429 @@
+namespace android
+
+// Signs that programs draw pictures with in a terminal: frames, blocks, dots and arrows.
+// Mirrors crates/android/src/signs.rs (and the small pixel raster operations it uses from
+// crates/android/src/canvas.rs). Letters of a font leave gaps between two cells, so these
+// are drawn to the edges instead.
+
+// The lines of the signs from U+2500 on, to the left, up, right and down: none, thin,
+// thick or double. Those that no line goes through are zero, and left to the font.
+priv const FRAMES: [u16; 128] = [
+    1010, 2020, 101, 202, 1010, 2020, 101, 202, 1010, 2020, 101, 202, 11, 21, 12, 22,
+    1001, 2001, 1002, 2002, 110, 120, 210, 220, 1100, 2100, 1200, 2200, 111, 121, 211, 112,
+    212, 221, 122, 222, 1101, 2101, 1201, 1102, 1202, 2201, 2102, 2202, 1011, 2011, 1021, 2021,
+    1012, 2012, 1022, 2022, 1110, 2110, 1120, 2120, 1210, 2210, 1220, 2220, 1111, 2111, 1121, 2121,
+    1211, 1112, 1212, 2211, 1221, 2112, 1122, 2221, 2122, 2212, 1222, 2222, 1010, 2020, 101, 202,
+    3030, 303, 31, 13, 33, 3001, 1003, 3003, 130, 310, 330, 3100, 1300, 3300, 131, 313,
+    333, 3101, 1303, 3303, 3031, 1013, 3033, 3130, 1310, 3330, 3131, 1313, 3333, 11, 1001, 1100,
+    110, 0, 0, 0, 1000, 100, 10, 1, 2000, 200, 20, 2, 1020, 102, 2010, 201,
+]
+
+// The quarters of the signs from U+2596 on: top left, top right, bottom left, bottom right.
+priv const QUARTERS: [u8; 10] = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14]
+
+// A box on the screen, in pixels.
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+}
+
+pub fn Rect.new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x: x, y: y, w: w, h: h }
+}
+
+pub fn Rect.right(r: Rect) -> i32 {
+    r.x + r.w
+}
+
+pub fn Rect.bottom(r: Rect) -> i32 {
+    r.y + r.h
+}
+
+// A tiny portable pixel surface: enough for the sign rasterizer and its tests. A real
+// Android Canvas (crates/android/src/canvas.rs) is supplied by the device layer.
+pub struct Canvas {
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub pixels: Vec<u32> = [],
+}
+
+pub fn Canvas.new(width: u64, height: u64) -> Canvas {
+    let pixels = Vec.with_capacity<u32>(width * height)
+    for _ in 0..width * height {
+        pixels.push(0u32)
+    }
+    Canvas { width: width, height: height, pixels: pixels }
+}
+
+// A window stores red in the lowest byte; colours are written as 0xRRGGBB.
+fn pixel(color: u32) -> u32 {
+    0xff000000 | ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff)
+}
+
+// `over` on top of `under` with `alpha` of 255 hiding it completely.
+fn blend(under: u32, over: u32, alpha: u32) -> u32 {
+    let a = alpha + (alpha >> 7)
+    let low_over = (over & 0x00ff00ff).to_u64()
+    let low_under = (under & 0x00ff00ff).to_u64()
+    let high_over = (over & 0x0000ff00).to_u64()
+    let high_under = (under & 0x0000ff00).to_u64()
+    let full = 256u64
+    let au = a.to_u64()
+    let mixed = (((low_over * au + low_under * (full - au)) >> 8) & 0x00ff00ffu64).to_u32() |
+        ((((high_over * au + high_under * (full - au)) >> 8) & 0x0000ff00u64).to_u32())
+    0xff000000 | mixed
+}
+
+pub fn Canvas.at(c: Canvas, x: u64, y: u64) -> u32 {
+    if x >= c.width || y >= c.height { return 0 }
+    c.pixels[y * c.width + x]
+}
+
+// Writes one horizontal span, clipped to the surface.
+fn Canvas.span(mut c: Canvas, y: i32, from: i32, to: i32, color: u32) {
+    if y < 0 || y.to_u64() >= c.height { return }
+    let start = if from < 0 { 0i32 } else { from }
+    let end = if to > c.width.to_i32() { c.width.to_i32() } else { to }
+    let x = start
+    while x < end {
+        let at = y.to_u64() * c.width + x.to_u64()
+        c.pixels[at] = color
+        x += 1
+    }
+}
+
+pub fn Canvas.fill(mut c: Canvas, r: Rect, color: u32) {
+    c.round(r, 0, color)
+}
+
+// A box with round corners.
+pub fn Canvas.round(mut c: Canvas, r: Rect, radius: i32, color: u32) {
+    let rad = radius
+    let half_w = r.w / 2
+    let half_h = r.h / 2
+    if rad > half_w { rad = half_w }
+    if rad > half_h { rad = half_h }
+    if rad < 0 { rad = 0 }
+    let col = pixel(color)
+    let y = r.y
+    while y < r.bottom() {
+        let top_edge = y - r.y
+        let bottom_edge = r.bottom() - 1 - y
+        let near = if top_edge < bottom_edge { top_edge } else { bottom_edge }
+        let dy = rad - near
+        if dy < 0 { dy = 0 }
+        let inside = rad * rad - dy * dy
+        let root = if inside > 0 { std.f32.sqrt(inside.to_f32()).to_i32() } else { 0 }
+        let dx = rad - root
+        c.span(y, r.x + dx, r.right() - dx, col)
+        y += 1
+    }
+}
+
+// Darkens or tints what is already there.
+pub fn Canvas.shade(mut c: Canvas, r: Rect, color: u32, alpha: u8) {
+    let col = pixel(color)
+    let y = r.y
+    while y < r.bottom() {
+        if y >= 0 && y.to_u64() < c.height {
+            let x = r.x
+            while x < r.right() {
+                if x >= 0 && x.to_u64() < c.width {
+                    let at = y.to_u64() * c.width + x.to_u64()
+                    c.pixels[at] = blend(c.pixels[at], col, alpha.to_u32())
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+priv fn part(of: i32, n: i32) -> i32 {
+    (of * n + 4) / 8
+}
+
+// Draws a sign into its cell. False for one that a font has to draw.
+pub fn draw(mut c: Canvas, sign: u32, r: Rect, color: u32) -> bool {
+    let code = sign
+    if code >= 0x2500 && code <= 0x257f {
+        let lines_u16 = FRAMES[(code - 0x2500).to_u64()]
+        let lines = lines_u16.to_i32()
+        let arms: [i32; 4] = [lines / 1000, lines / 100 % 10, lines / 10 % 10, lines % 10]
+        frame(mut c, arms, r, color)
+        return lines_u16 != 0
+    }
+    if code == 0x2580 {
+        c.fill(Rect.new(r.x, r.y, r.w, part(r.h, 4)), color)
+        return true
+    }
+    if code >= 0x2581 && code <= 0x2588 {
+        let high = part(r.h, (code - 0x2580).to_i32())
+        if high < 1 { high = 1 }
+        c.fill(Rect.new(r.x, r.bottom() - high, r.w, high), color)
+        return true
+    }
+    if code >= 0x2589 && code <= 0x258f {
+        let wide = part(r.w, (0x2590 - code).to_i32())
+        if wide < 1 { wide = 1 }
+        c.fill(Rect.new(r.x, r.y, wide, r.h), color)
+        return true
+    }
+    if code == 0x2590 {
+        let left = part(r.w, 4)
+        c.fill(Rect.new(r.x + left, r.y, r.w - left, r.h), color)
+        return true
+    }
+    if code >= 0x2591 && code <= 0x2593 {
+        let alpha = ((code - 0x2590) * 64).to_u8()
+        c.shade(r, color, alpha)
+        return true
+    }
+    if code == 0x2594 {
+        let high = part(r.h, 1)
+        if high < 1 { high = 1 }
+        c.fill(Rect.new(r.x, r.y, r.w, high), color)
+        return true
+    }
+    if code == 0x2595 {
+        let wide = part(r.w, 1)
+        if wide < 1 { wide = 1 }
+        c.fill(Rect.new(r.right() - wide, r.y, wide, r.h), color)
+        return true
+    }
+    if code >= 0x2596 && code <= 0x259f {
+        let wide = part(r.w, 4)
+        let high = part(r.h, 4)
+        let mask = QUARTERS[(code - 0x2596).to_u64()]
+        let quarter = 0u64
+        while quarter < 4 {
+            let bit: u8 = if quarter == 0 { 1u8 } else if quarter == 1 { 2u8 } else if quarter == 2 { 4u8 } else { 8u8 }
+            if (mask & bit) != 0 {
+                let x = if (quarter & 1) == 0 { r.x } else { r.x + wide }
+                let w = if (quarter & 1) == 0 { wide } else { r.w - wide }
+                let y = if (quarter & 2) == 0 { r.y } else { r.y + high }
+                let h = if (quarter & 2) == 0 { high } else { r.h - high }
+                c.fill(Rect.new(x, y, w, h), color)
+            }
+            quarter += 1
+        }
+        return true
+    }
+    if code >= 0x2800 && code <= 0x28ff {
+        let size = r.w / 4
+        if size < 1 { size = 1 }
+        let dot = 0u64
+        while dot < 8 {
+            if ((code >> dot.to_u32()) & 1) == 1 {
+                let column: i32 = if dot < 6 { (dot / 3).to_i32() } else { (dot - 6).to_i32() }
+                let row: i32 = if dot < 6 { (dot % 3).to_i32() } else { 3 }
+                let x = r.x + r.w * (1 + 2 * column) / 4 - size / 2
+                let y = r.y + r.h * (1 + 2 * row) / 8 - size / 2
+                let radius = if size < 4 { 0 } else { size / 2 }
+                c.round(Rect.new(x, y, size, size), radius, color)
+            }
+            dot += 1
+        }
+        return true
+    }
+    // The arrows between the parts of a prompt, which only special fonts have.
+    if code >= 0xe0b0 && code <= 0xe0b3 {
+        let thin = r.w / 8
+        if thin < 1 { thin = 1 }
+        let row = 0i32
+        while row < r.h {
+            let twice = 2 * row + 1 - r.h
+            let distance = if twice < 0 { -twice } else { twice }
+            let far = r.w * (r.h - distance) / r.h
+            if far < 1 { far = 1 }
+            if far > r.w { far = r.w }
+            let from = if (code & 1) == 0 {
+                0
+            } else {
+                let candidate = far - thin
+                if candidate > 0 { candidate } else { 0 }
+            }
+            let x = if code < 0xe0b2 { r.x + from } else { r.right() - far }
+            c.fill(Rect.new(x, r.y + row, far - from, 1), color)
+            row += 1
+        }
+        return true
+    }
+    false
+}
+
+// One arm of a frame, from the middle of a cell toward an edge.
+priv fn frame_arm(mut c: Canvas, arm: i32, across_in: i32, thick: i32, from: i32, r: Rect, color: u32) {
+    if thick <= 0 { return }
+    let half = thick / 2
+    let across = across_in - half
+    let cx = r.x + r.w / 2
+    let cy = r.y + r.h / 2
+    if arm == 0 {
+        c.fill(Rect.new(r.x, cy + across, cx - from - half + thick - r.x, thick), color)
+    } else if arm == 1 {
+        c.fill(Rect.new(cx + across, r.y, thick, cy - from - half + thick - r.y), color)
+    } else if arm == 2 {
+        c.fill(Rect.new(cx + from - half, cy + across, r.right() - cx - from + half, thick), color)
+    } else {
+        c.fill(Rect.new(cx + across, cy + from - half, thick, r.bottom() - cy - from + half), color)
+    }
+}
+
+// Lines from the middle of a cell to its edges.
+priv fn frame(mut c: Canvas, lines: [i32; 4], r: Rect, color: u32) {
+    let thin = r.w / 8
+    if thin < 1 { thin = 1 }
+    let gap = r.w / 6
+    if gap < thin { gap = thin }
+    let arm = 0i32
+    while arm < 4 {
+        // What crosses it: first what is above or on the left.
+        let first: i32 = if arm % 2 == 0 { lines[1] } else { lines[0] }
+        let second: i32 = if arm % 2 == 0 { lines[3] } else { lines[2] }
+        let weight = lines[arm.to_u64()]
+        if weight != 0 {
+            let goes_on = lines[((arm + 2) % 4).to_u64()] != 0
+            if weight == 3 {
+                let pair = 0i32
+                while pair < 2 {
+                    let across: i32 = if pair == 0 { -gap } else { gap }
+                    let side: i32 = if pair == 0 { first } else { second }
+                    let other: i32 = if pair == 0 { second } else { first }
+                    let from = if side == 3 {
+                        gap
+                    } else if side == 0 && other == 3 {
+                        -gap
+                    } else {
+                        0
+                    }
+                    frame_arm(mut c, arm, across, thin, from, r, color)
+                    pair += 1
+                }
+            } else {
+                let from = if first == 3 && second == 3 && !goes_on {
+                    gap
+                } else if (first == 3 || second == 3) && !goes_on {
+                    -gap
+                } else {
+                    0
+                }
+                frame_arm(mut c, arm, 0, thin * weight, from, r, color)
+            }
+        }
+        arm += 1
+    }
+}
+
+// The sign as rows of dots and signs, in a cell of the given size. Used by the CLI and
+// by the tests to inspect exact pixels.
+pub fn render_sign(sign: u32, width: u64, height: u64) -> Vec<str> {
+    let canvas = Canvas.new(width, height)
+    let ok = draw(mut canvas, sign, Rect.new(0, 0, width.to_i32(), height.to_i32()), 0xffffff)
+    let rows = Vec.new<str>()
+    let y = 0u64
+    while y < height {
+        let row = ""
+        let x = 0u64
+        while x < width {
+            if ok && canvas.at(x, y) != 0 {
+                row.push("#")
+            } else {
+                row.push(".")
+            }
+            x += 1
+        }
+        rows.push(row)
+        y += 1
+    }
+    rows
+}
+
+pub fn signs_cli() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Make sure the full portable surface API is wired from the entry point.
+    let probe = Canvas.new(3, 3)
+    let _ = probe.width
+    let _ = probe.height
+    let _ = probe.at(0, 0)
+    let shaded = Canvas.new(2, 2)
+    shaded.fill(Rect.new(0, 0, 2, 2), 0x112233)
+    shaded.round(Rect.new(0, 0, 2, 2), 1, 0x445566)
+    shaded.shade(Rect.new(0, 0, 2, 2), 0xffffff, 128)
+    let rect = Rect.new(0, 0, 2, 2)
+    let _ = rect.right()
+    let _ = rect.bottom()
+    let box_lines = render_sign(0x2500, 9, 9)
+    let dot = render_sign(0x2801, 9, 9)
+    let index = 0
+    while index < box_lines.len() {
+        std.sys.Stdio.write_out("${box_lines[index]}\n")?
+        index += 1
+    }
+    std.sys.Stdio.write_out("${dot[0]}\n")?
+}
+
+test "lines reach the edges and meet" {
+    let row = render_sign(0x2500, 9, 9)
+    assert row[4] == "#########"
+    let vertical = render_sign(0x2502, 9, 9)
+    for line in vertical {
+        assert line == "....#...."
+    }
+    let corner = render_sign(0x250c, 9, 9)
+    assert corner[3] == "........."
+    assert corner[4] == "....#####"
+    assert corner[5] == "....#...."
+    let cross = render_sign(0x253c, 9, 9)
+    assert cross[3] == "....#...."
+    assert cross[4] == "#########"
+    assert cross[5] == "....#...."
+    let double_corner = render_sign(0x2554, 9, 9)
+    assert double_corner[2] == "........."
+    assert double_corner[3] == "...######"
+    assert double_corner[4] == "...#....."
+    assert double_corner[5] == "...#.####"
+    assert double_corner[6] == "...#.#..."
+    let double_left = render_sign(0x2563, 9, 9)
+    assert double_left[2] == "...#.#..."
+    assert double_left[3] == "####.#..."
+    assert double_left[4] == ".....#..."
+    assert double_left[5] == "####.#..."
+    let double_single = render_sign(0x255f, 9, 9)
+    assert double_single[4] == "...#.####"
+}
+
+test "blocks and dots are where they belong" {
+    let full = render_sign(0x2588, 9, 9)
+    for line in full {
+        assert line == "#########"
+    }
+    let upper = render_sign(0x2580, 9, 9)
+    assert upper[0] == "#########"
+    assert upper[8] == "........."
+    let quarter = render_sign(0x259a, 9, 9)
+    assert quarter[0] == "#####...."
+    assert quarter[8] == ".....####"
+    let braille = render_sign(0x2801, 9, 9)
+    let count = 0u64
+    for line in braille {
+        for i in 0..line.len() {
+            if line.byte(i) == 35u8 { count += 1 }
+        }
+    }
+    assert count == 4u64
+    let arrow = render_sign(0xe0b0, 9, 9)
+    assert arrow[4] == "#########"
+    assert arrow[0].starts_with("#.")
+}
+
+test "letters are left to the font" {
+    let canvas = Canvas.new(9, 9)
+    let r = Rect.new(0, 0, 9, 9)
+    assert !draw(mut canvas, 0x61, r, 0xffffff)
+    assert !draw(mut canvas, 0x6f22, r, 0xffffff)
+    assert !draw(mut canvas, 0x2571, r, 0xffffff)
+    assert !draw(mut canvas, 0x20ac, r, 0xffffff)
+}

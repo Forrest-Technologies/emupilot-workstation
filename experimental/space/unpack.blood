@@ -1,0 +1,73 @@
+namespace space
+
+// Safe archive path normalization and whiteout unpacking rules.
+// Mirrors crates/space/src/unpack.rs pure path/whiteout handling. FFI/filesystem work is Linux side.
+
+pub const MOST_SAID: u64 = 4 << 20
+
+// `path` is split on '/'; empty parts and "." are dropped; ".." anywhere makes the whole path unsafe.
+pub fn safe_parts(path: [u8]) -> Option<Vec<[u8]>> {
+    let parts = Vec.new<[u8]>()
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = path.len()
+    // iterate characters to split
+    while i <= n {
+        let at_end = i == n
+        let slash = !at_end && path[i] == 47
+        if at_end || slash {
+            if i > start {
+                let piece = path[start..i]
+                if piece.len() == 1 && piece[0] == 46 {
+                    // drop
+                } else if piece.len() == 2 && piece[0] == 46 && piece[1] == 46 {
+                    return .None
+                } else {
+                    parts.push(piece)
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    // Reject empty result? Root path yields empty parts in Rust? Actually root has no parts. Allow.
+    .Some(parts)
+}
+
+pub fn is_opaque_whiteout(name: [u8]) -> bool {
+    name == [46u8,119u8,104u8,46u8,46u8,119u8,104u8,46u8,46u8,111u8,112u8,113u8]  // .wh..wh..opq
+}
+
+pub fn is_whiteout(name: [u8]) -> bool {
+    // ".wh." prefix
+    if name.len() <= 4 { return false }
+    name[0] == 46 && name[1] == 119 && name[2] == 104 && name[3] == 46
+}
+
+pub fn whiteout_name(name: [u8]) -> [u8] {
+    if is_whiteout(name) { name[4..name.len()] } else { name }
+}
+
+pub fn unpack_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let parts = safe_parts([46u8,46u8,47u8,111u8,117u8,116u8,115u8,105u8,100u8,101u8,47u8,120u8])
+    let unsafe_path = parts.is_none()
+    let _ = MOST_SAID
+    let ok_parts = safe_parts([119u8,97u8,121u8])
+    let n = match ok_parts { .Some(p) => p.len(), .None => 0 }
+    let _ = is_whiteout([46u8,119u8,104u8,46u8,103u8])
+    let _ = is_opaque_whiteout([46u8,119u8,104u8,46u8,46u8,119u8,104u8,46u8,46u8,111u8,112u8,113u8])
+    let wtarget = whiteout_name([46u8,119u8,104u8,46u8,103u8,111u8,110u8,101u8])
+    let _ = wtarget
+    std.sys.Stdio.write_out("unpack:safe_parts=3? (sample) unsafe detected=$unsafe_path parts_count=$n opaque=${is_opaque_whiteout([46u8,119u8,104u8,46u8,46u8,119u8,104u8,46u8,46u8,111u8,112u8,113u8])} whiteout_target_len=${whiteout_name([46u8,119u8,104u8,46u8,103u8,111u8,110u8,101u8]).len()}\n")?
+}
+
+test "unpack safe parts reject traversal and whiteouts" {
+    assert safe_parts([46u8,46u8,47u8,111u8,117u8,116u8,115u8,105u8,100u8,101u8,47u8,120u8]).is_none()
+    let p = safe_parts([97u8,47u8,98u8])
+    assert p is .Some(_) 
+    if p is .Some(parts) { assert parts.len() == 2 }
+    assert is_whiteout([46u8,119u8,104u8,46u8,103u8,111u8,110u8,101u8])
+    assert is_opaque_whiteout([46u8,119u8,104u8,46u8,46u8,119u8,104u8,46u8,46u8,111u8,112u8,113u8])
+    assert whiteout_name([46u8,119u8,104u8,46u8,103u8,111u8,110u8,101u8]) == [103u8,111u8,110u8,101u8]
+    assert MOST_SAID == (4 << 20)
+}

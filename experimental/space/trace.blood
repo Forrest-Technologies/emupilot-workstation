@@ -1,0 +1,81 @@
+namespace space
+
+// Seccomp/ptrace event decoding and path rewriting helpers.
+// Mirrors crates/space/src/trace.rs pure helpers. Kernel ptrace FFI stays in Rust.
+
+pub const SECCOMP: i64 = 7
+pub const FORK: i64 = 1
+pub const VFORK: i64 = 2
+pub const CLONE: i64 = 3
+pub const EXEC: i64 = 4
+
+pub fn exit_code(status: i64) -> i64 {
+    if status & 0x7f == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) }
+}
+
+pub fn is_older(kernel: str, major: u32, minor: u32) -> bool {
+    // Collect the first two dot-separated numeric groups, ignoring non-digit runs.
+    let nums = Vec.new<u32>()
+    let i: u64 = 0
+    let n = kernel.len()
+    while i < n && nums.len() < 2 {
+        // skip non-digits
+        while i < n && (kernel.byte(i) < 48 || kernel.byte(i) > 57) { i += 1 }
+        if i >= n { break }
+        let value: u64 = 0
+        while i < n && kernel.byte(i) >= 48 && kernel.byte(i) <= 57 {
+            value = value * 10 + (kernel.byte(i) - 48).to_u64()
+            i += 1
+        }
+        if value <= 4294967295u64 { nums.push(value.to_u32()) }
+    }
+    if nums.len() < 2 { return false }
+    let first = nums[0]
+    let second = nums[1]
+    if first < major { return true }
+    if first > major { return false }
+    second < minor
+}
+
+pub fn program_candidates(name: str, path_env: str) -> Vec<str> {
+    let folders = if path_env.is_empty() { "/usr/bin:/bin" } else { path_env }
+    let out = Vec.new<str>()
+    if name.contains("/") { out.push(name.clone()); return out }
+    for folder in folders.split(":") {
+        out.push("$folder/$name")
+    }
+    out
+}
+
+pub fn trace_cli(word: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let older = is_older("4.4.302-perf+", 4, 8)
+    let _ = VFORK
+    let _ = CLONE
+    let _ = EXEC
+    let _ = SECCOMP
+    let _ = FORK
+    let c = exit_code(0x0100)
+    let names = program_candidates("sh", "/bin")
+    let n = names.len()
+    std.sys.Stdio.write_out("trace:older=$older exit=$c candidates=$n event_seccomp=$SECCOMP\n")?
+}
+
+test "old kernels are known by their names" {
+    assert is_older("4.4.302-perf+", 4, 8)
+    assert !is_older("4.14.186", 4, 8)
+    assert !is_older("6.18.58.1-microsoft-standard-WSL2", 4, 8)
+    assert !is_older("", 4, 8)
+}
+
+test "exit code decodes wait status" {
+    assert exit_code(0) == 0
+    assert exit_code(0x0100) == 1
+    assert exit_code(9) == 137
+}
+
+test "program candidates follow path rules" {
+    let c = program_candidates("sh", "/bin:/usr/bin")
+    assert c.len() == 2
+    let direct = program_candidates("/bin/sh", "/bin")
+    assert direct.len() == 1
+}
