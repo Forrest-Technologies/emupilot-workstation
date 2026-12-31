@@ -328,6 +328,7 @@ pub struct Session {
     hibernation: Hibernation,
     /// The app lets go of the VM, which keeps running.
     detached: AtomicBool,
+    wake_watcher: std::sync::mpsc::Sender<Option<QmpEvent>>,
 }
 
 impl Session {
@@ -931,6 +932,7 @@ impl Vm {
         sockets: &Sockets,
     ) -> std::result::Result<Arc<Session>, (Process, anyhow::Error)> {
         let (tx, events) = channel();
+        let wake_watcher = tx.clone();
         let connect = || -> Result<(Arc<Qmp>, Display)> {
             let forward = move |event| {
                 let _ = tx.send(event);
@@ -984,6 +986,7 @@ impl Vm {
             expected_exit: AtomicBool::new(false),
             hibernation,
             detached: AtomicBool::new(false),
+            wake_watcher,
         });
         {
             let mut state = self.lock();
@@ -1264,6 +1267,10 @@ impl Vm {
         if let Some(session) = self.session() {
             session.detached.store(true, Ordering::SeqCst);
             session.qmp.close();
+            // Windows can leave the monitor reader blocked in recv after shutdown.
+            // A deliberate detach must wake the watcher independently of socket EOF.
+            let _ = session.wake_watcher.send(None);
+            drop(session);
             let _ = self.wait_until_stopped(Duration::from_secs(5));
         }
     }
