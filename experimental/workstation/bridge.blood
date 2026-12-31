@@ -121,19 +121,21 @@ priv fn reset_measurement(mut usage: UsageJob) {
     usage.directory = ""
 }
 
-priv fn service_client(mut c: AgentClient, s: State, now: u64, mut sessions: Vec<Live>, mut screen: ScreenJob, mut usage: UsageJob, room: u64 = BRIDGE_QUEUED) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Fs, std.os.Libc } {
+priv fn service_client(mut c: AgentClient, s: State, now: u64, mut sessions: Vec<Live>, mut screen: ScreenJob, mut usage: UsageJob,
+    room: u64 = BRIDGE_QUEUED, stop_compaction: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Fs, std.os.Libc } {
     if c.output.len() > 0 && c.generation != s.permissions_epoch {
-        if c.conversation.compacting.is_some() { usage.compact.stop.store(true, .Release) }
+        if c.conversation.compacting.is_some() { stop_compaction.store(true, .Release) }
         return false
     }
     if c.conversation.compacting is .Some(req) {
         let .Some(cancelled) = cancelled_read(mut c, req.rpc_id) else {
-            usage.compact.stop.store(true, .Release)
+            stop_compaction.store(true, .Release)
             return false
         }
         let valid = !cancelled && req.generation == s.permissions_epoch &&
             s.agents.enabled && s.agents.decide(.Operate, req.machine) != .Deny
-        if !valid { usage.compact.stop.store(true, .Release) }
+        if !valid { stop_compaction.store(true, .Release) }
         if valid && usage.compact.result.is_none() { return true }
         let .Some(q) = c.conversation.compacting.take() else { return false }
         c.start = 0
@@ -246,7 +248,8 @@ priv fn service_client(mut c: AgentClient, s: State, now: u64, mut sessions: Vec
     true
 }
 
-fn Bridge.step(mut b: Bridge, mut s: State, mut sessions: Vec<Live>, mut screen: ScreenJob, mut usage: UsageJob) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+fn Bridge.step(mut b: Bridge, mut s: State, mut sessions: Vec<Live>, mut screen: ScreenJob, mut usage: UsageJob,
+    stop_compaction: std.sync.Atomic<bool>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     screen.poll(mut sessions, now)
     while !transport_busy(b.clients.len(), 0) {
@@ -265,7 +268,7 @@ fn Bridge.step(mut b: Bridge, mut s: State, mut sessions: Vec<Live>, mut screen:
     let i: u64 = 0
     while i < b.clients.len() {
         queued -= b.clients[i].output.len()
-        if service_client(mut b.clients[i], s, now, mut sessions, mut screen, mut usage, BRIDGE_QUEUED - queued) {
+        if service_client(mut b.clients[i], s, now, mut sessions, mut screen, mut usage, BRIDGE_QUEUED - queued, stop_compaction) {
             queued += b.clients[i].output.len()
             if !b.clients[i].conversation.notice.is_empty() {
                 s.status = b.clients[i].conversation.notice.clone()
@@ -536,13 +539,14 @@ test "Cancelling an MCP compact request stops its disk worker" {
         defer sessions.drain_with { move live => live.close() }
         let usage = UsageJob { compact: CompactJob { working: true } }
         let screen = ScreenJob {}
+        let stop = std.sync.Atomic.new(false)
         c.conversation.compacting = .Some(AgentRequest { ticket: 1, generation: s.permissions_epoch,
             caller: "Test", machine: "00000000000000000000000000000001", name: "Studio", path: "/one", uri: "",
             rpc_id: "7", until: 0, part: "" })
-        assert !usage.compact.stop.load(.Acquire)
+        assert !stop.load(.Acquire)
         std.sys.Net.send(peer, "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}\n")?
-        assert service_client(mut c, s, 1, mut sessions, mut screen, mut usage)
-        assert usage.compact.stop.load(.Acquire) && c.conversation.compacting.is_none()
+        assert service_client(mut c, s, 1, mut sessions, mut screen, mut usage, BRIDGE_QUEUED, stop)
+        assert stop.load(.Acquire) && c.conversation.compacting.is_none()
     }
 }
 

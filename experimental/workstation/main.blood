@@ -1044,6 +1044,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
             let storage = std.sync.Channel.new<(str, str, str)>(1)
             defer storage.release()
             let stop_storage = std.sync.Atomic.new(false)
+            let stop_compaction = std.sync.Atomic.new(false)
             scope {
                 let probes = Vec.new<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
                 let compacting = Vec.new<std.tasks.Task<Result<str, str>, std.tasks.NoError>>()
@@ -1071,11 +1072,12 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                     if !compacting.is_empty() && compacting[0].is_finished() && (try compacting.pop()) is .Ok(task) {
                         usage.compact.result = .Some(task.join_ok())
                     }
-                    if !bridges.is_empty() && bridges[0].step(mut state, mut sessions, mut screen, mut usage) { runner.invalidate(MAIN) }
+                    if !bridges.is_empty() && bridges[0].step(mut state, mut sessions, mut screen, mut usage, stop_compaction) { runner.invalidate(MAIN) }
                     if usage.compact.request.take() is .Some(request) {
+                        stop_compaction.store(false, .Release)
                         let _ = compactions.try_send(move request)
                         let task = fork {
-                            if compactions.try_recv() is .Ok(work) { work.run() }
+                            if compactions.try_recv() is .Ok(work) { work.run(stop_compaction) }
                             else { Result<str, str>.Err("Could not schedule disk compaction.") }
                         }
                         compacting.push(move task)
@@ -1346,7 +1348,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                     }
                 }
                 stop_storage.store(true, .Release)
-                usage.compact.stop.store(true, .Release)
+                stop_compaction.store(true, .Release)
                 probes.drain_with { move task => let _ = task.join_ok() }
                 compacting.drain_with { move task => let _ = task.join_ok() }
                 captures.drain_with { move task => let _ = task.join_ok() }

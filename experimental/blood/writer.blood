@@ -652,12 +652,11 @@ pub struct CompactRequest {
     expected: str,
     disk: str,
     qemu: Qemu,
-    stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
 }
 
-pub fn CompactRequest.run(request: CompactRequest) -> Result<str, str>
+pub fn CompactRequest.run(request: CompactRequest, stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Result<str, str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder } {
-    if request.stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
+    if stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
     let path = std.sys.Fs.resolve(request.path) ?? { return .Err("Cannot locate the machine file.") }
     let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
     let .Some(lock) = move guard else {
@@ -694,8 +693,8 @@ pub fn CompactRequest.run(request: CompactRequest) -> Result<str, str>
             }
         }
         if !request.qemu.ready() { return .Err("Could not verify qemu-img in the selected folder.") }
-        return compact_choice(path, config, disk, request.qemu, request.stop) ?? {
-            if request.stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
+        return compact_choice(path, config, disk, request.qemu, stop) ?? {
+            if stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
             return .Err("Could not compact the disk. Check its files, snapshots and available space.")
         }
     }

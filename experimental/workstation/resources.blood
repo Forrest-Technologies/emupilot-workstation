@@ -68,7 +68,6 @@ struct CompactJob {
     request: Option<emupilot.CompactRequest> = .None,
     working: bool = false,
     result: Option<Result<str, str>> = .None,
-    stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
 }
 
 struct UsageJob {
@@ -117,7 +116,7 @@ priv fn execute_mcp_tool(s: State, q: AgentRequest, sessions: Vec<Live>, mut cli
         let disk = norm_args.str_or("disk", "") ?? ""
         compact.working = true
         compact.request = .Some(emupilot.CompactRequest { path: m.path.clone(), expected: emupilot.machine_key(m.id),
-            disk, qemu: emupilot.Qemu { directory: s.qemu_dir.clone() }, stop: compact.stop })
+            disk, qemu: emupilot.Qemu { directory: s.qemu_dir.clone() } })
         client.compacting = .Some(q.clone())
         return ""
     }
