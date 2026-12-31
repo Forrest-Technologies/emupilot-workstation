@@ -131,6 +131,12 @@ The window can pause and resume the guest, but does nothing else to it until you
 
 Changing registers requires an emulated guest. Stepping and virtual addresses work on emulated guests and on hardware-accelerated ARM64 guests, not on accelerated x86_64 guests.
 
+### Review a saved driver log
+
+On Linux and macOS, choose **Help → Review Log → Open Log**. Select a UTF-8 text file up to 4 MiB and 100,000 lines. Type a phrase or choose a preset such as **timed out** or **failed to load**. The search treats punctuation literally and ignores capitalization for A–Z.
+
+Use **Previous** and **Next** to step through matching lines. Each match includes up to three lines before and after it. Long lines show an excerpt around the match. You can review a log while the VM is off.
+
 ### Compare mapped memory
 
 On Windows, select a program in **Programs** and choose **Footprint**. You can also open `programs/<id>/footprint` in **Explore**. This view is available when EmuPilot can identify the program’s address map. It counts adjacent ranges as one span, even when their permissions differ. **Gaps** counts unmapped bytes between spans. These numbers describe address space, not resident RAM.

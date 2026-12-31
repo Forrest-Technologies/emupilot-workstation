@@ -272,6 +272,11 @@ impl Desktop {
                     }
                 });
                 ui.menu_button("Help", |ui| {
+                    if ui.button("Review Log").clicked() {
+                        self.page = Page::LogReview;
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     ui.label(format!("EmuPilot Workstation {}", emupilot_core::update::VERSION));
                     #[cfg(unix)]
                     if ui.button("Check for updates").clicked() {

@@ -25,6 +25,7 @@ def code(path):
 # These checks cover specific behavior only. Keep them outside PORTS so
 # changes still flag unmapped files and never increase the mapping count.
 PARTIAL_CHECKS = {
+    "crates/desktop/src/log_review.rs": ("bounded log loading, matching and excerpts", "experimental/workstation/log_review.blood"),
     "crates/desktop/src/agents.rs": ("private workstation socket, one-time permission prompt and inventory", "experimental/workstation/bridge.blood"),
     "crates/mcp/src/protocol.rs": ("MCP initialization, listing, permission and error cases", "experimental/workstation/protocol.blood"),
     "crates/mcp/src/tools/machines.rs": ("inventory, settings, log selection, Tools guest metadata and guest agent readiness", "experimental/check-window.py"),
@@ -36,10 +37,8 @@ PARTIAL_CHECKS = {
     "crates/machine/src/packed/nbd.rs": ("read-only NBD data and allocation queries", "experimental/blood/nbd.blood"),
     "crates/machine/src/packed/server.rs": ("packed overlay conversion and private socket lifecycle", "experimental/blood/export.blood"),
     "crates/machine/src/packed/mod.rs": ("two-slot headers, sparse indexes and Brotli blocks", "experimental/blood/packed.blood"),
-    "crates/desktop/src/inspector.rs": ("PCI, memory and property formatting", "experimental/compare.py"),
     "crates/desktop/src/machine.rs": ("device rows, inspector monitor actions, cloning and deletion", "experimental/workstation/main.blood"),
     "crates/core/src/hardware/cpu.rs": ("register counts and segmented PC and SP", "experimental/blood/processor.blood"),
-    "crates/core/src/hardware/memory.rs": ("flat memory map parsing", "experimental/blood/memory_map.blood"),
     "crates/core/src/hardware/mod.rs": ("monitor reports and PCI bridge traversal", "experimental/blood/pci.blood"),
     "crates/core/src/unix_host.rs": ("automatic TCG and explicit hardware selection", "experimental/blood/runtime.blood"),
     "crates/machine/src/host.rs": ("Unix audio driver selection and caching", "experimental/blood/runtime.blood"),

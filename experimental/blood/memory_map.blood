@@ -26,6 +26,16 @@ priv fn parse_mapped_range(raw: str) -> Option<MappedRange> {
     .Some(MappedRange { start, last, kind: move kind, name: move name })
 }
 
+priv fn region_coverage(ranges: [MappedRange], kind: str) -> MapFootprint {
+    let parts = Vec.new<AddressSpan>()
+    for item in ranges {
+        if kind.is_empty() || kind == item.kind {
+            parts.push(AddressSpan { start: item.start, last: item.last })
+        }
+    }
+    map_footprint(parts, false)
+}
+
 fn memory_map_report(tree: str) -> str {
     let ranges = Vec.new<MappedRange>()
     for view in tree.replace("\r\n", "\n").split("FlatView #") {
@@ -41,6 +51,18 @@ fn memory_map_report(tree: str) -> str {
     if ranges.is_empty() { return "No memory regions were reported." }
     ranges.sort_by_key { item => item.start }
     let output = Vec.new<str>()
+    let total = region_coverage(ranges, "")
+    output.push("Mapped physical addresses  ${mapped_size(total.mapped)}")
+    for kind in ["   RAM", "   ROM", " flash", "device"] {
+        let group = region_coverage(ranges, kind)
+        if group.mapped.full || group.mapped.bytes > 0 {
+            output.push("$kind  ${mapped_size(group.mapped)}")
+        }
+    }
+    if total.overlap {
+        output.push("Regions overlap. Each address counts once per type and once in the total.")
+    }
+    output.push("")
     for item in ranges {
         let start = std.text.fmt_hex_u64(item.start, 16)
         let last = std.text.fmt_hex_u64(item.last, 16)
@@ -52,9 +74,9 @@ fn memory_map_report(tree: str) -> str {
 test "Flat memory map selects memory views, retains PCI windows and orders equal starts stably" {
     let ports = "FlatView #0\n AS \"I/O\", root: io\n  0-7 (prio 0, i/o): dma-chan\n"
     assert memory_map_report("FlatView #1\r\n AS \"memory\", root: system\r\n  a-b (prio 0, i/o): last  \r\n") ==
-        "0x000000000000000a - 0x000000000000000b  device  last  "
+        "Mapped physical addresses  2 B\ndevice  2 B\n\n0x000000000000000a - 0x000000000000000b  device  last  "
     assert memory_map_report(ports) == "No memory regions were reported."
     let first = "FlatView #1\n AS \"memory\", root: system\n  f0-ff (prio 0, container): pcie-mmcfg-mmio\n  1-2 (prio 0, romd): flash0\n  3-4 (prio 0, container): unused\n  1-5 (prio 0, nv-rom): nv\n"
     let second = "FlatView #2\n AS \"memory\", root: system\n  a-f (prio 0, ramd): ram @0001\n  invalid-f (prio 0, ram): invalid\n"
-    assert memory_map_report("$ports$first$second") == "0x0000000000000001 - 0x0000000000000002   flash  flash0\n0x0000000000000001 - 0x0000000000000005     ROM  nv\n0x000000000000000a - 0x000000000000000f     RAM  ram\n0x00000000000000f0 - 0x00000000000000ff  device  pcie-mmcfg-mmio"
+    assert memory_map_report("$ports$first$second") == "Mapped physical addresses  27 B\n   RAM  6 B\n   ROM  5 B\n flash  2 B\ndevice  16 B\nRegions overlap. Each address counts once per type and once in the total.\n\n0x0000000000000001 - 0x0000000000000002   flash  flash0\n0x0000000000000001 - 0x0000000000000005     ROM  nv\n0x000000000000000a - 0x000000000000000f     RAM  ram\n0x00000000000000f0 - 0x00000000000000ff  device  pcie-mmcfg-mmio"
 }

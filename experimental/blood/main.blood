@@ -80,6 +80,10 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "hw-footprint" {
+        std.sys.Stdio.write_out(footprint_report(input.to_str()?))?
+        return
+    }
     if mode == "agent-addresses" {
         let agent = agent_start("guest.sock", false)?
         defer agent.close()

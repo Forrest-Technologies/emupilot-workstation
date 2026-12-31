@@ -1,0 +1,150 @@
+namespace workstation
+
+pub struct LogReview {
+    name: str = "",
+    lines: Vec<str> = [],
+    query: str = "",
+    // Line and matching byte offset. Drawing a long line should not require another search.
+    hits: Vec<(u64, u64)> = [],
+    current: u64 = 0,
+    error: str = "",
+}
+
+fn open_log(path: str) -> LogReview needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 4194304) ?? {
+        return LogReview { error: "Choose a regular text file up to 4 MiB." }
+    }
+    let content = raw.to_str() ?? { return LogReview { error: "Choose a UTF-8 text log." } }
+    let parts = path.split("/")
+    parse_log(parts[parts.len() - 1], content)
+}
+
+priv fn parse_log(name: str, content: str) -> LogReview {
+    if content.contains("\0") { return LogReview { error: "Choose a UTF-8 text log." } }
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    while content[start..].starts_with(std.text.from_scalar(65279)) { start += 3 }
+    while start < content.len() {
+        if lines.len() == 100000 { return LogReview { error: "Choose a log with at most 100,000 lines." } }
+        let end = std.text.find_from(content, "\n", start) ?? content.len()
+        let cut = end
+        if end < content.len() && end > start && content.byte(end-1) == 13 { cut -= 1 }
+        lines.push(content[start..cut].clone())
+        start = end + 1
+    }
+    LogReview { name: name.clone(), lines: move lines }
+}
+
+priv fn log_fold(value: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c >= 65 && c <= 90 { c += 32 }
+        bytes.push_byte(c)
+    }
+    bytes.to_str() ?? ""
+}
+
+fn search_log(mut review: LogReview, value: str) {
+    let end: u64 = 0
+    for _ in 0..128 {
+        if end == value.len() { break }
+        end += std.text.scalar_len(value.byte(end))
+    }
+    review.query = value[0..end].clone()
+    review.current = 0
+    review.hits = []
+    if end == 0 { return }
+    let needle = log_fold(review.query)
+    for i in 0..review.lines.len() {
+        let at = std.text.find(log_fold(review.lines[i]), needle) ?? { continue }
+        review.hits.push((i, at))
+    }
+}
+
+priv fn log_excerpt(line: str, at: u64, length: u64) -> str {
+    let start = std.num.max(at, 96) - 96
+    let end = std.num.min(line.len(), at + length + 320)
+    while start > 0 && (line.byte(start) & 192) == 128 { start -= 1 }
+    while end < line.len() && (line.byte(end) & 192) == 128 { end += 1 }
+    let left = if start > 0 { "…" } else { "" }
+    let right = if end < line.len() { "…" } else { "" }
+    "$left${line[start..end]}$right"
+}
+
+fn log_page(mut v: ui.View<Msg>, review: LogReview) {
+    text(mut v, "Review Log", 20.0, TEXT, ui.FACE_BOLD)
+    v.row("log-file", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        button(mut v, "Open Log…", false, .OpenLog)
+        if !review.name.is_empty() {
+            text(mut v, "${review.name}  ·  ${review.lines.len()} lines", 15.0, TEXT, ui.FACE_REGULAR)
+            button(mut v, "Close Log", false, .CloseLog)
+        }
+    }
+    if !review.error.is_empty() { text(mut v, review.error, 15.0, TEXT, ui.FACE_REGULAR) }
+    if review.name.is_empty() {
+        text(mut v, "Open a saved driver or system log. Use UTF-8 text up to 4 MiB and 100,000 lines.", 15.0, TEXT, ui.FACE_REGULAR)
+        return
+    }
+    if review.lines.is_empty() { text(mut v, "The file is empty.", 15.0, TEXT, ui.FACE_REGULAR); return }
+    v.row("log-query", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        text(mut v, "When a line contains", 15.0, TEXT, ui.FACE_REGULAR)
+        v.field("log-term", "Text to match", review.query, ui.FieldSpec { w: .Fill, h: .Fixed(21.0) }) { move value =>
+            Msg.LogQuery { value: move value }
+        }
+        text(mut v, "show the surrounding lines.", 15.0, TEXT, ui.FACE_REGULAR)
+    }
+    v.row("log-presets", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        text(mut v, "Driver messages", 15.0, TEXT, ui.FACE_REGULAR)
+        for term in ["timed out", "timeout", "reset", "failed to load", "probe failed"] {
+            button(mut v, term, term == review.query, .LogQuery { value: term.clone() })
+        }
+    }
+    text(mut v, "Matches literal text. Capitalization is ignored for A–Z.", 15.0, DIM, ui.FACE_REGULAR)
+    if review.query.is_empty() { return }
+    let count = review.hits.len()
+    if count == 0 { text(mut v, "No matching lines.", 15.0, TEXT, ui.FACE_REGULAR); return }
+    v.row("log-matches", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        button(mut v, "Previous", false, .LogStep { next: false })
+        button(mut v, "Next", false, .LogStep { next: true })
+        text(mut v, "Match ${review.current + 1} of $count", 15.0, TEXT, ui.FACE_REGULAR)
+    }
+    let (hit, offset) = review.hits[review.current]
+    let first = std.num.max(hit, 3) - 3
+    let last = std.num.min(hit + 4, review.lines.len())
+    for i in first..last {
+        let value = if i == hit { log_excerpt(review.lines[i], offset, review.query.len()) } else { log_excerpt(review.lines[i], 0, 0) }
+        text(mut v, "${i + 1}  $value", 14.0, if i == hit { TEXT } else { DIM }, ui.FACE_MONO)
+    }
+}
+
+test "Log review preserves literal matches and does not wrap" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .ReviewLog, mut cmds)
+    on(mut s, .OpenLog, mut cmds)
+    assert s.page == .ReviewLog && s.chooser.take() == .Some(.Log)
+    on(mut s, .LogLoaded { value: parse_log("boot", "${std.text.from_scalar(65279)}PCI [0].*\r\nRESET\nreset reset\n") }, mut cmds)
+    on(mut s, .LogQuery { value: "reset" }, mut cmds)
+    assert s.log_review.lines.len() == 3 && s.log_review.hits.len() == 2
+    on(mut s, .LogStep { next: true }, mut cmds)
+    on(mut s, .LogStep { next: true }, mut cmds)
+    assert s.log_review.current == 1
+    on(mut s, .LogQuery { value: "[0].*" }, mut cmds)
+    assert s.log_review.current == 0 && s.log_review.hits.len() == 1 && s.log_review.lines[0] == "PCI [0].*"
+    on(mut s, .LogLoaded { value: parse_log("binary", "a\0b") }, mut cmds)
+    assert !s.log_review.error.is_empty() && s.log_review.name == "boot"
+    on(mut s, .CloseLog, mut cmds)
+    assert s.log_review.name.is_empty() && s.log_review.hits.is_empty()
+}
+
+test "Log review keeps a match inside long Unicode excerpts" {
+    let pad = ""
+    for _ in 0..400 { pad.push("界") }
+    let line = "${pad}RESET$pad"
+    let shown = log_excerpt(line, pad.len(), 5)
+    assert shown.starts_with("…") && shown.ends_with("…") && shown.contains("RESET") && shown.len() < 450
+    let review = LogReview {}
+    search_log(mut review, pad)
+    assert review.query.len() == 384
+}

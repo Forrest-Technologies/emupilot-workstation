@@ -228,6 +228,8 @@ pub enum InspectSpot {
     TeachLinux,
     Undo(u32),
     Mark,
+    PinBaseline,
+    ClearBaseline,
     Compare(str),
     AllChanges,
     SelectTo,
@@ -694,6 +696,7 @@ pub struct ExplorerState {
     pub looked_took: u64 = 0
     pub changes: Vec<AtlasChange> = []
     pub marks: Vec<str> = []
+    pub baseline: Option<str> = .None
     pub compared: Option<(str, Vec<AtlasDifference>)> = .None
 }
 
@@ -701,6 +704,36 @@ pub fn ExplorerState.new() -> ExplorerState {
     let trail = Vec.new<str>()
     trail.push("")
     ExplorerState { trail: trail, step: 0 }
+}
+
+// The engine owns address intervals. The view retains only the pinned program identity.
+pub fn ExplorerState.pin_baseline(mut e: ExplorerState, identity: str, partial: bool) {
+    if !partial { e.baseline = .Some(identity.clone()) }
+}
+
+pub fn ExplorerState.clear_baseline(mut e: ExplorerState) {
+    e.baseline = .None
+}
+
+pub fn ExplorerState.coverage(e: ExplorerState, identity: str, partial: bool, base: str, peak: str, added: str, removed: str) -> str {
+    let pinned = e.baseline ?? { return "" }
+    if partial { return "Comparison paused until a complete map is available." }
+    if pinned != identity { return "The current program does not match the baseline." }
+    "Baseline $base   ·   Peak $peak   ·   Added $added   ·   Removed $removed"
+}
+
+test "partial and unrelated observations never replace the pinned comparison" {
+    let e = ExplorerState.new()
+    e.pin_baseline("first", true)
+    assert e.baseline == .None
+    e.pin_baseline("first", false)
+    e.pin_baseline("second", true)
+    assert e.coverage("first", false, "8 KiB", "16 KiB", "4 KiB", "4 KiB") ==
+        "Baseline 8 KiB   ·   Peak 16 KiB   ·   Added 4 KiB   ·   Removed 4 KiB"
+    assert e.coverage("first", true, "", "", "", "").contains("paused")
+    assert e.coverage("second", false, "", "", "", "").contains("does not match")
+    e.clear_baseline()
+    assert e.coverage("first", false, "", "", "", "") == ""
 }
 
 pub fn ExplorerState.path(e: ExplorerState) -> str {

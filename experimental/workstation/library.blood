@@ -159,9 +159,14 @@ fn picker(panel: Panel, directory: str) -> Option<str> needs { std.sys.Process }
 }
 
 @derive(Copy, Eq)
-pub enum Chooser { Open, Scan, Iso, Location, Qemu }
+pub enum Chooser { Log, Open, Scan, Iso, Location, Qemu }
 
 fn choose(choice: Chooser, directory: str, arm: bool, host: emupilot.HostAccel) -> Msg needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if choice == .Log {
+        let .Some(path) = picker(.Image, "") else { return .PickerFailed }
+        if path.is_empty() { return .Dismiss }
+        return .LogLoaded { value: open_log(path) }
+    }
     if choice == .Iso { return pick_iso() }
     if choice == .Qemu {
         let .Some(path) = picker(.Folder, "") else { return .PickerFailed }

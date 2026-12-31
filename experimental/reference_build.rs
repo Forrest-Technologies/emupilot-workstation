@@ -8,7 +8,7 @@ fn main() {
     for (path, names) in [
         (
             "desktop/src/inspector.rs",
-            &["class_name", "devices", "memory_map", "property_text"][..],
+            &["class_name", "devices", "region_label", "memory_map", "property_text"][..],
         ),
         ("core/src/hardware/cpu.rs", &["parse_registers"][..]),
         ("core/src/hardware/memory.rs", &["parse_map"][..]),
