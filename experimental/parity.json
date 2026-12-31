@@ -45,8 +45,8 @@
       "rust": "c715a02a81ac6ca66e2d10be5a1c4194bc34aba51fd13303df2e1407fdff04bd"
     },
     "crates/core/src/resources.rs": {
-      "blood": "a7da4c0e386279ba301d85d94d5f66fb71ee3e01bde4e1cf1a615f84a29311c3",
-      "rust": "bf606023c2b08b935e86aa8d3a2a1c4fc96b65627f58882ed6780107cbfc13ba"
+      "blood": "cb8d1b8dc4f68f1147c39b5d8abee0bd110e5092764c186f9c58cc9c6d26426a",
+      "rust": "5f00eb879c926a8abeebe3d96239761ce51b64c364a959161d450752026a5eea"
     },
     "crates/core/src/setup.rs": {
       "blood": "457f30d12741e2e5a9b44244b37ed7442f838010cb3f24da3a75a8e70b49a35c",
@@ -61,7 +61,7 @@
       "rust": "80002ac50fa84be3a926ef3f51aa89871d01f12efd4d72be3658bc1566564248"
     },
     "crates/core/src/unix_host.rs": {
-      "blood": "5f81cd2ea895e4b01cfecf935d2b175010c64635136c56f7554aa59544ddcd36",
+      "blood": "e6fc4758719691f38ed7186f6362c3bdc0bc9209746186e4ed18a77e96d36019",
       "rust": "9752bf78153c1c0130b0a77dedb614b2189df31b929df70cb1fb7e008c1d4a67"
     },
     "crates/core/src/unix_process.rs": {
@@ -105,7 +105,7 @@
       "rust": "e1456c9f2f5a313505a875a6aa10a416d85679718217ed3ee5f0fb130569b4e2"
     },
     "crates/machine/src/guest.rs": {
-      "blood": "b0f993af7d5abeb8b015906cc4459134493fcf8c7425c0155d1ffba4863dddef",
+      "blood": "7882cb608ddcfaa59751a8ee8a977ddd6f6ef1594598be7c778f2470d801f377",
       "rust": "b9af469dfe2e25b1b48f99e6e48409b5debdd553e4f96b01d6bc997180ad08f7"
     },
     "crates/machine/src/image.rs": {
@@ -121,7 +121,7 @@
       "rust": "b8ca3326f742ea66a28d95757e01f2e0530aa2d09323d3d3273ce0316f4b9255"
     },
     "crates/machine/src/lan.rs": {
-      "blood": "4abea8ea97c8f17dabdb4669e629e5086449b4cea654845f2d8ccbde3ce97b85",
+      "blood": "616dce87682a50c5a25cc1dfd29ec67bfc12331f2949c0cb6a520928ad8dd192",
       "rust": "797b7fa97fd1b14efa3eaf987dd932a26e907c9cf95592875c3de0b377c18794"
     },
     "crates/machine/src/model.rs": {
@@ -133,23 +133,23 @@
       "rust": "e59f8a3c581ce47f673b2d8b4dccaed75e03d3bdb6c2a86b15de673b43b2ca86"
     },
     "crates/machine/src/plan.rs": {
-      "blood": "69d3e13dfa40d72f432d07c7001c6cacbc87bbe5421b55400d8ab628756c7f18",
+      "blood": "1a71e2b95dc6e591d97473c951e1e58c0ef980f884a43dd143dacb9e5a5c41cd",
       "rust": "432eb6139c196d2fbeca6bde0fedfab9a8ed4cf040cfc8e51a27ffe1fff3850e"
     },
     "crates/machine/src/prefs.rs": {
-      "blood": "fa0df1cdf961349010f81541fecab2acc8e798f474e3db362a1f53ddd7513d7b",
+      "blood": "09136df5892967e9004aaa9c8de2a57fac478685ea198214533d05dcd072d17b",
       "rust": "e47e9b73b4713341de6275ab2016de91f923d8452a2f5d5d8ce5ef9b0c82e152"
     },
     "crates/machine/src/qmp.rs": {
-      "blood": "c8ca3dcb846e65bb41170500d1acb556c923b260778067bfed46256bcfa8004f",
-      "rust": "32bea36db0313557cfe1478aa2dff2543080874ceea636c4c0418dadfeae8886"
+      "blood": "c4b1c983c6b40841051ca52998ba31f1d2ea0206b6ef5d35694e2be70a5c4d96",
+      "rust": "8f74e95866156b227d1e0ac10d17d0c2b97e0f4adc5e2619cfd949d20552601a"
     },
     "crates/machine/src/settings.rs": {
       "blood": "442e1a82a0fae2a55f03414f72101e8829f8e5684e122c6a78b75f156e30d0fd",
       "rust": "ec96ad39eb3acf95d7a37b2a43938047e0085f85dcde51cf5091f4746173ab7b"
     },
     "crates/machine/src/snapshot.rs": {
-      "blood": "8233de17c3aba04fea6b1458e9b53e8530ef7a9981a472916c289f147308f1f3",
+      "blood": "afd0d58b6e55ea8683276acaf7d08390a543d6f8366e9e3d7e1cc8259e67a983",
       "rust": "ab3ba795a6caba7dbe0ed7f88a3f4598a1a09a34c173ead6fb9de0c4abcc0fce"
     },
     "crates/tools-proto/src/copied.rs": {
@@ -161,7 +161,7 @@
       "rust": "af4c1a5c3ea57e8a4b4794af14bc2b9559be57c87de7cd14f03c7995dbb6c85d"
     },
     "crates/tools-proto/src/lib.rs": {
-      "blood": "b0f993af7d5abeb8b015906cc4459134493fcf8c7425c0155d1ffba4863dddef",
+      "blood": "7882cb608ddcfaa59751a8ee8a977ddd6f6ef1594598be7c778f2470d801f377",
       "rust": "236dd08bd614c45d8da36adb9c93c90cd36773d5a2a798e669f9d7f8004c5bf3"
     },
     "crates/workspace-ui/src/lib.rs": {
@@ -172,15 +172,15 @@
   "reviewed_inputs": {
     "android": "5a3a11b9d4aeb59ed7632fbc1825574247ae1ad60ddd19e7981a8a3d8926cdd0",
     "app": "73709a1a5a9966fc432b1bf8ec7ff834b92ee5a37d692ebcce8f40def1502e08",
-    "core": "654ea7910253feab311ae1d465e0afb9441dad7ac9de4d43017bfdf22f8a1a0d",
+    "core": "50481f6a10ad2dcc395095ac7e854bf85cc9fae001974994447429cc5ab183bb",
     "desktop": "f6720e89afba24251f544c8504be8a90422c640d8ab68fa91d821d996cb110d8",
     "experimental/android": "b61b17a743bb428519da33cb52abc17b123268cba1983896e696ef03008d7fe8",
-    "experimental/blood": "8e0dbbed09d4625f3a1b5f6168dbc1fb95dd2f00ef10d4008bf0ca5d8e10025e",
+    "experimental/blood": "3dbac936c2e0aff82900d7a2e686a2775e245a74e10530675abd566723c4430e",
     "experimental/space": "644c06c8c56ea6bfbb2fe5c997aca741ce401f7cc0e5ea8a6eeb693f3eb613d0",
     "experimental/tools": "043d7d5fd58981f33e0a5d092873dfd345bf149aab08ae195533174918bfe5d1",
     "experimental/winapp": "869a4bf49619fd7792890f542eb51678275c9699eb012879d71e37762164e421",
     "experimental/workstation": "468d9d81e7353588add5a3e4ddac13e1672e6149105d8f73f783024788e48589",
-    "machine": "63918e357f95b3866f169083adc34c59554a10f1d1d43adf85bf08840d81ced1",
+    "machine": "6aaec24bc9877a88ad206883c2222542153a6d93edfc00dad765d8d1223a8ac3",
     "mcp": "25871e34ec43bc1a7ff99dffe1327c8afad1ddc4415dd5aced2a5c882039b842",
     "space": "f042f73d79b6712dc7f47131d2030b32809f5f8c64ef04f0eb9f5aaf9cd8a627",
     "tools": "6114b9f9023900d478ee18940f57489679f5ce69593a512a0af8e788db98ab76",

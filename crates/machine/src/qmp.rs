@@ -54,6 +54,8 @@ type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value>>>>>;
 
 pub struct Qmp {
     writer: Mutex<Stream>,
+    #[cfg(target_os = "macos")]
+    resume: Mutex<()>,
     pending: Pending,
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
@@ -80,6 +82,8 @@ impl Qmp {
         let closed = Arc::new(AtomicBool::new(false));
         let client = Arc::new(Self {
             writer: Mutex::new(stream),
+            #[cfg(target_os = "macos")]
+            resume: Mutex::new(()),
             pending: pending.clone(),
             next_id: AtomicU64::new(1),
             closed: closed.clone(),
@@ -146,7 +150,19 @@ impl Qmp {
         self.execute_for(command, arguments, DEFAULT_TIMEOUT)
     }
 
+    /// Keep a concurrent client from resuming between the status check and the register dump.
+    #[cfg(target_os = "macos")]
+    pub fn paused_monitor(&self, arguments: Value) -> Result<Value> {
+        let _guard = self.resume.lock().unwrap();
+        if self.execute("query-status", Value::Null)?["status"] != "paused" {
+            bail!("Pause the ARM64 VM to inspect registers with Hypervisor.framework.");
+        }
+        self.execute("human-monitor-command", arguments)
+    }
+
     pub fn execute_for(&self, command: &str, arguments: Value, timeout: Duration) -> Result<Value> {
+        #[cfg(target_os = "macos")]
+        let _guard = (command == "cont").then(|| self.resume.lock().unwrap());
         if self.is_closed() {
             bail!("the virtual machine's monitor connection is closed");
         }
@@ -211,6 +227,47 @@ fn decode_reply(mut message: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hvf_register_inspection_requires_pause_and_excludes_resume() -> Result<()> {
+        let (client, mut server) = Stream::pair()?;
+        server.set_read_timeout(Some(Duration::from_secs(5)))?;
+        server.write_all(b"{\"QMP\":{}}\n")?;
+        let mut reader = BufReader::new(server.clone());
+        let mut receive = |name: &str| -> Result<Value> {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            let message: Value = serde_json::from_str(&line)?;
+            assert_eq!(message["execute"], name);
+            Ok(message["id"].clone())
+        };
+        let mut reply = |id: Value, result: Value| writeln!(server, "{}", json!({"id": id, "return": result}));
+        let connect = std::thread::spawn(move || Qmp::greet(client, |_| {}));
+        reply(receive("qmp_capabilities")?, json!({}))?;
+        let qmp = connect.join().unwrap()?;
+        let inspect = || {
+            let qmp = qmp.clone();
+            std::thread::spawn(move || qmp.paused_monitor(json!({"command-line": "info registers"})))
+        };
+        let running = inspect();
+        reply(receive("query-status")?, json!({"status": "running"}))?;
+        assert!(running.join().unwrap().unwrap_err().to_string().contains("Pause the ARM64 VM"));
+        let paused = inspect();
+        let status = receive("query-status")?;
+        assert!(qmp.resume.try_lock().is_err());
+        let resuming = qmp.clone();
+        let resume = std::thread::spawn(move || resuming.execute("cont", Value::Null));
+        reply(status, json!({"status": "paused"}))?;
+        let registers = receive("human-monitor-command")?;
+        assert!(qmp.resume.try_lock().is_err());
+        reply(registers, json!("CPU#0"))?;
+        assert_eq!(paused.join().unwrap()?, "CPU#0");
+        reply(receive("cont")?, json!({}))?;
+        resume.join().unwrap()?;
+        qmp.close();
+        Ok(())
+    }
 
     #[test]
     fn reconnect_accepts_a_late_display_event_before_the_greeting() {

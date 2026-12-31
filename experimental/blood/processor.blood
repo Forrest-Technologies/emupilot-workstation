@@ -58,7 +58,7 @@ fn processor_overview(mut vm: Vm) -> str {
     }
     for cpu in 0..cpus {
         let report = vm.inspect_hardware(.CpuRegisters(cpu))
-        if report == "Hardware inspection failed." { return move report }
+        if report == "Hardware inspection failed." || report == register_pause_message() { return move report }
         lines.push(processor_line(cpu, report))
     }
     std.text.join(lines, "\n")

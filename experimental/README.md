@@ -125,7 +125,10 @@ power state and retention.
 Hardware Inspector shows QEMU registers, processors, devices, PCI, memory
 map, disks and network while running or paused. Reports stay with their
 machine and clear on stop. The comparison suite queries every view in both
-power states. Enter a zero-based CPU number to read its registers. PCI
+power states. ARM64 guests using Hypervisor.framework must be paused for
+registers and processor overview. Both workstations ask you to pause first
+because a live register read can deadlock QEMU during a graphics reset.
+Enter a zero-based CPU number to read its registers. PCI
 devices lists controllers and their assigned address ranges, including
 devices behind bridges. The detailed Memory map filters the address space
 and sorts regions. Hardware objects follows the Rust limits of three levels

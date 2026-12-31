@@ -644,6 +644,18 @@ fn Qemu.require_image_tool(qemu: Qemu) needs { std.sys.Process }
 @derive(Copy, Eq)
 pub enum Inspection { Overview, Objects, MemoryMap, PciDevices, CpuRegisters(u64), Registers, Processors, Devices, Pci, Memory, Disks, Network }
 
+fn register_pause_message() -> str { "Pause the ARM64 VM to inspect registers with Hypervisor.framework." }
+
+// QEMU's ARM HVF vCPU can be waiting on a virtio GPU reset when the
+// monitor tries to synchronously dump its registers. Leave power unchanged.
+fn Vm.register_guard(mut vm: Vm) -> str {
+    if vm.accelerator != "hvf" { return "" }
+    let h = hardware(vm.config) ?? { return "Could not read processor configuration." }
+    if !h.arm { return "" }
+    let status = vm.command("query-status") ?? { return "Hardware inspection failed." }
+    if status == "paused" { "" } else { register_pause_message() }
+}
+
 pub fn Vm.inspect_hardware(mut vm: Vm, view: Inspection) -> str {
     let command = match view {
         .Overview => { return processor_overview(mut vm) },
@@ -657,6 +669,8 @@ pub fn Vm.inspect_hardware(mut vm: Vm, view: Inspection) -> str {
         .CpuRegisters(cpu) => {
             let h = hardware(vm.config) ?? { return "Could not read processor configuration." }
             if cpu >= h.cores * h.sockets { return "Processor index out of range." }
+            let guard = vm.register_guard()
+            if !guard.is_empty() { return move guard }
             let result = vm.execute("human-monitor-command", "{\"command-line\":\"info registers\",\"cpu-index\":$cpu}") ??
                 { return "Hardware inspection failed." }
             if vm.ports.rejected { return "Hardware inspection failed." }
@@ -664,6 +678,10 @@ pub fn Vm.inspect_hardware(mut vm: Vm, view: Inspection) -> str {
         },
         .Registers => "info registers", .Processors => "info cpus", .Devices => "info qtree",
         .Pci => "info pci", .Memory => "info mtree", .Disks => "info block", .Network => "info network",
+    }
+    if view == .Registers {
+        let guard = vm.register_guard()
+        if !guard.is_empty() { return move guard }
     }
     let result = vm.execute("human-monitor-command", "{\"command-line\":\"$command\"}") ?? { return "Hardware inspection failed." }
     if vm.ports.rejected { return "Hardware inspection failed." }

@@ -38,16 +38,21 @@ pub fn lifecycle(arm: bool) -> str needs { std.sys.Process }
 // The saved-machine fixtures have a disk, no NIC and a PCI bus. An empty
 // network report is valid. All seven queries must leave power unchanged.
 priv fn check_inspector(mut vm: Vm, expected: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let h = hardware(vm.config)?
+    let guarded = h.arm && vm.accelerator == "hvf" && expected == "running"
     let views: Vec<Inspection> = [.Registers, .Processors, .Devices, .Pci, .Memory, .Disks, .Network]
     for view in views {
         let report = vm.inspect_hardware(view)
+        if view == .Registers && (report == register_pause_message()) != guarded { fail std.Malformed { at: 12 } }
         if (report.is_empty() && view != .Network) || report == "Hardware inspection failed." ||
             report.contains("unknown command") || report.contains("\r") {
             fail std.Malformed { at: 5 }
         }
     }
     let overview = vm.inspect_hardware(.Overview)
-    if !overview.contains("CPU 0  PC 0x") || !overview.contains("  SP 0x") || !overview.ends_with(" registers") {
+    if guarded {
+        if overview != register_pause_message() { fail std.Malformed { at: 13 } }
+    } else if !overview.contains("CPU 0  PC 0x") || !overview.contains("  SP 0x") || !overview.ends_with(" registers") {
         fail std.Malformed { at: 11 }
     }
     let objects = vm.inspect_hardware(.Objects)
@@ -56,11 +61,11 @@ priv fn check_inspector(mut vm: Vm, expected: str) fails { std.sys.IoError, std.
     if !map.starts_with("0x") || !map.contains(" RAM  ") { fail std.Malformed { at: 9 } }
     let devices = vm.inspect_hardware(.PciDevices)
     if !devices.contains("00:") { fail std.Malformed { at: 8 } }
-    let h = hardware(vm.config)?
     let count = h.cores * h.sockets
     let last = count - 1
     let registers = vm.inspect_hardware(.CpuRegisters(last))
-    if !registers.starts_with("CPU#$last\n") || vm.inspect_hardware(.CpuRegisters(count)) != "Processor index out of range." {
+    let valid = if guarded { registers == register_pause_message() } else { registers.starts_with("CPU#$last\n") }
+    if !valid || vm.inspect_hardware(.CpuRegisters(count)) != "Processor index out of range." {
         fail std.Malformed { at: 7 }
     }
     if vm.command("query-status")? != expected { fail std.Malformed { at: 6 } }

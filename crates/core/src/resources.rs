@@ -158,6 +158,15 @@ pub(crate) struct Slot {
     path: PathBuf,
 }
 
+#[cfg(unix)]
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // A concurrent fork can hold another reference until exec. Release
+        // the reservation now instead of relying on the last close.
+        let _ = self._lock.unlock();
+    }
+}
+
 impl Slot {
     fn release_exited(self) {
         // A scan must never observe a missing record with a still-held lock.
@@ -220,14 +229,15 @@ fn claim_with_probe(
             continue;
         }
         let slot = lock_file(dir, &name)?;
-        let unlocked = match slot.try_lock() {
-            Ok(()) => true,
-            Err(TryLockError::WouldBlock) => false,
+        // Even temporary probes must release their locks on early returns.
+        let acquired = match slot.try_lock() {
+            Ok(()) => Some(Slot { _lock: slot, path: path.clone() }),
+            Err(TryLockError::WouldBlock) => None,
             Err(TryLockError::Error(error)) => return Err(error.into()),
         };
-        if unlocked && (!exists || !(cfg!(windows) || cfg!(test))) {
+        if acquired.is_some() && (!exists || !(cfg!(windows) || cfg!(test))) {
             if free.is_none() {
-                free = Some(Slot { _lock: slot, path });
+                free = acquired;
             }
             continue;
         }
@@ -240,13 +250,13 @@ fn claim_with_probe(
         let cpus = fields[0].parse()?;
         let mib = fields[1].parse()?;
         let other = fields[2];
-        if unlocked {
+        if let Some(slot) = acquired {
             // Windows guests can outlive Workstation. Query failures keep only
             // this VM's charge and never authorize reattaching to the process.
             let state = if fields.len() == 5 {
                 let identity = (fields[3].parse()?, fields[4].parse()?);
                 match probe(identity.0, identity.1) {
-                    Ok(true) if other == key && reconnect == Some(identity) => return Ok(Slot { _lock: slot, path }),
+                    Ok(true) if other == key && reconnect == Some(identity) => return Ok(slot),
                     result => result,
                 }
             } else {
@@ -257,7 +267,7 @@ fn claim_with_probe(
                     let _ = fs::remove_file(&path);
                 }
                 if free.is_none() {
-                    free = Some(Slot { _lock: slot, path });
+                    free = Some(slot);
                 }
                 continue;
             }
@@ -701,6 +711,23 @@ mod tests {
         drop(slot);
         process.kill();
         assert!(claim(&dir, id, guest, Some(&capacity()), None).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_duplicate_descriptor_cannot_extend_an_abandoned_reservation() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().simple().to_string());
+        fs::create_dir(&dir).unwrap();
+        let id = Uuid::new_v4();
+        let pool = Pool::default();
+        let lease = pool.reserve(&dir, id, capacity().limit, capacity()).unwrap();
+        // Model the descriptor held between fork and exec by an unrelated launcher.
+        let duplicate = pool.0.lock().unwrap()[&id].slot._lock.try_clone().unwrap();
+        drop(lease);
+        let next = pool.reserve(&dir, id, capacity().limit, capacity()).unwrap();
+        drop(duplicate);
+        drop(next);
         fs::remove_dir_all(dir).unwrap();
     }
 
