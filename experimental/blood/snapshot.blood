@@ -98,10 +98,7 @@ priv fn overlay_name(folder: str, file: str, reserved: Vec<str>) -> str needs { 
 
 priv fn snap_image(folder: str, args: Vec<str>, qemu: Qemu) -> str needs { std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero } {
-    let cmd = std.sys.command(qemu.program("qemu-img"))
-    cmd.args = args.clone()
-    cmd.cwd = folder.clone()
-    std.sys.Process.run(cmd)?.stdout
+    std.sys.Process.run(qemu_image_command(args, qemu, folder))?.stdout
 }
 
 priv fn snap_local(file: str) -> bool {
@@ -564,24 +561,22 @@ pub fn check_restore(path: str, config: str, id: str, qemu: Qemu) -> str
     let plan = SnapPlan {}
     let problem = plan.prepare_edit(path, config, .Restore, id, "", "") ?? "Could not read the snapshot configuration."
     if !problem.is_empty() { return problem }
-    plan.check_engine(qemu)
+    plan.check_engine(qemu, host_accelerator())
 }
 
-priv fn SnapPlan.check_engine(plan: SnapPlan, qemu: Qemu) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+priv fn SnapPlan.check_engine(plan: SnapPlan, qemu: Qemu, host: HostAccel) -> str
+    needs { std.sys.Process } {
     if plan.memory.is_empty() { return "" }
     let arch = snap_text(plan.next, "arch") ?? { return "Cannot read the snapshot architecture." }
     let binary = qemu.program("qemu-system-$arch")
-    if qemu.directory.is_empty() {
-        binary = std.sys.which(binary, .BinaryOnly) ?? { return "QEMU for this snapshot is missing." }
-    } else if !(std.sys.Fs.exists(binary) ?? false) { return "QEMU for this snapshot is missing." }
-    let engine = preview_accel(plan.next, available_accelerator(binary)) ?? { return "Cannot read the snapshot accelerator." }
+    if probe_output(binary, ["--version"]).is_empty() { return "QEMU for this snapshot is missing." }
+    let engine = preview_accel(plan.next, advertised_accelerator(binary, host)) ?? { return "Cannot read the snapshot accelerator." }
     if engine.is_none() { return "Hardware acceleration unavailable for the snapshot's saved memory." }
     ""
 }
 
-priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: str, qemu: Qemu) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: str, host: HostAccel, qemu: Qemu) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     if action == .Delete {
         return delete_snapshot(path, config, id, qemu) ?? "The snapshot could not be merged. Check the disks and retry deletion."
     }
@@ -589,7 +584,7 @@ priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: 
     let issue = plan.prepare_edit(path, config, action, id, name, "") ?? "Could not read the snapshot configuration."
     if !issue.is_empty() { return issue }
     if action == .Restore {
-        let problem = plan.check_engine(qemu)
+        let problem = plan.check_engine(qemu, host)
         if !problem.is_empty() { return problem }
     }
     let folder = parent_dir(path)
@@ -622,8 +617,8 @@ priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: 
     ""
 }
 
-pub fn snapshot_edit(path: str, expected: str, action: SnapAction, id: str, name: str, qemu: Qemu = Qemu {}) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+pub fn snapshot_edit(path: str, expected: str, action: SnapAction, id: str, name: str, host: HostAccel, qemu: Qemu = Qemu {}) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     if !qemu.ready() { return "Could not verify qemu-img in the selected folder." }
     let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
     let .Some(lock) = move guard else { return "The virtual machine is already powered on." }
@@ -631,7 +626,7 @@ pub fn snapshot_edit(path: str, expected: str, action: SnapAction, id: str, name
     let config = snap_read(path) ?? { return "Cannot read the machine file." }
     let problem = check_identity(config, expected)
     if !problem.is_empty() { return problem }
-    offline_edit(path, config, action, id, name, qemu)
+    offline_edit(path, config, action, id, name, host, qemu)
 }
 
 fn check_identity(config: str, expected: str) -> str {
@@ -641,11 +636,20 @@ fn check_identity(config: str, expected: str) -> str {
     ""
 }
 
-fn Vm.wait_memory(mut vm: Vm) -> bool needs { std.sys.Clock }
+fn Vm.wait_memory(mut vm: Vm, saving: bool = false) -> bool needs { std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let start = std.sys.Clock.now()
-    while std.sys.Clock.now() - start < 600000000000 {
-        let state = vm.command("query-migrate")?
+    let progress = start
+    let transferred: u64 = 0
+    while saving || std.sys.Clock.now() - start < 600000000000 {
+        let reply = vm.request("query-migrate", "{}", true)?
+        let state = std.json.Cursor.new(reply).str_or("status", "")?
+        if saving {
+            let ram = snap_field(reply, "ram", "{}")?
+            let bytes = std.json.Cursor.new(ram).u64_or("transferred", 0)?
+            if bytes > transferred { transferred = bytes; progress = std.sys.Clock.now() }
+            if state != "completed" && std.sys.Clock.now() - progress >= 30000000000 { return false }
+        }
         if state == "completed" { return true }
         if state == "failed" || state == "cancelled" { return false }
         std.sys.Clock.sleep(std.time.millis(50))
@@ -686,10 +690,10 @@ priv fn Vm.write_memory(mut vm: Vm, file: str) -> bool needs { std.sys.Clock, st
 
 priv fn Vm.transfer_memory(mut vm: Vm, file: str) -> bool needs { std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let _ = vm.execute("migrate-set-parameters", "{\"max-bandwidth\":0}")?
+    let _ = vm.execute("migrate-set-parameters", "{\"max-bandwidth\":268435456}")?
     let uri = std.json.encode("file:$file")
     let _ = vm.execute("migrate", "{\"uri\":$uri}")?
-    vm.wait_memory()?
+    vm.wait_memory(true)?
 }
 
 priv fn Vm.freeze(mut vm: Vm, name: str, automatic: bool) -> str

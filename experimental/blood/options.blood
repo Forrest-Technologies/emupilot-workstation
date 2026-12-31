@@ -76,8 +76,8 @@ priv fn suggest_name(items: Vec<SnapInfo>) -> str {
 
 // Reacquire the machine lock after QEMU exits. A policy from an older session
 // must never discard changes made by another writer or target a different VM.
-pub fn after_power_off(path: str, previous: str, qemu: Qemu = Qemu {}) -> str
-    needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+pub fn after_power_off(path: str, previous: str, host: HostAccel, qemu: Qemu = Qemu {}) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let opts = machine_options(previous) ?? { return "Cannot read the power-off action." }
     if opts.after == .Nothing { return "" }
     if !qemu.ready() { return "Could not verify qemu-img in the selected folder." }
@@ -87,8 +87,8 @@ pub fn after_power_off(path: str, previous: str, qemu: Qemu = Qemu {}) -> str
     let config = snap_read(path) ?? { return "Cannot read the machine file." }
     if config != previous { return "The machine file changed. Skipped the power-off action." }
     let items = snapshot_list(config) ?? { return "Cannot read the snapshot tree." }
-    if opts.after == .Take { return offline_edit(path, config, .Take, "", suggest_name(items), qemu) }
-    for item in items { if item.current { return offline_edit(path, config, .Restore, item.id, "", qemu) } }
+    if opts.after == .Take { return offline_edit(path, config, .Take, "", suggest_name(items), host, qemu) }
+    for item in items { if item.current { return offline_edit(path, config, .Restore, item.id, "", host, qemu) } }
     ""
 }
 

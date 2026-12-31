@@ -176,11 +176,12 @@ fn run_command(call: &Call, input: RunCommand) -> Result<Reply> {
     let patience = Duration::from_secs(if input.background { 0 } else { input.wait_seconds.min(600) as u64 });
     // Enough to hear that it does not exist.
     let status = run.wait(patience.clamp(Duration::from_millis(300), Duration::from_secs(1)), |_| false);
-    if !status.is_over() && !patience.is_zero() {
-        if let Err(cancelled) = call.until(patience, || Ok(run.status().is_over().then_some(()))) {
-            let _ = run.stop();
-            return Err(cancelled);
-        }
+    if !status.is_over()
+        && !patience.is_zero()
+        && let Err(cancelled) = call.until(patience, || Ok(run.status().is_over().then_some(())))
+    {
+        let _ = run.stop();
+        return Err(cancelled);
     }
     // The initial answer must survive even if this command alone exceeds the history budget.
     let (id, started) = call.server.state.keep(vm, run, first);

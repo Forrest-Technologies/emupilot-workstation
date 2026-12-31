@@ -3,10 +3,11 @@
 //! A machine always writes to an ordinary overlay, which is as fast as any other disk. When it is powered off,
 //! what it wrote moves into the compressed disk. That gives way to anything else the user wants to do.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -23,10 +24,15 @@ use crate::vm::{Event, Power, Vm};
 /// Overlays below this size wait until there is more. A new one has about 200 KiB.
 const WORTHWHILE: u64 = 4 << 20;
 
-fn wait_for_disk_store(dir: &Path) -> Result<File> {
-    let slot = lock_file(dir, "disk-store")?;
-    slot.lock()?;
-    Ok(slot)
+fn wait_for_disk_store(slot: File, cancelled: impl Fn() -> bool) -> Result<Option<File>> {
+    while !cancelled() {
+        match slot.try_lock() {
+            Ok(()) => return Ok(Some(slot)),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    Ok(None)
 }
 
 /// Report the logical length of private write layers, never the compressed base.
@@ -68,6 +74,20 @@ fn free(folder: &Path, stem: &str, extension: &str) -> String {
 }
 
 impl Vm {
+    fn disk_work_slot(&self) -> Result<File> {
+        lock_file(&resource_dir(&self.env.run_dir)?, "disk-store")
+    }
+
+    /// Manual operations already hold the VM lock. They must never wait for the host slot.
+    fn try_disk_work(&self) -> Result<File> {
+        let slot = self.disk_work_slot()?;
+        match slot.try_lock() {
+            Ok(()) => Ok(slot),
+            Err(TryLockError::WouldBlock) => bail!("Another disk operation is in progress. Try again shortly."),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
     fn compressible(&self, id: &str, what: &str) -> Result<(VmConfig, Disk)> {
         let config = self.status().config;
         if !self.power().is_editable() || !config.snapshots.is_empty() {
@@ -76,6 +96,7 @@ impl Vm {
         if self.running_process().is_some() {
             bail!("The virtual machine is still running. Restart EmuPilot Workstation to reconnect.");
         }
+        ensure!(VmConfig::load(&self.file)? == config, "The machine changed. Reopen the machine.");
         let config = self.corrected(&config).unwrap_or(config);
         let disk = config.disks.iter().find(|d| d.id == id).cloned().context("The disk no longer exists.")?;
         if plan::image_format(&disk) == "qcow2" && is_used_by_machines(self.folder(), &disk.file, &self.file) {
@@ -123,6 +144,7 @@ impl Vm {
     pub fn compact_disk_with_savings(&self, id: &str) -> Result<(u64, u64)> {
         let _operation = self.begin("Compacting disk")?;
         ensure!(self.power().is_editable(), "The virtual machine must be powered off to compact a disk.");
+        let _budget = self.try_disk_work()?;
         let _reservation = reserve_offline(&self.env.run_dir, self.id)?;
         let (config, disk) = self.compressible(id, "compact")?;
         ensure!(config.saved_state.is_none(), "The virtual machine must be powered off to compact a disk.");
@@ -196,6 +218,9 @@ impl Vm {
     /// only deleted once the result is complete, and stays if it is outside of the machine's folder.
     pub fn compress_disk(&self, id: &str) -> Result<()> {
         let _operation = self.begin("Compressing disk")?;
+        ensure!(self.power().is_editable(), "The virtual machine must be powered off to compress a disk.");
+        let _budget = self.try_disk_work()?;
+        let _reservation = reserve_offline(&self.env.run_dir, self.id)?;
         let (config, disk) = self.compressible(id, "compress")?;
         ensure!(disk.own_compressed().is_none(), "The disk is already compressed.");
         // Otherwise the new compressed disk would look like a copy of one that an interruption left behind.
@@ -228,6 +253,9 @@ impl Vm {
     /// Turns a compressed disk into an ordinary one again.
     pub fn decompress_disk(&self, id: &str) -> Result<()> {
         let _operation = self.begin("Decompressing disk")?;
+        ensure!(self.power().is_editable(), "The virtual machine must be powered off to decompress a disk.");
+        let _budget = self.try_disk_work()?;
+        let _reservation = reserve_offline(&self.env.run_dir, self.id)?;
         let (config, disk) = self.compressible(id, "decompress")?;
         let packed = disk.own_compressed().context("The disk is not compressed.")?.to_owned();
         ensure!(is_own_file(&disk.file), "'{}' is not in the folder of the virtual machine.", disk.file);
@@ -254,10 +282,6 @@ impl Vm {
     /// Moves what the guest wrote into its compressed disks. Does nothing while the machine is in use or has
     /// snapshots, and ends early when somebody wants to use it.
     pub fn store_changes(&self) -> Result<()> {
-        self.store_changes_impl(false)
-    }
-
-    fn store_changes_impl(&self, automatic: bool) -> Result<()> {
         let pending = |config: &VmConfig| -> Vec<(String, String)> {
             if self.power() != Power::Off
                 || config.saved_state.is_some()
@@ -277,8 +301,14 @@ impl Vm {
             return Ok(());
         }
         // Wait without owning the VM's operation lock. Other Workstation processes share this slot.
-        let _budget = automatic.then(|| wait_for_disk_store(&resource_dir(&self.env.run_dir)?)).transpose()?;
-        if self.power() != Power::Off || self.running_process().is_some() {
+        let Some(_budget) = wait_for_disk_store(self.disk_work_slot()?, || self.power() != Power::Off)? else {
+            return Ok(());
+        };
+        let status = self.status();
+        if status.power != Power::Off
+            || status.activity.is_some_and(|activity| !activity.gives_way)
+            || self.running_process().is_some()
+        {
             return Ok(());
         }
         let _operation = self.begin_as("Compressing changes", true)?;
@@ -305,7 +335,7 @@ impl Vm {
 
     /// The same in the background, for when nobody waits for it.
     pub(crate) fn store_changes_quietly(&self) {
-        if let Err(e) = self.store_changes_impl(true) {
+        if let Err(e) = self.store_changes() {
             (self.env.sink)(Event::Problem {
                 vm: self.id,
                 title: format!("The changes to '{}' could not be compressed", self.name()),
@@ -342,25 +372,28 @@ fn disk_warning_waits_for_growth_and_respects_snapshots() {
 
 #[test]
 fn the_disk_store_budget_is_shared_and_recovers_when_released() {
-    use std::fs::{self, TryLockError};
+    use std::fs;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     let dir = std::env::temp_dir().join(format!("ep-disk-store-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&dir).unwrap();
-    let first = wait_for_disk_store(&dir).unwrap();
+    let slot = || lock_file(&dir, "disk-store").unwrap();
+    let first = wait_for_disk_store(slot(), || false).unwrap().unwrap();
     let (ready, waiting) = mpsc::channel();
     std::thread::scope(|scope| {
         let next = scope.spawn(|| {
-            let probe = lock_file(&dir, "disk-store").unwrap();
-            ready.send(probe.try_lock().is_err_and(|e| matches!(e, TryLockError::WouldBlock))).unwrap();
-            wait_for_disk_store(&dir).unwrap()
+            let probe = slot();
+            let blocked = probe.try_lock().is_err_and(|e| matches!(e, TryLockError::WouldBlock));
+            drop(probe);
+            ready.send(blocked).unwrap();
+            assert!(wait_for_disk_store(slot(), || true).unwrap().is_none());
+            wait_for_disk_store(slot(), || false).unwrap().unwrap()
         });
         let shared = waiting.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
         drop(first);
         drop(next.join().unwrap());
         assert!(shared);
     });
-    drop(wait_for_disk_store(&dir).unwrap());
+    drop(wait_for_disk_store(slot(), || false).unwrap().unwrap());
     fs::remove_dir_all(dir).unwrap();
 }

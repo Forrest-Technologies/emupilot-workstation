@@ -1,10 +1,10 @@
 """Exercise six concurrent Windows stdio relays against one disposable workstation."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -19,15 +19,17 @@ def exchange(client, seq):
 
 
 def exercise(exe, folder):
-    env = dict(os.environ, EMUPILOT_DATA=str(folder))
+    # A unique copy lets cleanup identify the detached owner without relying on
+    # parent PIDs or touching another installation on the same Windows account.
+    exe = Path(shutil.copy2(exe, folder))
+    env = dict(os.environ, EMUPILOT_DATA=str(folder), EP_TEST_EXE=str(exe))
     clients = []
-    owner = subprocess.Popen([exe, "--background"], env=env)
+    owners = """
+        $ErrorActionPreference = 'Stop'
+        $owners = @(Get-Process -Name 'emupilot-workstation' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $env:EP_TEST_EXE })
+    """
     try:
-        deadline = time.monotonic() + 30
-        while not (folder / "run" / "agents.sock").exists():
-            if time.monotonic() > deadline or owner.poll() is not None:
-                raise RuntimeError("The disposable workstation did not start")
-            time.sleep(0.1)
         for _ in range(6):
             clients.append(subprocess.Popen([exe, "mcp"], env=env, stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, text=True, encoding="utf-8"))
@@ -36,29 +38,37 @@ def exercise(exe, folder):
                 futures = [pool.submit(exchange, client, seq) for client in clients]
                 try:
                     for future in futures:
-                        future.result(timeout=10)
+                        future.result(timeout=45 if seq == 0 else 10)
                 except BaseException:
                     for client in clients:
                         if client.poll() is None:
                             client.kill()
                     raise
-        subprocess.run(["pwsh", "-NoProfile", "-File", ".github/host-processes.ps1", "-VerifySixClients"],
+        subprocess.run(["pwsh", "-NoProfile", "-File", ".github/host-processes.ps1", "-VerifySixClients",
+                        "-TestExecutable", str(exe)],
                        check=True, timeout=30)
         for client in clients:
             client.stdin.close()
         for client in clients:
             if client.wait(timeout=10) != 0:
                 raise RuntimeError("A relay failed to exit cleanly")
-        if owner.poll() is not None:
-            raise RuntimeError("Closing the relays stopped the workstation")
+        subprocess.run(["pwsh", "-NoProfile", "-Command", owners + """
+            if ($owners.Count -ne 1) { throw 'Expected one workstation after disconnect' }
+        """], env=env, check=True, timeout=30)
     finally:
-        for process in [*clients, owner]:
+        for process in clients:
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=10)
             for stream in (process.stdin, process.stdout):
                 if stream:
                     stream.close()
+        subprocess.run(["pwsh", "-NoProfile", "-Command", owners + """
+            foreach ($owner in $owners) {
+                $owner.Kill()
+                if (!$owner.WaitForExit(10000)) { throw 'Test owner failed to exit' }
+            }
+        """], env=env, check=True, timeout=30)
 
 
 if __name__ == "__main__":

@@ -34,19 +34,32 @@ impl Process {
     /// Accounting must not require permission to terminate the guest. If Windows
     /// denies even a query, keep the reservation until identity can be verified.
     pub(crate) fn still_running(pid: u32, created: u64) -> io::Result<bool> {
-        use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
-        let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-            Ok(handle) => handle,
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT};
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        let (handle, can_wait) = match unsafe { OpenProcess(access, false, pid) } {
+            Ok(handle) => (handle, true),
             Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(false),
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                // A query alone can still prove that Windows reused the PID.
+                (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?, false)
+            }
             Err(e) => return Err(e.into()),
         };
         let process = Self { handle: unsafe { OwnedHandle::from_raw_handle(handle.0) }, pid };
+        // Exit code 259 is also STILL_ACTIVE. Only interpret the exit timestamp
+        // after the process handle is signaled, as it is undefined while live.
+        let status = can_wait.then(|| unsafe { WaitForSingleObject(process.raw(), 0) });
         let [mut started, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
         unsafe { GetProcessTimes(process.raw(), &mut started, &mut exited, &mut kernel, &mut user) }?;
         let stamp = (u64::from(started.dwHighDateTime) << 32) | u64::from(started.dwLowDateTime);
-        let mut code = 0;
-        unsafe { GetExitCodeProcess(process.raw(), &mut code) }?;
-        Ok(stamp == created && code == windows::Win32::Foundation::STILL_ACTIVE.0 as u32)
+        if stamp != created {
+            return Ok(false);
+        }
+        match status {
+            Some(WAIT_TIMEOUT) => Ok(true),
+            Some(WAIT_OBJECT_0) if exited.dwHighDateTime != 0 || exited.dwLowDateTime != 0 => Ok(false),
+            _ => Err(io::Error::other("Cannot verify the VM process exit.")),
+        }
     }
 
     fn raw(&self) -> HANDLE {
@@ -130,6 +143,17 @@ mod tests {
         assert_ne!(created, 0);
         assert!(Process::still_running(pid, created).unwrap());
         assert!(!Process::still_running(pid, created + 1).unwrap());
+    }
+
+    #[test]
+    fn exit_code_259_does_not_keep_a_reservation_alive() {
+        let child = std::process::Command::new("cmd.exe").args(["/d", "/c", "exit 259"]).spawn().unwrap();
+        let process = Process::from_child(child);
+        assert!(process.wait(Duration::from_secs(10)));
+        assert_eq!(process.exit_code(), 259);
+        let created = process.created();
+        assert_ne!(created, 0);
+        assert!(!Process::still_running(process.pid, created).unwrap());
     }
 
     #[test]

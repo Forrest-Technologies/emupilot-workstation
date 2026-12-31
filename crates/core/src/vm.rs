@@ -54,6 +54,8 @@ const DRIVE_DEVICE: &str = "setup-drive-dev";
 const GAME_MOUSE: &str = "game-mouse";
 /// How often addresses are read from QEMU's guest agent.
 const AGENT_POLL: Duration = Duration::from_secs(15);
+const MEMORY_STALL: Duration = Duration::from_secs(30);
+const MEMORY_BANDWIDTH: u64 = 256 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Power {
@@ -195,19 +197,61 @@ impl Status {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+struct ProcessIdentity {
+    pid: u32,
+    created: u64,
+}
+
+struct MemoryProgress {
+    transferred: u64,
+    since: Instant,
+}
+
+impl MemoryProgress {
+    fn new(now: Instant) -> Self {
+        Self { transferred: 0, since: now }
+    }
+
+    fn stalled(&mut self, bytes: Option<u64>, now: Instant) -> bool {
+        if let Some(bytes) = bytes
+            && bytes > self.transferred
+        {
+            self.transferred = bytes;
+            self.since = now;
+        }
+        now.duration_since(self.since) >= MEMORY_STALL
+    }
+}
+
 struct Hibernation {
     intent: PathBuf,
+    owner: ProcessIdentity,
     requested: Mutex<bool>,
     completed: AtomicBool,
 }
 
 impl Hibernation {
-    fn load(intent: PathBuf) -> Self {
-        let requested = match std::fs::metadata(&intent) {
-            Ok(_) => true,
-            Err(error) => error.kind() != io::ErrorKind::NotFound,
-        };
-        Self { intent, requested: Mutex::new(requested), completed: AtomicBool::new(false) }
+    fn load(intent: PathBuf, owner: ProcessIdentity) -> Self {
+        let requested = Self::recorded_owner(&intent).map_or(true, |recorded| recorded == Some(owner));
+        Self { intent, owner, requested: Mutex::new(requested), completed: AtomicBool::new(false) }
+    }
+
+    fn recorded_owner(intent: &Path) -> Result<Option<ProcessIdentity>> {
+        match std::fs::read(intent) {
+            Ok(record) => Ok(Some(serde_json::from_slice(&record)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn disk_is_protected(intent: &Path) -> bool {
+        Self::recorded_owner(intent).map_or(true, |recorded| recorded.is_some())
+    }
+
+    fn record(&self) -> Result<()> {
+        write_atomic(&self.intent, &serde_json::to_vec(&self.owner)?)
+            .context("Could not record the guest's hibernation request")
     }
 
     fn begin(&self) -> Result<()> {
@@ -216,30 +260,36 @@ impl Hibernation {
             bail!("The guest's earlier hibernation request is still unconfirmed.");
         }
         // This must survive an app restart before Tools can receive the request.
-        write_atomic(&self.intent, &[]).context("Could not record the guest's hibernation request")?;
+        self.record()?;
         *requested = true;
         Ok(())
     }
 
     fn resolve(&self, replied: bool) {
         // A lost connection or timeout says nothing about whether the guest wrote its hibernation image.
-        if replied {
-            let mut requested = self.requested.lock().unwrap();
-            let removed = std::fs::remove_file(&self.intent);
-            if removed.is_ok() || removed.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
-                *requested = false;
-            }
+        if !replied {
+            return;
+        }
+        let mut requested = self.requested.lock().unwrap();
+        if Self::recorded_owner(&self.intent)
+            .is_ok_and(|owner| owner != Some(self.owner) || std::fs::remove_file(&self.intent).is_ok())
+        {
+            *requested = false;
         }
     }
 
     fn disk_suspend(&self) {
+        let mut requested = self.requested.lock().unwrap();
+        if !*requested && self.record().is_ok() {
+            *requested = true;
+        }
         self.completed.store(true, Ordering::SeqCst);
     }
 
     fn guest_shutdown(&self, reason: &str) {
         // Some firmware reports the S4 power-down as a plain guest shutdown.
         if reason == "guest-shutdown" && *self.requested.lock().unwrap() {
-            self.disk_suspend();
+            self.completed.store(true, Ordering::SeqCst);
         }
     }
 
@@ -248,7 +298,14 @@ impl Hibernation {
     }
 
     fn preserve_disk(&self) -> bool {
-        self.completed() || *self.requested.lock().unwrap()
+        self.completed() || *self.requested.lock().unwrap() || Self::disk_is_protected(&self.intent)
+    }
+
+    fn booted(&self) {
+        let _requested = self.requested.lock().unwrap();
+        if Self::recorded_owner(&self.intent).is_ok_and(|record| record.is_some_and(|owner| owner != self.owner)) {
+            let _ = std::fs::remove_file(&self.intent);
+        }
     }
 }
 
@@ -765,6 +822,9 @@ impl Vm {
             let _ = self.wait_until_stopped(Duration::from_secs(20));
             return Err(error);
         }
+        if !leave_paused {
+            session.hibernation.booted();
+        }
         if config.setup_volume.is_some() && catalog::guest(&config.guest, config.arch).family == Family::Windows {
             self.confirm_disc_boot();
         }
@@ -904,7 +964,10 @@ impl Vm {
         let devices = qmp.execute("qom-list", json!({ "path": "/machine/peripheral" })).unwrap_or_default();
         let game_mouse = devices.as_array().is_some_and(|d| d.iter().any(|d| d["name"] == GAME_MOUSE));
 
-        let hibernation = Hibernation::load(self.hibernation_file(process.pid, process.created()));
+        let hibernation = Hibernation::load(
+            self.hibernation_file(),
+            ProcessIdentity { pid: process.pid, created: process.created() },
+        );
         let session = Arc::new(Session {
             qmp,
             display,
@@ -1150,8 +1213,8 @@ impl Vm {
         self.env.run_dir.join(format!("{}.json", self.id.simple()))
     }
 
-    fn hibernation_file(&self, pid: u32, created: u64) -> PathBuf {
-        self.env.run_dir.join(format!("{}-{pid}-{created}.hibernate", self.id.simple()))
+    fn hibernation_file(&self) -> PathBuf {
+        self.env.run_dir.join(format!("{}.hibernate", self.id.simple()))
     }
 
     fn run_record(&self) -> Option<RunRecord> {
@@ -1159,9 +1222,6 @@ impl Vm {
     }
 
     fn forget_run(&self, sockets: &Sockets) {
-        if let Some(record) = self.run_record() {
-            let _ = std::fs::remove_file(self.hibernation_file(record.pid, record.created));
-        }
         let _ = std::fs::remove_file(self.record_file());
         let _ = std::fs::remove_file(self.drive_file());
         sockets.remove_all();
@@ -1218,9 +1278,11 @@ impl Vm {
                 return;
             }
             self.forget_run(&sockets);
-            // The app may have been closed before it got to this.
-            let vm = self.clone();
-            std::thread::spawn(move || vm.store_changes_quietly());
+            // A successful next boot releases the preserved disk. Opening the library alone must leave it intact.
+            if !Hibernation::disk_is_protected(&self.hibernation_file()) {
+                let vm = self.clone();
+                std::thread::spawn(move || vm.store_changes_quietly());
+            }
             return;
         };
         let config = self.lock().config.clone();
@@ -1264,6 +1326,10 @@ impl Vm {
             }
         }
         let session = self.live()?;
+        self.stop_session(&session)
+    }
+
+    fn stop_session(&self, session: &Session) -> Result<()> {
         session.expected_exit.store(true, Ordering::SeqCst);
         let _ = session.qmp.execute_for("quit", Value::Null, Duration::from_secs(3));
         if !session.process.wait(Duration::from_secs(5)) {
@@ -1386,15 +1452,16 @@ impl Vm {
         })();
         if let Err(e) = result {
             let _ = std::fs::remove_file(self.folder().join(&file));
-            self.set_power(was);
-            if was == Power::Running {
-                let _ = session.qmp.execute("cont", Value::Null);
+            if was == Power::Running
+                && let Err(resume) = session.qmp.execute_for("cont", Value::Null, Duration::from_secs(3))
+            {
+                self.set_power(Power::Paused);
+                return Err(e.context(format!("Suspend failed and QEMU could not resume the guest: {resume:#}")));
             }
+            self.set_power(was);
             return Err(e.context("The virtual machine could not be suspended"));
         }
-        session.expected_exit.store(true, Ordering::SeqCst);
-        let _ = session.qmp.execute_for("quit", Value::Null, Duration::from_secs(3));
-        self.wait_until_stopped(Duration::from_secs(30))
+        self.stop_session(&session).context("Memory was saved, but QEMU did not stop")
     }
 
     /// Writes the memory of a stopped VM to `file`. QEMU on Windows can only migrate to a socket, so this
@@ -1404,7 +1471,7 @@ impl Vm {
         let listener = Listener::bind(&sockets.state())?;
         let target = self.folder().join(file);
         let partial = self.folder().join(format!("{file}.partial"));
-        let (stop_tx, stop_rx) = channel::<u64>();
+        let (stop_tx, stop_rx) = channel::<Option<u64>>();
         let writer = {
             let partial = partial.clone();
             std::thread::spawn(move || -> Result<()> {
@@ -1412,52 +1479,95 @@ impl Vm {
                 stream.set_read_timeout(Some(Duration::from_millis(100)))?;
                 let mut out = io::BufWriter::with_capacity(1 << 20, File::create(&partial)?);
                 let mut buffer = vec![0u8; 256 << 10];
-                let (mut written, mut expected) = (0u64, None);
-                // QEMU leaves the socket open, so the end is known from the byte count it reports.
-                while expected != Some(written) {
+                let mut written = 0u64;
+                let mut expected = None;
+                let mut last_byte = Instant::now();
+                loop {
+                    if expected.is_none() {
+                        match stop_rx.try_recv() {
+                            Ok(Some(size)) => {
+                                expected = Some(size);
+                                last_byte = Instant::now();
+                            }
+                            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        }
+                    }
                     match io::Read::read(&mut stream, &mut buffer) {
                         Ok(0) => break,
                         Ok(n) => {
                             out.write_all(&buffer[..n])?;
                             written += n as u64;
+                            last_byte = Instant::now();
                         }
-                        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {}
+                        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                            // QEMU may leave the socket open. Drain any extra device data after the reported RAM size.
+                            if expected.is_some_and(|size| written >= size) {
+                                break;
+                            }
+                            if last_byte.elapsed() >= MEMORY_STALL {
+                                bail!("The virtual machine stopped sending memory data.");
+                            }
+                        }
                         Err(e) => return Err(e.into()),
                     }
-                    expected = expected.or(stop_rx.try_recv().ok());
-                    if expected.is_some_and(|e| written > e) {
-                        break;
-                    }
+                }
+                let size = match expected {
+                    Some(size) => size,
+                    None => match stop_rx.recv_timeout(MEMORY_STALL) {
+                        Ok(Some(size)) => size,
+                        Ok(None) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                        Err(RecvTimeoutError::Timeout) => bail!("QEMU did not report the final memory size."),
+                    },
+                };
+                if written < size {
+                    bail!("QEMU sent {written} bytes of memory, but reported {size}.");
                 }
                 out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
                 Ok(())
             })
         };
 
-        let run = || -> Result<u64> {
-            let caps = json!({ "max-bandwidth": 0 });
-            session.qmp.execute("migrate-set-parameters", caps)?;
+        let mut started = false;
+        let mut run = || -> Result<u64> {
+            let caps = json!({ "max-bandwidth": MEMORY_BANDWIDTH });
+            session.qmp.execute_for("migrate-set-parameters", caps, Duration::from_secs(3))?;
             let uri = format!("unix:{}", sockets.state().to_string_lossy().replace('\\', "/"));
-            session.qmp.execute("migrate", json!({ "uri": uri }))?;
+            started = true;
+            session.qmp.execute_for("migrate", json!({ "uri": uri }), Duration::from_secs(3))?;
+            let mut transfer = MemoryProgress::new(Instant::now());
             loop {
                 std::thread::sleep(Duration::from_millis(100));
-                let progress = session.qmp.execute("query-migrate", Value::Null)?;
-                let ram = |key: &str| progress["ram"][key].as_f64().unwrap_or(0.0);
+                let progress = session.qmp.execute_for("query-migrate", Value::Null, Duration::from_secs(3))?;
+                let ram = &progress["ram"];
+                let bytes = ram["transferred"].as_u64();
                 match progress["status"].as_str() {
-                    Some("completed") => return progress["ram"]["transferred"].as_u64().context("no transfer size"),
+                    Some("completed") => return bytes.context("no transfer size"),
                     Some("failed" | "cancelled") => {
                         bail!("{}", progress["error-desc"].as_str().unwrap_or("QEMU could not save the memory"))
                     }
-                    _ if ram("total") > 0.0 => {
-                        self.report_progress(((1.0 - ram("remaining") / ram("total")) * 100.0) as f32)
-                    }
                     _ => {}
+                }
+                if transfer.stalled(bytes, Instant::now()) {
+                    bail!("QEMU made no progress saving memory for {} seconds.", MEMORY_STALL.as_secs());
+                }
+                if writer.is_finished() {
+                    bail!("The memory file could not be written.");
+                }
+                let total = ram["total"].as_f64().unwrap_or(0.0);
+                if total > 0.0
+                    && let Some(remaining) = ram["remaining"].as_f64()
+                {
+                    self.report_progress(((1.0 - remaining / total) * 100.0) as f32);
                 }
             }
         };
         let outcome = run();
-        let _ = stop_tx.send(*outcome.as_ref().unwrap_or(&0));
-        let written = writer.join().map_err(|_| anyhow!("the memory writer failed"))?;
+        let _ = stop_tx.send(outcome.as_ref().ok().copied());
+        if started && outcome.is_err() {
+            let _ = session.qmp.execute_for("migrate_cancel", Value::Null, Duration::from_secs(3));
+        }
+        let written = writer.join().map_err(|_| anyhow!("the memory writer failed")).and_then(|result| result);
         let _ = std::fs::remove_file(sockets.state());
         let result = outcome.and(written).and_then(|_| Ok(std::fs::rename(&partial, &target)?));
         if result.is_err() {
@@ -2045,9 +2155,20 @@ mod tests {
         assert!(!guest_port_open(tree, "other"));
     }
 
+    #[test]
+    fn memory_migration_deadline_uses_real_progress() {
+        let started = Instant::now();
+        let mut migration = MemoryProgress::new(started);
+        let almost_stalled = MEMORY_STALL - Duration::from_secs(1);
+        assert!(!migration.stalled(None, started + almost_stalled));
+        assert!(!migration.stalled(Some(1024), started + almost_stalled));
+        assert!(!migration.stalled(Some(1024), started + MEMORY_STALL));
+        assert!(migration.stalled(Some(1024), started + almost_stalled + MEMORY_STALL));
+    }
+
     fn test_hibernation() -> Hibernation {
         let file = std::env::temp_dir().join(format!("emupilot-{}.hibernate", Uuid::new_v4()));
-        Hibernation::load(file)
+        Hibernation::load(file, ProcessIdentity { pid: 1, created: 1 })
     }
 
     #[test]
@@ -2055,7 +2176,7 @@ mod tests {
         let state = test_hibernation();
         state.begin().unwrap();
         state.resolve(false);
-        let reattached = Hibernation::load(state.intent.clone());
+        let reattached = Hibernation::load(state.intent.clone(), state.owner);
         assert!(reattached.begin().is_err());
         reattached.guest_shutdown("guest-shutdown");
         assert!(reattached.completed());
@@ -2072,7 +2193,7 @@ mod tests {
         let refused = test_hibernation();
         refused.begin().unwrap();
         refused.resolve(true);
-        let reattached = Hibernation::load(refused.intent.clone());
+        let reattached = Hibernation::load(refused.intent.clone(), refused.owner);
         reattached.guest_shutdown("guest-shutdown");
         assert!(!reattached.completed());
         assert!(reattached.begin().is_ok());
@@ -2131,8 +2252,10 @@ mod tests {
         session.hibernation.resolve(false);
         let marker = session.hibernation.intent.clone();
         assert!(marker.is_file());
-        let stale = vm.hibernation_file(session.process.pid, session.process.created().wrapping_add(1));
-        let unrelated = Hibernation::load(stale);
+        let unrelated = Hibernation::load(
+            marker.clone(),
+            ProcessIdentity { pid: session.process.pid, created: session.process.created().wrapping_add(1) },
+        );
         unrelated.guest_shutdown("guest-shutdown");
         assert!(!unrelated.completed());
 
@@ -2146,7 +2269,13 @@ mod tests {
         // A monitor that reattached late may miss the firmware's shutdown notification entirely.
         reopened.power_off().unwrap();
         assert!(!stopped.recv_timeout(Duration::from_secs(5)).unwrap(), "hibernation must skip power-off actions");
-        assert!(!marker.exists());
+        assert!(marker.is_file());
+        reopened.reattach();
+        reopened.reattach();
+        assert!(marker.is_file(), "opening a powered-off VM must preserve the hibernation disk");
+        reopened.power_on(false).unwrap();
+        assert!(!marker.exists(), "a successful new boot releases the disk");
+        reopened.power_off().unwrap();
         drop(resumed);
         drop(session);
         std::fs::remove_dir_all(&dir).unwrap();

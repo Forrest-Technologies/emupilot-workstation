@@ -252,6 +252,7 @@ fn PackedServer.close(move server: PackedServer) needs { std.sys.Fs, std.sys.Pro
     clear_server(dir)
 }
 
+@derive(Copy)
 enum DiskServerRole { Guest, Export, Merge }
 
 fn start_disk_server(source: PackedSource, role: DiskServerRole = .Guest) -> PackedServer

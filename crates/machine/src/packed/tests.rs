@@ -372,8 +372,12 @@ fn a_folder_is_served_until_it_is_dismissed() {
 
     let path = deep.join("a.brimg");
     write(&path, B, &[(0, noise(1))]);
-    server::ensure(&deep).unwrap();
-    server::ensure(&deep).unwrap();
+    std::thread::scope(|scope| {
+        let starts = (0..4).map(|_| scope.spawn(|| server::ensure(&deep))).collect::<Vec<_>>();
+        for start in starts {
+            start.join().unwrap().unwrap();
+        }
+    });
     assert!(std::fs::symlink_metadata(&socket).is_ok());
     let address = server::address(Image::open(&path).unwrap().id());
     assert_eq!(server::resolve(&deep, &address), Some(path));

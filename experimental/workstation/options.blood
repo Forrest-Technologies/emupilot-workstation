@@ -68,8 +68,9 @@ fn process_stops(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
             let path = state.machines[i].path.clone()
             state.status = "Working…"
             let qemu_dir = state.qemu_dir.clone()
+            let host = emupilot.host_accelerator()
             let issue = scope {
-                let job = fork { emupilot.after_power_off(path, previous, emupilot.Qemu { directory: qemu_dir.clone() }) }
+                let job = fork { emupilot.after_power_off(path, previous, host, emupilot.Qemu { directory: qemu_dir.clone() }) }
                 while !job.is_finished() {
                     if !next_frame(mut runner, mut state, small) { break }
                     step_machines(mut runner, mut state, mut sessions)

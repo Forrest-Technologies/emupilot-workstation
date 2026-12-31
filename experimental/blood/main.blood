@@ -252,7 +252,7 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
             let config = std.sys.Fs.read_text("saved.ftvm")?
             let problem = check_identity(config, fields[0])
             if !problem.is_empty() { std.sys.Stdio.write_out(problem)?; return }
-            std.sys.Stdio.write_out(after_power_off("saved.ftvm", config))?
+            std.sys.Stdio.write_out(after_power_off("saved.ftvm", config, host_accelerator()))?
             return
         }
         if fields[1] == "check-restore" {
@@ -270,7 +270,7 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
             "take" => .Take, "rename" => .Rename, "restore" => .Restore, "delete" => .Delete,
             _ => { fail std.Malformed { at: 0 } },
         }
-        std.sys.Stdio.write_out(snapshot_edit("saved.ftvm", fields[0], action, fields[2], fields[3]))?
+        std.sys.Stdio.write_out(snapshot_edit("saved.ftvm", fields[0], action, fields[2], fields[3], host_accelerator()))?
         return
     }
     if mode == "file-routes" {

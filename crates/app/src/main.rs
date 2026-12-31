@@ -152,8 +152,7 @@ fn main() {
     let app = App::start(data_dir.clone());
     app.shell.create(&app);
     let _ = unsafe { SetPropW(app.hwnd.get(), &mark, Some(HANDLE(std::ptr::without_provenance_mut(1)))) };
-    app.load_library();
-    app.agents.listen(agents::socket(&data_dir));
+    app.agents.listen(agents::socket(&data_dir), || app.load_library());
     if in_background {
         app.hide();
     } else {

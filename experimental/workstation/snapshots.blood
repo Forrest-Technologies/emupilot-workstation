@@ -143,8 +143,9 @@ fn step_snapshots(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut ses
             let path = s.machines[index].path.clone()
             let expected = s.machines[index].id.clone()
             let qemu_dir = s.qemu_dir.clone()
+            let host = emupilot.host_accelerator()
             s.status = scope {
-                let job = fork { emupilot.snapshot_edit(path, expected, action, id, name, emupilot.Qemu { directory: qemu_dir.clone() }) }
+                let job = fork { emupilot.snapshot_edit(path, expected, action, id, name, host, emupilot.Qemu { directory: qemu_dir.clone() }) }
                 while !job.is_finished() {
                     if !next_frame(mut runner, mut s, small) { break }
                     step_machines(mut runner, mut s, mut sessions)

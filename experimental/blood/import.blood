@@ -1,8 +1,27 @@
 namespace emupilot
 
-fn image_command(args: Vec<str>, qemu: Qemu = Qemu {}) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+fn qemu_image_command(args: Vec<str>, qemu: Qemu, folder: str = "") -> std.sys.Command {
     let cmd = std.sys.command(qemu.program("qemu-img"))
-    cmd.args = args.clone()
+    cmd.cwd = folder.clone()
+    if args[0] == "convert" {
+        cmd.args = ["convert", "-m", "2"]
+        for i in 1..args.len() { cmd.args.push(args[i].clone()) }
+    } else {
+        cmd.args = args.clone()
+    }
+    if std.os.macos() || std.os.linux() { return scheduled_guest(cmd) }
+    move cmd
+}
+
+test "Disk conversion command limits QEMU coroutines and preserves paths" {
+    let qemu = Qemu { directory: "/some QEMU" }
+    let cmd = qemu_image_command(["convert", "one disk.raw", "other disk.qcow2"], qemu, "/VM folder")
+    assert cmd.cwd == "/VM folder"
+    assert cmd.args == ["-n", "10", "/some QEMU/qemu-img", "convert", "-m", "2", "one disk.raw", "other disk.qcow2"]
+}
+
+fn image_command(args: Vec<str>, qemu: Qemu = Qemu {}) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = qemu_image_command(args, qemu)
     if args[0] != "convert" { cmd.timeout_ns = 20000000000 }
     let result = std.sys.Process.run(cmd)?
     result.stdout

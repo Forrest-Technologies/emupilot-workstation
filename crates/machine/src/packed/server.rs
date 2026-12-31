@@ -7,6 +7,7 @@
 //! The desktop app runs the server as a process of its own, because virtual machines go on when it is closed.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -62,9 +63,6 @@ pub fn ensure(folder: &Path) -> Result<()> {
     if Known::of(folder).is_empty() {
         return Ok(());
     }
-    // Two servers for one folder would take the socket away from each other.
-    static STARTING: Mutex<()> = Mutex::new(());
-    let _guard = STARTING.lock().unwrap();
     let started = match PROGRAM.get() {
         Some(program) => start_process(program, folder),
         None => start_thread(folder),
@@ -75,12 +73,42 @@ pub fn ensure(folder: &Path) -> Result<()> {
     )
 }
 
+// Probe, binding, and final unlink use the same per-folder lock across processes.
+fn lock_start(folder: &Path) -> Result<File> {
+    #[cfg(unix)]
+    let lock = File::open(folder)?;
+    #[cfg(windows)]
+    let lock = {
+        use sha2::{Digest, Sha256};
+
+        let folder = folder.canonicalize()?;
+        let key = Sha256::digest(folder.as_os_str().as_encoded_bytes());
+        let dir = std::env::temp_dir().join("emupilot-disk-servers");
+        std::fs::create_dir_all(&dir)?;
+        File::options().read(true).write(true).create(true).truncate(false).open(dir.join(format!("{key:x}")))?
+    };
+    lock.lock()?;
+    Ok(lock)
+}
+
 /// Whether a server is there and stays. One that is about to leave still takes connections, but says nothing.
-fn answers(socket: &Path) -> bool {
+fn answers(socket: &Path) -> io::Result<bool> {
+    if matches!(std::fs::symlink_metadata(socket), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return Ok(false);
+    }
     let mut greeting = [0; 8];
-    Stream::connect(socket).is_ok_and(|mut stream| {
-        stream.set_read_timeout(Some(Duration::from_secs(5))).is_ok() && stream.read_exact(&mut greeting).is_ok()
-    })
+    match Stream::connect(socket) {
+        Ok(mut stream) => {
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            match stream.read_exact(&mut greeting) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn start_process(program: &Path, folder: &Path) -> Result<()> {
@@ -112,13 +140,14 @@ fn start_process(program: &Path, folder: &Path) -> Result<()> {
 }
 
 fn start_thread(folder: &Path) -> Result<()> {
+    let _starting = lock_start(folder)?;
     let near = Near::new(folder)?;
-    if answers(&near.socket()) {
+    if answers(&near.socket())? {
         return Ok(());
     }
     let listener = Listener::bind(&near.socket())?;
     let folder = std::path::absolute(folder)?;
-    std::thread::Builder::new().name("disk-server".into()).spawn(move || serve(&listener, &folder, near))?;
+    std::thread::Builder::new().name("disk-server".into()).spawn(move || serve(listener, &folder, near))?;
     Ok(())
 }
 
@@ -126,10 +155,11 @@ fn start_thread(folder: &Path) -> Result<()> {
 pub fn run(folder: &Path) -> Result<()> {
     let folder = &std::path::absolute(folder)?;
     let start = || -> Result<Option<Listener>> {
+        let _starting = lock_start(folder)?;
         // The path of a socket is short, but it may be relative.
         std::env::set_current_dir(folder)?;
         let socket = Path::new(SOCKET);
-        let listener = if answers(socket) { None } else { Some(Listener::bind(socket)?) };
+        let listener = if answers(socket)? { None } else { Some(Listener::bind(socket)?) };
         // Windows cannot delete a folder that a process works in.
         let _ = std::env::set_current_dir(std::env::temp_dir());
         Ok(listener)
@@ -140,13 +170,14 @@ pub fn run(folder: &Path) -> Result<()> {
     writeln!(out, "{answer}")?;
     out.flush()?;
     if let Some(listener) = started? {
-        serve(&listener, folder, Near { folder: folder.clone(), link: false });
+        serve(listener, folder, Near { folder: folder.clone(), link: false });
     }
     Ok(())
 }
 
 /// Ends the server of `folder`, so that the folder can be deleted. Returns whether there was one.
 pub fn dismiss(folder: &Path) -> bool {
+    let Ok(_starting) = lock_start(folder) else { return false };
     std::fs::remove_file(folder.join(SOCKET)).is_ok()
 }
 
@@ -185,7 +216,7 @@ impl Drop for Near {
     }
 }
 
-fn serve(listener: &Listener, folder: &Path, near: Near) {
+fn serve(listener: Listener, folder: &Path, near: Near) {
     // `exists` would follow the socket, which Windows cannot do. Another server may have made a new one since.
     let made = || std::fs::symlink_metadata(near.socket()).and_then(|m| m.modified()).ok();
     let socket = made();
@@ -231,7 +262,12 @@ fn serve(listener: &Listener, folder: &Path, near: Near) {
             }
         }
     }
-    if made() == socket {
+    // Close before waiting for the startup lock so a new probe sees a stopped listener.
+    drop(listener);
+    if let Ok(_starting) = lock_start(folder)
+        && socket.is_some()
+        && made() == socket
+    {
         let _ = std::fs::remove_file(near.socket());
     }
 }

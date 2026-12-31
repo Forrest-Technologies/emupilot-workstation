@@ -397,11 +397,22 @@ pub fn convert_disk(path: str, expected: str, requested: DiskChoice, qemu: Qemu 
     let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
     let .Some(lock) = move guard else { return "The virtual machine is already powered on." }
     defer lock.release()
+    let current = snap_read(path) ?? { return "Cannot read the machine file." }
+    let problem = check_identity(current, expected)
+    if !problem.is_empty() { return problem }
+    let budget = match move try_disk_work() {
+        .Ok(lease) => move lease,
+        .Err(reason) => { return reason },
+    }
+    defer budget.release()
+    let reservation = match move reserve_offline(expected) {
+        .Ok(lease) => move lease,
+        .Err(reason) => { return reason },
+    }
+    defer reservation.release()
     let correction = reconcile_conversion(path, expected) ?? { return "Could not check the disk configuration." }
     if !correction.is_empty() { return correction }
     let config = snap_read(path) ?? { return "Cannot read the machine file." }
-    let problem = check_identity(config, expected)
-    if !problem.is_empty() { return problem }
     if !(problems(config) ?? "invalid").is_empty() { return "Check the machine settings before converting a disk." }
     let tree = snap_field(config, "snapshots", "{}") ?? { return "Cannot read snapshots." }
     let items = snap_items(tree, "items") ?? { return "Cannot read snapshots." }
@@ -540,6 +551,14 @@ priv fn wait_for_disk_store(dir: str, stop: std.sync.Atomic<bool>) -> Option<std
     .None
 }
 
+priv fn try_disk_work() -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs, std.os.Libc } {
+    let dir = lan_root()
+    if !private_lan_root(dir) { return .Err("Could not open the private host resource directory.") }
+    let slot = std.sys.Fs.try_lock_path("$dir/disk-store") ?? { return .Err("Could not reserve disk work.") }
+    let .Some(lock) = move slot else { return .Err("Another disk operation is in progress. Try again shortly.") }
+    .Ok(move lock)
+}
+
 pub fn store_changes(path: str, expected: str, qemu: Qemu = Qemu {}, stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder } {
     let dir = lan_root()
@@ -585,13 +604,15 @@ test "Disk storage shares one lock and a cancelled waiter leaves it reusable" {
         let dir = std.r#test.TempDir.with_prefix("emupilot-disk-budget")?
         defer dir.close_quiet()
         let stop = std.sync.Atomic.new(false)
-        let .Some(first) = wait_for_disk_store(dir.path(), stop)? else { assert false; return }
-        let busy = std.sys.Fs.try_lock_path(dir.join("disk-store")?)?
-        if move busy is .Some(unexpected) { unexpected.release(); assert false }
-        stop.store(true, .Release)
-        let cancelled = wait_for_disk_store(dir.path(), stop)?
-        if move cancelled is .Some(unexpected) { unexpected.release(); assert false }
-        first.release()
+        {
+            let .Some(first) = wait_for_disk_store(dir.path(), stop)? else { assert false; return }
+            defer first.release()
+            let busy = std.sys.Fs.try_lock_path(dir.join("disk-store")?)?
+            if move busy is .Some(unexpected) { unexpected.release(); assert false }
+            stop.store(true, .Release)
+            let cancelled = wait_for_disk_store(dir.path(), stop)?
+            if move cancelled is .Some(unexpected) { unexpected.release(); assert false }
+        }
         stop.store(false, .Release)
         let .Some(next) = wait_for_disk_store(dir.path(), stop)? else { assert false; return }
         next.release()
@@ -644,6 +665,11 @@ pub fn CompactRequest.run(request: CompactRequest) -> Result<str, str>
     let config = snap_read(path) ?? { return .Err("Cannot read the machine file.") }
     let issue = check_identity(config, request.expected)
     if !issue.is_empty() { return .Err(move issue) }
+    let budget = match move try_disk_work() {
+        .Ok(lease) => move lease,
+        .Err(reason) => { return .Err(move reason) },
+    }
+    defer budget.release()
     let reservation = match move reserve_offline(request.expected) {
         .Ok(lease) => move lease,
         .Err(reason) => { return .Err(move reason) },

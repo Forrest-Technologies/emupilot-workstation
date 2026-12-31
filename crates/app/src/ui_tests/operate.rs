@@ -426,7 +426,7 @@ fn ui_operate() {
     let f = std::mem::ManuallyDrop::new(Fixture::open("operate", folder.clone()));
     f.app.load_library();
     f.app.refresh();
-    f.app.agents.listen(crate::agents::socket(&folder.join("data")));
+    f.app.agents.listen(crate::agents::socket(&folder.join("data")), || {});
     let _ = std::fs::write(&input, "");
     let thread = unsafe { GetCurrentThreadId() };
     let desktop = f.desktop.0 as isize;

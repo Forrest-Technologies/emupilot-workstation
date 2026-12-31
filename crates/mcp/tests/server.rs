@@ -112,8 +112,7 @@ impl Agent {
     fn connect(server: &Arc<Server>) -> Self {
         let (theirs, output) = std::io::pipe().unwrap();
         let (input, answers) = std::io::pipe().unwrap();
-        let server = server.clone();
-        std::thread::spawn(move || transport::serve(&server, theirs, answers));
+        transport::spawn(server, theirs, answers, || {});
         Self { output, input: BufReader::new(input), last: 0, progress: Vec::new() }
     }
 
@@ -751,4 +750,40 @@ fn a_cloud_image_becomes_a_machine() {
     assert!(who.starts_with("root\n"), "{who}");
     let off = agent.data("set_power", json!({ "action": "shut_down", "wait_seconds": 90 }));
     assert_eq!(off["power"], "Powered off", "{off}");
+}
+
+#[test]
+fn six_clients_share_one_guest_and_release_their_workers() {
+    let Some(lab) = Lab::new("mcp-six") else { return };
+    let site = Site::new(lab.env.clone());
+    let vm = lab.create("linux-arm64", |c| c.accel = AccelChoice::Emulated);
+    site.vms.lock().unwrap().push(vm.clone());
+    let server = Server::new(site);
+    vm.power_on(false).unwrap();
+    let session = vm.session().unwrap();
+    for _ in 0..2 {
+        let mut clients: Vec<_> = (0..6).map(|_| Agent::connect(&server)).collect();
+        for agent in &mut clients {
+            agent.ask("initialize", json!({ "clientInfo": { "name": "Watcher" } }));
+            agent.send(
+                "tools/call",
+                json!({
+                    "name": "wait_for",
+                    "arguments": { "event": "screen_still", "timeout_seconds": 60, "screenshot": false }
+                }),
+            );
+        }
+        for mut agent in clients {
+            let answer = agent.answer(agent.last);
+            assert!(
+                answer["result"]["content"][0]["text"].as_str().is_some_and(|s| s.contains("happened")),
+                "{answer}"
+            );
+        }
+        lab::until("screen workers released", || !server.is_working());
+        assert!(Arc::ptr_eq(&session, &vm.session().unwrap()));
+    }
+    drop(session);
+    vm.power_off().unwrap();
+    assert!(vm.session().is_none());
 }

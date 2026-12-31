@@ -481,3 +481,43 @@ fn stream_capacity_is_reserved_before_spawn_and_reused_after_disconnect() {
         notice.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 }
+
+#[test]
+fn dropping_a_legacy_event_stream_cancels_only_its_own_request() {
+    let site = site();
+    let mut control = Line::to(&site);
+    let hello = json!({ "protocolVersion": "2025-06-18", "clientInfo": { "name": "Older" } });
+    let answer = control.ask("", &request("initialize", hello));
+    let session =
+        format!("Mcp-Session-Id: {}\r\nMCP-Protocol-Version: 2025-06-18\r\n", answer.header("Mcp-Session-Id").unwrap());
+    let headers = format!("Authorization: Bearer secret\r\nAccept: text/event-stream\r\n{session}");
+    let mut stream = Line::to(&site);
+    let slow = request(
+        "tools/call",
+        json!({
+            "name": "count", "arguments": { "to": 1000, "pause": 20 }, "_meta": { "progressToken": "first" }
+        }),
+    );
+    stream.write("POST", &headers, &slow.to_string());
+    let mut event = String::new();
+    while !event.contains("notifications/progress") {
+        assert!(stream.0.read_line(&mut event).unwrap() > 0);
+    }
+    let mut other = Line::to(&site);
+    let mut second = request("tools/call", json!({ "name": "count", "arguments": { "to": 1, "pause": 1200 } }));
+    second["id"] = 8.into();
+    other.write("POST", &headers, &second.to_string());
+    let start = Instant::now();
+    while site.heard.lock().unwrap().len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(stream);
+    assert_eq!(other.read().json()["result"]["content"][0]["text"], "Older says 1");
+    while site.server.is_working() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the disconnected request kept its worker");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(site.heard.lock().unwrap().iter().any(|s| s == "Older is done: Cancelled."));
+    assert!(control.ask(&session, &request("ping", json!({}))).json()["result"].is_object());
+}

@@ -158,24 +158,26 @@ pub(crate) struct Slot {
     path: PathBuf,
 }
 
-// Windows QEMU can outlive Workstation. An unlocked slot is still charged if
-// its PID and creation time both identify the original, still-running guest.
-fn surviving_guest(path: &Path) -> Result<Option<(u32, u64)>> {
-    if !path.try_exists()? {
-        return Ok(None);
+impl Slot {
+    fn release_exited(self) {
+        // A scan must never observe a missing record with a still-held lock.
+        // If cleanup fails, the next scan can verify the persisted identity.
+        if (cfg!(windows) || cfg!(test))
+            && let Some(dir) = self.path.parent()
+            && let Ok(gate) = lock_file(dir, "admission")
+            && gate.lock().is_ok()
+        {
+            let _ = fs::remove_file(&self.path);
+            drop(self);
+        }
     }
-    let mut raw = String::new();
-    File::open(path)?.take(128).read_to_string(&mut raw)?;
-    let fields: Vec<_> = raw.split(' ').collect();
-    if fields.len() != 5 {
-        return Ok(None);
-    }
-    let (pid, created) = (fields[3].parse()?, fields[4].parse()?);
+}
+
+fn still_running(pid: u32, created: u64) -> std::io::Result<bool> {
     #[cfg(windows)]
-    let alive = Process::still_running(pid, created).context("Cannot verify the owner of a VM reservation")?;
+    return Process::still_running(pid, created);
     #[cfg(unix)]
-    let alive = Process::reopen(pid, created).is_some();
-    Ok(alive.then_some((pid, created)))
+    Ok(Process::reopen(pid, created).is_some())
 }
 
 fn write_slot(path: &Path, id: Uuid, usage: Usage, identity: Option<(u32, u64)>) -> Result<()> {
@@ -194,6 +196,17 @@ fn claim(
     capacity: Option<&Capacity>,
     reconnect: Option<(u32, u64)>,
 ) -> Result<Slot> {
+    claim_with_probe(dir, id, usage, capacity, reconnect, still_running)
+}
+
+fn claim_with_probe(
+    dir: &Path,
+    id: Uuid,
+    usage: Usage,
+    capacity: Option<&Capacity>,
+    reconnect: Option<(u32, u64)>,
+    probe: fn(u32, u64) -> std::io::Result<bool>,
+) -> Result<Slot> {
     let gate = lock_file(dir, "admission")?;
     gate.lock()?;
     let mut free = None;
@@ -202,34 +215,53 @@ fn claim(
     for i in 0..64 {
         let name = format!("guest-{i}");
         let path = dir.join(&name);
-        if !path.try_exists()? && free.is_some() {
+        let exists = path.try_exists()?;
+        if !exists && free.is_some() {
             continue;
         }
         let slot = lock_file(dir, &name)?;
-        match slot.try_lock() {
-            Ok(()) => {
-                let survivor = if cfg!(windows) || cfg!(test) { surviving_guest(&path)? } else { None };
-                if survivor.is_none() {
-                    if free.is_none() {
-                        free = Some(Slot { _lock: slot, path });
-                    }
-                    continue;
-                }
-                if survivor == reconnect {
-                    return Ok(Slot { _lock: slot, path });
-                }
-            }
-            Err(TryLockError::WouldBlock) => {}
+        let unlocked = match slot.try_lock() {
+            Ok(()) => true,
+            Err(TryLockError::WouldBlock) => false,
             Err(TryLockError::Error(error)) => return Err(error.into()),
+        };
+        if unlocked && (!exists || !(cfg!(windows) || cfg!(test))) {
+            if free.is_none() {
+                free = Some(Slot { _lock: slot, path });
+            }
+            continue;
         }
         let meta = path.symlink_metadata()?;
         ensure!(meta.is_file() && meta.len() <= 128, "Invalid guest reservation.");
         let mut raw = String::new();
         File::open(&path)?.take(129).read_to_string(&mut raw)?;
-        let mut fields = raw.split(' ');
-        let cpus = fields.next().context("Missing processor reservation")?.parse()?;
-        let mib = fields.next().context("Missing memory reservation")?.parse()?;
-        let other = fields.next().context("Missing machine identity")?;
+        let fields: Vec<_> = raw.split(' ').collect();
+        ensure!(matches!(fields.len(), 3 | 5), "Invalid guest reservation.");
+        let cpus = fields[0].parse()?;
+        let mib = fields[1].parse()?;
+        let other = fields[2];
+        if unlocked {
+            // Windows guests can outlive Workstation. Query failures keep only
+            // this VM's charge and never authorize reattaching to the process.
+            let state = if fields.len() == 5 {
+                let identity = (fields[3].parse()?, fields[4].parse()?);
+                match probe(identity.0, identity.1) {
+                    Ok(true) if other == key && reconnect == Some(identity) => return Ok(Slot { _lock: slot, path }),
+                    result => result,
+                }
+            } else {
+                Ok(false)
+            };
+            if matches!(state, Ok(false)) {
+                if fields.len() == 5 {
+                    let _ = fs::remove_file(&path);
+                }
+                if free.is_none() {
+                    free = Some(Slot { _lock: slot, path });
+                }
+                continue;
+            }
+        }
         ensure!(other != key, "The virtual machine is already running or starting.");
         used.add(Usage { cpus, mib });
     }
@@ -270,18 +302,11 @@ pub(crate) struct Reservation<'a> {
 impl Pool {
     fn reserve(&self, dir: &Path, id: Uuid, usage: Usage, capacity: Capacity) -> Result<Reservation<'_>> {
         let mut entries = self.0.lock().unwrap();
-        entries.retain(|_, entry| {
-            entry.process.is_none_or(|(pid, created)| {
-                #[cfg(windows)]
-                {
-                    Process::still_running(pid, created).unwrap_or(true)
-                }
-                #[cfg(unix)]
-                {
-                    Process::reopen(pid, created).is_some()
-                }
-            })
-        });
+        for (_, entry) in entries.extract_if(|_, entry| {
+            entry.process.is_some_and(|(pid, created)| matches!(still_running(pid, created), Ok(false)))
+        }) {
+            entry.slot.release_exited();
+        }
         ensure!(!entries.contains_key(&id), "The virtual machine is already running or starting.");
         let slot = claim(dir, id, usage, Some(&capacity), None)?;
         entries.insert(id, Entry { slot, detached: None, usage, process: None });
@@ -367,12 +392,20 @@ impl Reservation<'static> {
     }
 
     pub(crate) fn exited(id: Uuid, process: &Process) {
+        HOST.exited(id, process);
+    }
+}
+
+impl Pool {
+    fn exited(&self, id: Uuid, process: &Process) {
         if process.is_alive() {
             return;
         }
-        let mut entries = HOST.0.lock().unwrap();
-        if entries.get(&id).is_some_and(|e| e.process == Some((process.pid, process.created()))) {
-            entries.remove(&id);
+        let mut entries = self.0.lock().unwrap();
+        if entries.get(&id).is_some_and(|e| e.process == Some((process.pid, process.created())))
+            && let Some(entry) = entries.remove(&id)
+        {
+            entry.slot.release_exited();
         }
     }
 }
@@ -558,6 +591,61 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn inaccessible_owner_retains_only_its_charge_and_cannot_be_reclaimed() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().simple().to_string());
+        fs::create_dir(&dir).unwrap();
+        let id = Uuid::new_v4();
+        let identity = Some((42, 100));
+        let guest = Usage { cpus: 2, mib: 2048 };
+        let path = dir.join("guest-0");
+        write_slot(&path, id, guest, identity).unwrap();
+        let denied = |_, _| Err(std::io::ErrorKind::PermissionDenied.into());
+        let check = |id, usage| claim_with_probe(&dir, id, usage, Some(&capacity()), None, denied);
+        assert!(check(id, guest).is_err());
+        assert!(claim_with_probe(&dir, id, Usage::default(), None, None, denied).is_err());
+        assert!(claim_with_probe(&dir, id, guest, None, identity, denied).is_err());
+        assert!(check(Uuid::new_v4(), Usage { cpus: 5, mib: 64 }).is_err());
+        assert!(check(Uuid::new_v4(), Usage { cpus: 1, mib: 2049 }).is_err());
+        let other = check(Uuid::new_v4(), Usage { cpus: 4, mib: 2048 }).unwrap();
+        assert_eq!(other.path, dir.join("guest-1"));
+        drop(other);
+        assert!(check(id, guest).is_err());
+        // Once a later scan disproves the identity, even a failed request
+        // clears the old record rather than leaving it for another PID reuse.
+        let oversized = Usage { cpus: 7, mib: 4096 };
+        assert!(claim_with_probe(&dir, id, oversized, Some(&capacity()), None, |_, _| Ok(false)).is_err());
+        assert!(!path.exists());
+        assert!(check(id, capacity().limit).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn confirmed_exit_clears_the_record_before_the_slot_is_reused() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().simple().to_string());
+        fs::create_dir(&dir).unwrap();
+        let id = Uuid::new_v4();
+        let pool = Pool::default();
+        let launch = pool.reserve(&dir, id, capacity().limit, capacity()).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = Process::from_child(child);
+        launch.commit(&process).unwrap();
+        assert!(process.wait(std::time::Duration::from_secs(10)));
+        let record = dir.join("guest-0");
+        assert!(record.exists());
+        pool.exited(id, &process);
+        assert!(!record.exists());
+        let next = pool.reserve(&dir, id, capacity().limit, capacity()).unwrap();
+        pool.exited(id, &process);
+        assert!(record.exists());
+        drop(next);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn surviving_process_stays_charged_until_reattach_or_exit() {
@@ -617,6 +705,9 @@ mod tests {
         let refused = pool.reserve(&dir, Uuid::new_v4(), guest, capacity()).is_err();
         process.kill();
         assert!(refused);
+        let oversized = Usage { cpus: guest.cpus + 1, ..guest };
+        assert!(pool.reserve(&dir, id, oversized, capacity()).is_err());
+        assert!(!dir.join("guest-0").exists());
         assert!(pool.reserve(&dir, id, guest, capacity()).is_ok());
         fs::remove_dir_all(&dir).unwrap();
     }

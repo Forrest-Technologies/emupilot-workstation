@@ -49,9 +49,9 @@ impl Permit {
             return true;
         }
         let extra = amount - self.amount;
-        let reserved = self.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            n.checked_add(extra).filter(|total| *total <= limit)
-        });
+        let reserved = self
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(extra).filter(|total| *total <= limit));
         if reserved.is_err() {
             return false;
         }
@@ -82,6 +82,12 @@ pub(crate) struct Request {
     gone: Arc<AtomicBool>,
     _work: Permit,
     _bytes: Permit,
+}
+
+impl Request {
+    pub(crate) fn cancel(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Drop for Request {

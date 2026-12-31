@@ -1,6 +1,6 @@
 # Local, read-only host snapshot. Never print command lines, paths or guest names.
 [CmdletBinding()]
-param([switch] $SelfTest, [switch] $VerifySixClients)
+param([switch] $SelfTest, [switch] $VerifySixClients, [string] $TestExecutable)
 $ErrorActionPreference = 'Stop'
 
 function Get-EmuPilotRole {
@@ -39,6 +39,7 @@ if ($SelfTest) {
 
 $filter = "Name LIKE 'emupilot%.exe' OR Name LIKE 'qemu-system-%.exe' OR Name = 'qemu-img.exe' OR Name LIKE 'vmmem%'"
 $rows = foreach ($process in Get-CimInstance -ClassName Win32_Process -Filter $filter) {
+    if ($TestExecutable -and $process.ExecutablePath -ne $TestExecutable) { continue }
     $role = Get-EmuPilotRole $process.Name $process.CommandLine
     if (!$role) { continue }
     [pscustomobject]@{

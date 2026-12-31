@@ -48,6 +48,25 @@ const MAX_SIZE: u64 = 32 << 40;
 
 /// Dedicated compression and private conversion threads can yield CPU and I/O to live guests.
 fn background_thread() {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn nice(increment: std::ffi::c_int) -> std::ffi::c_int;
+        }
+
+        // SAFETY: Linux applies a nice increment to the calling thread; it takes no pointers.
+        unsafe { nice(10) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative_priority: std::ffi::c_int) -> std::ffi::c_int;
+        }
+
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        // SAFETY: This changes only the calling thread; utility uses a relative priority of zero.
+        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+    }
     #[cfg(windows)]
     {
         use std::ffi::c_void;

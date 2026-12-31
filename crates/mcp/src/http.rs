@@ -613,10 +613,8 @@ impl House {
                 }
             }
             if result.is_err() {
-                // An agent that hangs up does not want it any more. Before 2026-07-28 it had to say so.
-                if is_current {
-                    self.server.close(link);
-                }
+                // Other requests may still be using this session.
+                request.cancel();
                 return result;
             }
         };

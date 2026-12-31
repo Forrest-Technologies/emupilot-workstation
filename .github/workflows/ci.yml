@@ -73,6 +73,8 @@ jobs:
       - run: python .github/check-cargo.py +stable build --locked -p emupilot-workstation
       - name: Exercise six simultaneous MCP relays and check disconnects
         run: python -B -W error .github/check-mcp-clients.py target/debug/emupilot-workstation.exe
+      - name: Watch a single QEMU guest from six concurrent clients twice
+        run: python .github/check-cargo.py +stable test --locked -p emupilot-mcp --test server six_clients_share_one_guest_and_release_their_workers -- --exact
       - name: Exercise suspend, reconnect and resource cleanup with QEMU
         run: python .github/check-cargo.py +stable test --locked -p emupilot-core --test engine --test resources -- --test-threads=1
       - name: Work with compressed disks

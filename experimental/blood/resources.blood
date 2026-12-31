@@ -126,7 +126,7 @@ test "nested cgroup memory uses both scope and ancestor limits" {
 // including those left by a crash. The gate serializes scanning and publishing.
 // Rust shares this protocol. try_lock_path locks .guest-N.lock, so replacing
 // the "vcpus MiB uuid" data atomically does not release the slot.
-fn reserve_guest(guest: GuestUsage, id: str) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+fn reserve_guest(guest: GuestUsage, id: str) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
     let dir = lan_root()
     if !private_lan_root(dir) { return .Err("Could not open the private host resource directory.") }
     let total = host_memory_mib()
@@ -135,15 +135,26 @@ fn reserve_guest(guest: GuestUsage, id: str) -> Result<std.sys.Fs.Lock, str> nee
     reserve_slot(dir, limit, .Some(memory_headroom(total, free)), guest, id)
 }
 
-fn reserve_offline(id: str) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs, std.os.Libc } {
+fn reserve_offline(id: str) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
     let dir = lan_root()
     if !private_lan_root(dir) { return .Err("Could not open the private host resource directory.") }
     reserve_slot(dir, GuestUsage {}, .None, GuestUsage {}, id, false)
 }
 
+// A second launcher can arrive during the short scan and atomic publication.
+priv fn admission_gate(dir: str) -> Option<std.sys.Fs.Lock>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for attempt in 0..101 {
+        let guard = std.sys.Fs.try_lock_path("$dir/admission")?
+        if move guard is .Some(lock) { return .Some(move lock) }
+        if attempt < 100 { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    .None
+}
+
 priv fn reserve_slot(dir: str, limit: GuestUsage, available: Option<u64>, guest: GuestUsage, id: str, admit: bool = true) -> Result<std.sys.Fs.Lock, str>
-    needs { std.sys.Fs } {
-    let guard = std.sys.Fs.try_lock_path("$dir/admission") ?? { return .Err("Could not lock host resources.") }
+    needs { std.sys.Fs, std.sys.Clock } {
+    let guard = admission_gate(dir) ?? { return .Err("Could not lock host resources.") }
     let .Some(gate) = move guard else { return .Err("Another VM is starting. Try again shortly.") }
     defer gate.release()
     let used = GuestUsage {}
@@ -163,7 +174,7 @@ priv fn reserve_slot(dir: str, limit: GuestUsage, available: Option<u64>, guest:
         }
         let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 96) ?? { return .Err("Could not read a guest reservation.") }
         let fields = std.text.from_utf8_lossy(raw.view_of()).split(" ")
-        if fields.len() != 3 { return .Err("Invalid guest reservation.") }
+        if fields.len() != 3 && fields.len() != 5 { return .Err("Invalid guest reservation.") }
         if fields[2] == id { return .Err("The virtual machine is already running or starting.") }
         used.cpus = used.cpus.saturating_add(std.text.parse_u64(fields[0]) ?? { return .Err("Invalid processor reservation.") })
         used.mib = used.mib.saturating_add(std.text.parse_u64(fields[1]) ?? { return .Err("Invalid memory reservation.") })
@@ -205,7 +216,7 @@ test "shared admission counts devices, vCPUs and TCG cache without changing the 
 }
 
 test "a resource slot remains charged while held and is reusable after failure or exit" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
         let limit = GuestUsage { cpus: 4, mib: 4096 }
         let first = reserve_slot(".", limit, .None, limit, "first")
         let .Ok(lock) = move first else { fail std.Malformed { at: 1 } }

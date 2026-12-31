@@ -22,7 +22,7 @@ use crate::packed::{self, Image};
 /// Once this much of a compressed disk is left over from earlier contents, and it is a quarter of the file, the
 /// file is written anew.
 const TIDY: u64 = 64 << 20;
-const PACKED_CONVERSION_CONCURRENCY: &str = "2";
+const CONVERSION_CONCURRENCY: &str = "2";
 
 /// Images that may build on each other. This also ends a circle.
 const DEEPEST: usize = 100;
@@ -253,6 +253,14 @@ pub struct Images<'a> {
 impl Images<'_> {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(self.qemu.img());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let nice = Path::new("/usr/bin/nice");
+            if nice.is_file() {
+                command = Command::new(nice);
+                command.args(["-n", "10"]).arg(self.qemu.img());
+            }
+        }
         #[cfg(target_os = "android")]
         crate::host::packaged(&mut command);
         #[cfg(windows)]
@@ -261,7 +269,11 @@ impl Images<'_> {
             let flags = crate::host::CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
             std::os::windows::process::CommandExt::creation_flags(&mut command, flags);
         }
-        command.args(args).current_dir(self.folder).stdin(Stdio::null());
+        match args.split_first() {
+            Some((&"convert", rest)) => command.args(["convert", "-m", CONVERSION_CONCURRENCY]).args(rest),
+            _ => command.args(args),
+        };
+        command.current_dir(self.folder).stdin(Stdio::null());
         command
     }
 
@@ -692,8 +704,7 @@ impl Images<'_> {
         let export = Private::new(sink.clone())?;
         let to = export.address();
         // The target starts out empty. QEMU writes in order, which the sink relies on.
-        let mut args =
-            vec!["convert", "-p", "-n", "--target-is-zero", "-m", PACKED_CONVERSION_CONCURRENCY, "-O", "raw"];
+        let mut args = vec!["convert", "-p", "-n", "--target-is-zero", "-O", "raw"];
         args.extend(from);
         args.push(&to);
         let copied = self.run_image(&args, progress, cancelled).map_err(|e| match sink.problem() {

@@ -88,13 +88,16 @@ impl Agents {
     }
 
     /// Waits for agents from now on.
-    pub fn listen(self: &Arc<Self>, socket: PathBuf) {
+    pub fn listen(self: &Arc<Self>, socket: PathBuf, load: impl FnOnce()) {
+        // Queue early connections in the socket backlog, but do not serve a
+        // partial library while existing guests are being reattached.
+        let _ = std::fs::create_dir_all(socket.parent().unwrap_or(Path::new(".")));
+        let listener = Listener::bind(&socket);
+        load();
+        let Ok(listener) = listener else { return };
         let server = Server::new(self.clone());
         *self.server.lock().unwrap() = Arc::downgrade(&server);
         std::thread::spawn(move || {
-            let _ = std::fs::create_dir_all(socket.parent().unwrap_or(Path::new(".")));
-            // Nothing else depends on this, so agents are the only ones who notice when it does not work.
-            let Ok(listener) = Listener::bind(&socket) else { return };
             loop {
                 let Ok(stream) = listener.wait() else {
                     std::thread::sleep(Duration::from_secs(1));
@@ -424,7 +427,13 @@ pub fn serve_standard_streams(data_dir: &Path) -> io::Result<()> {
                     .truncate(false)
                     .write(true)
                     .open(data_dir.join("mcp-start.lock"))?;
-                wait_for(&socket, &gate, || launch::in_background().map(drop))?
+                wait_for(&socket, &gate, || {
+                    use std::os::windows::io::AsRawHandle;
+                    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+                    use windows::Win32::System::Threading::WaitForSingleObject;
+                    let child = launch::in_background()?;
+                    Ok(move || unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 0) == WAIT_OBJECT_0 })
+                })?
             }
         };
         Ok(Connection { from: Box::new(stream.clone()), to: Box::new(stream) })
@@ -432,22 +441,33 @@ pub fn serve_standard_streams(data_dir: &Path) -> io::Result<()> {
     relay(connect, io::stdin().lock(), io::stdout())
 }
 
-fn wait_for(socket: &Path, gate: &std::fs::File, launch_owner: impl Fn() -> io::Result<()>) -> io::Result<Stream> {
+fn wait_for<F: Fn() -> bool>(
+    socket: &Path,
+    gate: &std::fs::File,
+    launch_owner: impl Fn() -> io::Result<F>,
+) -> io::Result<Stream> {
     let start = Instant::now();
-    let mut launched = false;
+    let mut owner_exited: Option<F> = None;
+    let mut attempted = false;
     loop {
         match Stream::connect(socket) {
             Ok(stream) => return Ok(stream),
             Err(e) if start.elapsed() > Duration::from_secs(30) => return Err(e),
             Err(_) => {
-                if !launched {
+                if owner_exited.as_ref().is_some_and(|exited| exited()) {
+                    // The desktop may have handed off to a different owner.
+                    // Release this gate so a later client can recover a failed launch.
+                    gate.unlock()?;
+                    owner_exited = None;
+                }
+                if !attempted {
                     match gate.try_lock() {
                         Ok(()) => {
                             if let Ok(stream) = Stream::connect(socket) {
                                 return Ok(stream);
                             }
-                            launch_owner()?;
-                            launched = true;
+                            owner_exited = Some(launch_owner()?);
+                            attempted = true;
                         }
                         Err(std::fs::TryLockError::WouldBlock) => {}
                         Err(std::fs::TryLockError::Error(e)) => return Err(e),
@@ -480,7 +500,7 @@ mod tests {
                     let _connection = wait_for(&path, &file, || {
                         std::thread::sleep(Duration::from_millis(150));
                         assert!(listener.set(Listener::bind(&path)?).is_ok());
-                        Ok(())
+                        Ok(|| false)
                     })
                     .unwrap();
                 });
