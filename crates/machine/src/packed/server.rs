@@ -79,21 +79,47 @@ fn lock_start(folder: &Path) -> Result<File> {
     let lock = File::open(folder)?;
     #[cfg(windows)]
     let lock = {
+        use std::fmt::Write as _;
+
         use sha2::{Digest, Sha256};
 
         let folder = folder.canonicalize()?;
-        let key = Sha256::digest(folder.as_os_str().as_encoded_bytes());
+        let mut key = String::with_capacity(64);
+        for byte in Sha256::digest(folder.as_os_str().as_encoded_bytes()) {
+            write!(&mut key, "{byte:02x}").expect("formatting a disk server lock name");
+        }
         let dir = std::env::temp_dir().join("emupilot-disk-servers");
         std::fs::create_dir_all(&dir)?;
-        File::options().read(true).write(true).create(true).truncate(false).open(dir.join(format!("{key:x}")))?
+        File::options().read(true).write(true).create(true).truncate(false).open(dir.join(key))?
     };
     lock.lock()?;
     Ok(lock)
 }
 
-/// Whether a server is there and stays. One that is about to leave still takes connections, but says nothing.
+fn socket_exists(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the disk server path is a link"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+
+                if !meta.file_type().is_socket() {
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the disk server path is not a socket"));
+                }
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a server is listening and has sent its greeting.
 fn answers(socket: &Path) -> io::Result<bool> {
-    if matches!(std::fs::symlink_metadata(socket), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+    if !socket_exists(socket)? {
         return Ok(false);
     }
     let mut greeting = [0; 8];
@@ -102,7 +128,9 @@ fn answers(socket: &Path) -> io::Result<bool> {
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             match stream.read_exact(&mut greeting) {
                 Ok(()) => Ok(true),
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+                Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
+                    Ok(false)
+                }
                 Err(e) => Err(e),
             }
         }
@@ -159,10 +187,11 @@ pub fn run(folder: &Path) -> Result<()> {
         // The path of a socket is short, but it may be relative.
         std::env::set_current_dir(folder)?;
         let socket = Path::new(SOCKET);
-        let listener = if answers(socket)? { None } else { Some(Listener::bind(socket)?) };
+        let listener =
+            answers(socket).and_then(|running| if running { Ok(None) } else { Listener::bind(socket).map(Some) });
         // Windows cannot delete a folder that a process works in.
         let _ = std::env::set_current_dir(std::env::temp_dir());
-        Ok(listener)
+        listener.context("opening the disk server socket")
     };
     let started = start();
     let answer = started.as_ref().map_or_else(|e| format!("{e:#}").replace(['\r', '\n'], " "), |_| READY.to_owned());
@@ -178,7 +207,8 @@ pub fn run(folder: &Path) -> Result<()> {
 /// Ends the server of `folder`, so that the folder can be deleted. Returns whether there was one.
 pub fn dismiss(folder: &Path) -> bool {
     let Ok(_starting) = lock_start(folder) else { return false };
-    std::fs::remove_file(folder.join(SOCKET)).is_ok()
+    let socket = folder.join(SOCKET);
+    socket_exists(&socket).is_ok_and(|exists| exists) && std::fs::remove_file(socket).is_ok()
 }
 
 /// A path to a folder that is short enough for a socket.
@@ -267,6 +297,7 @@ fn serve(listener: Listener, folder: &Path, near: Near) {
     if let Ok(_starting) = lock_start(folder)
         && socket.is_some()
         && made() == socket
+        && socket_exists(&near.socket()).is_ok_and(|exists| exists)
     {
         let _ = std::fs::remove_file(near.socket());
     }

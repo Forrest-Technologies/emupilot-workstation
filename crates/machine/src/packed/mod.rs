@@ -51,11 +51,12 @@ fn background_thread() {
     #[cfg(target_os = "linux")]
     {
         unsafe extern "C" {
-            fn nice(increment: std::ffi::c_int) -> std::ffi::c_int;
+            fn setpriority(which: std::ffi::c_int, who: u32, priority: std::ffi::c_int) -> std::ffi::c_int;
         }
 
-        // SAFETY: Linux applies a nice increment to the calling thread; it takes no pointers.
-        unsafe { nice(10) };
+        const PRIO_PROCESS: std::ffi::c_int = 0;
+        // SAFETY: On Linux, zero selects the calling thread. The arguments are scalar values.
+        unsafe { setpriority(PRIO_PROCESS, 0, 10) };
     }
     #[cfg(target_os = "macos")]
     {

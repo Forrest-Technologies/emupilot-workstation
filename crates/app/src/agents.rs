@@ -448,7 +448,7 @@ fn wait_for<F: Fn() -> bool>(
 ) -> io::Result<Stream> {
     let start = Instant::now();
     let mut owner_exited: Option<F> = None;
-    let mut attempted = false;
+    let mut handoff = None;
     loop {
         match Stream::connect(socket) {
             Ok(stream) => return Ok(stream),
@@ -459,15 +459,18 @@ fn wait_for<F: Fn() -> bool>(
                     // Release this gate so a later client can recover a failed launch.
                     gate.unlock()?;
                     owner_exited = None;
+                    handoff = Some(Instant::now());
                 }
-                if !attempted {
+                if handoff.is_some_and(|at| at.elapsed() >= Duration::from_secs(3)) {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Workstation exited during startup"));
+                }
+                if handoff.is_none() && owner_exited.is_none() {
                     match gate.try_lock() {
                         Ok(()) => {
                             if let Ok(stream) = Stream::connect(socket) {
                                 return Ok(stream);
                             }
                             owner_exited = Some(launch_owner()?);
-                            attempted = true;
                         }
                         Err(std::fs::TryLockError::WouldBlock) => {}
                         Err(std::fs::TryLockError::Error(e)) => return Err(e),

@@ -1287,22 +1287,32 @@ fn ui_suspend_and_resume() {
 }
 
 #[test]
-#[ignore = "opens a dialog and boots an accelerated ARM64 VM"]
+#[ignore = "opens a dialog and boots a disposable VM"]
 fn ui_blocked_suspend_offers_pause_and_cancel() {
     use emupilot_core::vm::Power;
-    if Arch::HOST != Arch::Aarch64 || !emupilot_core::host::Host::probe().whpx {
-        eprintln!("skipped: needs WHPX on ARM64");
-        return;
-    }
+    let native = Arch::HOST == Arch::Aarch64 && emupilot_core::host::Host::probe().whpx;
     let f = Fixture::start("blocked-suspend");
     let vm = f.add_vm("alpine-arm64", "Suspend test");
-    vm.edit(true, |c| c.drives[0].media = Media::None).unwrap();
+    vm.edit(true, |c| {
+        c.drives[0].media = Media::None;
+        c.cpu.cores = 1;
+        c.memory_mib = 512;
+        c.sound = false;
+        if !native {
+            c.accel = emupilot_core::model::AccelChoice::Emulated;
+        }
+    })
+    .unwrap();
     vm.power_on(false).unwrap();
-    assert!(vm.status().state_blocker.as_deref().is_some_and(|reason| reason.contains("WHPX")));
     let toolbar_menu = crate::menus::power(&f.app, Some(&vm));
-    assert!(toolbar_menu.iter().any(|entry| matches!(entry, crate::menus::Entry::Item {
-        cmd: Cmd::Suspend, enabled: true, text, ..
-    } if text.contains("Suspend Guest..."))));
+    if native {
+        assert!(vm.status().state_blocker.as_deref().is_some_and(|reason| reason.contains("WHPX")));
+        assert!(toolbar_menu.iter().any(|entry| matches!(entry, crate::menus::Entry::Item {
+            cmd: Cmd::Suspend, enabled: true, text, ..
+        } if text.contains("Suspend Guest..."))));
+    } else {
+        eprintln!("Testing dialog choices with a simulated WHPX reason and a real emulated guest.");
+    }
     assert!(toolbar_menu.iter().any(|entry| matches!(entry, crate::menus::Entry::Item {
         cmd: Cmd::RestartGuest, enabled: false, text, ..
     } if text.contains("install") || text.contains("Install"))));
@@ -1322,7 +1332,13 @@ fn ui_blocked_suspend_offers_pause_and_cancel() {
                 assert_eq!(driver.text(window, 101), "Cancel");
                 driver.click(window, button);
             },
-            move |app| app.run(Cmd::Suspend, Some(shown)),
+            move |app| {
+                if native {
+                    app.run(Cmd::Suspend, Some(shown));
+                } else {
+                    app.blocked_suspend(&shown, "WHPX");
+                }
+            },
         );
         f.wait("blocked suspend choice", 10, &|| vm.power() == expect);
     }

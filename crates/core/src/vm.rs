@@ -271,8 +271,9 @@ impl Hibernation {
             return;
         }
         let mut requested = self.requested.lock().unwrap();
-        if Self::recorded_owner(&self.intent)
-            .is_ok_and(|owner| owner != Some(self.owner) || std::fs::remove_file(&self.intent).is_ok())
+        if !self.completed()
+            && Self::recorded_owner(&self.intent)
+                .is_ok_and(|owner| owner != Some(self.owner) || std::fs::remove_file(&self.intent).is_ok())
         {
             *requested = false;
         }
@@ -288,8 +289,11 @@ impl Hibernation {
 
     fn guest_shutdown(&self, reason: &str) {
         // Some firmware reports the S4 power-down as a plain guest shutdown.
-        if reason == "guest-shutdown" && *self.requested.lock().unwrap() {
-            self.completed.store(true, Ordering::SeqCst);
+        if reason == "guest-shutdown" {
+            let requested = self.requested.lock().unwrap();
+            if *requested {
+                self.completed.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -1415,7 +1419,7 @@ impl Vm {
         };
         // Windows may return only after waking. A completed guest power-down is the success signal.
         let answer = pending.wait(Duration::from_secs(180));
-        session.hibernation.resolve(answer.is_ok());
+        session.hibernation.resolve(matches!(&answer, Ok(Err(_))));
         if !session.hibernation.completed() && session.process.wait(Duration::from_millis(250)) {
             self.wait_until_stopped(Duration::from_secs(30))?;
         }
@@ -1564,8 +1568,12 @@ impl Vm {
         };
         let outcome = run();
         let _ = stop_tx.send(outcome.as_ref().ok().copied());
-        if started && outcome.is_err() {
-            let _ = session.qmp.execute_for("migrate_cancel", Value::Null, Duration::from_secs(3));
+        if outcome.is_err() {
+            // If QEMU failed before it connected, wake the writer out of accept.
+            let _ = Stream::connect(&sockets.state());
+            if started {
+                let _ = session.qmp.execute_for("migrate_cancel", Value::Null, Duration::from_secs(3));
+            }
         }
         let written = writer.join().map_err(|_| anyhow!("the memory writer failed")).and_then(|result| result);
         let _ = std::fs::remove_file(sockets.state());
@@ -2142,6 +2150,17 @@ pub(crate) fn limited(text: &str, max: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
+fn memory_engine(accel: Accel) -> Option<String> {
+    match accel {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Accel::Kvm => Some("kvm".into()),
+        #[cfg(target_os = "macos")]
+        Accel::Hvf => Some("hvf".into()),
+        Accel::Tcg => Some("tcg".into()),
+        Accel::Whpx => Some("whpx".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2181,7 +2200,10 @@ mod tests {
         reattached.guest_shutdown("guest-shutdown");
         assert!(reattached.completed());
         reattached.resolve(true);
-        assert!(!reattached.intent.exists());
+        assert!(reattached.intent.exists());
+        let next_boot = Hibernation::load(reattached.intent.clone(), ProcessIdentity { pid: 2, created: 2 });
+        next_boot.booted();
+        assert!(!next_boot.intent.exists());
     }
 
     #[test]
@@ -2359,16 +2381,5 @@ mod tests {
                    /opt/homebrew/bin/qemu-img: warning: slow\n\
                    note: other: not qemu\n";
         assert_eq!(errors_in_log(log).as_deref(), Some("-machine q35: unsupported machine type"));
-    }
-}
-
-fn memory_engine(accel: Accel) -> Option<String> {
-    match accel {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        Accel::Kvm => Some("kvm".into()),
-        #[cfg(target_os = "macos")]
-        Accel::Hvf => Some("hvf".into()),
-        Accel::Tcg => Some("tcg".into()),
-        Accel::Whpx => Some("whpx".into()),
     }
 }

@@ -372,6 +372,14 @@ fn a_folder_is_served_until_it_is_dismissed() {
 
     let path = deep.join("a.brimg");
     write(&path, B, &[(0, noise(1))]);
+    #[cfg(unix)]
+    {
+        std::fs::write(&socket, b"keep this file").unwrap();
+        assert!(server::ensure(&deep).is_err());
+        assert!(!server::dismiss(&deep));
+        assert_eq!(std::fs::read(&socket).unwrap(), b"keep this file");
+        std::fs::remove_file(&socket).unwrap();
+    }
     std::thread::scope(|scope| {
         let starts = (0..4).map(|_| scope.spawn(|| server::ensure(&deep))).collect::<Vec<_>>();
         for start in starts {

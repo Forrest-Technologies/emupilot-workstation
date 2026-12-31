@@ -1006,7 +1006,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn cancellation_reaps_a_conversion_without_progress() {
         use std::time::Instant;
 

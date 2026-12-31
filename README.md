@@ -103,6 +103,10 @@ A disk-only snapshot does not save running programs. Resume a hardware memory im
 
 Starting a VM reserves capacity for its virtual CPUs, configured RAM, device overhead and caches. A paused VM still holds its reservation. If a start is refused, stop another machine, close other applications or reduce the requested resources while the machine is off. The launch check leaves the saved configuration unchanged.
 
+Desktop guests run at reduced CPU priority. Several VMs can share processors. The launch check reserves at least one eighth of physical memory for other work and checks available Windows commit capacity. It counts the full promise to each guest even when some pages are already resident, so a later start can be refused conservatively. This check runs at startup and cannot prevent memory pressure from applications opened later.
+
+Each MCP client uses a small relay process. The workstation limits active requests across clients and serializes heavy disk rewrites. A busy response means the caller can retry after other work finishes.
+
 See [the platform and verification matrix](docs/feature-parity.md) for current gaps and host responsiveness checks.
 
 ## Snapshots

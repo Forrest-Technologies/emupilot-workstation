@@ -1001,6 +1001,11 @@ impl App {
             self.task(vm, "The virtual machine could not be suspended", |vm| vm.suspend());
             return;
         };
+        self.blocked_suspend(vm, blocker);
+    }
+
+    pub(crate) fn blocked_suspend(&self, vm: &Arc<Vm>, blocker: &str) {
+        let status = vm.status();
         let paused = status.power == Power::Paused;
         let alternative =
             hibernate_blocker(&status.guest).or_else(|| paused.then_some("Resume the guest before hibernating it."));
