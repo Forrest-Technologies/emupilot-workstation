@@ -1,19 +1,5 @@
 namespace emupilot
 
-/// A disjoint union of inclusive u64 ranges can cover exactly 2^64 bytes.
-@derive(Copy) struct MapCount {
-    bytes: u64 = 0,
-    full: bool = false,
-}
-
-priv fn add_span(mut total: MapCount, start: u64, last: u64) {
-    let distance = last - start
-    if distance == std.u64.MAX - total.bytes {
-        total.full = true
-        total.bytes = 0
-    } else { total.bytes += distance + 1 }
-}
-
 priv fn less_shared(total: MapCount, common: MapCount) -> MapCount {
     if common.full { return MapCount {} }
     if common.bytes == 0 { return total }
@@ -23,58 +9,6 @@ priv fn less_shared(total: MapCount, common: MapCount) -> MapCount {
 
 priv fn decimal_count(count: MapCount) -> str {
     if count.full { "18446744073709551616" } else { "${count.bytes}" }
-}
-
-fn mapped_size(count: MapCount) -> str {
-    if count.full { return "16 EiB" }
-    let bytes = count.bytes
-    let shift = 60u64
-    for unit in ["EiB", "PiB", "TiB", "GiB", "MiB", "KiB"] {
-        let step = 1u64 << shift
-        if bytes >= step && bytes % step == 0 { return "${bytes / step} $unit" }
-        shift -= 10
-    }
-    "$bytes B"
-}
-
-@derive(Copy) struct AddressSpan { start: u64, last: u64 }
-
-struct MapFootprint {
-    mapped: MapCount = MapCount {},
-    largest: MapCount = MapCount {},
-    spans: Vec<AddressSpan> = Vec.new<AddressSpan>(),
-    gaps: u64 = 0,
-    partial: bool = false,
-    overlap: bool = false,
-}
-
-fn map_footprint(raw: [AddressSpan], partial: bool) -> MapFootprint {
-    let ordered = Vec.new<AddressSpan>()
-    for part in raw {
-        if part.start <= part.last { ordered.push(part) }
-    }
-    ordered.sort_by_key { part => part.start }
-    let map = MapFootprint { partial }
-    for part in ordered {
-        let n = map.spans.len()
-        if n > 0 {
-            let end = map.spans[n - 1].last
-            if part.start <= end || part.start == end + 1 {
-                if part.start <= end { map.overlap = true }
-                map.spans[n - 1].last = std.num.max(end, part.last)
-                continue
-            }
-            map.gaps += part.start - end - 1
-        }
-        map.spans.push(part)
-    }
-    for part in map.spans {
-        add_span(mut map.mapped, part.start, part.last)
-        let size = MapCount {}
-        add_span(mut size, part.start, part.last)
-        if size.full || size.bytes > map.largest.bytes { map.largest = size }
-    }
-    map
 }
 
 struct MapBaseline {

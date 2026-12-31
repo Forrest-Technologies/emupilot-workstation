@@ -58,7 +58,7 @@ PORTS = {
 
 def port_units(port):
     shared = {
-        "memory_map.blood": ["footprint.blood"],
+        "footprint.blood": ["memory_map.blood"],
         "runtime.blood": ["host_env.blood", "resources.blood", "launch.blood", "snapshot.blood"],
         "writer.blood": ["export.blood", "snapshot.blood", "packed.blood", "nbd.blood"],
         "resources.blood": ["host_env.blood", "runtime.blood", "launch.blood", "lan.blood"],
