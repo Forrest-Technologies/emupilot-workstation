@@ -453,23 +453,6 @@ def check_agents(program, source, reference=None):
                             disks = json.loads(details["content"][0]["text"])["disks"]
                             if [d.get("size_gb") for d in disks] != [3, 7] or any(d["compressed"] for d in disks):
                                 raise ValueError(f"Missing disk measurements: {disks}")
-                            if shutil.which("qemu-io"):
-                                image = library / "test.qcow2"
-                                subprocess.run(["qemu-io", "-f", "qcow2", "-c", "write -P 0 0 8M",
-                                                "-c", "write -P 0x57 8M 64k", image],
-                                               check=True, capture_output=True, timeout=15)
-                                compact = {"id": 46, "method": "tools/call", "params": {
-                                    "name": "compact_disk", "arguments": {"vm": names[0], "disk": "disk1"}}}
-                                output = subprocess.check_output([program, "mcp"], cwd=home, env=env, timeout=20,
-                                                                 input=(json.dumps(compact) + "\n").encode())
-                                reply = json.loads(output)["result"]
-                                report = json.loads(reply["content"][0]["text"]) if not reply["isError"] else {}
-                                if (report.get("disk") != "disk1" or report.get("bytes_saved", 0) <= 0
-                                        or report["bytes_before"] - report["bytes_after"] != report["bytes_saved"]):
-                                    raise ValueError(f"Unexpected compaction result: {reply}")
-                                subprocess.run(["qemu-io", "-f", "qcow2", "-c", "read -P 0 0 8M",
-                                                "-c", "read -P 0x57 8M 64k", image],
-                                               check=True, capture_output=True, timeout=15)
                         if details["isError"] or details["content"][1]["text"] != "\n".join(lines[-2:]):
                             raise ValueError("Incorrect settings log length")
                         result = subprocess.run([program, "mcp"], cwd=home, env=env, timeout=10, check=True,

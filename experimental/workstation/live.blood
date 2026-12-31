@@ -403,8 +403,8 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
             }
             let suspended = operation == .Some((index, .Suspend))
             let restoring = state.snapshots.pending is .Some((target, .Restore, _)) && target == index
-            let hibernated = session.vm.ports.hibernated
-            let requested = (stop || session.vm.ports.guest_shutdown) && !suspended && !hibernated && !restoring && !session.vm.switch_pending
+            let preserve_disk = session.vm.ports.hibernated || session.vm.ports.hibernating
+            let requested = (stop || session.vm.ports.guest_shutdown) && !suspended && !preserve_disk && !restoring && !session.vm.switch_pending
             let options = state.machines[index].options
             if requested && options.after != .Nothing {
                 state.machines[index].stopped = session.vm.config.clone()
@@ -434,7 +434,7 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
             state.machines[index].send_image = false
             if state.fit is .Some((target, _)) && target == index { state.fit = .None }
             state.machines[index].power = if suspended { .Suspended } else { .Off }
-            if !restoring && !hibernated && state.machines[index].stopped.is_empty() { queue_storage(mut state, index) }
+            if !restoring && !preserve_disk && state.machines[index].stopped.is_empty() { queue_storage(mut state, index) }
             if visible == .Some(index) {
                 clear_frame(mut runner, mut state.console)
                 state.displayed = .None

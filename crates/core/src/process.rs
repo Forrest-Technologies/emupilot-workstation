@@ -31,6 +31,24 @@ impl Process {
         (process.created() == created && process.is_alive()).then_some(process)
     }
 
+    /// Accounting must not require permission to terminate the guest. If Windows
+    /// denies even a query, keep the reservation until identity can be verified.
+    pub(crate) fn still_running(pid: u32, created: u64) -> io::Result<bool> {
+        use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
+        let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(handle) => handle,
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let process = Self { handle: unsafe { OwnedHandle::from_raw_handle(handle.0) }, pid };
+        let [mut started, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+        unsafe { GetProcessTimes(process.raw(), &mut started, &mut exited, &mut kernel, &mut user) }?;
+        let stamp = (u64::from(started.dwHighDateTime) << 32) | u64::from(started.dwLowDateTime);
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(process.raw(), &mut code) }?;
+        Ok(stamp == created && code == windows::Win32::Foundation::STILL_ACTIVE.0 as u32)
+    }
+
     fn raw(&self) -> HANDLE {
         HANDLE(self.handle.as_raw_handle())
     }
@@ -102,6 +120,17 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accounting_checks_identity_without_requesting_termination() {
+        let pid = std::process::id();
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.unwrap();
+        let this = Process { handle: unsafe { OwnedHandle::from_raw_handle(handle.0) }, pid };
+        let created = this.created();
+        assert_ne!(created, 0);
+        assert!(Process::still_running(pid, created).unwrap());
+        assert!(!Process::still_running(pid, created + 1).unwrap());
+    }
 
     #[test]
     fn reaches_the_memory_of_a_process() {

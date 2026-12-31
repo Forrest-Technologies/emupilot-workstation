@@ -566,6 +566,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if index < s.machines.len() {
                 select(mut s, .Some(index))
                 s.page = .Snapshots
+                s.schedule_loaded = .None
                 s.snapshots = Snapshots { reload: true }
             }
         },
@@ -612,7 +613,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 ssh_commands(s.machines[index]).contains(command) { s.copy_ssh = .Some(move command) }
         },
         .Schedule { index, value } => {
-            if s.viewing == .Some(index) && index < s.machines.len() && s.page == .Snapshots {
+            if s.viewing == .Some(index) && s.schedule_loaded == .Some(index) &&
+                index < s.machines.len() && s.page == .Snapshots {
                 s.schedule_edit = .Some((index, value))
             }
         },

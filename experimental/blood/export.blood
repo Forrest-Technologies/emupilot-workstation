@@ -112,10 +112,10 @@ priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool,
     let root = std.sys.Fs.resolve(folder)?
     let dir = "/tmp/emupilot-${new_uuid()?}"
     let source = packed_source(root, disk, dir)?
-    let server = start_disk_server(source)?
+    let server = start_disk_server(source, .Export)?
     defer server.close()
     let format = if raw { "raw" } else if appliance { "vmdk" } else { "qcow2" }
-    let args: Vec<str> = ["convert", "-p", "-O", format.clone()]
+    let args: Vec<str> = ["convert", "-p", "-m", "2", "-O", format.clone()]
     if appliance { args.push("-o"); args.push("subformat=streamOptimized") }
     args.push("-f")
     args.push("qcow2")
@@ -125,7 +125,7 @@ priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool,
         let cmd = std.sys.command(qemu.program("qemu-img"))
         cmd.args = move args
         cmd.cwd = dir.clone()
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        let child = std.sys.spawn_io(scheduled_guest(cmd), std.sys.SpawnOptions {
             stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
         })?
         defer child.abort()

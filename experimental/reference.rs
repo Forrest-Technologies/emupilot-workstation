@@ -194,6 +194,19 @@ fn main() {
         }
         return;
     }
+    if mode == "hold-guest" {
+        use emupilot_core::{host::Host, vm::{Env, Vm}};
+        let folder = std::env::current_dir().unwrap();
+        let path = folder.join("saved.ftvm");
+        let env = Env { host: Host, run_dir: folder, prefs: Default::default(), sink: Box::new(|_| {}) };
+        let vm = Vm::open(env.into(), &path).unwrap();
+        vm.power_on(false).unwrap();
+        println!("{}", vm.id.simple());
+        std::io::stdout().flush().unwrap();
+        let _ = std::io::stdin().read(&mut [0]);
+        vm.power_off().unwrap();
+        return;
+    }
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
@@ -269,6 +282,21 @@ fn main() {
             vm.set_media("cd0", Media::None, false).unwrap();
             vm.set_nic_connected("net0", true).unwrap();
         }
+        "launch-fixture" => {
+            use emupilot_core::{host::Host, vm::{Env, Vm}};
+            let folder = std::env::current_dir().unwrap();
+            let path = folder.join("saved.ftvm");
+            let env = Env { host: Host, run_dir: folder.join("run"), prefs: Default::default(), sink: Box::new(|_| {}) };
+            let vm = Vm::open(env.into(), &path).unwrap();
+            assert_eq!(vm.id.simple().to_string(), text());
+            match vm.power_on(false) {
+                Ok(()) => {
+                    vm.power_off().unwrap();
+                    print!("launched");
+                }
+                Err(error) => print!("{error}"),
+            }
+        }
         "compact-disk" | "compress-disk" | "decompress-disk" | "store-changes" | "disk-usage" => {
             use emupilot_core::{
                 host::Host,
@@ -278,6 +306,9 @@ fn main() {
             let path = folder.join("saved.ftvm");
             assert!(path.symlink_metadata().unwrap().is_file());
             let env = Env { host: Host, run_dir: folder, prefs: Default::default(), sink: Box::new(|_| {}) };
+            if mode == "compact-disk" {
+                env.prefs.lock().unwrap().qemu_dir = std::env::var_os("EMUPILOT_QEMU_BIN").map(Into::into);
+            }
             let vm = Vm::open(env.into(), &path).unwrap();
             assert_eq!(vm.id.simple().to_string(), text());
             let result = match mode.as_str() {

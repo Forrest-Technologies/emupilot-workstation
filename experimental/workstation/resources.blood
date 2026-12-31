@@ -230,6 +230,12 @@ fn answer_resource(s: State, mut client: Conversation, reply: str, mut sessions:
     } else {
         for i in 0..sessions.len() {
             if sessions[i].vm.path != q.path { continue }
+            // A second authorized client can wait for the same pending capture.
+            // Each response still checks the client's permissions and VM path.
+            if screen.can_join(sessions[i].vm.directory, now) {
+                client.screen = .Some(move q)
+                return ""
+            }
             if !screen.directory.is_empty() { return read_error(q.rpc_id, q.uri, "The screen is busy.") }
             let directory = sessions[i].vm.directory.clone()
             let path = "$directory/mcp-screen.ppm"
@@ -262,6 +268,23 @@ struct ScreenJob {
     encoding: bool = false,
     done: bool = false,
     result: str = "",
+}
+
+fn ScreenJob.can_join(job: ScreenJob, directory: str, now: u64) -> bool {
+    !directory.is_empty() && job.directory == directory && now < job.deadline &&
+        !job.encode && !job.encoding && !job.done
+}
+
+test "Concurrent screen readers can share only the same pending guest capture" {
+    let job = ScreenJob { directory: "/run/one", deadline: 100 }
+    for i in 0..6 { assert job.can_join("/run/one", i) }
+    assert !job.can_join("/run/two", 0)
+    assert !job.can_join("/run/one", 100)
+    job.encoding = true
+    assert !job.can_join("/run/one", 1)
+    job.encoding = false
+    job.done = true
+    assert !job.can_join("/run/one", 1)
 }
 
 fn ScreenJob.poll(mut job: ScreenJob, mut sessions: Vec<Live>, now: u64) needs { std.sys.Fs, std.sys.Stdio } {

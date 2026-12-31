@@ -110,25 +110,41 @@ test "Only a powered-off machine accepts hardware changes" {
     }
 }
 
-test "Narrow machine view anchors the adapter menu after scrolling to the last row" {
+test "Narrow machine view anchors the adapter menu to its scrolled selector" {
     let scene = ui.Scene.open<Msg>(1024, 680.0, 460.0)
     scene.prefer(.Instant)
     let window = ui.Window.headless(.Dark)
     let font = ui.OutlineText {}
-    let s = State { panel: 380.0, machines: [Machine { name: "Test", path: "Test.ftvm", guest: "windows-xp", status: "" }] }
+    let s = State { panel: 380.0, machines: [Machine { name: "Test", path: "Test.ftvm", guest: "windows-xp",
+        status: "", engine_preview: "tcg" }] }
     select(mut s, .Some(0))
     let _ = scene.step_with(s, mut window, font, draw)
-    scene.input_with(mut s, .Wheel { x: 60.0, y: 210.0, dy: 1000.0 }, draw, dispatch)
+    let desktop = ui.Id.root().child("desktop")
+    let surface = desktop.child("chrome").child("body").child("work").child("surface")
+    let selector = surface.child("Graphics adapter").child("Automatic (recommended for the guest)")
+    let .Some(viewport) = scene.rect_of(surface) else { assert false; return }
+    let .Some(before) = scene.rect_of(selector) else { assert false; return }
+    let delta = before.bottom() - (viewport.bottom() - 32.0)
+    assert delta > 0.0
+    scene.input_with(mut s, .Wheel { x: viewport.x + 24.0, y: viewport.y + viewport.h * 0.5, dy: delta }, draw, dispatch)
     let _ = scene.step_with(s, mut window, font, draw)
-    scene.input_with(mut s, .Down { x: 40.0, y: 168.0 }, draw, dispatch)
-    scene.input_with(mut s, .Up { x: 40.0, y: 168.0 }, draw, dispatch)
-    assert s.menu == .Some(11)
-    let .Some(rect) = s.menu_anchor else { assert false; return }
-    assert rect.y <= 168.0 && rect.y + rect.h >= 168.0
-    let top = menu_top(11, 460.0, s)
-    assert top == rect.y + rect.h || top + 164.0 == rect.y
+    let .Some(control) = scene.rect_of(selector) else { assert false; return }
+    let x = control.x + control.w * 0.5
+    let y = control.y + control.h * 0.5
+    assert scene.scroll_of(surface) > 0.0 && control.y < before.y && viewport.contains(x, y)
+    scene.input_with(mut s, .Down { x, y }, draw, dispatch)
+    scene.input_with(mut s, .Up { x, y }, draw, dispatch)
+    assert s.menu == .Some(11) && s.menu_anchor == .Some(control)
     let _ = scene.step_with(s, mut window, font, draw)
-    scene.input_with(mut s, .Down { x: 40.0, y: top + 78.0 }, draw, dispatch)
-    scene.input_with(mut s, .Up { x: 40.0, y: top + 78.0 }, draw, dispatch)
+    let menu = desktop.child("placement").child("menu")
+    let .Some(popup) = scene.rect_of(menu) else { assert false; return }
+    assert popup.x == control.x && popup.y >= 0.0 && popup.bottom() <= 460.0
+    assert popup.y == control.bottom() || popup.bottom() == control.y
+    let .Some(choice) = scene.rect_of(menu.child("Standard VGA")) else { assert false; return }
+    let cx = choice.x + choice.w * 0.5
+    let cy = choice.y + choice.h * 0.5
+    assert popup.contains(cx, cy)
+    scene.input_with(mut s, .Down { x: cx, y: cy }, draw, dispatch)
+    scene.input_with(mut s, .Up { x: cx, y: cy }, draw, dispatch)
     assert s.hardware_edit is .Some((0, .Adapter { value: "vga" }))
 }

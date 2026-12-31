@@ -32,9 +32,17 @@ impl Host {
         }
     }
 
-    pub(crate) fn available_mib(&self) -> Option<u64> {
+    pub(crate) fn memory_mib(&self) -> u64 {
+        self.memory_mib
+    }
+
+    pub(crate) fn available_memory(&self) -> Option<crate::resources::MemorySample> {
         let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        unsafe { GlobalMemoryStatusEx(&mut memory) }.ok().map(|_| memory.ullAvailPhys >> 20)
+        unsafe { GlobalMemoryStatusEx(&mut memory) }.ok()?;
+        Some(crate::resources::MemorySample {
+            physical: memory.ullAvailPhys >> 20,
+            commit: Some(memory.ullAvailPageFile >> 20),
+        })
     }
 
     /// Logical processors of this computer, as on the other systems.
@@ -44,7 +52,7 @@ impl Host {
 
     /// Largest guest that still leaves Windows room to work.
     pub fn max_guest_memory_mib(&self) -> u64 {
-        self.memory_mib.saturating_sub(4096).max(self.memory_mib / 2)
+        crate::resources::desktop_budget(self.memory_mib)
     }
 
     /// Memory for a new machine with this guest, in MiB.
@@ -202,7 +210,7 @@ mod tests {
     #[test]
     fn leaves_memory_for_the_host() {
         let host = |memory_mib| Host { cpus: 1, memory_mib, whpx: false };
-        assert_eq!(host(49152).max_guest_memory_mib(), 45056);
+        assert_eq!(host(49152).max_guest_memory_mib(), 43008);
         assert_eq!(host(4096).max_guest_memory_mib(), 2048);
     }
 

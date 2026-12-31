@@ -213,6 +213,14 @@ impl Run {
         self.changed.notify_all();
     }
 
+    /// Allocated command and output storage, including space left after trimming a stream.
+    pub fn retained_bytes(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        self.line.capacity()
+            + state.problem.as_ref().map_or(0, String::capacity)
+            + state.streams.iter().map(|stream| stream.text.capacity()).sum::<usize>()
+    }
+
     pub fn status(&self) -> RunStatus {
         self.describe(&self.state.lock().unwrap())
     }
@@ -732,6 +740,7 @@ mod tests {
         let status = run.wait(Duration::from_secs(9), |_| false);
         assert_eq!((status.pid, status.code), (Some(77), Some(3)));
         assert_eq!(run.output(true, 0).text, "bad");
+        assert!(run.retained_bytes() >= "xone zwöbad".len());
         assert!(calls.take(GuestMessage::Pong { token: 1 }, Vec::new()).is_some());
 
         let mut stream = Stream::default();

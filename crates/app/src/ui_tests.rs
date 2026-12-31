@@ -1253,6 +1253,40 @@ fn mirrors() -> Vec<HWND> {
 }
 
 #[test]
+#[ignore = "opens windows and boots a disposable firmware-only guest"]
+fn ui_suspend_and_resume() {
+    use emupilot_core::model::AccelChoice;
+    use emupilot_core::vm::Power;
+    let f = Fixture::start("suspend-resume");
+    let vm = f.add_vm("other-arm64", "Save guest");
+    vm.edit(true, |c| {
+        c.drives[0].media = Media::None;
+        c.accel = AccelChoice::Emulated;
+        c.memory_mib = 512;
+        c.cpu.cores = 1;
+        c.sound = false;
+    })
+    .unwrap();
+    f.app.run(Cmd::PowerOn, Some(vm.clone()));
+    f.wait("boot guest", 45, &|| vm.power() == Power::Running && vm.status().activity.is_none());
+    let menu = crate::menus::power(&f.app, Some(&vm));
+    assert!(
+        menu.iter().any(|entry| matches!(entry, crate::menus::Entry::Item { cmd: Cmd::Suspend, enabled: true, .. }))
+    );
+    f.app.run(Cmd::Suspend, Some(vm.clone()));
+    f.wait("save guest", 90, &|| vm.power() == Power::Suspended && vm.status().activity.is_none());
+    let saved = vm.status().config.saved_state.unwrap();
+    assert_eq!(saved.accelerator.as_deref(), Some("tcg"));
+    let image = vm.folder().join(saved.file);
+    assert!(image.is_file());
+    f.app.run(Cmd::PowerOn, Some(vm.clone()));
+    f.wait("resume guest", 90, &|| vm.power() == Power::Running && vm.status().activity.is_none());
+    assert!(vm.status().config.saved_state.is_none());
+    assert!(!image.exists());
+    vm.power_off().unwrap();
+}
+
+#[test]
 #[ignore = "opens a dialog and boots an accelerated ARM64 VM"]
 fn ui_blocked_suspend_offers_pause_and_cancel() {
     use emupilot_core::vm::Power;

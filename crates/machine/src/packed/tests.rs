@@ -215,6 +215,7 @@ fn a_sink_takes_pieces_in_order_only() {
     sink.write(0, &noise(8)).unwrap();
     cancelled.store(true, Ordering::Relaxed);
     assert!(sink.write(B, &noise(8)).is_err());
+    assert!(sink.finish().is_err());
     drop(sink);
     assert!(block(&Image::open(&path).unwrap(), 0) == all[..BLOCK]);
 }

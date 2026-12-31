@@ -46,6 +46,24 @@ const RECORD: usize = 24;
 /// The largest disk the app creates, 32 TiB.
 const MAX_SIZE: u64 = 32 << 40;
 
+/// Dedicated compression and private conversion threads can yield CPU and I/O to live guests.
+fn background_thread() {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+        }
+
+        const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+        // SAFETY: The pseudo-handle identifies this dedicated thread and does not need closing.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    }
+}
+
 /// Where a block is stored. No length means that it holds zeros, the full length that it is not compressed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Entry {

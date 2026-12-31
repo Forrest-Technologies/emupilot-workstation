@@ -95,7 +95,7 @@ pub enum Event {
     Changed(Uuid),
     Display(Uuid, DisplayEvent),
     Tools(Uuid, GuestMessage, Vec<u8>),
-    /// The VM stopped. `true` when the guest or the user asked for it.
+    /// The VM stopped. `true` when a requested power-off should apply the configured power-off actions.
     PoweredOff(Uuid, bool),
     DiskGrowth(Uuid, String),
     Problem {
@@ -195,24 +195,40 @@ impl Status {
     }
 }
 
-#[derive(Default)]
 struct Hibernation {
-    requested: AtomicBool,
+    intent: PathBuf,
+    requested: Mutex<bool>,
     completed: AtomicBool,
 }
 
 impl Hibernation {
+    fn load(intent: PathBuf) -> Self {
+        let requested = match std::fs::metadata(&intent) {
+            Ok(_) => true,
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        };
+        Self { intent, requested: Mutex::new(requested), completed: AtomicBool::new(false) }
+    }
+
     fn begin(&self) -> Result<()> {
-        if self.requested.swap(true, Ordering::SeqCst) {
+        let mut requested = self.requested.lock().unwrap();
+        if *requested {
             bail!("The guest's earlier hibernation request is still unconfirmed.");
         }
+        // This must survive an app restart before Tools can receive the request.
+        write_atomic(&self.intent, &[]).context("Could not record the guest's hibernation request")?;
+        *requested = true;
         Ok(())
     }
 
     fn resolve(&self, replied: bool) {
         // A lost connection or timeout says nothing about whether the guest wrote its hibernation image.
         if replied {
-            self.requested.store(false, Ordering::SeqCst);
+            let mut requested = self.requested.lock().unwrap();
+            let removed = std::fs::remove_file(&self.intent);
+            if removed.is_ok() || removed.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+                *requested = false;
+            }
         }
     }
 
@@ -222,13 +238,17 @@ impl Hibernation {
 
     fn guest_shutdown(&self, reason: &str) {
         // Some firmware reports the S4 power-down as a plain guest shutdown.
-        if reason == "guest-shutdown" && self.requested.load(Ordering::SeqCst) {
+        if reason == "guest-shutdown" && *self.requested.lock().unwrap() {
             self.disk_suspend();
         }
     }
 
     fn completed(&self) -> bool {
         self.completed.load(Ordering::SeqCst)
+    }
+
+    fn preserve_disk(&self) -> bool {
+        self.completed() || *self.requested.lock().unwrap()
     }
 }
 
@@ -443,6 +463,10 @@ impl Vm {
     /// it waits for its turn.
     pub(crate) fn begin_as(&self, label: &str, gives_way: bool) -> Result<Operation<'_>> {
         let guard = if gives_way { self.operation.lock().unwrap() } else { self.take_turn()? };
+        #[cfg(windows)]
+        if matches!(self.power(), Power::Off | Power::Suspended) {
+            self.check_offline_owner()?;
+        }
         self.interrupted.store(false, Ordering::SeqCst);
         // Somebody else may have been waiting for longer.
         if gives_way && self.waiting.load(Ordering::SeqCst) > 0 {
@@ -641,7 +665,11 @@ impl Vm {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
-            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+            .creation_flags(
+                CREATE_NO_WINDOW
+                    | CREATE_NEW_PROCESS_GROUP
+                    | windows::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS.0,
+            )
             .spawn()
             .with_context(|| format!("starting {}", binary.display()))?;
         #[cfg(unix)]
@@ -876,6 +904,7 @@ impl Vm {
         let devices = qmp.execute("qom-list", json!({ "path": "/machine/peripheral" })).unwrap_or_default();
         let game_mouse = devices.as_array().is_some_and(|d| d.iter().any(|d| d["name"] == GAME_MOUSE));
 
+        let hibernation = Hibernation::load(self.hibernation_file(process.pid, process.created()));
         let session = Arc::new(Session {
             qmp,
             display,
@@ -886,7 +915,7 @@ impl Vm {
             offers: Offers::default(),
             game_mouse: AtomicBool::new(game_mouse),
             expected_exit: AtomicBool::new(false),
-            hibernation: Hibernation::default(),
+            hibernation,
             detached: AtomicBool::new(false),
         });
         {
@@ -1086,8 +1115,8 @@ impl Vm {
     fn finish(&self, session: &Session, sockets: &Sockets, guest_asked: bool) {
         *session.tools.lock().unwrap() = None;
         self.forget_run(sockets);
-        let hibernated = session.hibernation.completed();
-        let asked = guest_asked || hibernated || session.expected_exit.load(Ordering::SeqCst);
+        let preserve_disk = session.hibernation.preserve_disk();
+        let asked = guest_asked || session.hibernation.completed() || session.expected_exit.load(Ordering::SeqCst);
         let code = session.process.exit_code();
 
         let mut state = self.lock();
@@ -1104,7 +1133,7 @@ impl Vm {
             self.forget_setup(&config, &volume);
         }
         self.changed();
-        (self.env.sink)(Event::PoweredOff(self.id, asked && !hibernated));
+        (self.env.sink)(Event::PoweredOff(self.id, asked && !preserve_disk));
         if !asked && code != 0 {
             (self.env.sink)(Event::Problem {
                 vm: self.id,
@@ -1112,7 +1141,7 @@ impl Vm {
                 detail: self.log_errors().unwrap_or_else(|| format!("QEMU exited with code {code:#x}.")),
             });
         }
-        if !suspended && !hibernated {
+        if !suspended && !preserve_disk {
             self.store_changes_quietly();
         }
     }
@@ -1121,17 +1150,42 @@ impl Vm {
         self.env.run_dir.join(format!("{}.json", self.id.simple()))
     }
 
+    fn hibernation_file(&self, pid: u32, created: u64) -> PathBuf {
+        self.env.run_dir.join(format!("{}-{pid}-{created}.hibernate", self.id.simple()))
+    }
+
+    fn run_record(&self) -> Option<RunRecord> {
+        serde_json::from_slice(&std::fs::read(self.record_file()).ok()?).ok()
+    }
+
     fn forget_run(&self, sockets: &Sockets) {
+        if let Some(record) = self.run_record() {
+            let _ = std::fs::remove_file(self.hibernation_file(record.pid, record.created));
+        }
         let _ = std::fs::remove_file(self.record_file());
         let _ = std::fs::remove_file(self.drive_file());
         sockets.remove_all();
     }
 
+    /// Opening the control handle needs more rights than checking identity.
+    /// Do not delete the sockets or change disks if the owner cannot be excluded.
+    #[cfg(windows)]
+    fn check_offline_owner(&self) -> Result<()> {
+        if let Some(record) = self.run_record() {
+            anyhow::ensure!(
+                !Process::still_running(record.pid, record.created).context("Cannot verify the previous VM process")?,
+                "The virtual machine is already running (process {}). Restart EmuPilot Workstation to reconnect.",
+                record.pid
+            );
+        }
+        Ok(())
+    }
+
     /// The process of an earlier run that is still alive.
     pub(crate) fn running_process(&self) -> Option<(Process, Accel)> {
-        let record: RunRecord = serde_json::from_slice(&std::fs::read(self.record_file()).ok()?).ok()?;
+        let record = self.run_record()?;
         let accel = match record.accelerator.as_deref() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             Some("kvm") => Accel::Kvm,
             #[cfg(target_os = "macos")]
             Some("hvf") => Accel::Hvf,
@@ -1154,6 +1208,15 @@ impl Vm {
     pub fn reattach(self: &Arc<Self>) {
         let sockets = Sockets::new(&self.env.run_dir, self.id);
         let Some((process, accel)) = self.running_process() else {
+            #[cfg(windows)]
+            if let Err(error) = self.check_offline_owner() {
+                (self.env.sink)(Event::Problem {
+                    vm: self.id,
+                    title: format!("Could not reconnect to '{}'", self.name()),
+                    detail: format!("{error:#}"),
+                });
+                return;
+            }
             self.forget_run(&sockets);
             // The app may have been closed before it got to this.
             let vm = self.clone();
@@ -1794,18 +1857,15 @@ impl Vm {
                 }
             })
         });
-        match link {
-            Some(Ok(link)) => {
-                let hello = HostMessage::Hello {
-                    protocol: emupilot_tools_proto::PROTOCOL,
-                    version: env!("CARGO_PKG_VERSION").into(),
-                };
-                let outbox = link.outbox();
-                let _ = outbox.send(&hello, &[]);
-                *session.tools.lock().unwrap() = Some((link, calls));
-                self.sync_clock();
-            }
-            _ => {}
+        if let Some(Ok(link)) = link {
+            let hello = HostMessage::Hello {
+                protocol: emupilot_tools_proto::PROTOCOL,
+                version: env!("CARGO_PKG_VERSION").into(),
+            };
+            let outbox = link.outbox();
+            let _ = outbox.send(&hello, &[]);
+            *session.tools.lock().unwrap() = Some((link, calls));
+            self.sync_clock();
         }
         self.changed();
     }
@@ -1985,41 +2045,52 @@ mod tests {
         assert!(!guest_port_open(tree, "other"));
     }
 
+    fn test_hibernation() -> Hibernation {
+        let file = std::env::temp_dir().join(format!("emupilot-{}.hibernate", Uuid::new_v4()));
+        Hibernation::load(file)
+    }
+
     #[test]
     fn late_firmware_shutdown_remains_hibernation_after_tools_disconnects() {
-        let state = Hibernation::default();
+        let state = test_hibernation();
         state.begin().unwrap();
         state.resolve(false);
-        assert!(state.begin().is_err());
-        state.guest_shutdown("guest-shutdown");
-        assert!(state.completed());
+        let reattached = Hibernation::load(state.intent.clone());
+        assert!(reattached.begin().is_err());
+        reattached.guest_shutdown("guest-shutdown");
+        assert!(reattached.completed());
+        reattached.resolve(true);
+        assert!(!reattached.intent.exists());
     }
 
     #[test]
     fn unrelated_guest_shutdown_after_refusal_uses_the_power_off_policy() {
-        let ordinary = Hibernation::default();
+        let ordinary = test_hibernation();
         ordinary.guest_shutdown("guest-shutdown");
         assert!(!ordinary.completed());
 
-        let refused = Hibernation::default();
+        let refused = test_hibernation();
         refused.begin().unwrap();
         refused.resolve(true);
-        refused.guest_shutdown("guest-shutdown");
-        assert!(!refused.completed());
-        assert!(refused.begin().is_ok());
+        let reattached = Hibernation::load(refused.intent.clone());
+        reattached.guest_shutdown("guest-shutdown");
+        assert!(!reattached.completed());
+        assert!(reattached.begin().is_ok());
+        reattached.resolve(true);
     }
 
-    #[test]
-    fn guest_refusal_leaves_the_qemu_session_running() {
+    fn running_hibernation_test_vm(
+        case: &str,
+        sink: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Option<(PathBuf, Arc<Vm>)> {
         use crate::library::{NewDisk, NewVm};
         use crate::model::AccelChoice;
-        use emupilot_tools_proto::{PROTOCOL, read_frame, write_frame};
 
         let Ok(qemu) = Qemu::locate(None) else {
             eprintln!("skipped: QEMU is not installed");
-            return;
+            return None;
         };
-        let dir = std::env::temp_dir().join(format!("ft-hib-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ft-hib-{case}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("run")).unwrap();
         let env = Arc::new(Env {
             #[cfg(windows)]
@@ -2030,7 +2101,7 @@ mod tests {
             #[cfg(windows)]
             switch_exe: PathBuf::from("unused"),
             prefs: Mutex::new(Prefs::default()),
-            sink: Box::new(|_| {}),
+            sink: Box::new(sink),
         });
         let guest = catalog::GUESTS.iter().find(|g| g.id == "other-arm64").unwrap();
         let mut spec = NewVm::recommended(guest, "test", dir.join("vm"), 1);
@@ -2042,6 +2113,51 @@ mod tests {
         config.save(&path).unwrap();
         let vm = Vm::open(env, &path).unwrap();
         vm.power_on(false).unwrap();
+        Some((dir, vm))
+    }
+
+    #[test]
+    fn hibernation_intent_survives_reattachment_to_the_same_qemu_process() {
+        let (events, stopped) = channel();
+        let Some((dir, vm)) = running_hibernation_test_vm("attach", move |event| {
+            if let Event::PoweredOff(_, apply_policy) = event {
+                let _ = events.send(apply_policy);
+            }
+        }) else {
+            return;
+        };
+        let session = vm.session().unwrap();
+        session.hibernation.begin().unwrap();
+        session.hibernation.resolve(false);
+        let marker = session.hibernation.intent.clone();
+        assert!(marker.is_file());
+        let stale = vm.hibernation_file(session.process.pid, session.process.created().wrapping_add(1));
+        let unrelated = Hibernation::load(stale);
+        unrelated.guest_shutdown("guest-shutdown");
+        assert!(!unrelated.completed());
+
+        vm.detach();
+        let reopened = Vm::open(vm.env.clone(), &vm.file).unwrap();
+        reopened.reattach();
+        let resumed = reopened.session().unwrap();
+        assert_eq!(resumed.process.pid, session.process.pid);
+        assert_eq!(resumed.hibernation.intent, marker);
+        assert!(resumed.hibernation.preserve_disk());
+        // A monitor that reattached late may miss the firmware's shutdown notification entirely.
+        reopened.power_off().unwrap();
+        assert!(!stopped.recv_timeout(Duration::from_secs(5)).unwrap(), "hibernation must skip power-off actions");
+        assert!(!marker.exists());
+        drop(resumed);
+        drop(session);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn guest_refusal_leaves_the_qemu_session_running() {
+        use emupilot_tools_proto::{PROTOCOL, read_frame, write_frame};
+        let Some((dir, vm)) = running_hibernation_test_vm("refuse", |_| {}) else {
+            return;
+        };
         let session = vm.session().unwrap();
 
         let sockets = Sockets::new(&dir, vm.id);
@@ -2119,7 +2235,7 @@ mod tests {
 
 fn memory_engine(accel: Accel) -> Option<String> {
     match accel {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         Accel::Kvm => Some("kvm".into()),
         #[cfg(target_os = "macos")]
         Accel::Hvf => Some("hvf".into()),

@@ -1909,6 +1909,93 @@ def compare_disk_compaction(profile):
             raise ValueError(f"Compaction savings differ: {reports}")
 
 
+def compare_compaction_admission(profile):
+    # Keep QEMU socket paths short enough on macOS.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        root = Path(tmp)
+        marker = root / "converting"
+        release = root / "finish"
+        tools = root / "tools"
+        tools.mkdir()
+        shim = tools / "qemu-img"
+        shim.write_text(f"""#!{sys.executable}
+import os, sys, time
+from pathlib import Path
+if sys.argv[1] == "convert":
+    Path({str(marker)!r}).touch()
+    deadline = time.monotonic() + 30
+    while not Path({str(release)!r}).exists():
+        if time.monotonic() >= deadline:
+            sys.exit("compaction fixture timed out")
+        time.sleep(0.02)
+real = {shutil.which("qemu-img")!r}
+os.execv(real, [real, *sys.argv[1:]])
+""")
+        shim.chmod(0o700)
+        env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], EMUPILOT_QEMU_BIN=str(tools))
+        for index, program in enumerate(PROGRAMS):
+            launcher = PROGRAMS[1 - index]
+            for packed in (False, True):
+                folder = root / f"{program.name}-{packed}"
+                folder.mkdir()
+                disk = folder / "Data.qcow2"
+                # Copy the machine file into a second library to make a path lock
+                # insufficient. Both launchers still see the same VM UUID.
+                other = root / f"{launcher.name}-{packed}-launch"
+                other.mkdir()
+                key = uuid.uuid4()
+                config = dict(profile, id=str(key), accel="emulated", memory_mib=256, sound=False, nics=[],
+                              disks=[dict(id="disk0", file=disk.name, bus="ide")])
+                saved = folder / "saved.ftvm"
+                saved.write_text(json.dumps(config))
+
+                def qemu(*args):
+                    return subprocess.check_output(args, cwd=folder, stderr=subprocess.PIPE, timeout=30)
+
+                qemu("qemu-img", "create", "-q", "-f", "qcow2", disk, "16M")
+                qemu("qemu-io", "-f", "qcow2", "-c", "write -P 0 0 8M", "-c", "write -P 0x57 8M 64k", disk)
+                key = key.hex.encode()
+                if packed:
+                    if run(program, "compress-disk", key, folder)[0] != (b"", b""):
+                        raise ValueError(f"{program.name} could not create the packed compaction fixture")
+                    address = json.loads(qemu("qemu-img", "info", "--output=json", disk))["backing-filename"]
+                    qemu("qemu-img", "rebase", "-u", "-b", "", disk)
+                    qemu("qemu-io", "-f", "qcow2", "-c", "write -P 0x44 0 5M", disk)
+                    qemu("qemu-img", "rebase", "-u", "-F", "raw", "-b", address, disk)
+                # An otherwise launchable disk keeps QEMU image locking out of
+                # the verdict. The UUID reservation must be what refuses launch.
+                qemu("qemu-img", "create", "-q", "-f", "qcow2", other / disk.name, "16M")
+                (other / "saved.ftvm").write_text(json.dumps(config))
+                ready = run(launcher, "launch-fixture", key, other)[0]
+                if ready != (b"launched", b""):
+                    raise ValueError(f"{launcher.name} could not launch the admission fixture: {ready}")
+
+                marker.unlink(missing_ok=True)
+                release.unlink(missing_ok=True)
+                with subprocess.Popen([program, "compact-disk"], cwd=folder, env=env, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:
+                    try:
+                        job.stdin.write(key)
+                        job.stdin.close()
+                        deadline = time.monotonic() + 20
+                        while not marker.exists() and job.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        if not marker.exists():
+                            raise ValueError(f"{program.name} did not start conversion ({packed=})")
+                        reply = run(launcher, "launch-fixture", key, other)[0]
+                        if reply != (b"The virtual machine is already running or starting.", b""):
+                            raise ValueError(f"{launcher.name} bypassed {program.name}'s reservation ({packed=}): {reply}")
+                    finally:
+                        release.touch()
+                        job.wait(timeout=35)
+                    report, err = job.stdout.read(), job.stderr.read()
+                if job.returncode or err or json.loads(report)["bytes_saved"] <= 0:
+                    raise ValueError(f"{program.name} did not finish compaction ({packed=}): {report!r} {err!r}")
+                ready = run(launcher, "launch-fixture", key, other)[0]
+                if ready != (b"launched", b""):
+                    raise ValueError(f"{launcher.name} could not launch after compaction ({packed=}): {ready}")
+
+
 def compare_store_changes(profile):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2389,6 +2476,8 @@ def compare_exports():
         compare_configured_raw(config)
         compare_conversion_conflicts(config)
         compare_disk_compaction(config)
+        if os.name == "posix" and shutil.which("qemu-system-x86_64"):
+            compare_compaction_admission(next(p for p in profiles if p["guest"] == "windows-xp"))
         compare_store_changes(config)
         compare_packed_exports(config)
         disks = [dict(id=f"disk{i}", file=name, bus="virtio", independent=i == 1)
@@ -3116,6 +3205,33 @@ def check_packed_start(folder, config, key):
         raise ValueError("Accepted a broken compressed base")
 
 
+def check_shared_reservation(folder, key):
+    # No second disk writer. Blood asks the same lock and accounting code used at launch.
+    if PROGRAMS[0] == PROGRAMS[1]:
+        return
+    with subprocess.Popen([PROGRAMS[0], "hold-guest"], cwd=folder, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as guest:
+        try:
+            ready, _, _ = select.select([guest.stdout], [], [], 45)
+            if not ready or guest.stdout.readline().strip() != key:
+                raise ValueError("Rust could not start the reservation fixture")
+            result, _ = run(PROGRAMS[1], "reserve-guest", key, folder)
+            if result != (b"The virtual machine is already running or starting.", b""):
+                raise ValueError(f"Blood missed the active Rust reservation: {result}")
+        finally:
+            try:
+                out, err = guest.communicate(input=b"x", timeout=30)
+            except subprocess.TimeoutExpired:
+                guest.kill()
+                guest.communicate()
+                raise
+            if guest.returncode or out or err:
+                raise ValueError(f"Rust reservation guest failed: {out!r} {err!r}")
+    result, _ = run(PROGRAMS[1], "reserve-guest", key, folder)
+    if result != (b"released", b""):
+        raise ValueError(f"Guest reservation remained after shutdown: {result}")
+
+
 def check_saved():
     accelerators = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -3152,6 +3268,7 @@ def check_saved():
             if run(PROGRAMS[1], "saved", b"0" * 32, folder)[0] != (b"refused", b""):
                 raise ValueError("Accepted a changed VM identity")
             if guest == "windows-xp":
+                check_shared_reservation(folder, key)
                 check_failed_start(folder, key)
                 before = saved.read_bytes()
                 result, _ = run(PROGRAMS[1], "power-options", key, folder)

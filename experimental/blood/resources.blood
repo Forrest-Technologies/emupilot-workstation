@@ -19,7 +19,11 @@ fn guest_usage(config: str, tcg: bool, packed: u64) -> GuestUsage fails { std.js
             while cursor.next_elem()?.is_some() { devices += 1 }
         }
     }
-    let overhead = (128 + cache + devices * 4).saturating_add(cpus.saturating_mul(8)).saturating_add(packed.saturating_mul(64))
+    let pixels: u64 = 1280 * 800
+    if root.get_field("display")? is .Some(screen) {
+        pixels = screen.u64_or("width", 1280)?.saturating_mul(screen.u64_or("height", 800)?)
+    }
+    let overhead = overhead_mib(cpus, devices, packed, pixels, cache)
     GuestUsage { cpus, mib: memory.saturating_add(overhead) }
 }
 
@@ -28,10 +32,8 @@ priv fn check_guest(limit: GuestUsage, available: Option<u64>, used: GuestUsage,
     if guest.cpus == 0 || guest.cpus > cpus {
         return "This VM needs ${guest.cpus} virtual processors. Only $cpus remain across running and starting machines. Stop another VM or reduce the processor count."
     }
-    let mib = limit.mib.saturating_sub(used.mib)
-    if available is .Some(free) {
-        mib = std.num.min(mib, free.saturating_sub(std.num.min(limit.mib / 8, 512)).saturating_sub(used.mib))
-    }
+    // An untouched guest can still fault in its entire allocation.
+    let mib = std.num.min(limit.mib, available ?? limit.mib).saturating_sub(used.mib)
     if guest.mib > mib {
         return "This VM needs ${guest.mib} MiB including emulation and device overhead. Only $mib MiB remain after reserving host memory. Close applications or stop another VM."
     }
@@ -127,11 +129,19 @@ test "nested cgroup memory uses both scope and ancestor limits" {
 fn reserve_guest(guest: GuestUsage, id: str) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     let dir = lan_root()
     if !private_lan_root(dir) { return .Err("Could not open the private host resource directory.") }
-    let limit = GuestUsage { cpus: std.num.max(1, host_cpus() - 1) * 2, mib: max_guest_memory_mib(host_memory_mib()) }
-    reserve_slot(dir, limit, available_mib(), guest, id)
+    let total = host_memory_mib()
+    let limit = GuestUsage { cpus: processor_budget(host_cpus()), mib: max_guest_memory_mib(total) }
+    let free = available_mib() ?? { return .Err("Cannot verify available host memory. Try again shortly.") }
+    reserve_slot(dir, limit, .Some(memory_headroom(total, free)), guest, id)
 }
 
-priv fn reserve_slot(dir: str, limit: GuestUsage, available: Option<u64>, guest: GuestUsage, id: str) -> Result<std.sys.Fs.Lock, str>
+fn reserve_offline(id: str) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs, std.os.Libc } {
+    let dir = lan_root()
+    if !private_lan_root(dir) { return .Err("Could not open the private host resource directory.") }
+    reserve_slot(dir, GuestUsage {}, .None, GuestUsage {}, id, false)
+}
+
+priv fn reserve_slot(dir: str, limit: GuestUsage, available: Option<u64>, guest: GuestUsage, id: str, admit: bool = true) -> Result<std.sys.Fs.Lock, str>
     needs { std.sys.Fs } {
     let guard = std.sys.Fs.try_lock_path("$dir/admission") ?? { return .Err("Could not lock host resources.") }
     let .Some(gate) = move guard else { return .Err("Another VM is starting. Try again shortly.") }
@@ -159,8 +169,10 @@ priv fn reserve_slot(dir: str, limit: GuestUsage, available: Option<u64>, guest:
         used.mib = used.mib.saturating_add(std.text.parse_u64(fields[1]) ?? { return .Err("Invalid memory reservation.") })
     }
     if slot.is_empty() { return .Err("The host is already running 64 virtual machines.") }
-    let problem = check_guest(limit, available, used, guest)
-    if !problem.is_empty() { return .Err(move problem) }
+    if admit {
+        let problem = check_guest(limit, available, used, guest)
+        if !problem.is_empty() { return .Err(move problem) }
+    }
     let result = std.sys.Fs.try_lock_path(slot) ?? { return .Err("Could not reserve host resources.") }
     let .Some(lock) = move result else { return .Err("The resource slot is busy.") }
     if (try std.sys.Fs.write_atomic(slot, "${guest.cpus} ${guest.mib} $id")) is .Err(_) {
@@ -173,17 +185,21 @@ priv fn reserve_slot(dir: str, limit: GuestUsage, available: Option<u64>, guest:
 test "shared admission counts devices, vCPUs and TCG cache without changing the guest" {
     let config = r#"{"cpu":{"sockets":2,"cores":2},"memory_mib":1024,"disks":[{}],"nics":[{}]}"#
     let guest = guest_usage(config, true, 1)?
-    assert guest.cpus == 4 && guest.mib == 1384
-    assert guest_usage(config, false, 0)?.mib == 1192
+    assert guest.cpus == 4 && guest.mib == 1496
+    assert guest_usage(config, false, 0)?.mib == 1272
     let limit = GuestUsage { cpus: 6, mib: 4096 }
-    assert check_guest(limit, .None, GuestUsage { cpus: 2, mib: 2712 }, guest).is_empty()
+    assert check_guest(limit, .None, GuestUsage { cpus: 2, mib: 2600 }, guest).is_empty()
     assert check_guest(limit, .None, GuestUsage { cpus: 3 }, guest).contains("processors")
-    assert check_guest(limit, .None, GuestUsage { mib: 2713 }, guest).contains("MiB")
-    assert check_guest(limit, .Some(1500), GuestUsage {}, guest).contains("MiB")
+    assert check_guest(limit, .None, GuestUsage { mib: 2601 }, guest).contains("MiB")
+    assert check_guest(limit, .Some(1495), GuestUsage {}, guest).contains("MiB")
     let large = GuestUsage { cpus: 16, mib: 28672 }
     let cold = GuestUsage { cpus: 2, mib: 4096 }
-    assert check_guest(large, .Some(6144), GuestUsage {}, cold).is_empty()
-    assert check_guest(large, .Some(6144), cold, cold).contains("MiB")
+    let free = memory_headroom(32768, 10240)
+    assert check_guest(large, .Some(free), GuestUsage {}, cold).is_empty()
+    assert check_guest(large, .Some(free), cold, cold).contains("MiB")
+    assert check_guest(large, .Some(memory_headroom(32768, 12288)), cold, cold).is_empty()
+    let wide = config.replace("\"nics\":", "\"display\":{\"width\":4096,\"height\":2160},\"nics\":")
+    assert guest_usage(wide, true, 1)?.mib == guest.mib + 119
     assert guest_usage(config.replace("1024", "18446744073709551615"), true, 1)?.mib == 0xffffffffffffffff
     assert translation_cache_mib(4) == 64 && translation_cache_mib(65536) == 512
 }

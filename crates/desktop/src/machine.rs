@@ -130,6 +130,16 @@ impl Desktop {
                     {
                         self.action(|v| v.suspend());
                     }
+                    if ui.button("Power off").clicked() {
+                        let v = vm.clone();
+                        self.confirm = Some((
+                            format!("Force {} off? Unsaved work will be lost.", v.name()),
+                            Box::new(move || {
+                                v.power_off()?;
+                                Ok(Reply::Done)
+                            }),
+                        ));
+                    }
                     if power == Power::Running
                         && status.state_blocker.is_some()
                         && emupilot_core::vm::hibernate_blocker(&status.guest).is_none()
@@ -140,16 +150,6 @@ impl Desktop {
                             format!("Hibernate {}? Use Power on to continue where you left off.", v.name()),
                             Box::new(move || {
                                 v.hibernate_guest()?;
-                                Ok(Reply::Done)
-                            }),
-                        ));
-                    }
-                    if ui.button("Power off").clicked() {
-                        let v = vm.clone();
-                        self.confirm = Some((
-                            format!("Force {} off? Unsaved work will be lost.", v.name()),
-                            Box::new(move || {
-                                v.power_off()?;
                                 Ok(Reply::Done)
                             }),
                         ));

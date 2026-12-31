@@ -24,9 +24,9 @@ impl Usage {
     fn guest(c: &VmConfig, accel: Accel, packed: usize) -> Self {
         let cpus = u64::from(c.cpu.total());
         let cache = if accel == Accel::Tcg { plan::translation_cache_mib(c.memory_mib) } else { 0 };
-        // Allow for QEMU, the display, CPU threads, devices and decompressed disk caches.
         let devices = c.disks.len() + c.drives.len() + c.nics.len() + c.serial_ports.len();
-        let overhead = 128 + cache + cpus * 8 + devices as u64 * 4 + packed as u64 * 64;
+        let pixels = u64::from(c.display.width) * u64::from(c.display.height);
+        let overhead = overhead_mib(cpus, devices as u64, packed as u64, pixels, cache);
         Self { cpus, mib: c.memory_mib.saturating_add(overhead) }
     }
 
@@ -36,26 +36,60 @@ impl Usage {
     }
 }
 
-/// Initial recommendations include the default disk, optical drive, network,
-/// optional packed base and a software translation cache. Explicit edits are
-/// validated at launch and are never silently reduced to this recommendation.
+// QEMU and helpers, 64 MiB video RAM, four 32-bit display buffers, and
+// each packed disk's 64 MiB block cache plus a 32 MiB NBD transfer.
+fn overhead_mib(cpus: u64, devices: u64, packed: u64, pixels: u64, cache: u64) -> u64 {
+    let buffers = pixels.div_ceil(65536).max(16);
+    (128 + 64 + buffers + cache)
+        .saturating_add(cpus.saturating_mul(8))
+        .saturating_add(devices.saturating_mul(4))
+        .saturating_add(packed.saturating_mul(96))
+}
+
+/// Find the largest 64 MiB step that fits with the default devices, packed
+/// base and the translation cache for that guest, not for the entire budget.
 pub(crate) fn recommended_limit(budget: u64, cores: u32) -> u64 {
-    let overhead = 128 + u64::from(cores) * 8 + 3 * 4 + 64 + plan::translation_cache_mib(budget);
-    budget.saturating_sub(overhead) / 64 * 64
+    let fixed = overhead_mib(u64::from(cores), 3, 1, 1280 * 800, 0);
+    let remaining = budget.saturating_sub(fixed);
+    let mut ram = remaining / 64 * 64;
+    while ram > 0 && ram > remaining.saturating_sub(plan::translation_cache_mib(ram)) {
+        ram -= 64;
+    }
+    ram
+}
+
+// Reserve at least one logical CPU for foreground work before allowing
+// three vCPUs per two remaining processors. Keep small hosts usable.
+fn processor_budget(logical: u32) -> u64 {
+    let shared = u64::from(logical.saturating_sub(logical.div_ceil(8)).max(1));
+    (shared * 3).div_ceil(2)
+}
+
+pub(crate) fn desktop_budget(total: u64) -> u64 {
+    total.saturating_sub(4096.max(total / 8)).max(total / 2)
+}
+
+pub(crate) struct MemorySample {
+    pub physical: u64,
+    pub commit: Option<u64>,
+}
+
+impl MemorySample {
+    fn headroom(&self, total: u64) -> u64 {
+        self.physical.min(self.commit.unwrap_or(u64::MAX)).saturating_sub(total / 8)
+    }
 }
 
 struct Capacity {
     limit: Usage,
-    available: Option<u64>,
+    headroom: u64,
 }
 
 impl Capacity {
-    fn probe(host: &Host) -> Self {
-        // Leave a logical processor for the host and share each remaining one
-        // between at most two virtual processors. Never overcommit physical RAM.
-        let cpus = u64::from(host.cpus().saturating_sub(1).max(1)) * 2;
-        let mib = host.max_guest_memory_mib();
-        Self { limit: Usage { cpus, mib }, available: host.available_mib() }
+    fn probe(host: &Host) -> Result<Self> {
+        let limit = Usage { cpus: processor_budget(host.cpus()), mib: host.max_guest_memory_mib() };
+        let sample = host.available_memory().context("Cannot verify available host memory. Try again shortly.")?;
+        Ok(Self { limit, headroom: sample.headroom(host.memory_mib()) })
     }
 
     fn check(&self, used: Usage, request: Usage) -> Result<()> {
@@ -65,14 +99,9 @@ impl Capacity {
             "This VM needs {} virtual processors. Only {cpus} remain across running and starting machines. Stop another VM or reduce the processor count.",
             request.cpus
         );
-        let mut mib = self.limit.mib.saturating_sub(used.mib);
-        if let Some(free) = self.available {
-            // QEMU can defer touching any of its RAM until well after startup.
-            // Without per-guest residency data, charge all outstanding promises
-            // against the free-memory sample, even across independent launchers.
-            let reserve = (self.limit.mib / 8).min(512);
-            mib = mib.min(free.saturating_sub(reserve).saturating_sub(used.mib));
-        }
+        // No per-guest residency or commit evidence is shared by launchers.
+        // Keep charging every outstanding promise against both live limits.
+        let mib = self.limit.mib.min(self.headroom).saturating_sub(used.mib);
         ensure!(
             request.mib <= mib,
             "This VM needs {} MiB including emulation and device overhead. Only {mib} MiB remain after reserving host memory. Close applications or stop another VM.",
@@ -83,7 +112,7 @@ impl Capacity {
 }
 
 // Match Blood's private_lan_root on Unix. Android has its own app sandbox.
-fn resource_dir(_run_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn resource_dir(_run_dir: &Path) -> Result<PathBuf> {
     #[cfg(all(unix, not(target_os = "android")))]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -105,8 +134,7 @@ fn resource_dir(_run_dir: &Path) -> Result<PathBuf> {
     #[cfg(any(windows, target_os = "android"))]
     {
         #[cfg(windows)]
-        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing local app data folder")?)
-            .join("EmuPilot/resources");
+        let dir = crate::local_app_data().context("Missing local app data folder")?.join("EmuPilot/resources");
         #[cfg(target_os = "android")]
         let dir = _run_dir.join("resources");
         fs::create_dir_all(&dir)?;
@@ -114,7 +142,7 @@ fn resource_dir(_run_dir: &Path) -> Result<PathBuf> {
     }
 }
 
-fn lock_file(dir: &Path, name: &str) -> Result<File> {
+pub(crate) fn lock_file(dir: &Path, name: &str) -> Result<File> {
     let mut options = File::options();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
@@ -125,7 +153,7 @@ fn lock_file(dir: &Path, name: &str) -> Result<File> {
     Ok(options.open(dir.join(format!(".{name}.lock")))?)
 }
 
-struct Slot {
+pub(crate) struct Slot {
     _lock: File,
     path: PathBuf,
 }
@@ -143,7 +171,11 @@ fn surviving_guest(path: &Path) -> Result<Option<(u32, u64)>> {
         return Ok(None);
     }
     let (pid, created) = (fields[3].parse()?, fields[4].parse()?);
-    Ok(Process::reopen(pid, created).map(|_| (pid, created)))
+    #[cfg(windows)]
+    let alive = Process::still_running(pid, created).context("Cannot verify the owner of a VM reservation")?;
+    #[cfg(unix)]
+    let alive = Process::reopen(pid, created).is_some();
+    Ok(alive.then_some((pid, created)))
 }
 
 fn write_slot(path: &Path, id: Uuid, usage: Usage, identity: Option<(u32, u64)>) -> Result<()> {
@@ -210,6 +242,11 @@ fn claim(
     Ok(slot)
 }
 
+/// Holds a VM's launch reservation while its offline disks are being rewritten.
+pub(crate) fn reserve_offline(run_dir: &Path, id: Uuid) -> Result<Slot> {
+    claim(&resource_dir(run_dir)?, id, Usage::default(), None, None)
+}
+
 struct Entry {
     slot: Slot,
     detached: Option<Arc<()>>,
@@ -233,7 +270,18 @@ pub(crate) struct Reservation<'a> {
 impl Pool {
     fn reserve(&self, dir: &Path, id: Uuid, usage: Usage, capacity: Capacity) -> Result<Reservation<'_>> {
         let mut entries = self.0.lock().unwrap();
-        entries.retain(|_, entry| entry.process.is_none_or(|(pid, created)| Process::reopen(pid, created).is_some()));
+        entries.retain(|_, entry| {
+            entry.process.is_none_or(|(pid, created)| {
+                #[cfg(windows)]
+                {
+                    Process::still_running(pid, created).unwrap_or(true)
+                }
+                #[cfg(unix)]
+                {
+                    Process::reopen(pid, created).is_some()
+                }
+            })
+        });
         ensure!(!entries.contains_key(&id), "The virtual machine is already running or starting.");
         let slot = claim(dir, id, usage, Some(&capacity), None)?;
         entries.insert(id, Entry { slot, detached: None, usage, process: None });
@@ -241,32 +289,45 @@ impl Pool {
     }
 }
 
+fn validate_resources(args: &[String]) -> Result<()> {
+    for arg in args {
+        let flag = arg.split('=').next().unwrap_or_default().trim_start_matches('-');
+        ensure!(
+            !arg.starts_with('-')
+                || !matches!(
+                    flag,
+                    "m" | "smp"
+                        | "accel"
+                        | "M"
+                        | "machine"
+                        | "numa"
+                        | "overcommit"
+                        | "mem-lock"
+                        | "realtime"
+                        | "object"
+                        | "enable-kvm"
+                        | "enable-hax"
+                        | "mem-path"
+                        | "mem-prealloc"
+                        | "readconfig"
+                        | "daemonize"
+                ),
+            "Custom QEMU option -{flag} conflicts with managed VM resources. Remove it before starting."
+        );
+        ensure!(
+            !["memory-backend-", "mem-lock=", "mlock=", "tb-size=", "vgamem_mb=", "vram_size=", "ram_size="]
+                .iter()
+                .any(|key| arg.contains(key)),
+            "Custom QEMU memory settings conflict with managed VM resources."
+        );
+    }
+    Ok(())
+}
+
 impl Reservation<'static> {
     pub(crate) fn start(host: &Host, run_dir: &Path, c: &VmConfig, accel: Accel, packed: usize) -> Result<Self> {
-        for arg in &c.options.extra_args {
-            let flag = arg.split('=').next().unwrap_or_default().trim_start_matches('-');
-            ensure!(
-                !arg.starts_with('-')
-                    || !matches!(
-                        flag,
-                        "m" | "smp"
-                            | "accel"
-                            | "M"
-                            | "machine"
-                            | "numa"
-                            | "mem-path"
-                            | "mem-prealloc"
-                            | "readconfig"
-                            | "daemonize"
-                    ),
-                "Custom QEMU option -{flag} conflicts with managed VM resources. Remove it before starting."
-            );
-            ensure!(
-                !arg.contains("memory-backend-"),
-                "Custom QEMU memory backends conflict with managed VM resources."
-            );
-        }
-        HOST.reserve(&resource_dir(run_dir)?, c.id, Usage::guest(c, accel, packed), Capacity::probe(host))
+        validate_resources(&c.options.extra_args)?;
+        HOST.reserve(&resource_dir(run_dir)?, c.id, Usage::guest(c, accel, packed), Capacity::probe(host)?)
     }
 
     /// Reconnected guests are already consuming resources. Account for them
@@ -346,7 +407,7 @@ mod tests {
     use std::sync::Barrier;
 
     fn capacity() -> Capacity {
-        Capacity { limit: Usage { cpus: 6, mib: 4096 }, available: None }
+        Capacity { limit: Usage { cpus: 6, mib: 4096 }, headroom: u64::MAX }
     }
 
     #[test]
@@ -358,8 +419,11 @@ mod tests {
         let original = c.clone();
         let emulated = Usage::guest(&c, Accel::Tcg, 1);
         assert_eq!(emulated.cpus, 4);
-        assert_eq!(emulated.mib, Usage::guest(&c, Accel::Whpx, 0).mib + 128 + 64);
+        assert_eq!(emulated.mib, Usage::guest(&c, Accel::Whpx, 0).mib + 128 + 96);
         assert_eq!(original, c);
+        c.display.width = 4096;
+        c.display.height = 2160;
+        assert_eq!(Usage::guest(&c, Accel::Tcg, 1).mib, emulated.mib + 119);
         assert_eq!(plan::translation_cache_mib(4), 64);
         assert_eq!(plan::translation_cache_mib(u64::MAX), if cfg!(target_os = "android") { 128 } else { 512 });
         c.memory_mib = u64::MAX;
@@ -375,7 +439,7 @@ mod tests {
         config.cpu.cores = 4;
         config.cpu.sockets = 1;
         config.memory_mib = recommended_limit(4096, 4);
-        assert_eq!(config.memory_mib, 3328);
+        assert_eq!(config.memory_mib, if cfg!(target_os = "android") { 3584 } else { 3328 });
         capacity().check(Usage::default(), Usage::guest(&config, Accel::Tcg, 1)).unwrap();
     }
 
@@ -387,9 +451,67 @@ mod tests {
         assert!(check(3, 0).is_err());
         assert!(check(0, 2713).is_err());
         assert!(check(0, u64::MAX).is_err());
-        let host = Capacity { available: Some(2000), ..capacity() };
+        let host = Capacity { headroom: 1488, ..capacity() };
         assert!(host.check(Usage { cpus: 0, mib: 104 }, guest).is_ok());
         assert!(host.check(Usage { cpus: 0, mib: 105 }, guest).is_err());
+    }
+
+    #[test]
+    fn aggregate_cpu_sharing_is_bounded_and_recovers_after_release() {
+        assert_eq!([1, 2, 4, 8, 16].map(processor_budget), [2, 2, 5, 11, 21]);
+        let host = Capacity { limit: Usage { cpus: processor_budget(8), mib: 8192 }, ..capacity() };
+        let guest = Usage { cpus: 4, mib: 1024 };
+        assert!(host.check(Usage { cpus: 7, mib: 1024 }, guest).is_ok());
+        assert!(host.check(Usage { cpus: 8, mib: 1024 }, guest).is_err());
+        assert!(host.check(Usage::default(), guest).is_ok());
+    }
+
+    #[test]
+    fn physical_and_commit_pressure_each_block_admission_until_recovery() {
+        let guest = Usage { cpus: 2, mib: 4096 };
+        let check = |physical, commit| {
+            let headroom = MemorySample { physical, commit }.headroom(32768);
+            let host = Capacity { limit: Usage { cpus: 8, mib: desktop_budget(32768) }, headroom };
+            host.check(guest, guest)
+        };
+        assert!(check(12287, Some(32768)).is_err());
+        assert!(check(32768, Some(12287)).is_err());
+        assert!(check(12288, Some(12288)).is_ok());
+        assert!(check(12288, None).is_ok());
+        assert!(check(4095, None).is_err());
+        assert_eq!(desktop_budget(49152), 43008);
+        assert_eq!(desktop_budget(2048), 1024);
+        let small = MemorySample { physical: 768, commit: None };
+        assert_eq!(small.headroom(2048), 512);
+        let mut tiny = sample();
+        tiny.cpu.cores = 1;
+        tiny.memory_mib = 128;
+        assert!(Usage::guest(&tiny, Accel::Tcg, 0).mib <= small.headroom(2048));
+    }
+
+    #[test]
+    fn custom_options_cannot_override_admission_or_lock_memory() {
+        for arg in [
+            "-m",
+            "--smp=16",
+            "-overcommit",
+            "--overcommit=mem-lock=on",
+            "-realtime",
+            "mlock=on",
+            "-mem-lock",
+            "-mem-prealloc",
+            "-readconfig",
+            "--machine",
+            "-object",
+            "memory-backend-ram,id=ram",
+            "VGA.vgamem_mb=512",
+            "-enable-kvm",
+            "-accel",
+            "-daemonize",
+        ] {
+            assert!(validate_resources(&[arg.into()]).is_err(), "{arg}");
+        }
+        assert!(validate_resources(&["-S".into(), "-device".into(), "usb-tablet".into()]).is_ok());
     }
 
     #[test]
@@ -427,7 +549,7 @@ mod tests {
     fn separate_launchers_share_available_memory_even_after_spawn() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().simple().to_string());
         fs::create_dir(&dir).unwrap();
-        let host = Capacity { limit: Usage { cpus: 16, mib: 28 * 1024 }, available: Some(6 * 1024) };
+        let host = Capacity { limit: Usage { cpus: 16, mib: 28 * 1024 }, headroom: 6 * 1024 };
         let guest = Usage { cpus: 2, mib: 4096 };
         let slot = claim(&dir, Uuid::new_v4(), guest, Some(&host), None).unwrap();
         assert!(claim(&dir, Uuid::new_v4(), guest, Some(&host), None).is_err());

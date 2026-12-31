@@ -227,6 +227,25 @@ test "Desktop launch preserves one previous log and archives stderr after the ex
     }
 }
 
+// nice execs the guest in the same process group. Keep the QEMU argument
+// vector intact and the log header independent of the scheduling wrapper.
+priv fn scheduled_guest(cmd: std.sys.Command) -> std.sys.Command {
+    let guest = std.sys.command("/usr/bin/nice")
+    guest.cwd = cmd.cwd.clone()
+    guest.args = ["-n", "10", cmd.program.clone()]
+    for arg in cmd.args { guest.args.push(arg.clone()) }
+    move guest
+}
+
+test "guest priority preserves the QEMU command and working directory" {
+    let cmd = std.sys.command("/Applications/QEMU Suite/qemu")
+    cmd.cwd = "/tmp/VM one"
+    cmd.args = ["-name", "VM one", "-smp", "4"]
+    let guest = scheduled_guest(cmd)
+    assert guest.program == "/usr/bin/nice" && guest.cwd == cmd.cwd
+    assert guest.args == ["-n", "10", "/Applications/QEMU Suite/qemu", "-name", "VM one", "-smp", "4"]
+}
+
 priv fn launch_child(move reservation: std.sys.Fs.Lock, move servers: Vec<PackedServer>, move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str, qemu: Qemu, version: str) -> Result<Vm, str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
     let log_header = start_log(path, cmd, version) ?? {
@@ -240,7 +259,7 @@ priv fn launch_child(move reservation: std.sys.Fs.Lock, move servers: Vec<Packed
     let options = std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .File { path: log.clone() }, own_group: true, reset_sigpipe: true
     }
-    let .Ok(child) = try std.sys.spawn_io(cmd, options) else {
+    let .Ok(child) = try std.sys.spawn_io(scheduled_guest(cmd), options) else {
         servers.drain_with { move server => server.close() }
         reservation.release()
         guard.release()

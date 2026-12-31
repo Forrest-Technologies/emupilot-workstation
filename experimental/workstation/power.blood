@@ -25,6 +25,7 @@ fn running(s: State) -> bool {
     false
 }
 
+@derive(Copy)
 struct PowerActions {
     unity: bool = false,
     hibernate: bool = false,

@@ -25,7 +25,11 @@ impl Host {
         total
     }
 
-    pub(crate) fn available_mib(&self) -> Option<u64> {
+    pub(crate) fn available_memory(&self) -> Option<crate::resources::MemorySample> {
+        Some(crate::resources::MemorySample { physical: self.available_mib()?, commit: None })
+    }
+
+    fn available_mib(&self) -> Option<u64> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let info = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -53,8 +57,7 @@ impl Host {
     pub fn max_guest_memory_mib(&self) -> u64 {
         let memory_mib = self.memory_mib();
         // Android ends whoever takes too much, and that is the app with everything in it.
-        let rest = if cfg!(target_os = "android") { 0 } else { memory_mib.saturating_sub(4096) };
-        rest.max(memory_mib / 2)
+        if cfg!(target_os = "android") { memory_mib / 2 } else { crate::resources::desktop_budget(memory_mib) }
     }
 
     /// Memory for a new machine with this guest, in MiB.
@@ -231,6 +234,15 @@ fn prepare(cmd: &mut Command) {
     #[cfg(target_os = "android")]
     emupilot_machine::host::packaged(cmd);
     cmd.process_group(0);
+    // SAFETY: only adjust the forked child, before QEMU creates vCPU threads.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::nice(10) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let parent = std::process::id();
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -281,6 +293,11 @@ mod tests {
         let mut child = thread::spawn(move || spawn(command).unwrap()).join().unwrap();
         thread::sleep(Duration::from_millis(300));
         assert!(child.try_wait().unwrap().is_none(), "it ended with the thread");
+        // SAFETY: read the priorities of this process and its still-live child.
+        let (parent_priority, child_priority) = unsafe {
+            (libc::getpriority(libc::PRIO_PROCESS, 0), libc::getpriority(libc::PRIO_PROCESS, child.id() as _))
+        };
+        assert_eq!(child_priority, (parent_priority + 10).min(19));
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(spawn(Command::new("/no/such/program")).is_err());

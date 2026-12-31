@@ -5507,7 +5507,7 @@ priv fn dialogs_vm_scenario_9() {
     assert settings_cpu_total_text(4, 8) == "4"
     assert settings_cpu_total_text(12, 8) == "12 (this computer has 8)"
     assert settings_cpu_hint(.X86_64, .Auto, HostSpec { arch: .Aarch64, cpus: 8, memory_mib: 8192, whpx: true }).contains("translated")
-    assert settings_cpu_hint(.Aarch64, .Auto, HostSpec { arch: .Aarch64, cpus: 8, memory_mib: 8192, whpx: true }).contains("directly")
+    assert settings_cpu_hint(.Aarch64, .Auto, HostSpec { arch: .Aarch64, cpus: 8, memory_mib: 8192, whpx: true }).contains("Suspend and full snapshots require software emulation")
     assert settings_disk_hint(true, false).contains("part of a snapshot")
     assert settings_disk_hint(false, true).contains("stays compressed")
     assert settings_disk_size_text(.None).contains("could not be read")

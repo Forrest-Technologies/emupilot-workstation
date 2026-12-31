@@ -1,7 +1,8 @@
 //! The screen of a guest: pictures of it, mouse and keyboard, and the controls in its windows.
 
+use std::collections::HashMap;
 use std::fmt::Write;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -625,18 +626,25 @@ fn wait_for(call: &Call, input: WaitFor) -> Result<Reply> {
     let _watching = display.watch();
     let start = Instant::now();
     let found = match input.event {
-        Awaited::ScreenChange => {
-            let before = look(display);
-            call.until(patience, || Ok(differ(&before, &look(display)).then_some(())))?.is_some()
-        }
-        Awaited::ScreenStill => {
-            let (mut last, mut since) = (look(display), Instant::now());
+        Awaited::ScreenChange | Awaited::ScreenStill => {
+            let frames = shared_frames(display);
+            let mut generation = display.updates();
+            let mut last = frames.sample(generation, || look(display));
+            let mut since = Instant::now();
             call.until(patience, || {
-                let now = look(display);
-                if differ(&last, &now) {
-                    (last, since) = (now, Instant::now());
+                let current = display.updates();
+                if current != generation {
+                    generation = current;
+                    let now = frames.sample(current, || look(display));
+                    if differ(&last, &now) {
+                        if input.event == Awaited::ScreenChange {
+                            return Ok(Some(()));
+                        }
+                        last = now;
+                        since = Instant::now();
+                    }
                 }
-                Ok((since.elapsed() > Duration::from_secs(2)).then_some(()))
+                Ok((input.event == Awaited::ScreenStill && since.elapsed() > Duration::from_secs(2)).then_some(()))
             })?
             .is_some()
         }
@@ -684,6 +692,38 @@ fn wait_for(call: &Call, input: WaitFor) -> Result<Reply> {
     if input.screenshot { show(call, &machine, reply) } else { Ok(reply) }
 }
 
+/// A waiter owns the session for its entire lifetime. Never keep a frame alive
+/// after the last waiter leaves, or reuse one across a display reconnect.
+#[derive(Default)]
+struct Samples(Mutex<Option<(u32, Arc<Picture>)>>);
+
+impl Samples {
+    fn sample(&self, generation: u32, capture: impl FnOnce() -> Picture) -> Arc<Picture> {
+        let mut latest = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((seen, frame)) = &*latest
+            && *seen == generation
+        {
+            return frame.clone();
+        }
+        let frame = Arc::new(capture());
+        *latest = Some((generation, frame.clone()));
+        frame
+    }
+}
+
+fn shared_frames(display: &Display) -> Arc<Samples> {
+    static WATCHED: LazyLock<Mutex<HashMap<usize, Weak<Samples>>>> = LazyLock::new(Mutex::default);
+    let key = std::ptr::from_ref(display).addr();
+    let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    watched.retain(|_, entry| entry.strong_count() != 0);
+    if let Some(frames) = watched.get(&key).and_then(Weak::upgrade) {
+        return frames;
+    }
+    let frames = Arc::new(Samples::default());
+    watched.insert(key, Arc::downgrade(&frames));
+    frames
+}
+
 fn look(display: &Display) -> Picture {
     let (width, height, pixels) = display.with_frame(|frame| {
         let all = Area { x: 0, y: 0, w: frame.width, h: frame.height };
@@ -697,8 +737,7 @@ fn differ(a: &Picture, b: &Picture) -> bool {
     if (a.width, a.height) != (b.width, b.height) {
         return true;
     }
-    let changed = a.pixels.iter().zip(&b.pixels).filter(|(a, b)| (*a ^ *b) & 0xFF_FFFF != 0).count();
-    changed > a.pixels.len() / STILL
+    a.pixels.iter().zip(&b.pixels).filter(|(a, b)| (*a ^ *b) & 0xFF_FFFF != 0).nth(a.pixels.len() / STILL).is_some()
 }
 
 // ---- Clipboard -----------------------------------------------------------------------------------------
@@ -852,6 +891,23 @@ mod tests {
         element.states.push("offscreen".into());
         assert_eq!(middle(&element, (2000, 1000)), None);
         assert!(mentions(&element, "name") && !mentions(&element, "xyz"));
+    }
+
+    #[test]
+    fn six_screen_waiters_share_one_copy_and_release_old_frames() {
+        let frames = Samples::default();
+        let capture = || Picture { width: 1, height: 1, pixels: vec![0] };
+        let first = frames.sample(42, capture);
+        let prior = Arc::downgrade(&first);
+        for _ in 1..6 {
+            let next = frames.sample(42, || panic!("copied an unchanged display"));
+            assert!(Arc::ptr_eq(&first, &next));
+        }
+        drop(first);
+        let latest = Arc::downgrade(&frames.sample(43, capture));
+        assert!(prior.upgrade().is_none());
+        drop(frames);
+        assert!(latest.upgrade().is_none());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! A machine always writes to an ordinary overlay, which is as fast as any other disk. When it is powered off,
 //! what it wrote moves into the compressed disk. That gives way to anything else the user wants to do.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,10 +17,17 @@ use crate::image::{
 use crate::model::{Disk, VmConfig, file_stem_for, is_own_file};
 use crate::packed::{self, server};
 use crate::plan;
+use crate::resources::{lock_file, reserve_offline, resource_dir};
 use crate::vm::{Event, Power, Vm};
 
 /// Overlays below this size wait until there is more. A new one has about 200 KiB.
 const WORTHWHILE: u64 = 4 << 20;
+
+fn wait_for_disk_store(dir: &Path) -> Result<File> {
+    let slot = lock_file(dir, "disk-store")?;
+    slot.lock()?;
+    Ok(slot)
+}
 
 /// Report the logical length of private write layers, never the compressed base.
 pub fn overlay_bytes(folder: &Path, config: &VmConfig) -> u64 {
@@ -114,6 +122,8 @@ impl Vm {
     /// Returns the bytes used on the host before and after compaction.
     pub fn compact_disk_with_savings(&self, id: &str) -> Result<(u64, u64)> {
         let _operation = self.begin("Compacting disk")?;
+        ensure!(self.power().is_editable(), "The virtual machine must be powered off to compact a disk.");
+        let _reservation = reserve_offline(&self.env.run_dir, self.id)?;
         let (config, disk) = self.compressible(id, "compact")?;
         ensure!(config.saved_state.is_none(), "The virtual machine must be powered off to compact a disk.");
         let offline = || -> Result<()> {
@@ -244,8 +254,16 @@ impl Vm {
     /// Moves what the guest wrote into its compressed disks. Does nothing while the machine is in use or has
     /// snapshots, and ends early when somebody wants to use it.
     pub fn store_changes(&self) -> Result<()> {
+        self.store_changes_impl(false)
+    }
+
+    fn store_changes_impl(&self, automatic: bool) -> Result<()> {
         let pending = |config: &VmConfig| -> Vec<(String, String)> {
-            if self.power() != Power::Off || !config.snapshots.is_empty() || self.running_process().is_some() {
+            if self.power() != Power::Off
+                || config.saved_state.is_some()
+                || !config.snapshots.is_empty()
+                || self.running_process().is_some()
+            {
                 return Vec::new();
             }
             let size = |file: &str| std::fs::metadata(self.folder().join(file)).map_or(0, |m| m.len());
@@ -258,7 +276,19 @@ impl Vm {
         if pending(&config).is_empty() && self.corrected(&config).is_none() {
             return Ok(());
         }
+        // Wait without owning the VM's operation lock. Other Workstation processes share this slot.
+        let _budget = automatic.then(|| wait_for_disk_store(&resource_dir(&self.env.run_dir)?)).transpose()?;
+        if self.power() != Power::Off || self.running_process().is_some() {
+            return Ok(());
+        }
         let _operation = self.begin_as("Compressing changes", true)?;
+        if self.interrupted.load(Ordering::SeqCst) || self.power() != Power::Off || self.running_process().is_some() {
+            return Ok(());
+        }
+        let _reservation = reserve_offline(&self.env.run_dir, self.id)?;
+        if VmConfig::load(&self.file)? != self.status().config {
+            return Ok(());
+        }
         self.correct()?;
         // Something may have changed while this waited for its turn.
         let disks = pending(&self.status().config);
@@ -275,7 +305,7 @@ impl Vm {
 
     /// The same in the background, for when nobody waits for it.
     pub(crate) fn store_changes_quietly(&self) {
-        if let Err(e) = self.store_changes() {
+        if let Err(e) = self.store_changes_impl(true) {
             (self.env.sink)(Event::Problem {
                 vm: self.id,
                 title: format!("The changes to '{}' could not be compressed", self.name()),
@@ -308,4 +338,29 @@ fn disk_warning_waits_for_growth_and_respects_snapshots() {
     assert!(growth_notice(1 << 30, &mut threshold, false).unwrap().contains("Shut down"));
     assert!(growth_notice(1 << 30, &mut threshold, false).is_none());
     assert!(growth_notice(2 << 30, &mut threshold, true).unwrap().contains("Snapshots"));
+}
+
+#[test]
+fn the_disk_store_budget_is_shared_and_recovers_when_released() {
+    use std::fs::{self, TryLockError};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!("ep-disk-store-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let first = wait_for_disk_store(&dir).unwrap();
+    let (ready, waiting) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| {
+            let probe = lock_file(&dir, "disk-store").unwrap();
+            ready.send(probe.try_lock().is_err_and(|e| matches!(e, TryLockError::WouldBlock))).unwrap();
+            wait_for_disk_store(&dir).unwrap()
+        });
+        let shared = waiting.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+        drop(first);
+        drop(next.join().unwrap());
+        assert!(shared);
+    });
+    drop(wait_for_disk_store(&dir).unwrap());
+    fs::remove_dir_all(dir).unwrap();
 }

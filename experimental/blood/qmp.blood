@@ -154,9 +154,12 @@ priv fn refuse_hibernation(peer: std.os.Fd) -> bool needs { std.sys.Net, std.sys
         if header_size > 4096 { return false }
         if received.len() < 12 + header_size { continue }
         let header = std.json.Cursor.new(received.view_of()[12..12 + header_size])
-        let request = try { header.field("request")?.as_u64()? } catch { _ => { return false } }
-        let system = try { header.field("system")?.as_bool()? } catch { _ => { return false } }
-        let what = try { header.field("what")?.field("ask")?.as_str()? } catch { _ => { return false } }
+        let parsed_request: Option<u64> = try { header.field("request")?.as_u64()? }
+        let .Some(request) = parsed_request else { return false }
+        let parsed_system: Option<bool> = try { header.field("system")?.as_bool()? }
+        let .Some(system) = parsed_system else { return false }
+        let parsed_what: Option<str> = try { header.field("what")?.field("ask")?.as_str()? }
+        let .Some(what) = parsed_what else { return false }
         if !system || what != "hibernate" { return false }
         let frames = std.bytes.Bytes.new()
         append_frame(mut frames, "{\"type\":\"answer\",\"request\":$request,\"result\":{\"Err\":\"Windows refused to hibernate.\"}}", "")

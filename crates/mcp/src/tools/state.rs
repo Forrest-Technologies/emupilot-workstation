@@ -13,6 +13,7 @@ use super::seat::Seat;
 
 /// Finished programs whose output can still be read.
 const KEPT_RUNS: usize = 30;
+const KEPT_BYTES: usize = 32 << 20;
 /// More than EmuPilot Tools remembers.
 const KEPT_DESCRIPTIONS: usize = 8;
 
@@ -70,6 +71,35 @@ pub struct State {
     last_run: AtomicU32,
 }
 
+/// Background commands can finish between lookups. Apply both history
+/// limits whenever the collection is used, keeping all live commands.
+fn prune(runs: &mut BTreeMap<u32, Arc<Started>>) {
+    let finished = runs
+        .iter()
+        .rev()
+        .filter(|(_, s)| s.run.status().is_over())
+        .map(|(&id, s)| (id, s.run.retained_bytes() + s.label.capacity()));
+    let expired = expired_runs(finished);
+    for id in expired {
+        runs.remove(&id);
+    }
+}
+
+fn expired_runs(finished: impl Iterator<Item = (u32, usize)>) -> Vec<u32> {
+    let mut room = KEPT_BYTES;
+    let mut count = 0;
+    finished
+        .filter_map(|(id, bytes)| {
+            if count >= KEPT_RUNS || bytes > room {
+                return Some(id);
+            }
+            room -= bytes;
+            count += 1;
+            None
+        })
+        .collect()
+}
+
 impl State {
     pub fn desk(&self, connection: u64, seat: &dyn Seat) -> SharedDesk {
         let mut desks = self.desks.lock().unwrap();
@@ -93,23 +123,38 @@ impl State {
         }
     }
 
-    pub fn keep(&self, vm: Arc<Vm>, run: Arc<Run>, label: &str) -> u32 {
+    pub fn keep(&self, vm: Arc<Vm>, run: Arc<Run>, label: &str) -> (u32, Arc<Started>) {
         let id = self.last_run.fetch_add(1, Ordering::Relaxed) + 1;
         let mut runs = self.runs.lock().unwrap();
-        runs.insert(id, Arc::new(Started { vm, run, label: label.into(), read: Mutex::default() }));
-        let over: Vec<_> = runs.iter().filter(|(_, s)| s.run.status().is_over()).map(|(id, _)| *id).collect();
-        for old in over.iter().take(over.len().saturating_sub(KEPT_RUNS)) {
-            runs.remove(old);
-        }
-        id
+        let started = Arc::new(Started { vm, run, label: super::shortened(label, 200), read: Mutex::default() });
+        runs.insert(id, started.clone());
+        prune(&mut runs);
+        (id, started)
     }
 
     pub fn run(&self, id: u32) -> Result<Arc<Started>> {
-        let run = self.runs.lock().unwrap().get(&id).cloned();
+        let mut runs = self.runs.lock().unwrap();
+        let run = runs.get(&id).cloned();
+        prune(&mut runs);
         run.with_context(|| format!("There is no command {id}, or it ended a while ago."))
     }
 
     pub fn runs(&self) -> Vec<(u32, Arc<Started>)> {
-        self.runs.lock().unwrap().iter().map(|(id, started)| (*id, started.clone())).collect()
+        let mut runs = self.runs.lock().unwrap();
+        prune(&mut runs);
+        runs.iter().map(|(id, started)| (*id, started.clone())).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_history_limits_count_and_allocated_bytes() {
+        let many = (0..32).rev().map(|id| (id, 1));
+        assert_eq!(expired_runs(many), [1, 0]);
+        assert_eq!(expired_runs([(3, KEPT_BYTES / 2), (2, KEPT_BYTES / 2), (1, 1)].into_iter()), [1]);
+        assert_eq!(expired_runs([(2, KEPT_BYTES + 1), (1, 1)].into_iter()), [2]);
     }
 }

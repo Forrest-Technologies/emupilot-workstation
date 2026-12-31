@@ -89,6 +89,22 @@ You can't drag files out of the guest's window. Copy and paste them, or use **Tr
 
 Update EmuPilot Tools in guests that have an older version. Text, pictures and dropped files work without that, but copying and pasting files does not.
 
+## Suspend and resume
+
+On Windows, choose **Suspend Guest** while a VM is running to save its memory and stop the VM. Power it on again to resume. If QEMU cannot save the current hardware state, EmuPilot explains why and offers the options available for that guest.
+
+- **Pause Guest** leaves memory in use. Powering off the computer or VM loses that state.
+- **Hibernate Guest** uses the guest's own disk. It requires updated EmuPilot Tools and hibernation enabled in the guest. Wait for the guest to power off before shutting down the host. Power it on to continue.
+- **Cancel** leaves the guest running. For full memory saves on a machine where Windows Hypervisor Platform blocks them, shut down the guest normally, select **Settings → Processors → Software emulation**, and start it again. Software emulation can be slower.
+
+A disk-only snapshot does not save running programs. Resume a hardware memory image with the same accelerator used to save it.
+
+## Running multiple machines
+
+Starting a VM reserves capacity for its virtual CPUs, configured RAM, device overhead and caches. A paused VM still holds its reservation. If a start is refused, stop another machine, close other applications or reduce the requested resources while the machine is off. The launch check leaves the saved configuration unchanged.
+
+See [the platform and verification matrix](docs/feature-parity.md) for current gaps and host responsiveness checks.
+
 ## Snapshots
 
 <img align="right" width="320" src="docs/screenshots/snapshots.png" alt="Snapshot history with Clean install, Configured and Current state">

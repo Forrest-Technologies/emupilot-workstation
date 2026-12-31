@@ -142,6 +142,7 @@ fn apply_schedule(machine: Machine, index: u64, value: Schedule, mut sessions: V
 
 fn schedule_view(mut v: ui.View<Msg>, s: State, index: u64) {
     text(mut v, "Schedule", 18.0, TEXT, ui.FACE_BOLD)
+    if s.schedule_loaded != .Some(index) { return }
     text(mut v, "The scheduler takes snapshots at a regular interval while the virtual machine is on.", 15.0, TEXT, ui.FACE_REGULAR)
     let schedule = s.schedule
     checkbox(mut v, "Enable scheduled snapshots", schedule.enabled,
@@ -212,6 +213,9 @@ test "Schedule controls clamp retention to Rust's 1 to 100 bounds and edit only 
     on(mut s, .Schedule { index: 0, value: Schedule { keep: 5, ..s.schedule } }, mut cmds)
     assert s.schedule_edit.is_none()
     on(mut s, .Snapshots { index: 0 }, mut cmds)
+    on(mut s, .Schedule { index: 0, value: Schedule { keep: 5, ..s.schedule } }, mut cmds)
+    assert s.schedule_edit.is_none()
+    s.schedule_loaded = .Some(0)
     on(mut s, .Schedule { index: 0, value: Schedule { keep: 5, ..s.schedule } }, mut cmds)
     assert s.schedule_edit == .Some((0, Schedule { enabled: false, interval: 1440, keep: 5 }))
 }

@@ -1,4 +1,4 @@
-//! Compresses blocks on all processors and adds them to a compressed disk.
+//! Compresses blocks with a bounded worker pool and adds them to a compressed disk.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -13,10 +13,14 @@ use uuid::Uuid;
 
 use crate::image::ImageStage;
 
-use super::{BLOCK, DATA_START, Entry, Header, Image, Index, MAX_SIZE, SLOT, WINDOW, decompress, slot, write_at};
+use super::{
+    BLOCK, DATA_START, Entry, Header, Image, Index, MAX_SIZE, SLOT, WINDOW, background_thread, decompress, slot,
+    write_at,
+};
 
 /// Beyond this, Brotli takes several times as long to save another percent.
 const QUALITY: i32 = 5;
+const MAX_WORKERS: usize = 2;
 
 type Stored = Vec<(u64, Entry)>;
 
@@ -63,13 +67,16 @@ impl Writer {
     }
 
     fn start(file: File, header: Header, index: Index, end: u64) -> Self {
-        let count = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 8));
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, MAX_WORKERS));
         let (blocks, queue) = sync_channel(count * 2);
         let queue = Arc::new(Mutex::new(queue));
         let shared = Arc::new(Shared { file, end: AtomicU64::new(end), problem: Mutex::default() });
         let workers = (0..count).map(|_| {
             let (queue, shared) = (queue.clone(), shared.clone());
-            std::thread::spawn(move || shared.work(&queue))
+            std::thread::spawn(move || {
+                background_thread();
+                shared.work(&queue)
+            })
         });
         Self { workers: workers.collect(), shared, blocks: Some(blocks), header, index, start: Some(end) }
     }

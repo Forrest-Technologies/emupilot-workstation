@@ -262,7 +262,9 @@ impl Private {
                     }
                 };
                 let (export, expected) = (export.clone(), expected.clone());
-                std::thread::spawn(move || nbd::serve(stream, &|name| (name == expected).then(|| export.clone())));
+                std::thread::spawn(move || {
+                    nbd::serve_private(stream, &|name| (name == expected).then(|| export.clone()))
+                });
             }
         });
         Ok(Self { socket, name, stop })

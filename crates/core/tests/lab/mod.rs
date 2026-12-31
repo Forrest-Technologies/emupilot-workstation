@@ -79,6 +79,13 @@ impl Lab {
 impl Drop for Lab {
     fn drop(&mut self) {
         for vm in self.vms.lock().unwrap().drain(..) {
+            // A failed restart assertion can leave a detached guest holding the test disk.
+            if std::thread::panicking()
+                && vm.session().is_none()
+                && self.env.run_dir.join(format!("{}.json", vm.id.simple())).is_file()
+            {
+                vm.reattach();
+            }
             let _ = vm.power_off();
         }
         if !std::thread::panicking() {

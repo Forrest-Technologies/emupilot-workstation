@@ -80,6 +80,15 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "reserve-guest" {
+        let key = std.text.from_utf8_slice(input.view_of())?
+        let usage = guest_usage(std.sys.Fs.read_text("saved.ftvm")?, true, 0)?
+        match move reserve_guest(usage, key) {
+            .Ok(lease) => { lease.release(); std.sys.Stdio.write_out("released")? },
+            .Err(reason) => std.sys.Stdio.write_out(reason)?,
+        }
+        return
+    }
     if mode == "overlay-size" {
         let bytes = overlay_bytes(".", std.text.from_utf8_slice(input.view_of())?)?
         std.sys.Stdio.write_out("$bytes")?
@@ -451,6 +460,15 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         if results.len() != 1 || results[0].is_empty() { fail std.Malformed { at: 0 } }
         let fields = results[0]
         std.sys.Stdio.write_out("{${fields[1..fields.len()]}}")?
+        return
+    }
+    if mode == "launch-fixture" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let drivers = AudioDrivers {}
+        match move start_vm(path, input.to_str()?, .SoftwareOnly, mut drivers, Networks {}) {
+            .Ok(vm) => { vm.close(); std.sys.Stdio.write_out("launched")? },
+            .Err(reason) => std.sys.Stdio.write_out(reason)?,
+        }
         return
     }
     if mode == "compact-disk" {

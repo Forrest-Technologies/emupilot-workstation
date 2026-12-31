@@ -69,7 +69,7 @@ pub fn init_controls() {
 /// Preferences, run records and downloads. The variable lets tests use a place of their own.
 fn data_dir() -> PathBuf {
     std::env::var_os("EMUPILOT_DATA").map(PathBuf::from).unwrap_or_else(|| {
-        let local = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+        let local = emupilot_core::local_app_data().unwrap_or_else(std::env::temp_dir);
         local.join("EmuPilotWorkstation")
     })
 }

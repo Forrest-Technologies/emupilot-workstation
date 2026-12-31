@@ -175,16 +175,16 @@ fn run_command(call: &Call, input: RunCommand) -> Result<Reply> {
     let run = vm.run_in_guest(&command)?;
     let patience = Duration::from_secs(if input.background { 0 } else { input.wait_seconds.min(600) as u64 });
     // Enough to hear that it does not exist.
-    let mut status = run.wait(patience.clamp(Duration::from_millis(300), Duration::from_secs(1)), |_| false);
+    let status = run.wait(patience.clamp(Duration::from_millis(300), Duration::from_secs(1)), |_| false);
     if !status.is_over() && !patience.is_zero() {
         if let Err(cancelled) = call.until(patience, || Ok(run.status().is_over().then_some(()))) {
             let _ = run.stop();
             return Err(cancelled);
         }
-        status = run.status();
     }
-    let id = call.server.state.keep(vm, run.clone(), first);
-    let started = call.server.state.run(id)?;
+    // The initial answer must survive even if this command alone exceeds the history budget.
+    let (id, started) = call.server.state.keep(vm, run, first);
+    let status = started.run.status();
     let mut text = printed(&started);
     text += &describe(id, &status);
     if !status.is_over() && reach == Reach::Agent {
@@ -300,7 +300,7 @@ fn background_command(call: &Call, input: BackgroundCommand) -> Result<Reply> {
                     true => describe(id, &status),
                     false => format!("[running for {:.0} seconds]", status.took.as_secs_f32()),
                 };
-                lines.push(format!("{id}: {} in '{}' {state}", shortened(&started.label, 200), started.vm.name()));
+                lines.push(format!("{id}: {} in '{}' {state}", started.label, started.vm.name()));
             }
         }
         return Ok(Reply::text(if lines.is_empty() { "No command was started yet.".into() } else { lines.join("\n") }));

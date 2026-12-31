@@ -4,7 +4,14 @@ namespace workstation
 // Mirrors crates/mcp/src/transport.rs.
 
 pub const TRANSPORT_LONGEST_LINE: u64 = 100_663_296
-pub const TRANSPORT_MOST_REQUESTS: u64 = 64
+pub const TRANSPORT_MOST_REQUESTS: u64 = 16
+pub const TRANSPORT_PER_LINK: u64 = 8
+pub const TRANSPORT_LARGE_BYTES: u64 = 128 << 20
+pub const TRANSPORT_MOST_WAITING: u64 = 32
+// The experimental bridge handles inventory and validation, one request per client.
+const BRIDGE_LINE: u64 = 1 << 20
+const BRIDGE_REPLY: u64 = 8 << 20
+const BRIDGE_QUEUED: u64 = 16 << 20
 
 @derive(Copy, Eq)
 pub enum TransportLineKind {
@@ -23,12 +30,20 @@ pub fn transport_frame_reply(message: str) -> str {
     "$message\n"
 }
 
-pub fn transport_should_inline(is_notification: bool, active_requests: u64) -> bool {
-    is_notification || active_requests >= TRANSPORT_MOST_REQUESTS
+pub fn transport_should_inline(is_notification: bool, _active_requests: u64) -> bool {
+    is_notification
+}
+
+pub fn transport_busy(active: u64, on_link: u64) -> bool {
+    active >= TRANSPORT_MOST_REQUESTS || on_link >= TRANSPORT_PER_LINK
+}
+
+fn transport_fits(length: u64, used: u64) -> bool {
+    length <= TRANSPORT_LONGEST_LINE && (length <= 65536 || used <= TRANSPORT_LARGE_BYTES - length)
 }
 
 pub fn transport_classify_line(raw: str, has_newline: bool) -> TransportLineKind {
-    if !has_newline && raw.len() >= TRANSPORT_LONGEST_LINE {
+    if raw.len() > TRANSPORT_LONGEST_LINE || (!has_newline && raw.len() == TRANSPORT_LONGEST_LINE) {
         return .TooLong
     }
     let trimmed = raw.trim()
@@ -39,7 +54,7 @@ pub fn transport_classify_line(raw: str, has_newline: bool) -> TransportLineKind
     let ok = try {
         let check = cur
         check.skip_value()?
-        true
+        check.at_end()
     } catch {
         std.json.Bad { .. } => false,
     }
@@ -55,13 +70,21 @@ pub fn transport_classify_line(raw: str, has_newline: bool) -> TransportLineKind
 
 test "transport framing and concurrency rules match mcp/transport.rs" {
     assert TRANSPORT_LONGEST_LINE == 96 * 1024 * 1024
-    assert TRANSPORT_MOST_REQUESTS == 64
+    assert TRANSPORT_MOST_REQUESTS == 16
+    assert !transport_busy(15, 7)
+    assert transport_busy(16, 0) && transport_busy(8, 8)
+    assert transport_fits(96 << 20, 32 << 20)
+    assert !transport_fits(96 << 20, (32 << 20) + 1)
+    assert transport_fits(1024, TRANSPORT_LARGE_BYTES)
+    assert !transport_fits(TRANSPORT_LONGEST_LINE + 1, 0)
+    assert transport_classify_line("{} trailing", true) == .InvalidJson
     assert transport_classify_line("   \r\n", true) == .Empty
     assert transport_classify_line("not json", true) == .InvalidJson
     assert transport_classify_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n", true) == .Notification
     assert transport_classify_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n", true) == .Request
     assert transport_should_inline(true, 0)
-    assert !transport_should_inline(false, 63)
-    assert transport_should_inline(false, 64)
+    assert !transport_should_inline(false, 15)
+    assert !transport_should_inline(false, 16)
+    assert transport_should_inline(true, 16)
     assert transport_frame_reply(transport_parse_error_json()).ends_with("\n")
 }

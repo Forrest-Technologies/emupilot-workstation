@@ -1323,7 +1323,7 @@ test "a popup numbers its identifiers in insertion order" {
     assert child.disabled == false
     let kids = child.submenu ?? Vec.new<Row>()
     assert kids.len() == 7
-    assert kids[0].text == "&Power On\tCtrl+B"
+    assert kids[0].text == "&Power On — The guest is already running\tCtrl+B"
     assert kids[1].separator_before == false && kids[4].separator_before
     // An empty submenu cannot be opened.
     let empty = Popup {}
