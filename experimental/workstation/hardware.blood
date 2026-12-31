@@ -64,6 +64,8 @@ fn hardware_view(mut v: ui.View<Msg>, index: u64, m: Machine, width: f32) {
         }
         start = end
     }
+    let current_engine = m.power.is_live() && !m.active_engine.is_empty()
+    let engine = if current_engine { m.active_engine.clone() } else { m.engine_preview.clone() }
     for menu in 10..13 {
         if menu == 12 { text(mut v, "Display at power on   ${h.width} × ${h.height}", 15.0, TEXT, ui.FACE_REGULAR) }
         let label = match menu { 10 => "Virtualization engine", 11 => "Graphics adapter", _ => "Firmware" }
@@ -71,6 +73,23 @@ fn hardware_view(mut v: ui.View<Msg>, index: u64, m: Machine, width: f32) {
         v.row(label, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
             if enabled { selector(mut v, title, menu) } else { text(mut v, title, 15.0, DIM, ui.FACE_REGULAR) }
             text(mut v, label, 15.0, if enabled { TEXT } else { DIM }, ui.FACE_REGULAR)
+        }
+        if menu == 10 {
+            let label = match engine {
+                "hvf" => "Hardware virtualization (Hypervisor.framework)",
+                "kvm" => "Hardware virtualization (KVM)",
+                "tcg" => "Software emulation",
+                "unavailable" => "Unavailable",
+                _ => "",
+            }
+            if !label.is_empty() {
+                let prefix = if current_engine { "Current engine" } else { "Engine at next power-on" }
+                text(mut v, "$prefix: $label", 12.0, DIM, ui.FACE_REGULAR)
+                let impact = if !m.suspend_blocker.is_empty() { emupilot.explain_suspend_blocker(m.suspend_blocker) }
+                    else if current_engine { "Suspend is available for this session." }
+                    else { "QEMU checks Suspend support when the machine starts." }
+                text(mut v, impact, 12.0, DIM, ui.FACE_REGULAR)
+            }
         }
     }
     if !h.arm {

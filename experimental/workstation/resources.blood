@@ -64,6 +64,12 @@ priv fn read_tail(path: str, header: str, lines: u64) -> str needs { std.sys.Fs 
     log_tail(bytes.view_of(), lines)
 }
 
+struct CompactJob {
+    request: Option<emupilot.CompactRequest> = .None,
+    working: bool = false,
+    result: Option<Result<str, str>> = .None,
+}
+
 struct UsageJob {
     directory: str = "",
     request: Option<emupilot.UsageRequest> = .None,
@@ -72,6 +78,7 @@ struct UsageJob {
     deadline: u64 = 0,
     results: Vec<str> = [],
     disks: Vec<emupilot.DiskChoice> = [],
+    compact: CompactJob = CompactJob {},
 }
 
 priv fn firmware_offline_action(action: str) -> bool {
@@ -81,7 +88,7 @@ priv fn firmware_offline_action(action: str) -> bool {
         action == "set_all_levels"
 }
 
-priv fn execute_mcp_tool(s: State, q: AgentRequest, sessions: Vec<Live>) -> str {
+priv fn execute_mcp_tool(s: State, q: AgentRequest, sessions: Vec<Live>, mut client: Conversation, mut compact: CompactJob) -> str {
     if !s.agents.enabled || q.generation != s.permissions_epoch || s.agents.decide(q.action, q.machine) == .Deny {
         return tool_failure(q.rpc_id, "Permission was not granted.")
     }
@@ -101,6 +108,18 @@ priv fn execute_mcp_tool(s: State, q: AgentRequest, sessions: Vec<Live>) -> str 
         if session.vm.path == m.path { break true }
     } else { false }
     let norm_args = mcp_child(std.json.Cursor.new(q.args), "arguments")
+    if q.tool == "compact_disk" {
+        if m.power != .Off || live_session {
+            return tool_failure(q.rpc_id, "The virtual machine must be powered off to compact a disk.")
+        }
+        if compact.working { return tool_failure(q.rpc_id, "Disk compaction is busy.") }
+        let disk = norm_args.str_or("disk", "") ?? ""
+        compact.working = true
+        compact.request = .Some(emupilot.CompactRequest { path: m.path.clone(), expected: emupilot.machine_key(m.id),
+            disk, qemu: emupilot.Qemu { directory: s.qemu_dir.clone() } })
+        client.compacting = .Some(q.clone())
+        return ""
+    }
     if q.tool == "wait_for" {
         let ev = norm_args.str_or("event", "") ?? ""
         if ev == "powered_off" && !m.power.is_live() {
@@ -149,7 +168,7 @@ priv fn execute_mcp_tool(s: State, q: AgentRequest, sessions: Vec<Live>) -> str 
 
 fn answer_resource(s: State, mut client: Conversation, reply: str, mut sessions: Vec<Live>, mut screen: ScreenJob, mut usage: UsageJob, now: u64, measured: bool = false) -> str needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
     let .Some(q) = client.approved.take() else { return reply.clone() }
-    if q.part == "tool" { return execute_mcp_tool(s, q, sessions) }
+    if q.part == "tool" { return execute_mcp_tool(s, q, sessions, mut client, mut usage.compact) }
     let uri = std.json.encode(q.uri)
     let fields = ""
     let settings = q.part == "settings"

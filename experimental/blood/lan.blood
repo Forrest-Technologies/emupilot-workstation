@@ -151,7 +151,7 @@ fn lan_root() -> str {
     "/tmp/ep-blood-$uid"
 }
 
-priv fn private_lan_root(dir: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+fn private_lan_root(dir: str) -> bool needs { std.sys.Fs, std.os.Libc } {
     if dir.is_empty() { return false }
     if (try std.sys.Fs.create_dir_mode(dir, 448)) is .Err(err) && !(err.kind is .Exists) { return false }
     let stat = std.os.lstat(dir) ?? { return false }

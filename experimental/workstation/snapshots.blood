@@ -81,7 +81,7 @@ priv fn read_snapshots(path: str) -> Vec<emupilot.SnapInfo> needs { std.sys.Fs }
     emupilot.snapshot_list(std.text.from_utf8_slice(raw.view_of())?)?
 }
 
-pub enum LiveWork { AutoProtect, Inspect(emupilot.Inspection), Suspend, Snapshot(emupilot.SnapAction, str, str) }
+pub enum LiveWork { AutoProtect, Inspect(emupilot.Inspection), Suspend, Hibernate, Snapshot(emupilot.SnapAction, str, str) }
 
 fn live_job(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut sessions: Vec<Live>, small: bool,
             index: u64, work: LiveWork)
@@ -99,6 +99,9 @@ fn live_job(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut sessions:
                             .Snapshot(action, id, name) => owned.vm.snapshot(action, id, name),
                             .Inspect(view) => owned.vm.inspect_hardware(view),
                             .Suspend => owned.vm.suspend(),
+                            .Hibernate => if owned.tools.is_empty() {
+                                "Install EmuPilot Tools in the guest."
+                            } else { owned.vm.hibernate_guest(mut owned.tools[0]) },
                             .AutoProtect => owned.vm.auto_protect(),
                         }
                     }
@@ -164,10 +167,11 @@ fn step_snapshots(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut ses
         }
         s.busy = false
         if action == .Take || action == .Rename { s.snapshots.name = "" }
+        if !s.status.is_empty() { retain_status_error(mut s) }
     }
     if s.page == .Snapshots && s.viewing is .Some(index) {
         s.snapshots.items = read_snapshots(s.machines[index].path) ?? {
-            if s.status.is_empty() { s.status = "Could not read snapshots." }
+            report_error(mut s, "Could not read snapshots.")
             []
         }
     }
@@ -229,7 +233,10 @@ fn scheduled_captures(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut
         live_job(mut runner, mut s, mut sessions, small, index, .AutoProtect)
         s.busy = false
         if s.status.is_empty() { s.status = move previous }
-        else { s.status = "Scheduled snapshot failed. ${s.status}" }
+        else {
+            let error = "Scheduled snapshot for ${s.machines[index].name} failed: ${s.status}"
+            report_error(mut s, error)
+        }
         if s.page == .Snapshots && s.viewing == .Some(index) { s.snapshots.reload = true }
         runner.invalidate(MAIN)
     }

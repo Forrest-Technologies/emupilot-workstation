@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use emupilot_tools_proto::{GuestMessage, HostMessage};
+use emupilot_tools_proto::{Answer, Ask, GuestMessage, HostMessage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -40,6 +40,7 @@ use crate::prefs::Prefs;
 use crate::process::Process;
 use crate::qmp::{Qmp, QmpEvent};
 use crate::remote::Calls;
+use crate::resources::Reservation;
 use crate::settings::{self, Template};
 use crate::shares::{Desk, Pasted};
 use crate::snapshot::{Captured, Snapshots};
@@ -96,6 +97,7 @@ pub enum Event {
     Tools(Uuid, GuestMessage, Vec<u8>),
     /// The VM stopped. `true` when the guest or the user asked for it.
     PoweredOff(Uuid, bool),
+    DiskGrowth(Uuid, String),
     Problem {
         vm: Uuid,
         title: String,
@@ -163,6 +165,8 @@ pub struct Activity {
 pub struct GuestInfo {
     /// Version of EmuPilot Tools, once it has connected.
     pub tools: Option<String>,
+    /// None when the connected Tools version does not advertise hibernation.
+    pub hibernation: Option<bool>,
     pub unity: bool,
     pub os: String,
     pub hostname: String,
@@ -191,6 +195,43 @@ impl Status {
     }
 }
 
+#[derive(Default)]
+struct Hibernation {
+    requested: AtomicBool,
+    completed: AtomicBool,
+}
+
+impl Hibernation {
+    fn begin(&self) -> Result<()> {
+        if self.requested.swap(true, Ordering::SeqCst) {
+            bail!("The guest's earlier hibernation request is still unconfirmed.");
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, replied: bool) {
+        // A lost connection or timeout says nothing about whether the guest wrote its hibernation image.
+        if replied {
+            self.requested.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn disk_suspend(&self) {
+        self.completed.store(true, Ordering::SeqCst);
+    }
+
+    fn guest_shutdown(&self, reason: &str) {
+        // Some firmware reports the S4 power-down as a plain guest shutdown.
+        if reason == "guest-shutdown" && self.requested.load(Ordering::SeqCst) {
+            self.disk_suspend();
+        }
+    }
+
+    fn completed(&self) -> bool {
+        self.completed.load(Ordering::SeqCst)
+    }
+}
+
 pub struct Session {
     pub qmp: Arc<Qmp>,
     pub display: Display,
@@ -203,6 +244,7 @@ pub struct Session {
     game_mouse: AtomicBool,
     /// The exit that follows was asked for.
     expected_exit: AtomicBool,
+    hibernation: Hibernation,
     /// The app lets go of the VM, which keeps running.
     detached: AtomicBool,
 }
@@ -267,6 +309,8 @@ struct RunRecord {
     pid: u32,
     created: u64,
     whpx: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accelerator: Option<String>,
 }
 
 impl Vm {
@@ -492,33 +536,6 @@ impl Vm {
         images.resize(&disk.file, bytes)
     }
 
-    /// Rewrites a disk without the space its deleted data occupied.
-    pub fn compact_disk(&self, disk: &str) -> Result<()> {
-        let _operation = self.begin("Compacting disk")?;
-        let config = self.lock().config.clone();
-        if !self.power().is_editable() || !config.snapshots.is_empty() {
-            bail!("The virtual machine must be powered off and have no snapshots to compact a disk.");
-        }
-        if self.compact_compressed(disk)? {
-            return Ok(());
-        }
-        let disk = config.disks.iter().find(|d| d.id == disk).context("The disk no longer exists.")?;
-        let qemu = self.env.qemu()?;
-        let images = Images { qemu: &qemu, folder: self.folder() };
-        if images.info(&disk.file)?.backing_filename.is_some() {
-            bail!("The disk of a linked clone cannot be compacted.");
-        }
-        let temporary = format!("{}.compact", disk.file);
-        let target = self.folder().join(&temporary);
-        let result = images
-            .convert(&disk.file, &temporary, plan::image_format(disk), "", &|p| self.report_progress(p))
-            .and_then(|_| Ok(std::fs::rename(&target, self.folder().join(&disk.file))?));
-        if result.is_err() {
-            let _ = std::fs::remove_file(target);
-        }
-        result
-    }
-
     // ---- Power ---------------------------------------------------------------------------------------
 
     /// Starts the VM, or resumes it when it is suspended.
@@ -529,14 +546,14 @@ impl Vm {
         };
         let _operation = self.begin(if startable()? == Power::Suspended { "Resuming" } else { "Powering on" })?;
         // Somebody else may have started it while this waited for its turn.
-        let previous = startable()?;
+        startable()?;
         self.correct()?;
         self.set_power(Power::Starting);
         let result = self.launch(enter_firmware);
         if result.is_err() {
             let mut state = self.lock();
             if state.session.is_none() {
-                state.power = previous;
+                state.power = if state.config.saved_state.is_some() { Power::Suspended } else { Power::Off };
             }
             drop(state);
             self.changed();
@@ -558,13 +575,15 @@ impl Vm {
             );
         }
         let qemu = self.env.qemu()?;
-        let accel = self.env.host.resolve_accel(config.accel, config.arch, &qemu)?;
+        let accel = self.env.host.resolve_config_accel(&config, &qemu)?;
         let binary = qemu.system_binary(config.arch);
         if !binary.is_file() {
             bail!("This QEMU installation cannot run {} guests. {} is missing.", config.arch.label(), binary.display());
         }
         self.check_files(&config)?;
-        if config.disks.iter().any(|d| self.compressed_base(d).is_some()) {
+        let packed = config.disks.iter().filter(|d| self.compressed_base(d).is_some()).count();
+        let reservation = Reservation::start(&self.env.host, &self.env.run_dir, &config, accel, packed)?;
+        if packed != 0 {
             packed::server::ensure(self.folder())?;
         }
         #[cfg(unix)]
@@ -593,7 +612,7 @@ impl Vm {
         let sockets = Sockets::new(&self.env.run_dir, self.id);
         sockets.remove_all();
         let networks = self.env.prefs.lock().unwrap().networks.clone();
-        let arguments = plan::command_line(&PlanInput {
+        let mut arguments = plan::command_line(&PlanInput {
             config: &config,
             qemu: &qemu,
             accel,
@@ -609,6 +628,11 @@ impl Vm {
 
         #[cfg(unix)]
         let mut config = persistent_config;
+        // Keep disks quiescent until the run record, monitor and network links are ready.
+        let leave_paused = config.options.extra_args.iter().any(|a| a == "-S");
+        if !leave_paused {
+            arguments.push("-S".into());
+        }
         let log = self.start_log(&binary, &arguments)?;
         #[cfg(windows)]
         let child = Command::new(&binary)
@@ -635,8 +659,25 @@ impl Vm {
             crate::host::spawn(command).context("Starting local QEMU")?
         };
         let process = Process::from_child(child);
-        let record = RunRecord { pid: process.pid, created: process.created(), whpx: accel == Accel::Whpx };
-        write_atomic(&self.record_file(), &serde_json::to_vec(&record)?)?;
+        let record = RunRecord {
+            pid: process.pid,
+            created: process.created(),
+            whpx: accel == Accel::Whpx,
+            accelerator: memory_engine(accel),
+        };
+        let recorded = serde_json::to_vec(&record)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| write_atomic(&self.record_file(), &bytes));
+        if let Err(error) = recorded {
+            process.kill();
+            self.forget_run(&sockets);
+            return Err(error);
+        }
+        if let Err(error) = reservation.commit(&process) {
+            process.kill();
+            self.forget_run(&sockets);
+            return Err(error);
+        }
 
         let session = match self.attach(process, accel, &sockets) {
             Ok(session) => session,
@@ -645,6 +686,7 @@ impl Vm {
                 if !process.wait(Duration::from_millis(500)) {
                     process.kill();
                 }
+                Reservation::exited(self.id, &process);
                 self.forget_run(&sockets);
                 return Err(match self.log_errors() {
                     Some(reason) => anyhow!("{reason}"),
@@ -653,20 +695,47 @@ impl Vm {
             }
         };
 
-        if let Some(saved) = config.saved_state.take() {
-            if let Err(e) = self.restore_memory(&session, &sockets, &saved.file) {
-                session.expected_exit.store(true, Ordering::SeqCst);
-                session.process.kill();
-                return Err(e.context("The suspended state could not be restored"));
+        let mut initialize = || -> Result<()> {
+            let saved = config.saved_state.take();
+            if let Some(state) = &saved {
+                self.restore_memory(&session, &sockets, &state.file)
+                    .context("The suspended state could not be restored")?;
             }
-            self.save_config(&config)?;
-            if !saved.shared {
-                let _ = std::fs::remove_file(self.folder().join(&saved.file));
+            for nic in config.nics.iter().filter(|n| !n.connect_at_power_on) {
+                set_link(&session.qmp, nic, false)?;
             }
-            session.qmp.execute("cont", Value::Null)?;
-        }
-        for nic in config.nics.iter().filter(|n| !n.connect_at_power_on) {
-            set_link(&session.qmp, nic, false)?;
+            if saved.is_some() {
+                self.save_config(&config)?;
+            }
+            // Once cont is sent the guest may have modified its disks. Never
+            // automatically replay the image on an ambiguous transport failure.
+            if (!leave_paused || saved.is_some())
+                && let Err(error) = session.qmp.execute("cont", Value::Null)
+            {
+                if let Some(state) = saved {
+                    if error.is::<crate::qmp::Rejected>() {
+                        config.saved_state = Some(state);
+                        self.save_config(&config).context("Could not restore the saved memory reference")?;
+                    } else {
+                        return Err(
+                            error.context(format!("Could not confirm resume. Retained memory image '{}'.", state.file))
+                        );
+                    }
+                }
+                return Err(error);
+            }
+            if let Some(state) = saved
+                && !state.shared
+            {
+                let _ = std::fs::remove_file(self.folder().join(&state.file));
+            }
+            Ok(())
+        };
+        if let Err(error) = initialize() {
+            session.expected_exit.store(true, Ordering::SeqCst);
+            session.process.kill();
+            let _ = self.wait_until_stopped(Duration::from_secs(20));
+            return Err(error);
         }
         if config.setup_volume.is_some() && catalog::guest(&config.guest, config.arch).family == Family::Windows {
             self.confirm_disc_boot();
@@ -817,10 +886,18 @@ impl Vm {
             offers: Offers::default(),
             game_mouse: AtomicBool::new(game_mouse),
             expected_exit: AtomicBool::new(false),
+            hibernation: Hibernation::default(),
             detached: AtomicBool::new(false),
         });
         {
             let mut state = self.lock();
+            let (vm, watched, sockets) = (self.clone(), session.clone(), sockets.clone());
+            if let Err(error) =
+                std::thread::Builder::new().name("vm-watch".into()).spawn(move || vm.watch(watched, &sockets, events))
+            {
+                let session = Arc::into_inner(session).expect("session was never published");
+                return Err((session.process, error.into()));
+            }
             state.session = Some(session.clone());
             state.power = if paused { Power::Paused } else { Power::Running };
             state.state_blocker = blocker;
@@ -828,16 +905,14 @@ impl Vm {
         }
         self.changed();
 
-        let (vm, watched, sockets) = (self.clone(), session.clone(), sockets.clone());
-        std::thread::Builder::new()
-            .name("vm-watch".into())
-            .spawn(move || vm.watch(&watched, &sockets, events))
-            .expect("the system refused to create a thread");
         Ok(session)
     }
 
-    fn watch(self: Arc<Self>, session: &Arc<Session>, sockets: &Sockets, events: Receiver<Option<QmpEvent>>) {
+    fn watch(self: Arc<Self>, watched: Arc<Session>, sockets: &Sockets, events: Receiver<Option<QmpEvent>>) {
+        let session = &watched;
         let mut next_poll = Instant::now();
+        let mut disk_check = Instant::now();
+        let mut threshold = 1u64 << 30;
         let mut guest_asked = false;
         let mut restart = false;
         loop {
@@ -850,9 +925,15 @@ impl Vm {
                         self.set_power(Power::Running);
                         self.sync_clock();
                     }
+                    "SUSPEND_DISK" => session.hibernation.disk_suspend(),
+                    "RESET" => session.hibernation.resolve(true),
                     "SHUTDOWN" => {
                         guest_asked = event.data["guest"] == true;
-                        restart = event.data["reason"].as_str().is_some_and(|r| r.ends_with("-reset"));
+                        let reason = event.data["reason"].as_str().unwrap_or_default();
+                        restart = reason.ends_with("-reset");
+                        if guest_asked {
+                            session.hibernation.guest_shutdown(reason);
+                        }
                     }
                     "VSERPORT_CHANGE" => {
                         let open = event.data["open"] == true;
@@ -880,6 +961,16 @@ impl Vm {
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
             }
+            if Instant::now() >= disk_check {
+                disk_check = Instant::now() + Duration::from_secs(60);
+                let config = self.lock().config.clone();
+                let bytes = crate::compress::overlay_bytes(self.folder(), &config);
+                if let Some(message) =
+                    crate::compress::growth_notice(bytes, &mut threshold, !config.snapshots.is_empty())
+                {
+                    (self.env.sink)(Event::DiskGrowth(self.id, format!("{}: {message}", config.name)));
+                }
+            }
             if Instant::now() >= next_poll && self.lock().guest.agent {
                 next_poll = Instant::now() + AGENT_POLL;
                 if let Ok(addresses) = Agent(&sockets.agent()).addresses() {
@@ -889,14 +980,35 @@ impl Vm {
         }
 
         if session.detached.load(Ordering::SeqCst) {
-            let mut state = self.lock();
-            state.session = None;
-            state.power = Power::Off;
+            let id = self.id;
+            let process = Process::reopen(session.process.pid, session.process.created());
+            let detached = Reservation::detached(id, &session.process);
+            if process.is_none() {
+                Reservation::exited(id, &session.process);
+            }
+            {
+                let mut state = self.lock();
+                state.session = None;
+                state.power = Power::Off;
+            }
+            // Release the display, monitor and VM while still owning the child.
+            // On Unix dropping its last handle would otherwise kill it.
+            drop(watched);
+            drop(self);
+            if let Some(process) = process {
+                while detached.strong_count() != 0 {
+                    if process.wait(Duration::from_millis(250)) {
+                        Reservation::exited(id, &process);
+                        break;
+                    }
+                }
+            }
             return;
         }
         if !session.process.wait(Duration::from_secs(15)) {
             session.process.kill();
         }
+        Reservation::exited(self.id, &session.process);
         if restart && !session.expected_exit.load(Ordering::SeqCst) {
             self.start_over(session, sockets);
         } else {
@@ -974,11 +1086,12 @@ impl Vm {
     fn finish(&self, session: &Session, sockets: &Sockets, guest_asked: bool) {
         *session.tools.lock().unwrap() = None;
         self.forget_run(sockets);
-        let asked = guest_asked || session.expected_exit.load(Ordering::SeqCst);
+        let hibernated = session.hibernation.completed();
+        let asked = guest_asked || hibernated || session.expected_exit.load(Ordering::SeqCst);
         let code = session.process.exit_code();
 
         let mut state = self.lock();
-        let suspended = state.power == Power::Suspending && state.config.saved_state.is_some();
+        let suspended = state.config.saved_state.is_some();
         state.power = if suspended { Power::Suspended } else { Power::Off };
         state.session = None;
         state.state_blocker = None;
@@ -991,7 +1104,7 @@ impl Vm {
             self.forget_setup(&config, &volume);
         }
         self.changed();
-        (self.env.sink)(Event::PoweredOff(self.id, asked));
+        (self.env.sink)(Event::PoweredOff(self.id, asked && !hibernated));
         if !asked && code != 0 {
             (self.env.sink)(Event::Problem {
                 vm: self.id,
@@ -999,7 +1112,7 @@ impl Vm {
                 detail: self.log_errors().unwrap_or_else(|| format!("QEMU exited with code {code:#x}.")),
             });
         }
-        if !suspended {
+        if !suspended && !hibernated {
             self.store_changes_quietly();
         }
     }
@@ -1017,7 +1130,14 @@ impl Vm {
     /// The process of an earlier run that is still alive.
     pub(crate) fn running_process(&self) -> Option<(Process, Accel)> {
         let record: RunRecord = serde_json::from_slice(&std::fs::read(self.record_file()).ok()?).ok()?;
-        let accel = if record.whpx { Accel::Whpx } else { Accel::Tcg };
+        let accel = match record.accelerator.as_deref() {
+            #[cfg(target_os = "linux")]
+            Some("kvm") => Accel::Kvm,
+            #[cfg(target_os = "macos")]
+            Some("hvf") => Accel::Hvf,
+            _ if record.whpx => Accel::Whpx,
+            _ => Accel::Tcg,
+        };
         Some((Process::reopen(record.pid, record.created)?, accel))
     }
 
@@ -1040,8 +1160,17 @@ impl Vm {
             std::thread::spawn(move || vm.store_changes_quietly());
             return;
         };
+        let config = self.lock().config.clone();
+        if let Err(error) = Reservation::reconnect(&self.env.run_dir, &config, accel, &process) {
+            (self.env.sink)(Event::Problem {
+                vm: self.id,
+                title: format!("Could not account for resources of '{}'", self.name()),
+                detail: error.to_string(),
+            });
+        }
         match self.attach(process, accel, &sockets) {
             Ok(session) => {
+                Reservation::attached(self.id, &session.process);
                 let ports = [("tools-port", true), ("qga-port", false)];
                 for (id, tools) in ports {
                     if port_is_open(&session.qmp, id) {
@@ -1136,6 +1265,41 @@ impl Vm {
         Ok(())
     }
 
+    /// Asks Tools to hibernate Windows onto its own disk. Power On boots from that disk normally.
+    pub fn hibernate_guest(&self) -> Result<()> {
+        let _operation = self.begin("Hibernating the guest")?;
+        let session = self.live()?;
+        let status = self.status();
+        if status.power != Power::Running {
+            bail!("Resume the guest before hibernating it.");
+        }
+        if let Some(reason) = hibernate_blocker(&status.guest) {
+            bail!("{reason}");
+        }
+        session.hibernation.begin()?;
+        let pending = match self.start_ask(true, Ask::Hibernate, &[]) {
+            Ok(pending) => pending,
+            Err(error) => {
+                session.hibernation.resolve(true);
+                return Err(error);
+            }
+        };
+        // Windows may return only after waking. A completed guest power-down is the success signal.
+        let answer = pending.wait(Duration::from_secs(180));
+        session.hibernation.resolve(answer.is_ok());
+        if !session.hibernation.completed() && session.process.wait(Duration::from_millis(250)) {
+            self.wait_until_stopped(Duration::from_secs(30))?;
+        }
+        if session.hibernation.completed() {
+            return self.wait_until_stopped(Duration::from_secs(30));
+        }
+        match answer.context("Hibernation could not be confirmed. The guest may still be hibernating")? {
+            Err(problem) => bail!("{problem}"),
+            Ok((Answer::Done, _)) => bail!("The guest returned without hibernating. Check the guest's Power Options."),
+            Ok(_) => bail!("EmuPilot Tools gave an unexpected answer. Update it in the guest."),
+        }
+    }
+
     /// Saves memory to disk and stops the VM.
     pub fn suspend(&self) -> Result<()> {
         let session = self.live()?;
@@ -1153,7 +1317,8 @@ impl Vm {
             session.qmp.execute("stop", Value::Null)?;
             self.save_memory(&session, &file)?;
             let mut config = self.lock().config.clone();
-            config.saved_state = Some(SavedState { file: file.clone(), shared: false });
+            config.saved_state =
+                Some(SavedState { file: file.clone(), shared: false, accelerator: memory_engine(session.accel) });
             self.save_config(&config)
         })();
         if let Err(e) = result {
@@ -1262,10 +1427,15 @@ impl Vm {
         loop {
             let status = session
                 .qmp
-                .execute("query-status", Value::Null)
+                .execute("query-migrate", Value::Null)
                 .map_err(|e| self.log_errors().map_or(e, |reason| anyhow!("{reason}")))?;
-            if status["status"] != "inmigrate" {
-                return Ok(());
+            match status["status"].as_str() {
+                Some("completed") => return Ok(()),
+                Some("failed" | "cancelled") => bail!(
+                    "QEMU could not restore the memory image: {}",
+                    status["error-desc"].as_str().unwrap_or("migration failed")
+                ),
+                _ => {}
             }
             if Instant::now() > deadline {
                 bail!("QEMU did not finish loading the memory image");
@@ -1322,6 +1492,7 @@ impl Vm {
                 let file = format!("{}-{tag}.vmsn", self.stem());
                 self.save_memory(session, &file)?;
                 captured.memory = Some(file);
+                captured.accelerator = memory_engine(session.accel);
             }
             Ok(captured)
         };
@@ -1343,13 +1514,38 @@ impl Vm {
         result
     }
 
+    // Check before stopping the guest, then again under the operation lock.
+    // Reverting replaces writable disk layers, so a launch-time error is too late.
+    fn check_snapshot_engine(&self, id: Uuid) -> Result<()> {
+        let target = {
+            let state = self.lock();
+            let point = state.config.snapshots.get(id)?;
+            let Some(file) = &point.memory else { return Ok(()) };
+            anyhow::ensure!(
+                crate::model::is_own_file(file)
+                    && self.folder().join(file).symlink_metadata().is_ok_and(|m| m.is_file()),
+                "The snapshot's saved memory is unavailable."
+            );
+            let mut target = (*point.config).clone();
+            target.saved_state =
+                Some(SavedState { file: file.clone(), shared: true, accelerator: point.accelerator.clone() });
+            target
+        };
+        let qemu = self.env.qemu()?;
+        anyhow::ensure!(qemu.system_binary(target.arch).is_file(), "QEMU for this snapshot is missing.");
+        self.env.host.resolve_config_accel(&target, &qemu)?;
+        Ok(())
+    }
+
     /// Discards the current state and returns to a snapshot, powering the VM off first if needed.
     pub fn go_to_snapshot(self: &Arc<Self>, id: Uuid) -> Result<()> {
+        self.check_snapshot_engine(id)?;
         if self.session().is_some() {
             self.power_off()?;
         }
         let restored_running = {
             let _operation = self.begin("Reverting to snapshot")?;
+            self.check_snapshot_engine(id)?;
             let nvram = self.nvram_file();
             self.with_snapshots(|s, c| s.go_to(c, id, Some(&nvram)))?;
             let mut state = self.lock();
@@ -1566,6 +1762,12 @@ impl Vm {
     fn connect_tools(self: &Arc<Self>, session: &Arc<Session>, sockets: &Sockets, open: bool) {
         // Always start from a fresh connection: a restarted guest agent may have died mid-message.
         *session.tools.lock().unwrap() = None;
+        {
+            let mut state = self.lock();
+            state.guest.tools = None;
+            state.guest.hibernation = None;
+            state.guest.unity = false;
+        }
         let vm = Arc::downgrade(self);
         let calls = Arc::new(Calls::default());
         let waiting = calls.clone();
@@ -1603,11 +1805,7 @@ impl Vm {
                 *session.tools.lock().unwrap() = Some((link, calls));
                 self.sync_clock();
             }
-            _ => {
-                let mut state = self.lock();
-                state.guest.tools = None;
-                state.guest.unity = false;
-            }
+            _ => {}
         }
         self.changed();
     }
@@ -1629,7 +1827,7 @@ impl Vm {
 
     fn on_tools(&self, message: GuestMessage, payload: Vec<u8>) {
         match &message {
-            GuestMessage::Hello { version, os, hostname, unity, gpu_driver, .. } => {
+            GuestMessage::Hello { version, os, hostname, unity, gpu_driver, hibernation, .. } => {
                 let mut state = self.lock();
                 if *gpu_driver && state.config.display.adapter == Adapter::Auto {
                     // Windows on ARM installs on a basic framebuffer. Now it can drive the real GPU, which the
@@ -1638,6 +1836,7 @@ impl Vm {
                     let _ = state.config.save(&self.file);
                 }
                 state.guest.tools = Some(limited(version, 40));
+                state.guest.hibernation = *hibernation;
                 state.guest.os = limited(os, 120);
                 state.guest.hostname = limited(hostname, 120);
                 state.guest.unity = *unity;
@@ -1730,13 +1929,23 @@ fn guest_port_open(tree: &str, id: &str) -> bool {
     })
 }
 
+pub fn hibernate_blocker(guest: &GuestInfo) -> Option<&'static str> {
+    match (&guest.tools, guest.hibernation) {
+        (None, _) => Some("Install EmuPilot Tools in a guest that supports hibernation to use that option."),
+        (Some(_), None) => Some("Update EmuPilot Tools in the guest to use hibernation."),
+        (Some(_), Some(false)) => Some("This guest cannot hibernate. Check hibernation in the guest's Power Options."),
+        (Some(_), Some(true)) => None,
+    }
+}
+
 pub fn explain_blocker(blocker: &str) -> String {
     if blocker.contains("WHPX") {
-        "QEMU cannot save the memory of hardware accelerated virtual machines on this computer yet. Shut the guest \
-         down, hibernate it from inside, or pause it instead."
+        "QEMU cannot save the memory of hardware accelerated virtual machines on this computer yet. Use Pause or \
+         Shut Down Guest. To save memory to disk next time, shut down the guest, choose Software emulation in \
+         Settings > Processors, and power it on again."
             .into()
     } else {
-        format!("The memory of this virtual machine cannot be saved: {blocker}.")
+        format!("The memory of this virtual machine cannot be saved: {blocker}. Use Pause or Shut Down Guest.")
     }
 }
 
@@ -1777,6 +1986,118 @@ mod tests {
     }
 
     #[test]
+    fn late_firmware_shutdown_remains_hibernation_after_tools_disconnects() {
+        let state = Hibernation::default();
+        state.begin().unwrap();
+        state.resolve(false);
+        assert!(state.begin().is_err());
+        state.guest_shutdown("guest-shutdown");
+        assert!(state.completed());
+    }
+
+    #[test]
+    fn unrelated_guest_shutdown_after_refusal_uses_the_power_off_policy() {
+        let ordinary = Hibernation::default();
+        ordinary.guest_shutdown("guest-shutdown");
+        assert!(!ordinary.completed());
+
+        let refused = Hibernation::default();
+        refused.begin().unwrap();
+        refused.resolve(true);
+        refused.guest_shutdown("guest-shutdown");
+        assert!(!refused.completed());
+        assert!(refused.begin().is_ok());
+    }
+
+    #[test]
+    fn guest_refusal_leaves_the_qemu_session_running() {
+        use crate::library::{NewDisk, NewVm};
+        use crate::model::AccelChoice;
+        use emupilot_tools_proto::{PROTOCOL, read_frame, write_frame};
+
+        let Ok(qemu) = Qemu::locate(None) else {
+            eprintln!("skipped: QEMU is not installed");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("ft-hib-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let env = Arc::new(Env {
+            #[cfg(windows)]
+            host: Host::probe(),
+            #[cfg(unix)]
+            host: Host,
+            run_dir: dir.join("run"),
+            #[cfg(windows)]
+            switch_exe: PathBuf::from("unused"),
+            prefs: Mutex::new(Prefs::default()),
+            sink: Box::new(|_| {}),
+        });
+        let guest = catalog::GUESTS.iter().find(|g| g.id == "other-arm64").unwrap();
+        let mut spec = NewVm::recommended(guest, "test", dir.join("vm"), 1);
+        spec.memory_mib = 512;
+        spec.disk = NewDisk::Create { gib: 1, preallocate: false };
+        let path = spec.create(&qemu).unwrap();
+        let mut config = VmConfig::load(&path).unwrap();
+        config.accel = AccelChoice::Emulated;
+        config.save(&path).unwrap();
+        let vm = Vm::open(env, &path).unwrap();
+        vm.power_on(false).unwrap();
+        let session = vm.session().unwrap();
+
+        let sockets = Sockets::new(&dir, vm.id);
+        let listener = Listener::bind(&sockets.tools()).unwrap();
+        vm.connect_tools(&session, &sockets, true);
+        let mut peer = listener.accept(Duration::from_secs(5)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write_frame(
+            &mut peer,
+            &GuestMessage::Hello {
+                protocol: PROTOCOL,
+                version: "test".into(),
+                os: "Windows".into(),
+                hostname: "Guest".into(),
+                unity: false,
+                gpu_driver: false,
+                hibernation: Some(true),
+            },
+            &[],
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vm.status().guest.hibernation != Some(true) {
+            assert!(Instant::now() < deadline, "Tools did not connect");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let send_refusal = std::thread::spawn(move || {
+            loop {
+                let (message, payload) = read_frame::<HostMessage>(&mut peer).unwrap();
+                if let HostMessage::Ask { request, system, what: Ask::Hibernate } = message {
+                    assert!(system && payload.is_empty());
+                    write_frame(
+                        &mut peer,
+                        &GuestMessage::Answer { request, result: Err("Windows refused to hibernate.".into()) },
+                        &[],
+                    )
+                    .unwrap();
+                    return peer;
+                }
+            }
+        });
+        let outcome = vm.hibernate_guest();
+        let peer = send_refusal.join().unwrap();
+        let power = vm.power();
+        let still_running = vm.session().is_some_and(|running| Arc::ptr_eq(&running, &session));
+        let saved_state = vm.status().config.saved_state;
+        vm.power_off().unwrap();
+        drop(peer);
+        drop(listener);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(outcome.unwrap_err().to_string(), "Windows refused to hibernate.");
+        assert_eq!(power, Power::Running);
+        assert!(still_running && saved_state.is_none());
+    }
+
+    #[test]
     fn log_errors_skip_the_command_line_and_warnings() {
         let log = "EmuPilot Workstation 0.1.0\n\"C:\\qemu-system-aarch64.exe\" -x\n\n\
                    C:\\q\\qemu-system-aarch64.exe: warning: nope\n\
@@ -1793,5 +2114,16 @@ mod tests {
                    /opt/homebrew/bin/qemu-img: warning: slow\n\
                    note: other: not qemu\n";
         assert_eq!(errors_in_log(log).as_deref(), Some("-machine q35: unsupported machine type"));
+    }
+}
+
+fn memory_engine(accel: Accel) -> Option<String> {
+    match accel {
+        #[cfg(target_os = "linux")]
+        Accel::Kvm => Some("kvm".into()),
+        #[cfg(target_os = "macos")]
+        Accel::Hvf => Some("hvf".into()),
+        Accel::Tcg => Some("tcg".into()),
+        Accel::Whpx => Some("whpx".into()),
     }
 }

@@ -21,10 +21,10 @@ fn request_clone(mut s: State, index: u64) {
     if s.viewing != .Some(index) || index >= s.machines.len() || s.cloning.is_some() ||
         (s.page != .MachineSettings && s.page != .Machine) || s.clone_name.trim().is_empty() { return }
     s.status = emupilot.name_problem(s.clone_name)
-    if !s.status.is_empty() { return }
+    if !s.status.is_empty() { retain_status_error(mut s); return }
     let machine = s.machines[index]
     if s.linked || machine.power != .Off || !machine.stopped.is_empty() {
-        s.status = "Choose a snapshot to clone, or power off the virtual machine first."
+        report_error(mut s, "Choose a snapshot to clone, or power off the virtual machine first.")
         return
     }
     s.cloning = .Some(emupilot.CloneRequest { path: machine.path.clone(), expected: machine.id.clone(),
@@ -49,9 +49,9 @@ fn run_clone(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut sess
         job.join_ok()
     }
     match move result {
-        .Err(message) => state.status = move message,
+        .Err(message) => report_error(mut state, message),
         .Ok(path) => {
-            let machine = read_machine(path) ?? { state.status = "Could not open $path."; return }
+            let machine = read_machine(path) ?? { report_error(mut state, "Could not open $path."); return }
             state.status = ""
             accept(mut state, false, [move machine])
             state.save_preferences = true

@@ -9,7 +9,7 @@ fn Power.is_live(power: Power) -> bool { power == .Running || power == .Paused }
 pub enum Operation { Suspend, Start, Pause, Resume, Shutdown, Restart, Off }
 
 @derive(Copy, Eq)
-pub enum Decision { Delete(u64), Snapshot(u64, u64, emupilot.SnapAction), Force(u64), Tab(u64), Exit }
+pub enum Decision { Delete(u64), Snapshot(u64, u64, emupilot.SnapAction), Force(u64), SuspendFallback(u64), Tab(u64), Exit }
 
 fn power_label(power: Power) -> str {
     match power { .Suspended => "Suspended", .Off => "Powered off", .Running => "Powered on", .Paused => "Paused" }
@@ -25,15 +25,21 @@ fn running(s: State) -> bool {
     false
 }
 
-fn actions(power: Power, unity: bool = false) -> Vec<str> {
+struct PowerActions {
+    unity: bool = false,
+    hibernate: bool = false,
+}
+
+fn actions(power: Power, available: PowerActions = PowerActions {}) -> Vec<str> {
     let titles: Vec<str> = match power {
         .Off => ["Power on"],
         .Suspended => ["Resume"],
         .Running => ["Pause", "Shut down", "Restart", "Suspend", "Power off"],
         .Paused => ["Resume", "Suspend", "Power off"],
     }
+    if available.hibernate { titles.push("Hibernate guest") }
     for name in ["Machine", "Snapshots", "Hardware Inspector", "Settings"] { titles.push(name.clone()) }
-    if power.is_live() { titles.push("Files"); if unity { titles.push("Seamless") }; titles.push("Devices") }
+    if power.is_live() { titles.push("Files"); if available.unity { titles.push("Seamless") }; titles.push("Devices") }
     titles
 }
 
@@ -41,6 +47,7 @@ priv fn action_message(title: str, index: u64) -> Msg {
     match title {
         "Power on" => .Power { index, op: .Start },
         "Suspend" => .Power { index, op: .Suspend },
+        "Hibernate guest" => .Hibernate { index },
         "Pause" => .Power { index, op: .Pause },
         "Resume" => .Power { index, op: .Resume },
         "Shut down" => .Power { index, op: .Shutdown },
@@ -56,9 +63,34 @@ priv fn action_message(title: str, index: u64) -> Msg {
     }
 }
 
+fn action_blocker(machine: Machine, label: str) -> str {
+    if label == "Restart" && !machine.tools_ready && !machine.agent_ready {
+        return "Restart needs EmuPilot Tools or the QEMU guest agent."
+    }
+    if label == "Suspend" && !machine.suspend_blocker.is_empty() {
+        return emupilot.explain_suspend_blocker(machine.suspend_blocker)
+    }
+    if label == "Files" && !machine.tools_ready {
+        if !emupilot.agent_files_allowed(machine.guest) { return "EmuPilot Tools is not running in the guest." }
+        if !machine.agent_ready { return "Guest files need EmuPilot Tools or the QEMU guest agent." }
+    }
+    ""
+}
+
+fn disabled_button(mut v: ui.View<Msg>, label: str, reason: str) {
+    let style = v.style(ui.Style { bg: .Some(ink(PANEL)), color: .Some(ink(DIM)), radius: 3.0,
+        pad: ui.Insets.xy(5.0, 1.0), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+    v.text_box(label, label, .Hug, .Fixed(28.0), style)
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move event =>
+        .Send(Msg.HoverReason { reason: if event.kind is .Leave { "" } else { reason.clone() },
+            x: event.rect.x, y: event.rect.y + event.rect.h })
+    }
+}
+
 fn controls(mut v: ui.View<Msg>, s: State, index: u64, menu: bool) -> f32 {
     let width = if menu { v.width() - 178.0 } else { v.width() - 16.0 - (if s.chrome() && s.sidebar { s.panel } else { 0.0 }) }
-    let labels = actions(s.machines[index].power, s.machines[index].unity)
+    let m = s.machines[index]
+    let labels = actions(m.power, PowerActions { unity: m.unity, hibernate: hibernate_available(m) })
     let start: u64 = 0
     let rows: u64 = 0
     while start < labels.len() {
@@ -77,7 +109,9 @@ fn controls(mut v: ui.View<Msg>, s: State, index: u64, menu: bool) -> f32 {
         v.row("controls$rows", ui.Box { gap: 8.0, w: .Hug, h: .Fixed(28.0) }) { mut v =>
             for i in start..end {
                 let label = labels[i]
-                if label == "Devices" { button(mut v, label, false, .Devices { index, x, y }) }
+                let blocker = action_blocker(s.machines[index], label)
+                if !blocker.is_empty() { disabled_button(mut v, label, blocker) }
+                else if label == "Devices" { button(mut v, label, false, .Devices { index, x, y }) }
                 else { button(mut v, label, (label == "Seamless" && s.mirrors.owner == .Some(index)) || (label == "Hardware Inspector" && s.page == .Inspector) || (label == "Machine" && s.page == .Machine) || (label == "Snapshots" && s.page == .Snapshots) || (label == "Files" && s.page == .Files) || (label == "Settings" && s.page == .MachineSettings), action_message(label, index)) }
             }
         }
@@ -85,6 +119,23 @@ fn controls(mut v: ui.View<Msg>, s: State, index: u64, menu: bool) -> f32 {
         start = end
     }
     rows.to_f32() * 34.0
+}
+
+fn hibernate_available(machine: Machine) -> bool {
+    machine.power == .Running && !machine.suspend_blocker.is_empty() &&
+        emupilot.hibernation_blocker(machine.tools_ready, machine.identity.hibernation).is_empty()
+}
+
+fn request_suspend(mut s: State, index: u64) {
+    let machine = s.machines[index]
+    let blocker = machine.suspend_blocker
+    if blocker.is_empty() {
+        s.suspending = .Some((index, false))
+        s.busy = true
+        s.status = "Suspending…"
+        return
+    }
+    s.decision = .Some(.SuspendFallback(index))
 }
 
 fn confirmation(mut v: ui.View<Msg>, s: State, decision: Decision) {
@@ -107,6 +158,16 @@ fn confirmation(mut v: ui.View<Msg>, s: State, decision: Decision) {
                 text(mut v, "Confirm", 18.0, TEXT, ui.FACE_BOLD)
                 let m = s.machines[i]
                 text(mut v, "Permanently delete ${m.name} and its disks from ${emupilot.parent_dir(m.path)}?", 15.0, TEXT, ui.FACE_REGULAR)
+            } else if decision is .SuspendFallback(i) {
+                let machine = s.machines[i]
+                text(mut v, "Suspend Guest is unavailable", 18.0, TEXT, ui.FACE_BOLD)
+                text(mut v, emupilot.explain_suspend_blocker(machine.suspend_blocker), 15.0, TEXT, ui.FACE_REGULAR)
+                text(mut v, "Pause keeps the guest in RAM. Turning off the virtual machine or host loses that state. Cancel leaves the guest as it is.", 15.0, TEXT, ui.FACE_REGULAR)
+                let alternative = emupilot.hibernation_blocker(machine.tools_ready, machine.identity.hibernation)
+                let note = if !alternative.is_empty() { alternative }
+                    else if machine.power == .Paused { "Resume the guest before hibernating it." }
+                    else { "EmuPilot Tools can hibernate the guest to its own disk. Use Power On to continue where you left off." }
+                text(mut v, note, 15.0, TEXT, ui.FACE_REGULAR)
             } else if decision is .Force(i) {
                 text(mut v, "Confirm", 18.0, TEXT, ui.FACE_BOLD)
                 let name = s.machines[i].name
@@ -121,7 +182,15 @@ fn confirmation(mut v: ui.View<Msg>, s: State, decision: Decision) {
                 text(mut v, "Powering off is like pulling the plug. Unsaved work will be lost.", 15.0, TEXT, ui.FACE_REGULAR)
             }
             v.row("choices", ui.Box { gap: 8.0 }) { mut v =>
-                if decision is .Delete(_) || decision is .Force(_) || decision is .Snapshot(_, _, _) {
+                if decision is .SuspendFallback(i) {
+                    if s.machines[i].power == .Paused {
+                        button(mut v, "Keep Paused", false, .Dismiss)
+                    } else {
+                        button(mut v, "Cancel", false, .Dismiss)
+                        button(mut v, "Pause Guest", false, .PauseForSuspend)
+                        if hibernate_available(s.machines[i]) { button(mut v, "Hibernate Guest", true, .Confirm) }
+                    }
+                } else if decision is .Delete(_) || decision is .Force(_) || decision is .Snapshot(_, _, _) {
                     button(mut v, "Cancel", false, .Dismiss)
                     button(mut v, "Continue", true, .Confirm)
                 } else {
@@ -146,7 +215,7 @@ fn decide(mut s: State, decision: Decision, background: bool) {
     if !background && (decision == .Exit || decision is .Tab(_)) {
         for i in 0..s.machines.len() {
             if (decision == .Exit || decision == .Tab(i)) && s.machines[i].power.is_live() && !files_idle(s.machines[i]) {
-                s.status = "Wait for machine operations to finish before powering off."
+                report_error(mut s, "Wait for machine operations to finish before powering off.")
                 return
             }
         }
@@ -155,6 +224,12 @@ fn decide(mut s: State, decision: Decision, background: bool) {
         if !background && s.page == .Snapshots && s.viewing == .Some(index) {
             let id = s.snapshots.items[row].id.clone()
             queue_snapshot(mut s, index, action, id)
+        }
+    } else if decision is .SuspendFallback(index) {
+        if !background && index < s.machines.len() && hibernate_available(s.machines[index]) {
+            s.suspending = .Some((index, true))
+            s.busy = true
+            s.status = "Hibernating the guest…"
         }
     } else if decision is .Delete(index) {
         if !background && s.deletion.is_some() { s.deleting = .Some(index) }
@@ -170,6 +245,33 @@ fn decide(mut s: State, decision: Decision, background: bool) {
     }
 }
 
+test "Blocked Suspend can pause or cancel, and only capable Tools guests can hibernate" {
+    let s = State { machines: [Machine { name: "Guest", path: "Guest.ftvm", status: "", power: .Running }] }
+    let cmds = ui.Cmds.new<Msg>()
+    request_suspend(mut s, 0)
+    assert s.suspending == .Some((0, false))
+    s.suspending = .None
+    s.busy = false
+    s.machines[0].suspend_blocker = "WHPX"
+    request_suspend(mut s, 0)
+    assert s.decision == .Some(.SuspendFallback(0))
+    on(mut s, .Dismiss, mut cmds)
+    assert s.machines[0].power == .Running && s.operation.is_none()
+    request_suspend(mut s, 0)
+    on(mut s, .PauseForSuspend, mut cmds)
+    assert s.operation == .Some((0, .Pause))
+    s.operation = .None
+    s.machines[0].tools_ready = true
+    s.machines[0].identity.hibernation = .Some(false)
+    request_suspend(mut s, 0)
+    on(mut s, .Confirm, mut cmds)
+    assert s.suspending.is_none()
+    s.machines[0].identity.hibernation = .Some(true)
+    request_suspend(mut s, 0)
+    on(mut s, .Confirm, mut cmds)
+    assert s.suspending == .Some((0, true))
+}
+
 test "Live machine controls defer force and close until confirmation" {
     let s = State { machines: [Machine { name: "Test", guest: "alpine-arm64", path: "Test.ftvm", status: "" }] }
     let cmds = ui.Cmds.new<Msg>()
@@ -178,6 +280,9 @@ test "Live machine controls defer force and close until confirmation" {
     assert s.operation == .Some((0, .Start))
     s.operation = .None
     s.machines[0].power = .Running
+    on(mut s, action_message("Restart", 0), mut cmds)
+    assert s.operation.is_none()
+    s.machines[0].agent_ready = true
     on(mut s, action_message("Restart", 0), mut cmds)
     assert s.operation == .Some((0, .Restart))
     on(mut s, action_message("Shut down", 0), mut cmds)
@@ -206,7 +311,7 @@ test "Suspended machines resume from disk without keeping the workstation alive"
     s.operation = .None
     s.machines[0].power = .Paused
     on(mut s, action_message("Suspend", 0), mut cmds)
-    assert s.suspending == .Some(0) && s.busy && s.operation.is_none()
+    assert s.suspending == .Some((0, false)) && s.busy && s.operation.is_none()
 }
 
 @derive(Copy, Eq)
@@ -218,7 +323,7 @@ fn OnClose.code(choice: OnClose) -> str {
 
 fn request_close(mut s: State, decision: Decision) {
     if s.operation.is_some() || s.picking || s.suspending.is_some() || s.snapshots.pending.is_some() || has_stops(s) {
-        s.status = "Finish the current operation before closing."
+        report_error(mut s, "Finish the current operation before closing.")
         return
     }
     if decision is .Tab(index) {
@@ -266,7 +371,7 @@ fn finish_close(mut s: State) {
         close_tab(mut s, index)
         return
     }
-    s.status = "The virtual machine did not stop."
+    report_error(mut s, "The virtual machine did not stop.")
 }
 
 test "A live guest or unfinished disk work prevents a pending close" {
@@ -279,4 +384,27 @@ test "A live guest or unfinished disk work prevents a pending close" {
     s.close_after_stop = .Some(.Tab(0))
     finish_close(mut s)
     assert s.tabs.len() == 1 && s.close_after_stop == .Some(.Tab(0))
+}
+
+priv fn disabled_restart_probe(s: State, mut v: ui.View<Msg>) {
+    v.col("probe", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        disabled_button(mut v, "Restart", "Restart needs EmuPilot Tools or the QEMU guest agent.")
+    }
+    clear_hover_outside_controls(mut v, s)
+}
+
+test "Disabled restart explains itself on hover and does not dispatch a power action" {
+    let scene = ui.Scene.open<Msg>(1024, 680.0, 460.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let state = State {}
+    let _ = scene.step_with(state, mut window, ui.OutlineText {}, disabled_restart_probe)
+    scene.input_with(mut state, .Move { x: 12.0, y: 10.0 }, disabled_restart_probe, dispatch)
+    assert state.hover_reason.contains("QEMU guest agent")
+    let _ = scene.step_with(state, mut window, ui.OutlineText {}, disabled_restart_probe)
+    scene.input_with(mut state, .Down { x: 12.0, y: 10.0 }, disabled_restart_probe, dispatch)
+    scene.input_with(mut state, .Up { x: 12.0, y: 10.0 }, disabled_restart_probe, dispatch)
+    assert state.operation.is_none()
+    scene.input_with(mut state, .Move { x: 400.0, y: 200.0 }, disabled_restart_probe, dispatch)
+    assert state.hover_reason.is_empty()
 }

@@ -1252,6 +1252,49 @@ fn mirrors() -> Vec<HWND> {
     found
 }
 
+#[test]
+#[ignore = "opens a dialog and boots an accelerated ARM64 VM"]
+fn ui_blocked_suspend_offers_pause_and_cancel() {
+    use emupilot_core::vm::Power;
+    if Arch::HOST != Arch::Aarch64 || !emupilot_core::host::Host::probe().whpx {
+        eprintln!("skipped: needs WHPX on ARM64");
+        return;
+    }
+    let f = Fixture::start("blocked-suspend");
+    let vm = f.add_vm("alpine-arm64", "Suspend test");
+    vm.edit(true, |c| c.drives[0].media = Media::None).unwrap();
+    vm.power_on(false).unwrap();
+    assert!(vm.status().state_blocker.as_deref().is_some_and(|reason| reason.contains("WHPX")));
+    let toolbar_menu = crate::menus::power(&f.app, Some(&vm));
+    assert!(toolbar_menu.iter().any(|entry| matches!(entry, crate::menus::Entry::Item {
+        cmd: Cmd::Suspend, enabled: true, text, ..
+    } if text.contains("Suspend Guest..."))));
+    assert!(toolbar_menu.iter().any(|entry| matches!(entry, crate::menus::Entry::Item {
+        cmd: Cmd::RestartGuest, enabled: false, text, ..
+    } if text.contains("install") || text.contains("Install"))));
+    for (button, expect) in [(101, Power::Running), (100, Power::Paused)] {
+        let shown = vm.clone();
+        f.with(
+            move |driver| {
+                let window = driver.dialog(crate::APP_NAME);
+                assert_eq!(driver.text(window, 9), "Suspend Guest is unavailable");
+                let text = driver.text(window, 10);
+                for phrase in
+                    ["QEMU cannot save the memory", "RAM", "Shut Down Guest", "Software emulation", "power it on again"]
+                {
+                    assert!(text.contains(phrase), "{text}");
+                }
+                assert_eq!(driver.text(window, 100), "Pause Guest");
+                assert_eq!(driver.text(window, 101), "Cancel");
+                driver.click(window, button);
+            },
+            move |app| app.run(Cmd::Suspend, Some(shown)),
+        );
+        f.wait("blocked suspend choice", 10, &|| vm.power() == expect);
+    }
+    vm.power_off().unwrap();
+}
+
 /// A Linux guest plays the part of EmuPilot Tools with messages prepared here, through the real port.
 #[test]
 #[ignore = "opens windows and boots a guest"]
@@ -1280,6 +1323,7 @@ fn ui_tools_and_unity() {
         hostname: "guest-pc".into(),
         unity: true,
         gpu_driver: false,
+        hibernation: None,
     };
     let window = |id: u64, title: &str, rect: (i32, i32, i32, i32), popup: bool, owner: u64| GuestWindow {
         id,

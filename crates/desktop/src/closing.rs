@@ -21,7 +21,7 @@ impl Desktop {
 
     pub(super) fn request_close(&mut self, ctx: &Context, target: Target) {
         if self.pending.is_some() || self.confirm.is_some() || self.import.is_some() || self.closing.is_some() {
-            self.status = "Finish the current operation before closing.".into();
+            self.report_error("Finish the current operation before closing.");
             return;
         }
         let active = self.active_for(target);
@@ -30,7 +30,7 @@ impl Desktop {
                 Target::Tab(id) => self.close_tab(id),
                 Target::App => {
                     if let Err(e) = self.save_workspace() {
-                        self.status = e.to_string();
+                        self.report_error(e.to_string());
                         return;
                     }
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -49,7 +49,7 @@ impl Desktop {
                 Target::Tab(id) => self.close_tab(id),
                 Target::App => {
                     if let Err(e) = self.save_workspace() {
-                        self.status = e.to_string();
+                        self.report_error(e.to_string());
                         return;
                     }
                     self.leave_seamless();
@@ -62,7 +62,7 @@ impl Desktop {
                     .iter()
                     .any(|vm| !matches!(vm.power(), Power::Running | Power::Paused) || vm.status().activity.is_some())
                 {
-                    self.status = "Wait for machine operations to finish before powering off.".into();
+                    self.report_error("Wait for machine operations to finish before powering off.");
                     return;
                 }
                 self.run(move || {

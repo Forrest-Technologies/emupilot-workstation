@@ -93,8 +93,9 @@ Power on (Ctrl+B) runs the selected VM with the selected QEMU installation. Runn
 can change its disks and create UEFI variables. The macOS preview supports
 TCG and ARM64 HVF, a local RFB display, keyboard and pointer input, pause
 and resume (Ctrl+Shift+P), guest shutdown, restart and confirmed forced power off.
-Automatic on Unix keeps TCG so saved CPU state stays compatible with Rust.
-Select hardware explicitly on a matching host. Older Blood previews could
+Automatic on Unix checks the host CPU, KVM or Hypervisor.framework, and QEMU's
+advertised accelerators. It retains TCG for unmarked Automatic memory images
+and snapshots. Hardware saves record their accelerator and require it on resume. Older Blood previews could
 use HVF automatically. Resume those saved guests with their original build
 and shut them down before changing builds.
 When sound is enabled, the Mac preview checks the selected QEMU binary for

@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -10,6 +10,8 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use uuid::Uuid;
+
+use crate::image::ImageStage;
 
 use super::{BLOCK, DATA_START, Entry, Header, Image, Index, MAX_SIZE, SLOT, WINDOW, decompress, slot, write_at};
 
@@ -61,7 +63,7 @@ impl Writer {
     }
 
     fn start(file: File, header: Header, index: Index, end: u64) -> Self {
-        let count = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 8));
         let (blocks, queue) = sync_channel(count * 2);
         let queue = Arc::new(Mutex::new(queue));
         let shared = Arc::new(Shared { file, end: AtomicU64::new(end), problem: Mutex::default() });
@@ -178,10 +180,9 @@ fn is_zero(data: &[u8]) -> bool {
 /// Copies a disk without what earlier contents left behind. The blocks stay as they are, so this only takes as
 /// long as copying a file. The copy replaces the original at the end.
 pub fn tidy(path: &Path, cancelled: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
-    let mut target = path.as_os_str().to_owned();
-    target.push(".tidy");
-    let target = PathBuf::from(target);
-    let _ = std::fs::remove_file(&target);
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let stage = ImageStage::new(folder)?;
+    let target = stage.file();
     let copy = || -> Result<()> {
         let image = Image::open(path)?;
         let mut writer = Writer::create(&target, image.size())?;
@@ -197,9 +198,6 @@ pub fn tidy(path: &Path, cancelled: &AtomicBool, progress: &dyn Fn(f32)) -> Resu
         }
         writer.commit()
     };
-    let result = copy().and_then(|()| Ok(std::fs::rename(&target, path)?));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&target);
-    }
-    result
+    copy()?;
+    Ok(std::fs::rename(&target, path)?)
 }

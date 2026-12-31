@@ -169,7 +169,7 @@ fn run_import(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut ses
         job.join_ok()
     }
     state.review = move next
-    state.status = move message
+    report_error(mut state, message)
     if move item is .Some(machine) { accept(mut state, false, [move machine]) }
 }
 

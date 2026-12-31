@@ -21,6 +21,31 @@ use crate::vm::{Event, Power, Vm};
 /// Overlays below this size wait until there is more. A new one has about 200 KiB.
 const WORTHWHILE: u64 = 4 << 20;
 
+/// Report the logical length of private write layers, never the compressed base.
+pub fn overlay_bytes(folder: &Path, config: &VmConfig) -> u64 {
+    config
+        .disks
+        .iter()
+        .filter(|disk| disk.own_compressed().is_some() && is_own_file(&disk.file))
+        .filter_map(|disk| std::fs::symlink_metadata(folder.join(&disk.file)).ok())
+        .filter(|meta| meta.is_file())
+        .fold(0u64, |total, meta| total.saturating_add(meta.len()))
+}
+
+/// Warn at the first threshold and then only when the overlay doubles.
+pub fn growth_notice(bytes: u64, threshold: &mut u64, snapshots: bool) -> Option<String> {
+    if bytes < *threshold {
+        return None;
+    }
+    *threshold = bytes.saturating_mul(2);
+    let action = if snapshots {
+        "Snapshots keep these layers in use. Review snapshots before shutting down."
+    } else {
+        "Choose Shut down to let EmuPilot compress eligible changes after the guest stops."
+    };
+    Some(format!("Uncompressed disk changes now occupy {} MiB of overlay files. {action}", bytes >> 20))
+}
+
 /// A name for the compressed disk below `file` that is free in `folder`.
 pub(crate) fn packed_name(folder: &Path, file: &str) -> String {
     let stem = Path::new(file).file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -81,16 +106,75 @@ impl Vm {
         self.corrected(&self.status().config).map_or(Ok(()), |config| self.save_config(&config))
     }
 
-    /// Compresses what is not compressed yet, and drops what earlier contents left behind.
-    pub(crate) fn compact_compressed(&self, id: &str) -> Result<bool> {
-        let (_, disk) = self.compressible(id, "compact")?;
-        let Some(packed) = disk.own_compressed() else { return Ok(false) };
-        ensure!(is_own_file(&disk.file), "'{}' is not in the folder of the virtual machine.", disk.file);
+    /// Rewrites a disk without the space its deleted data occupied.
+    pub fn compact_disk(&self, disk: &str) -> Result<()> {
+        self.compact_disk_with_savings(disk).map(drop)
+    }
+
+    /// Returns the bytes used on the host before and after compaction.
+    pub fn compact_disk_with_savings(&self, id: &str) -> Result<(u64, u64)> {
+        let _operation = self.begin("Compacting disk")?;
+        let (config, disk) = self.compressible(id, "compact")?;
+        ensure!(config.saved_state.is_none(), "The virtual machine must be powered off to compact a disk.");
+        let offline = || -> Result<()> {
+            let current = VmConfig::load(&self.file)?;
+            ensure!(
+                current.id == config.id && current.saved_state.is_none() && current.snapshots.is_empty(),
+                "The virtual machine must be powered off and have no snapshots to compact a disk."
+            );
+            ensure!(self.running_process().is_none(), "The virtual machine must be powered off to compact a disk.");
+            ensure!(
+                current.disks.iter().any(|d| d.id == id && d.file == disk.file),
+                "The disk changed during compaction."
+            );
+            Ok(())
+        };
+        offline()?;
+        let in_use = |file: &str| {
+            config.disks.iter().any(|d| d.id != disk.id && d.file.eq_ignore_ascii_case(file))
+                || is_used_by_others(self.folder(), file, &self.file)
+        };
+        Images::compact_file(self.folder(), &disk.file)?;
+        ensure!(!in_use(&disk.file), "Another disk depends on '{}'.", disk.file);
+
         let qemu = self.env.qemu()?;
         let images = Images { qemu: &qemu, folder: self.folder() };
-        images.fold(&disk.file, packed, &Arc::default(), &|p| self.report_progress(p))?;
-        images.tidy(packed, true, &AtomicBool::new(false), &|p| self.report_progress(p))?;
-        Ok(true)
+        let format = plan::image_format(&disk);
+        let before = images.compact_info(&disk.file, format)?;
+        let progress = |p| self.report_progress(p);
+        if let Some(packed) = disk.own_compressed() {
+            let base = Images::compact_file(self.folder(), packed)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows::Win32::Foundation::HANDLE;
+                use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+                let file = std::fs::File::open(self.folder().join(packed))?;
+                let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                // The handle stays valid until `file` is dropped.
+                unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)? };
+                ensure!(info.nNumberOfLinks == 1, "'{packed}' has other links.");
+            }
+            ensure!(
+                !config
+                    .disks
+                    .iter()
+                    .any(|d| d.id != disk.id && d.own_compressed().is_some_and(|n| n.eq_ignore_ascii_case(packed)))
+                    && !is_used_by_machines(self.folder(), packed, &self.file),
+                "Another disk uses '{packed}'."
+            );
+            images.fold(&disk.file, packed, &Arc::default(), &progress)?;
+            images.tidy(packed, true, &AtomicBool::new(false), &progress)?;
+            let used = images.info_as(&disk.file, Some(format))?.actual_size;
+            let packed_size = std::fs::metadata(self.folder().join(packed))?.len();
+            return Ok((before.actual_size.saturating_add(base.len()), used.saturating_add(packed_size)));
+        }
+        ensure!(
+            disk.compressed.is_none() && before.backing_filename.is_none(),
+            "The disk of a linked clone cannot be compacted."
+        );
+        let after = images.compact_standalone(&disk.file, format, &before, &progress, offline)?;
+        Ok((before.actual_size, after))
     }
 
     fn replace_disk(&self, mut config: VmConfig, new: Disk) -> Result<()> {
@@ -215,4 +299,13 @@ impl Vm {
         let path = backing.and_then(|b| server::resolve(self.folder(), b)).filter(own);
         path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len())
     }
+}
+
+#[test]
+fn disk_warning_waits_for_growth_and_respects_snapshots() {
+    let mut threshold = 1 << 30;
+    assert!(growth_notice(threshold - 1, &mut threshold, false).is_none());
+    assert!(growth_notice(1 << 30, &mut threshold, false).unwrap().contains("Shut down"));
+    assert!(growth_notice(1 << 30, &mut threshold, false).is_none());
+    assert!(growth_notice(2 << 30, &mut threshold, true).unwrap().contains("Snapshots"));
 }

@@ -12,6 +12,7 @@ pub mod ovf;
 #[cfg_attr(unix, path = "unix_process.rs")]
 pub mod process;
 pub mod remote;
+mod resources;
 pub mod setup;
 pub mod shares;
 pub mod transfer;

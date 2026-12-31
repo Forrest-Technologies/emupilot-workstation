@@ -3,7 +3,7 @@
 //! See <https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md>.
 
 use std::io::{self, BufReader, IoSlice, Read, Write};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 
 use crate::net::Stream;
@@ -85,19 +85,24 @@ pub fn serve(stream: Stream, find: &dyn Fn(&str) -> Option<Arc<dyn Export>>) -> 
     let mut writer = stream.clone();
     let Some((export, structured)) = negotiate(&mut reader, &mut writer, find)? else { return Ok(()) };
     let replies = Replies { stream: Mutex::new(writer), structured };
-    let (jobs, queue) = channel();
-    let queue = Mutex::new(queue);
+    // Backpressure queued reads, and stop retaining work if every writer exits.
+    let (jobs, queue) = sync_channel(128);
+    let queue = Arc::new(Mutex::new(queue));
     let result = std::thread::scope(|scope| {
-        let count = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 4));
         for _ in 0..if export.is_writable() { 1 } else { count } {
-            scope.spawn(|| work(&*export, &queue, &replies));
+            let (export, queue, replies) = (&*export, queue.clone(), &replies);
+            scope.spawn(move || work(export, &queue, replies));
         }
+        drop(queue);
         let mut data = Vec::new();
         let result = loop {
             match request(&mut reader, &*export, &replies, &mut data) {
                 Ok(Next::Read { cookie, offset, length }) => {
-                    let _ = jobs.send(Job::Read { cookie, offset, length });
-                    let _ = jobs.send(Job::Ahead(offset + u64::from(length)));
+                    if jobs.send(Job::Read { cookie, offset, length }).is_err() {
+                        break Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                    let _ = jobs.try_send(Job::Ahead(offset + u64::from(length)));
                 }
                 Ok(Next::Continue) => {}
                 Ok(Next::Stop) => break Ok(()),

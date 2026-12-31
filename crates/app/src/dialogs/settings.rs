@@ -866,14 +866,14 @@ impl Editor<'_> {
         let excess = if total > host.cpus { format!(" (this computer has {})", host.cpus) } else { String::new() };
         d.set_text(C_TOTAL, &format!("{total}{excess}"));
         let hint = match self.app.env.qemu().and_then(|q| host.resolve_accel(c.accel, c.arch, &q)) {
-            Ok(Accel::Whpx) => "The guest runs directly on the processor of this computer.".to_owned(),
+            Ok(Accel::Whpx) => "Hardware acceleration is fast. If QEMU cannot save the guest's memory, Suspend and full snapshots require software emulation.".to_owned(),
             Ok(_) if c.arch != Arch::HOST => format!(
                 "{} programs are translated for this {} computer, which is many times slower than hardware acceleration.",
                 c.arch.label(),
                 Arch::HOST.label()
             ),
             Ok(_) if c.accel == AccelChoice::Emulated => {
-                "Emulation is much slower, but the memory can be saved, so Suspend and full snapshots work.".into()
+                "Software emulation is slower and supports Suspend and full snapshots. Hardware acceleration can turn these off.".into()
             }
             Ok(_) => "Hardware acceleration is not available, so the guest is emulated and slow. Turn on Windows \
                       Hypervisor Platform in Windows Features."
@@ -901,7 +901,7 @@ impl Editor<'_> {
         d.enable(N_SEGMENT, self.editable && d.checked(N_LAN));
         d.enable(N_FORWARD, self.editable && d.checked(N_NAT));
         let hint = if self.taps.is_empty() {
-            "Bridged networking needs a TAP adapter, which comes with OpenVPN for example."
+            "Install a TAP adapter, then bridge it with your network adapter in Network Connections."
         } else {
             "Bridge the TAP adapter with your network adapter in Network Connections."
         };

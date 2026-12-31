@@ -8,6 +8,8 @@ pub struct Ports {
     rejected: bool = false,
     shutting_down: bool = false,
     guest_shutdown: bool = false,
+    hibernating: bool = false,
+    hibernated: bool = false,
     tools: bool = false,
     agent: bool = false,
     generation: u64 = 0,
@@ -31,11 +33,28 @@ test "Only the matching QMP reply completes an asynchronous screen request" {
     assert ports.failed && ports.captured && !ports.rejected
 }
 
+fn Ports.resolve_hibernation(mut ports: Ports, replied: bool) {
+    // A lost connection or timeout can precede the guest firmware power-down.
+    if replied { ports.hibernating = false }
+}
+
 fn Ports.event(mut ports: Ports, msg: std.json.Cursor) fails { std.json.Bad } {
     let event = msg.field("event")?.as_str()?
+    if event == "SUSPEND_DISK" {
+        ports.hibernated = true
+        return
+    }
+    if event == "RESET" {
+        ports.resolve_hibernation(true)
+        return
+    }
     if event == "SHUTDOWN" {
         ports.shutting_down = true
-        ports.guest_shutdown = msg.field("data")?.bool_or("guest", false)?
+        let data = msg.field("data")?
+        ports.guest_shutdown = data.bool_or("guest", false)?
+        if ports.guest_shutdown && ports.hibernating && data.str_or("reason", "")? == "guest-shutdown" {
+            ports.hibernated = true
+        }
         return
     }
     if event != "VSERPORT_CHANGE" { return }
@@ -146,4 +165,26 @@ test "QEMU shutdown distinguishes guest and host requests" {
     assert ports.shutting_down && ports.guest_shutdown
     ports.event(std.json.Cursor.new(shutdown.replace("true", "false")))?
     assert ports.shutting_down && !ports.guest_shutdown
+}
+
+test "Late firmware shutdown after Tools disconnect remains hibernation" {
+    let ports = Ports { hibernating: true }
+    ports.resolve_hibernation(false)
+    assert ports.hibernating
+    ports.event(std.json.Cursor.new(r#"{"event":"SHUTDOWN","data":{"guest":true,"reason":"guest-shutdown"}}"#))?
+    assert ports.hibernated
+    let disk = Ports {}
+    disk.event(std.json.Cursor.new(r#"{"event":"SUSPEND_DISK"}"#))?
+    assert disk.hibernated
+}
+
+test "An unrelated guest shutdown or a shutdown after refusal uses the power-off policy" {
+    let ports = Ports {}
+    let shutdown = std.json.Cursor.new(r#"{"event":"SHUTDOWN","data":{"guest":true,"reason":"guest-shutdown"}}"#)
+    ports.event(shutdown)?
+    assert ports.guest_shutdown && !ports.hibernated
+    ports.hibernating = true
+    ports.resolve_hibernation(true)
+    ports.event(shutdown)?
+    assert ports.guest_shutdown && !ports.hibernated
 }

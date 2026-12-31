@@ -5,6 +5,11 @@ pub struct Machine {
     tools_ready: bool = false,
     agent_ready: bool = false,
     emulated: bool = false,
+    engine_preview: str = "",
+    active_engine: str = "",
+    suspend_blocker: str = "",
+    usb: bool = true,
+    game_mouse: bool = false,
     identity: emupilot.GuestIdentity = emupilot.GuestIdentity {},
     unity: bool = false,
     devices: Vec<emupilot.Device> = [],
@@ -39,6 +44,7 @@ priv fn decode_machine(path: str, raw: [u8]) -> Machine fails { std.json.Bad } {
     Machine {
         power: if root.opt_field("saved_state")?.is_some() { .Suspended } else { .Off },
         options: emupilot.machine_options(raw)?,
+        usb: root.bool_or("usb", true)?,
         settings: stored_settings(root) ?? StoredSettings {},
         devices: emupilot.device_list(raw)?,
         description: root.str_or("description", "")?,
@@ -109,6 +115,7 @@ fn machine_details(mut v: ui.View<Msg>, s: State, index: u64) {
         hardware_view(mut v, index, m, width)
         export_view(mut v, m, index, width)
         clone_view(mut v, s, index, width)
+        integration_view(mut v, s, index)
     }
 }
 
@@ -195,7 +202,7 @@ fn accept(mut s: State, folder: bool, items: Vec<Machine>) {
             if s.machines[i].id == m.id { duplicate = true }
         }
         if duplicate {
-            if !folder { s.status = "Another machine has this ID"; return }
+            if !folder { report_error(mut s, "Another machine has this ID"); return }
             continue
         }
         let index = s.machines.len()
@@ -203,8 +210,8 @@ fn accept(mut s: State, folder: bool, items: Vec<Machine>) {
         if !folder { select(mut s, .Some(index)); return }
     }
     let added = s.machines.len() - before
-    s.status = if !folder { "Cannot open machine" }
-        else if added == 0 { "No new virtual machines were found" }
+    if !folder { report_error(mut s, "Cannot open machine"); return }
+    s.status = if added == 0 { "No new virtual machines were found" }
         else if added == 1 { "Added 1 virtual machine to the library" }
         else { "Added $added virtual machines to the library" }
 }

@@ -8,6 +8,7 @@ pub linear struct Vm {
     servers: Vec<PackedServer>,
     qemu: Qemu,
     guard: std.sys.Fs.Lock,
+    reservation: std.sys.Fs.Lock,
     directory: str,
     pending: std.bytes.Bytes,
     seq: u64,
@@ -15,6 +16,7 @@ pub linear struct Vm {
     config: str,
     ports: Ports = Ports {},
     switch_pending: bool = false,
+    game_mouse: bool = false,
 }
 
 pub fn Vm.socket(vm: Vm) -> str { "${vm.directory}/display" }
@@ -40,6 +42,24 @@ fn Vm.request(mut vm: Vm, operation: str, args: str, raw: bool) -> str
     monitor_result(mut vm.child, mut vm.pending, mut vm.ports, id, raw)?
 }
 
+pub fn Vm.set_game_mouse(mut vm: Vm, on: bool) -> str {
+    if vm.game_mouse == on { return "" }
+    let id = "game-mouse"
+    if on {
+        let root = std.json.Cursor.new(vm.config)
+        if !(root.bool_or("usb", true) ?? false) { return "The virtual machine needs a USB controller." }
+        let arm = (root.str_or("arch", "") ?? "") == "aarch64"
+        let guest = guest_fields(root.str_or("guest", "") ?? "", arm)
+        let bus = if !arm && guest[12] != "Three" { "uhci.0" } else { "xhci.0" }
+        let args = "{\"driver\":\"usb-mouse\",\"id\":\"$id\",\"bus\":\"$bus\"}"
+        let _ = vm.execute("device_add", args) ?? { return "QEMU could not connect the game mouse." }
+    } else {
+        let _ = vm.execute("device_del", "{\"id\":\"$id\"}") ?? { return "QEMU could not disconnect the game mouse." }
+    }
+    vm.game_mouse = on
+    ""
+}
+
 pub fn Vm.exited(mut vm: Vm) -> bool fails { std.sys.IoError } {
     vm.child.try_wait()?.is_some()
 }
@@ -60,8 +80,9 @@ pub fn Vm.close(move vm: Vm) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio,
             std.sys.Stdio.eprintln("QEMU did not exit after accepting quit.")
         }
     }
-    let Vm { child, guard, directory, servers, path, log_header, .. } = move vm
+    let Vm { child, guard, reservation, directory, servers, path, log_header, .. } = move vm
     child.abort()
+    reservation.release()
     let archived = (try finish_log(path, directory, log_header)).is_ok()
     if !archived { std.sys.Stdio.eprintln("Could not archive the QEMU log. Retained $directory/errors") }
     servers.drain_with { move server => server.close() }
@@ -206,10 +227,11 @@ test "Desktop launch preserves one previous log and archives stderr after the ex
     }
 }
 
-priv fn launch_child(move servers: Vec<PackedServer>, move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str, qemu: Qemu, version: str) -> Result<Vm, str>
+priv fn launch_child(move reservation: std.sys.Fs.Lock, move servers: Vec<PackedServer>, move guard: std.sys.Fs.Lock, cmd: std.sys.Command, directory: str, path: str, config: str, qemu: Qemu, version: str) -> Result<Vm, str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
     let log_header = start_log(path, cmd, version) ?? {
         servers.drain_with { move server => server.close() }
+        reservation.release()
         guard.release()
         clear_run(directory)
         return .Err("Could not create the machine log.")
@@ -220,6 +242,7 @@ priv fn launch_child(move servers: Vec<PackedServer>, move guard: std.sys.Fs.Loc
     }
     let .Ok(child) = try std.sys.spawn_io(cmd, options) else {
         servers.drain_with { move server => server.close() }
+        reservation.release()
         guard.release()
         clear_run(directory)
         return .Err("Could not start QEMU.")
@@ -227,7 +250,7 @@ priv fn launch_child(move servers: Vec<PackedServer>, move guard: std.sys.Fs.Loc
     let accelerator = for i in 1..cmd.args.len() {
         if cmd.args[i - 1] == "-accel" { break cmd.args[i].split(",")[0].clone() }
     } else { "" }
-    let vm = Vm { log_header: move log_header, servers: move servers, accelerator: move accelerator, qemu: qemu.clone(), path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
+    let vm = Vm { reservation: move reservation, log_header: move log_header, servers: move servers, accelerator: move accelerator, qemu: qemu.clone(), path: path.clone(), config: config.clone(), child: move child, directory: directory.clone(), guard: move guard, pending: std.bytes.Bytes.new(), seq: 0 }
     let greeting: Option<str> = try response(mut vm.child, mut vm.pending, mut vm.ports, 0)
     if greeting.is_some() {
         let caps: Option<str> = try vm.command("qmp_capabilities")
@@ -319,7 +342,7 @@ test "host audio uses QEMU's advertised drivers in Rust preference order" {
 }
 
 @derive(Copy, Eq)
-pub enum HostAccel { Software, ArmHvf, ArmKvm, X64Kvm }
+pub enum HostAccel { Software, ArmHvf, X64Hvf, ArmKvm, X64Kvm }
 
 @derive(Copy, Eq)
 pub enum LaunchPolicy { SoftwareOnly, Native }
@@ -348,36 +371,68 @@ pub fn host_accelerator() -> HostAccel needs { std.sys.Process, std.os.Libc, std
     if std.os.linux() && kvm_accessible() {
         if arm { return .ArmKvm }
         if std.os.machine_arch("x86_64") == .Some(arch) { return .X64Kvm }
-    } else if std.os.macos() && arm && probe_output("/usr/sbin/sysctl", ["-n", "kern.hv_support"]) == "1" {
-        return .ArmHvf
+    } else if std.os.macos() && probe_output("/usr/sbin/sysctl", ["-n", "kern.hv_support"]) == "1" {
+        if arm { return .ArmHvf }
+        if std.os.machine_arch("x86_64") == .Some(arch) { return .X64Hvf }
     }
     .Software
 }
 
 pub fn advertised_accelerator(binary: str, host: HostAccel) -> HostAccel needs { std.sys.Process } {
     if host == .Software { return .Software }
-    let wanted = if host == .ArmHvf { "hvf" } else { "kvm" }
+    let wanted = if host == .ArmHvf || host == .X64Hvf { "hvf" } else { "kvm" }
     for line in probe_output(binary, ["-accel", "help"]).split("\n") {
         if line.trim() == wanted { return host }
     }
     .Software
 }
 
-// Existing Automatic guests may have saved TCG state. Never switch their CPU implicitly.
 fn HostAccel.resolve(host: HostAccel, choice: str, arm: bool) -> Option<str> {
-    if choice == "auto" || choice == "emulated" { return .Some("tcg") }
-    if choice != "hardware" { return .None }
-    if arm && host == .ArmHvf { return .Some("hvf") }
+    if choice == "emulated" { return .Some("tcg") }
+    if choice != "hardware" && choice != "auto" { return .None }
+    if (arm && host == .ArmHvf) || (!arm && host == .X64Hvf) { return .Some("hvf") }
     if (arm && host == .ArmKvm) || (!arm && host == .X64Kvm) { return .Some("kvm") }
+    if choice == "auto" { return .Some("tcg") }
     .None
 }
 
-test "Unix automatic preserves TCG and hardware needs the matching host" {
-    for host in [HostAccel.Software, HostAccel.ArmHvf, HostAccel.ArmKvm, HostAccel.X64Kvm] {
+pub fn preview_accel(config: str, host: HostAccel) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(config)
+    let arm = root.field("arch")?.as_str()? == "aarch64"
+    let choice = root.opt_str("accel")? ?? "auto"
+    if root.opt_field("saved_state")? is .Some(saved) {
+        if saved.opt_str("accelerator")? is .Some(required) {
+            if required == "tcg" { return .Some("tcg") }
+            let hardware = host.resolve("hardware", arm)
+            if hardware == .Some(required) { return hardware }
+            return .None
+        }
+        if choice == "auto" { return .Some("tcg") }
+    }
+    if choice == "auto" {
+        for item in snap_items(snap_field(config, "snapshots", "{}")?, "items")? {
+            let point = std.json.Cursor.new(item)
+            if point.opt_str("memory")?.is_some() && point.opt_str("accelerator")?.is_none() { return .Some("tcg") }
+        }
+    }
+    host.resolve(choice, arm)
+}
+
+test "Unix Automatic preserves old memory and requires the original hardware for new saves" {
+    let host = HostAccel.ArmHvf
+    assert preview_accel("{\"arch\":\"aarch64\"}", host)? == .Some("hvf")
+    assert preview_accel("{\"arch\":\"aarch64\",\"saved_state\":{}}", host)? == .Some("tcg")
+    assert preview_accel("{\"arch\":\"aarch64\",\"snapshots\":{\"items\":[{\"memory\":\"a.vmsn\"}]}}", host)? == .Some("tcg")
+    let saved = "{\"arch\":\"aarch64\",\"saved_state\":{\"accelerator\":\"hvf\"}}"
+    assert preview_accel(saved, host)? == .Some("hvf")
+    assert preview_accel(saved, .ArmKvm)?.is_none()
+    assert HostAccel.X64Hvf.resolve("auto", false) == .Some("hvf")
+    assert HostAccel.X64Kvm.resolve("auto", false) == .Some("kvm")
+    assert HostAccel.ArmKvm.resolve("auto", false) == .Some("tcg")
+    for candidate in [HostAccel.Software, HostAccel.ArmHvf, HostAccel.ArmKvm, HostAccel.X64Kvm] {
         for arm in [true, false] {
-            assert host.resolve("auto", arm) == .Some("tcg")
-            assert host.resolve("emulated", arm) == .Some("tcg")
-            assert host.resolve("invalid", arm).is_none()
+            assert candidate.resolve("emulated", arm) == .Some("tcg")
+            assert candidate.resolve("invalid", arm).is_none()
         }
     }
     assert HostAccel.Software.resolve("hardware", true).is_none()
@@ -410,17 +465,12 @@ priv fn prepare(mut bases: Vec<PackedSource>, mut config: str, path: str, expect
     }
     let arch = root.field("arch")?.as_str()?
     let firmware = root.field("firmware")?.as_str()?
-    let arm = arch == "aarch64"
     let choice = root.opt_str("accel")? ?? "auto"
     let binary = qemu.program("qemu-system-$arch")
     if qemu.directory.is_empty() {
         binary = std.sys.which(binary, .BinaryOnly) ?? { return (std.sys.command(""), "QEMU for $arch is missing.") }
     } else if !std.sys.Fs.exists(binary)? {
         return (std.sys.command(""), "QEMU for $arch is missing.")
-    }
-    let host: HostAccel = if choice == "hardware" && policy == .Native { available_accelerator(binary) } else { .Software }
-    let .Some(accel) = host.resolve(choice, arm) else {
-        return (std.sys.command(""), "Hardware acceleration unavailable for this guest.")
     }
     let folder = parent_dir(path)
     let file = path.split("/")
@@ -430,6 +480,10 @@ priv fn prepare(mut bases: Vec<PackedSource>, mut config: str, path: str, expect
     if !own_file(stem, false) { return (std.sys.command(""), "Invalid machine filename.") }
     let code = code_file(binary, arch, firmware)
     if code.is_empty() && firmware != "bios" { return (std.sys.command(""), "Could not find the QEMU firmware for $arch.") }
+    let host: HostAccel = if (choice != "emulated" || root.opt_field("saved_state")?.is_some()) && policy == .Native { available_accelerator(binary) } else { .Software }
+    let .Some(accel) = preview_accel(config, host)? else {
+        return (std.sys.command(""), "Hardware acceleration unavailable for this guest or its saved memory.")
+    }
     let vars = if code.is_empty() { "" } else { "$stem.nvram" }
     let seed = root.opt_str("setup_volume")? ?? ""
     let present = !seed.is_empty() && own_file(seed, false) && std.sys.Fs.exists("$folder/$seed")?
@@ -459,7 +513,7 @@ priv fn prepare(mut bases: Vec<PackedSource>, mut config: str, path: str, expect
         }
         if seconds { args[i] = args[i].replace(",reconnect-ms=1000,", ",reconnect=1,") }
     }
-    if !code.is_empty() { prepare_vars(folder, stem, binary, arm, qemu)? }
+    if !code.is_empty() { prepare_vars(folder, stem, binary, arch == "aarch64", qemu)? }
     let command = std.sys.command(binary)
     command.args = move args
     command.cwd = move folder
@@ -483,11 +537,19 @@ pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: Audio
         return .Err("Could not prepare this configuration and its firmware. Check the files and QEMU installation.")
     }
     if !error.is_empty() { lock.release(); return .Err(move error) }
+    let tcg = for arg in cmd.args { if arg.starts_with("tcg,") { break true } } else { false }
+    let usage = guest_usage(config, tcg, bases.len()) ?? { lock.release(); return .Err("Invalid VM resources.") }
+    let reservation = match move reserve_guest(usage, expected) {
+        .Err(reason) => { lock.release(); return .Err(move reason) },
+        .Ok(lease) => move lease,
+    }
     if !(ensure_segments(config) ?? false) {
+        reservation.release()
         lock.release()
         return .Err("Could not start the LAN segment switch.")
     }
     if (try std.sys.Fs.create_dir_mode(directory, 448)) is .Err(_) {
+        reservation.release()
         lock.release()
         return .Err("Could not create a private QEMU session directory.")
     }
@@ -496,12 +558,13 @@ pub fn start_vm(path: str, expected: str, policy: LaunchPolicy, mut audio: Audio
         let server = start_disk_server(base) ?? {
             servers.drain_with { move started => started.close() }
             clear_run(directory)
+            reservation.release()
             lock.release()
             return .Err("Could not start the compressed disk server.")
         }
         servers.push(move server)
     }
-    launch_child(move servers, move lock, cmd, directory, path, config, qemu, version)
+    launch_child(move reservation, move servers, move lock, cmd, directory, path, config, qemu, version)
 }
 
 pub struct Qemu {

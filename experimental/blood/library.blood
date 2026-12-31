@@ -43,7 +43,7 @@ pub fn create_recommended(profile: str, name: str, host_cpus: u64, disk: NewDisk
         },
         _ => owned = true,
     }
-    let draft = recommended(profile, host_cpus)
+    let draft = recommended(profile, host_cpus, max_guest_memory_mib(host_memory_mib()))
     draft.name = name.clone()
     let config = machine_config(draft, file, setup.is_some())?
     if !problems(config)?.is_empty() { fail std.Malformed { at: 0 } }

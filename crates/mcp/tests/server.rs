@@ -329,6 +329,70 @@ fn a_machine_from_beginning_to_end() {
 }
 
 #[test]
+fn compact_disk_requires_approval_and_a_powered_off_vm() {
+    let Some(lab) = Lab::new("mcp-compact") else { return };
+    let site = Site::new(lab.env.clone());
+    let vm = lab.create("linux-arm64", |c| c.accel = AccelChoice::Emulated);
+    site.vms.lock().unwrap().push(vm.clone());
+    let server = Server::new(site.clone());
+    let mut agent = Agent::connect(&server);
+    agent.ask("initialize", json!({ "clientInfo": { "name": "Tester" } }));
+
+    let disk = vm.status().config.disks.remove(0);
+    let image = vm.folder().join(&disk.file);
+    let io = |commands: &[&str]| {
+        let mut cmd = std::process::Command::new(lab.qemu.dir.join(format!("qemu-io{}", std::env::consts::EXE_SUFFIX)));
+        cmd.args(["-f", "qcow2"]);
+        for command in commands {
+            cmd.args(["-c", command]);
+        }
+        let output = cmd.arg(&image).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    io(&["write -P 0 0 8M", "write -P 0x57 8M 64k"]);
+    let before = vm.disk_info(&disk.file).unwrap();
+    let reserved = vm.folder().join(format!("{}.compact", disk.file));
+    std::fs::write(&reserved, b"keep this file").unwrap();
+    let args = json!({ "vm": vm.id, "disk": disk.id });
+
+    site.denied.lock().unwrap().insert("Operate");
+    assert!(agent.refusal("compact_disk", args.clone()).contains("does not allow"));
+    site.denied.lock().unwrap().clear();
+    assert_eq!(vm.disk_info(&disk.file).unwrap().actual_size, before.actual_size);
+
+    vm.power_on(false).unwrap();
+    assert!(agent.refusal("compact_disk", args.clone()).contains("powered off"));
+    vm.power_off().unwrap();
+    assert!(agent.refusal("compact_disk", json!({ "disk": "missing" })).contains("no longer exists"));
+
+    let report = agent.data("compact_disk", args.clone());
+    let after = vm.disk_info(&disk.file).unwrap();
+    assert_eq!(report["disk"], disk.id);
+    assert_eq!(report["bytes_before"], before.actual_size);
+    assert_eq!(report["bytes_after"], after.actual_size);
+    assert_eq!(report["bytes_saved"], before.actual_size - after.actual_size);
+    assert!(before.actual_size > after.actual_size);
+    assert_eq!(before.virtual_size, after.virtual_size);
+    assert_eq!(std::fs::read(&reserved).unwrap(), b"keep this file");
+    io(&["read -P 0 0 8M", "read -P 0x57 8M 64k"]);
+    assert!(site.noticed.lock().unwrap().contains(&"Tester: Compacting a disk true".to_owned()));
+
+    let img = |action| {
+        let output = std::process::Command::new(lab.qemu.img())
+            .args(["snapshot", action, "internal"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    img("-c");
+    assert!(agent.refusal("compact_disk", args.clone()).contains("internal snapshots"));
+    img("-d");
+    vm.take_snapshot("Before compaction", "", false).unwrap();
+    assert!(agent.refusal("compact_disk", args).contains("no snapshots"));
+}
+
+#[test]
 fn hardware_from_the_outside() {
     let Some(lab) = Lab::new("mcp-hardware") else { return };
     let site = Site::new(lab.env.clone());

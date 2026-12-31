@@ -90,7 +90,7 @@ fn process_stops(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
     }
     state.busy = false
     if !failures.is_empty() { state.close_after_stop = .None }
-    state.status = std.text.join(failures, "\n")
+    report_error(mut state, std.text.join(failures, "\n"))
 }
 
 fn reload_machine(mut state: State, mut sessions: Vec<Live>, index: u64)

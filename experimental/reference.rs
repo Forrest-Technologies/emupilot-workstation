@@ -123,7 +123,7 @@ fn inventory_reference(input: &str) {
     impl emupilot_mcp::Host for Inventory {
         fn env(&self) -> Arc<Env> { self.0.clone() }
         fn vms(&self) -> Vec<Arc<Vm>> { self.1.clone() }
-        fn offers(&self, name: &str) -> bool { matches!(name, "list_vms" | "get_vm") }
+        fn offers(&self, name: &str) -> bool { matches!(name, "list_vms" | "get_vm" | "compact_disk") }
         fn add(&self, _: &Caller, _: &Path) -> anyhow::Result<Arc<Vm>> { anyhow::bail!("Read-only fixture") }
         fn delete(&self, _: &Arc<Vm>) -> anyhow::Result<()> { anyhow::bail!("Read-only fixture") }
         fn software(&self) -> anyhow::Result<Software> { anyhow::bail!("Read-only fixture") }
@@ -198,6 +198,33 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "overlay-size" => {
+            let config = serde_json::from_slice(&input).unwrap();
+            print!("{}", emupilot_core::compress::overlay_bytes(std::path::Path::new("."), &config));
+        }
+        "overlay-notice" => {
+            let tree: serde_json::Value = serde_json::from_slice(&input).unwrap();
+            let snapshots = tree["snapshots"]["items"].as_array().is_some_and(|items| !items.is_empty());
+            let mut threshold = 1 << 30;
+            for size in [(1 << 30) - 1, 1 << 30, 1 << 30, 2 << 30] {
+                if let Some(note) = emupilot_core::compress::growth_notice(size, &mut threshold, snapshots) {
+                    print!("{note}");
+                }
+            }
+        }
+        "engine" => {
+            use emupilot_core::host::{Accel, Host, Qemu};
+            let config = serde_json::from_slice(&input).unwrap();
+            let qemu = Qemu::locate(None).unwrap();
+            print!("{}", match Host.resolve_config_accel(&config, &qemu) {
+                Ok(Accel::Tcg) => "tcg",
+                #[cfg(target_os = "macos")]
+                Ok(Accel::Hvf) => "hvf",
+                #[cfg(target_os = "linux")]
+                Ok(Accel::Kvm) => "kvm",
+                _ => "unavailable",
+            });
+        }
         "inspect-processor" | "inspect-pci" | "inspect-map" | "inspect-property" => print!("{}", inspector::report(&mode, text())),
         "import-review" | "import-machine" | "import-packed" => {
             let spec = emupilot_core::ovf::Import::read(std::path::Path::new(text())).unwrap();
@@ -242,7 +269,7 @@ fn main() {
             vm.set_media("cd0", Media::None, false).unwrap();
             vm.set_nic_connected("net0", true).unwrap();
         }
-        "compress-disk" | "decompress-disk" | "store-changes" | "disk-usage" => {
+        "compact-disk" | "compress-disk" | "decompress-disk" | "store-changes" | "disk-usage" => {
             use emupilot_core::{
                 host::Host,
                 vm::{Env, Vm},
@@ -265,6 +292,14 @@ fn main() {
                     }));
                     return;
                 }
+                "compact-disk" => vm.compact_disk_with_savings("disk0").map(|(before, after)| {
+                    print!("{}", serde_json::json!({
+                        "disk": "disk0",
+                        "bytes_before": before,
+                        "bytes_after": after,
+                        "bytes_saved": before.saturating_sub(after),
+                    }));
+                }),
                 "compress-disk" => vm.compress_disk("disk0"),
                 "decompress-disk" => vm.decompress_disk("disk0"),
                 _ => vm.store_changes(),

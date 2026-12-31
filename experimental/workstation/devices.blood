@@ -1,12 +1,16 @@
 namespace workstation
 
 @derive(Copy, Eq)
-pub enum DeviceAction { List, Insert(u64), Eject(u64), Link(u64), Keys, Capture, Image }
+pub enum DeviceAction { List, Insert(u64), Eject(u64), Link(u64), Keys, Capture, Image, GameMouse }
 
 fn device_action(mut vm: emupilot.Vm, mut items: Vec<emupilot.Device>, action: DeviceAction) -> str
     needs { std.sys.Fs, std.sys.Process } {
     match action {
         .Image => return "Requires EmuPilot Tools and clipboard sharing",
+        .GameMouse => {
+            let on = !vm.game_mouse
+            return vm.set_game_mouse(on)
+        },
         .List => items = vm.devices() ?? { return "Could not read the machine devices." },
         .Insert(i) => {
             let .Some(path) = picker(.Image, "") else { return "Could not open the image picker." }
@@ -64,7 +68,7 @@ fn device_popup(mut v: ui.View<Msg>, s: State, index: u64, x: f32, y: f32) {
     v.rect("dismiss-devices", ui.Box { h: .Fill })
     v.on_click(.Dismiss)
     let left = if x + 340.0 > v.width() { v.width() - 340.0 } else { x }
-    let height = 142.0 + s.devices.len().to_f32() * 34.0
+    let height = 213.0 + (1 + ssh_commands(s.machines[index]).len()).to_f32() * 34.0 + s.devices.len().to_f32() * 34.0
     for item in s.devices { if !item.image.is_empty() { height += 21.0 } }
     let top = if y + height > v.height() { v.height() - height } else { y }
     if top < 0.0 { top = 0.0; height = v.height() }
@@ -72,6 +76,12 @@ fn device_popup(mut v: ui.View<Msg>, s: State, index: u64, x: f32, y: f32) {
         v.scroll("devices", ui.Box { w: .Fixed(340.0), h: .Fixed(height), style: fill(mut v, PANEL),
                  gap: 3.0, pad: ui.Insets.all(6.0) }) { mut v =>
             device_rows(mut v, index, s.devices)
+            let machine = s.machines[index]
+            if machine.usb || machine.game_mouse {
+                button(mut v, "Optimize mouse for games", machine.game_mouse, .DeviceAction { index, action: .GameMouse })
+            } else { disabled_button(mut v, "Optimize mouse for games", "The virtual machine needs a USB controller.") }
+            ssh_controls(mut v, machine, index)
+            disabled_button(mut v, "Install EmuPilot Tools", "The experimental workstation cannot build or hotplug the Windows Tools setup drive.")
             button(mut v, "Send Ctrl+Alt+Del", false, .DeviceAction { index, action: .Keys })
             if s.machines[index].send_image {
                 button(mut v, "Send clipboard image to guest", false, .DeviceAction { index, action: .Image })

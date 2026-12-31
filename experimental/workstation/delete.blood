@@ -42,7 +42,7 @@ fn step_deletion(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut sess
             }
             job.join_ok()
         }
-        s.status = move result
+        report_error(mut s, result)
         if s.status.is_empty() || s.status.starts_with("Some files could not be deleted:") {
             for i in 0..sessions.len() {
                 if sessions[i].index > index { sessions[i].index -= 1 }
@@ -52,7 +52,7 @@ fn step_deletion(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut sess
     } else if s.preview_delete.take() is .Some(index) && deletable(s, index) && s.decision.is_none() {
         let result = emupilot.plan_deletion(s.machines[index].path, s.machines[index].id)
         match move result {
-            .Err(message) => s.status = move message,
+            .Err(message) => report_error(mut s, message),
             .Ok(plan) => {
                 s.deletion = .Some(move plan)
                 s.decision = .Some(.Delete(index))

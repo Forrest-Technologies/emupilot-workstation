@@ -1,5 +1,6 @@
 //! Disk images, through `qemu-img`.
 
+use std::fs::{self, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,8 @@ pub struct ImageInfo {
     pub backing_filename: Option<String>,
     #[serde(default)]
     full_backing_filename: Option<String>,
+    #[serde(default)]
+    snapshots: Vec<serde_json::Value>,
     #[serde(default)]
     backing_filename_format: Option<String>,
 }
@@ -206,6 +209,39 @@ fn known_format(file: &str) -> Option<&'static str> {
     ["raw", "img"].iter().any(|e| extension.eq_ignore_ascii_case(e)).then_some("raw")
 }
 
+/// An output on the same filesystem as the disk, in a directory owned by this operation.
+pub(crate) struct ImageStage(PathBuf);
+
+impl ImageStage {
+    pub(crate) fn new(folder: &Path) -> Result<Self> {
+        let path = folder.join(format!(".disk-{}", uuid::Uuid::new_v4()));
+        let directory = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let directory = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut directory = directory;
+            directory.mode(0o700);
+            directory
+        };
+        directory.create(&path)?;
+        Ok(Self(path))
+    }
+
+    pub(crate) fn file(&self) -> PathBuf {
+        self.0.join("image")
+    }
+
+    fn relative_file(&self) -> String {
+        format!("{}/image", self.0.file_name().unwrap().to_str().unwrap())
+    }
+}
+
+impl Drop for ImageStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct Images<'a> {
     pub qemu: &'a Qemu,
     /// Relative image and backing-file names resolve against this folder, which keeps VMs movable.
@@ -311,6 +347,7 @@ impl Images<'_> {
                 format,
                 backing_filename: None,
                 full_backing_filename: None,
+                snapshots: Vec::new(),
                 backing_filename_format: None,
             });
         }
@@ -347,6 +384,77 @@ impl Images<'_> {
             **name = known.or_else(|| recognize(self.folder, home, name)).with_context(unclear)?;
         }
         Ok(())
+    }
+
+    /// A compaction target must belong to the machine and be an ordinary file.
+    pub fn compact_file(folder: &Path, file: &str) -> Result<Metadata> {
+        ensure!(
+            is_own_file(file) && !file.starts_with('-') && !file.contains(':'),
+            "'{file}' is not in the folder of the virtual machine."
+        );
+        let metadata = fs::symlink_metadata(folder.join(file))?;
+        ensure!(metadata.is_file(), "'{file}' must be a regular file to compact it.");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(metadata.nlink() == 1, "'{file}' has other links.");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(metadata.file_attributes() & 0x400 == 0, "'{file}' is a reparse point.");
+        }
+        Ok(metadata)
+    }
+
+    pub fn compact_info(&self, file: &str, format: &str) -> Result<ImageInfo> {
+        ensure!(
+            format == "raw" || parts_inside(&self.folder.join(file), Some(format))?.is_empty(),
+            "'{file}' has external data files and cannot be compacted."
+        );
+        let info = self.info_as(file, Some(format))?;
+        ensure!(info.snapshots.is_empty(), "'{file}' has internal snapshots and cannot be compacted.");
+        Ok(info)
+    }
+
+    pub fn compact_standalone(
+        &self,
+        file: &str,
+        format: &str,
+        before: &ImageInfo,
+        progress: &dyn Fn(f32),
+        still_offline: impl FnOnce() -> Result<()>,
+    ) -> Result<u64> {
+        let original = Self::compact_file(self.folder, file)?;
+        let stage = ImageStage::new(self.folder)?;
+        let output = stage.relative_file();
+        self.run_with_progress(&["convert", "-p", "-f", format, "-O", format, file, &output], progress)?;
+        let after = self.info_as(&output, Some(format))?;
+        ensure!(after.virtual_size == before.virtual_size, "Compaction changed the disk capacity.");
+        if after.actual_size >= before.actual_size {
+            return Ok(before.actual_size);
+        }
+        let target = stage.file();
+        let disk = fs::File::options().write(true).open(&target)?;
+        disk.set_permissions(original.permissions())?;
+        disk.sync_all()?;
+        drop(disk);
+        let current = Self::compact_file(self.folder, file)?;
+        ensure!(
+            current.len() == original.len() && current.modified()? == original.modified()?,
+            "The disk changed during compaction."
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                current.ino() == original.ino() && current.dev() == original.dev(),
+                "The disk changed during compaction."
+            );
+        }
+        still_offline()?;
+        fs::rename(target, self.folder.join(file))?;
+        Ok(after.actual_size)
     }
 
     /// Copies any supported image, flattening its backing chain. `progress` receives 0 to 100.
@@ -515,26 +623,18 @@ impl Images<'_> {
         ensure!(is_own_file(file), "'{file}' is not in the folder of the virtual machine.");
         let image = Image::open(packed)?;
         let (address, size) = (server::address(image.id()), image.size().to_string());
-        let temporary = format!("{file}.new");
-        let target = self.folder.join(&temporary);
-        // QEMU would follow a link.
-        let _ = std::fs::remove_file(&target);
+        let stage = ImageStage::new(self.folder)?;
+        let temporary = stage.relative_file();
+        let target = stage.file();
         self.run(&["create", "-q", "-u", "-f", "qcow2", "-b", &address, "-F", "raw", &temporary, &size])?;
         // What `file` held is gone afterwards, so QEMU has to be able to open everything first.
-        let checked = server::ensure(self.folder)
-            .and_then(|()| self.run(&["info", "-U", "--backing-chain", &temporary]).map(drop));
-        if let Err(e) = checked {
-            let _ = std::fs::remove_file(&target);
-            return Err(e);
-        }
-        let result = std::fs::File::options()
+        server::ensure(self.folder)?;
+        self.run(&["info", "-U", "--backing-chain", &temporary])?;
+        let result = fs::File::options()
             .write(true)
             .open(&target)
             .and_then(|f| f.sync_all())
-            .and_then(|()| std::fs::rename(&target, self.folder.join(file)));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&target);
-        }
+            .and_then(|()| fs::rename(&target, self.folder.join(file)));
         result.with_context(|| format!("replacing '{file}'"))
     }
 

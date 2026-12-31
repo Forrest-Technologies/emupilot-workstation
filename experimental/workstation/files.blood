@@ -154,6 +154,11 @@ fn files_view(mut v: ui.View<Msg>, s: State, index: u64) {
     let _ = controls(mut v, s, index, false)
     v.rect("machine-rule", ui.Box { style: fill(mut v, 0x59313b), h: .Fixed(1.0) })
     text(mut v, "Guest files", 18.0, TEXT, ui.FACE_BOLD)
+    let blocker = action_blocker(m, "Files")
+    if !blocker.is_empty() {
+        text(mut v, blocker, 15.0, DIM, ui.FACE_REGULAR)
+        return
+    }
     text(mut v, "Requires EmuPilot Tools or a connected guest agent.", 15.0, DIM, ui.FACE_REGULAR)
     let files = m.files
     let width = v.width() - 16.0 - (if s.sidebar { s.panel } else { 0.0 })
@@ -214,6 +219,8 @@ test "Files keeps browsing and transfer requests on the selected machine" {
         Machine { name: "A", path: "A.ftvm", status: "", power: .Running },
         Machine { name: "B", path: "B.ftvm", status: "", power: .Running },
     ] }
+    s.machines[0].tools_ready = true
+    s.machines[1].agent_ready = true
     let cmds = ui.Cmds.new<Msg>()
     on(mut s, .Files { index: 0 }, mut cmds)
     assert s.page == .Files && active(s).is_none() && s.machines[0].files.step == .Desktop

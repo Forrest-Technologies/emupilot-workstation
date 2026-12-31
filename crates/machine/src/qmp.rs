@@ -1,14 +1,14 @@
 //! QEMU Machine Protocol client: one JSON object per line over a [`Stream`].
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::net::Stream;
@@ -19,6 +19,16 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct QmpEvent {
     pub name: String,
     pub data: Value,
+}
+
+// Even a monitor that never sends a newline must not grow a String indefinitely.
+fn read_message(reader: &mut impl BufRead, line: &mut String, limit: u64) -> io::Result<usize> {
+    line.clear();
+    let count = reader.take(limit + 1).read_line(line)?;
+    if count as u64 > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "QEMU monitor message too large"));
+    }
+    Ok(count)
 }
 
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value>>>>>;
@@ -45,7 +55,7 @@ impl Qmp {
         // monitor that already has another client.
         reader.get_ref().set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut line = String::new();
-        reader.read_line(&mut line).context("waiting for the QEMU monitor greeting")?;
+        read_message(&mut reader, &mut line, 1 << 20).context("waiting for the QEMU monitor greeting")?;
         let greeting: Value = serde_json::from_str(&line).context("QEMU monitor sent an invalid greeting")?;
         if greeting.get("QMP").is_none() {
             bail!("QEMU monitor sent an unexpected greeting: {}", line.trim());
@@ -64,8 +74,7 @@ impl Qmp {
         std::thread::Builder::new().name("qmp-reader".into()).spawn(move || {
             let mut line = String::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
+                match read_message(&mut reader, &mut line, 32 << 20) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
@@ -165,10 +174,45 @@ impl Drop for Qmp {
     }
 }
 
+/// A negative reply is distinct from losing the connection after sending a command.
+#[derive(Debug)]
+pub struct Rejected(String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
 fn decode_reply(mut message: Value) -> Result<Value> {
     if let Some(error) = message.get("error") {
         let text = error.get("desc").and_then(Value::as_str).unwrap_or("unknown error");
-        return Err(anyhow!("{text}"));
+        return Err(Rejected(text.to_owned()).into());
     }
     Ok(message.get_mut("return").map(Value::take).unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_reader_bounds_unterminated_messages_and_preserves_framing() {
+        let mut stream = b"123\n45\n67890".as_slice();
+        let mut line = String::new();
+        assert_eq!(read_message(&mut stream, &mut line, 4).unwrap(), 4);
+        assert_eq!(read_message(&mut stream, &mut line, 4).unwrap(), 3);
+        assert_eq!(line, "45\n");
+        assert_eq!(read_message(&mut stream, &mut line, 4).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn only_an_explicit_monitor_error_proves_a_command_was_rejected() {
+        let error = decode_reply(json!({"error": {"desc": "paused"}})).context("cont").unwrap_err();
+        assert!(error.is::<Rejected>());
+        assert_eq!(error.root_cause().to_string(), "paused");
+        assert!(!anyhow::Error::from(io::Error::from(io::ErrorKind::BrokenPipe)).is::<Rejected>());
+    }
 }

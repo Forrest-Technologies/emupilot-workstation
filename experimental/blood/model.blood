@@ -175,6 +175,10 @@ fn network_problems(mut issues: str, devices: std.json.Cursor, arm: bool) fails 
         let model = nic.field("model")?.as_str()?
         if arm && !supported.contains(model) { unsupported = true }
         if model == "ne2k-isa" { isa += 1 }
+        let net = nic.field("network")?
+        if net.field("kind")?.as_str()? == "bridged" && net.field("name")?.as_str()?.trim().is_empty() {
+            details.push("Choose a network interface for bridged networking.\n")
+        }
         let mac = nic.field("mac")?.as_str()?
         if !valid_mac(mac) { details.push("'$mac' is not a valid unicast MAC address.\n") }
         if nic.get_field("forwards")? is .Some(forwards) {
@@ -277,6 +281,8 @@ pub fn problems(input: [u8]) -> str fails { std.json.Bad } {
     if !issues.is_empty() { issues.push("\n") }
     if sockets == 0 || cores == 0 {
         issues.push("The virtual machine needs at least one processor.\n")
+    } else if sockets * cores > 0xffffffff {
+        issues.push("The processor topology is too large.\n")
     }
     let arm = arch == "aarch64"
     let least: u64 = if arm { 64 } else { 4 }

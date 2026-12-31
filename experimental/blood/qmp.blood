@@ -143,9 +143,31 @@ fn device_cycle(expected: str) -> str
     vm.command("query-status")?
 }
 
+priv fn refuse_hibernation(peer: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let received = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < until {
+        let count = std.sys.Net.recv_upto(peer, mut received, 4096) ?? 0
+        if count == 0 { std.sys.Clock.sleep(std.time.millis(10)); continue }
+        if received.len() < 12 { continue }
+        let header_size = std.bytes.load_u32_le(received.view_of(), 4).to_u64()
+        if header_size > 4096 { return false }
+        if received.len() < 12 + header_size { continue }
+        let header = std.json.Cursor.new(received.view_of()[12..12 + header_size])
+        let request = try { header.field("request")?.as_u64()? } catch { _ => { return false } }
+        let system = try { header.field("system")?.as_bool()? } catch { _ => { return false } }
+        let what = try { header.field("what")?.field("ask")?.as_str()? } catch { _ => { return false } }
+        if !system || what != "hibernate" { return false }
+        let frames = std.bytes.Bytes.new()
+        append_frame(mut frames, "{\"type\":\"answer\",\"request\":$request,\"result\":{\"Err\":\"Windows refused to hibernate.\"}}", "")
+        return (std.sys.Net.send_from(peer, frames, 0) ?? 0) == frames.len()
+    }
+    false
+}
+
 // Dump a known page from the disposable guest while stopped on both sides of migration.
 fn memory_cycle(expected: str, mode: str) -> str
-    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Unix }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.sys.Fs.resolve("saved.ftvm")?
     let drivers = AudioDrivers {}
@@ -155,6 +177,23 @@ fn memory_cycle(expected: str, mode: str) -> str
         .Ok(session) => move session,
     }
     defer vm.close()
+    if mode == "hibernate-refused" {
+        let _ = vm.begin_execution()?
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        let tools = GuestLink.from_socket(move fd)
+        defer tools.close()
+        tools.ready = true
+        tools.identity.hibernation = .Some(true)
+        let peer_owner = std.sync.Mutex.new(move peer)
+        let problem = scope {
+            let reply = fork { peer_owner.with { mut open => refuse_hibernation(open) } }
+            let issue = vm.hibernate_guest(mut tools)
+            if reply.join_ok() { move issue } else { "The simulated Tools peer did not receive the hibernation request." }
+        }
+        std.sys.Net.close_quiet(peer_owner.into_inner())
+        let powered = vm.command("query-status")?
+        return "$powered|$problem"
+    }
     let take = mode != "resume-memory"
     if take {
         let _ = vm.begin_execution()?

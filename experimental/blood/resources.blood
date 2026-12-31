@@ -1,0 +1,207 @@
+namespace emupilot
+
+@derive(Copy)
+struct GuestUsage {
+    cpus: u64 = 0,
+    mib: u64 = 0,
+}
+
+fn guest_usage(config: str, tcg: bool, packed: u64) -> GuestUsage fails { std.json.Bad } {
+    let root = std.json.Cursor.new(config)
+    let cpu = root.field("cpu")?
+    let cpus = cpu.field("cores")?.as_u64()?.saturating_mul(cpu.field("sockets")?.as_u64()?)
+    let memory = root.field("memory_mib")?.as_u64()?
+    let cache = if tcg { translation_cache_mib(memory) } else { 0 }
+    let devices: u64 = 0
+    for key in ["disks", "drives", "nics", "serial_ports"] {
+        if root.get_field(key)? is .Some(list) {
+            let cursor = list
+            while cursor.next_elem()?.is_some() { devices += 1 }
+        }
+    }
+    let overhead = (128 + cache + devices * 4).saturating_add(cpus.saturating_mul(8)).saturating_add(packed.saturating_mul(64))
+    GuestUsage { cpus, mib: memory.saturating_add(overhead) }
+}
+
+priv fn check_guest(limit: GuestUsage, available: Option<u64>, used: GuestUsage, guest: GuestUsage) -> str {
+    let cpus = limit.cpus.saturating_sub(used.cpus)
+    if guest.cpus == 0 || guest.cpus > cpus {
+        return "This VM needs ${guest.cpus} virtual processors. Only $cpus remain across running and starting machines. Stop another VM or reduce the processor count."
+    }
+    let mib = limit.mib.saturating_sub(used.mib)
+    if available is .Some(free) {
+        mib = std.num.min(mib, free.saturating_sub(std.num.min(limit.mib / 8, 512)).saturating_sub(used.mib))
+    }
+    if guest.mib > mib {
+        return "This VM needs ${guest.mib} MiB including emulation and device overhead. Only $mib MiB remain after reserving host memory. Close applications or stop another VM."
+    }
+    ""
+}
+
+priv fn available_mib() -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.linux() {
+        let info = std.sys.Fs.read_text("/proc/meminfo") ?? { return .None }
+        for line in info.split("\n") {
+            if !line.starts_with("MemAvailable:") { continue }
+            let words = line.trim().split(" ")
+            let kb = std.text.parse_u64(words[words.len() - 2]) ?? { return .None }
+            let available = kb >> 10
+            let (_, remaining) = cgroup_memory()
+            available = std.num.min(available, remaining)
+            return .Some(available)
+        }
+    } else if std.os.macos() {
+        let cmd = std.sys.command("/usr/bin/vm_stat")
+        cmd.timeout_ns = 3000000000
+        let output = std.sys.Process.run(cmd) ?? { return .None }
+        let size: u64 = 0
+        let pages: u64 = 0
+        let found: u64 = 0
+        for line in output.stdout.split("\n") {
+            if line.starts_with("Mach Virtual Memory Statistics") {
+                let words = line.split(" ")
+                size = std.text.parse_u64(words[words.len() - 2]) ?? { return .None }
+            } else if line.starts_with("Pages free:") || line.starts_with("Pages inactive:") {
+                let fields = line.split(":")
+                pages += std.text.parse_u64(fields[1].trim().replace(".", "")) ?? { return .None }
+                found += 1
+            }
+        }
+        if size > 0 && found == 2 { return .Some(pages.saturating_mul(size) >> 20) }
+    }
+    .None
+}
+
+fn cgroup_memory() -> (u64, u64) needs { std.sys.Fs } {
+    let groups = std.sys.Fs.read_text("/proc/self/cgroup") ?? ""
+    cgroup_limits("/sys/fs/cgroup", groups)
+}
+
+priv fn cgroup_limits(root: str, groups: str) -> (u64, u64) needs { std.sys.Fs } {
+    let dir = root.clone()
+    for line in groups.split("\n") {
+        if !line.starts_with("0::/") { continue }
+        let path = line[4..].clone()
+        for part in path.split("/") {
+            if part == ".." { dir = root.clone(); break }
+            if !part.is_empty() && part != "." { dir.push("/$part") }
+        }
+        break
+    }
+    let total: u64 = 0xffffffffffffffff
+    let available: u64 = 0xffffffffffffffff
+    loop {
+        let raw = std.sys.Fs.read_text("$dir/memory.max") ?? ""
+        let limit: Option<u64> = try std.text.parse_u64(raw.trim())
+        if limit is .Some(max) {
+            total = std.num.min(total, max >> 20)
+            let current = std.sys.Fs.read_text("$dir/memory.current") ?? ""
+            let usage: Option<u64> = try std.text.parse_u64(current.trim())
+            if usage is .Some(used) { available = std.num.min(available, max.saturating_sub(used) >> 20) }
+        }
+        if dir == root { break }
+        dir = parent_dir(dir)
+    }
+    (total, available)
+}
+
+test "nested cgroup memory uses both scope and ancestor limits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("groups", 448)?
+        std.sys.Fs.create_dir_mode("groups/user.slice", 448)?
+        std.sys.Fs.create_dir_mode("groups/user.slice/app.scope", 448)?
+        std.sys.Fs.write_atomic("groups/memory.max", "max")?
+        std.sys.Fs.write_atomic("groups/user.slice/memory.max", "8589934592")?
+        std.sys.Fs.write_atomic("groups/user.slice/memory.current", "7516192768")?
+        std.sys.Fs.write_atomic("groups/user.slice/app.scope/memory.max", "4294967296")?
+        std.sys.Fs.write_atomic("groups/user.slice/app.scope/memory.current", "1073741824")?
+        let (total, available) = cgroup_limits("groups", "0::/user.slice/app.scope\n")
+        assert total == 4096 && available == 1024
+    }
+}
+
+// Each active VM owns a slot lock until its child exits. Reuse unlocked slots,
+// including those left by a crash. The gate serializes scanning and publishing.
+// Rust shares this protocol. try_lock_path locks .guest-N.lock, so replacing
+// the "vcpus MiB uuid" data atomically does not release the slot.
+fn reserve_guest(guest: GuestUsage, id: str) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let dir = lan_root()
+    if !private_lan_root(dir) { return .Err("Could not open the private host resource directory.") }
+    let limit = GuestUsage { cpus: std.num.max(1, host_cpus() - 1) * 2, mib: max_guest_memory_mib(host_memory_mib()) }
+    reserve_slot(dir, limit, available_mib(), guest, id)
+}
+
+priv fn reserve_slot(dir: str, limit: GuestUsage, available: Option<u64>, guest: GuestUsage, id: str) -> Result<std.sys.Fs.Lock, str>
+    needs { std.sys.Fs } {
+    let guard = std.sys.Fs.try_lock_path("$dir/admission") ?? { return .Err("Could not lock host resources.") }
+    let .Some(gate) = move guard else { return .Err("Another VM is starting. Try again shortly.") }
+    defer gate.release()
+    let used = GuestUsage {}
+    let slot = ""
+    for i in 0..64 {
+        let path = "$dir/guest-$i"
+        let exists = std.sys.Fs.exists(path) ?? { return .Err("Could not inspect host resources.") }
+        if !exists {
+            if slot.is_empty() { slot = path.clone() }
+            continue
+        }
+        let held = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not inspect a guest reservation.") }
+        if move held is .Some(unused) {
+            unused.release()
+            if slot.is_empty() { slot = path.clone() }
+            continue
+        }
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 96) ?? { return .Err("Could not read a guest reservation.") }
+        let fields = std.text.from_utf8_lossy(raw.view_of()).split(" ")
+        if fields.len() != 3 { return .Err("Invalid guest reservation.") }
+        if fields[2] == id { return .Err("The virtual machine is already running or starting.") }
+        used.cpus = used.cpus.saturating_add(std.text.parse_u64(fields[0]) ?? { return .Err("Invalid processor reservation.") })
+        used.mib = used.mib.saturating_add(std.text.parse_u64(fields[1]) ?? { return .Err("Invalid memory reservation.") })
+    }
+    if slot.is_empty() { return .Err("The host is already running 64 virtual machines.") }
+    let problem = check_guest(limit, available, used, guest)
+    if !problem.is_empty() { return .Err(move problem) }
+    let result = std.sys.Fs.try_lock_path(slot) ?? { return .Err("Could not reserve host resources.") }
+    let .Some(lock) = move result else { return .Err("The resource slot is busy.") }
+    if (try std.sys.Fs.write_atomic(slot, "${guest.cpus} ${guest.mib} $id")) is .Err(_) {
+        lock.release()
+        return .Err("Could not record the guest reservation.")
+    }
+    .Ok(move lock)
+}
+
+test "shared admission counts devices, vCPUs and TCG cache without changing the guest" {
+    let config = r#"{"cpu":{"sockets":2,"cores":2},"memory_mib":1024,"disks":[{}],"nics":[{}]}"#
+    let guest = guest_usage(config, true, 1)?
+    assert guest.cpus == 4 && guest.mib == 1384
+    assert guest_usage(config, false, 0)?.mib == 1192
+    let limit = GuestUsage { cpus: 6, mib: 4096 }
+    assert check_guest(limit, .None, GuestUsage { cpus: 2, mib: 2712 }, guest).is_empty()
+    assert check_guest(limit, .None, GuestUsage { cpus: 3 }, guest).contains("processors")
+    assert check_guest(limit, .None, GuestUsage { mib: 2713 }, guest).contains("MiB")
+    assert check_guest(limit, .Some(1500), GuestUsage {}, guest).contains("MiB")
+    let large = GuestUsage { cpus: 16, mib: 28672 }
+    let cold = GuestUsage { cpus: 2, mib: 4096 }
+    assert check_guest(large, .Some(6144), GuestUsage {}, cold).is_empty()
+    assert check_guest(large, .Some(6144), cold, cold).contains("MiB")
+    assert guest_usage(config.replace("1024", "18446744073709551615"), true, 1)?.mib == 0xffffffffffffffff
+    assert translation_cache_mib(4) == 64 && translation_cache_mib(65536) == 512
+}
+
+test "a resource slot remains charged while held and is reusable after failure or exit" {
+    provide { std.sys.MemFs } {
+        let limit = GuestUsage { cpus: 4, mib: 4096 }
+        let first = reserve_slot(".", limit, .None, limit, "first")
+        let .Ok(lock) = move first else { fail std.Malformed { at: 1 } }
+        let other = reserve_slot(".", limit, .None, GuestUsage { cpus: 1, mib: 128 }, "second")
+        if move other is .Ok(duplicate) {
+            duplicate.release()
+            lock.release()
+            fail std.Malformed { at: 2 }
+        }
+        lock.release()
+        let again = reserve_slot(".", limit, .None, limit, "first")
+        let .Ok(reused) = move again else { fail std.Malformed { at: 3 } }
+        reused.release()
+    }
+}

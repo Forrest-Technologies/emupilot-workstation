@@ -97,7 +97,11 @@ fn start_process(program: &Path, folder: &Path) -> Result<()> {
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn().with_context(|| format!("starting {}", program.display()))?;
     let mut answer = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut answer)?;
+    if let Err(error) = BufReader::new(child.stdout.take().unwrap()).read_line(&mut answer) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error).context("reading the disk server greeting");
+    }
     // It leaves on its own. Waiting for that keeps no dead process around.
     std::thread::spawn(move || child.wait());
     match answer.trim_end() {

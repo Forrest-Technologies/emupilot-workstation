@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-use emupilot_tools_proto::{GuestMessage, HostMessage, read_frame, write_frame};
+use emupilot_tools_proto::{Ask, GuestMessage, HostMessage, read_frame, write_frame};
 
 #[test]
 fn answers_and_ends_with_its_input() {
@@ -39,6 +39,19 @@ fn answers_and_ends_with_its_input() {
         }
     };
     assert!(apps.len() > 5, "{apps:?}");
+
+    // Hibernate is handled by the privileged service. A desktop session must refuse it.
+    write_frame(&mut input, &HostMessage::Ask { request: 19, system: true, what: Ask::Hibernate }, &[]).unwrap();
+    loop {
+        match received.recv_timeout(Duration::from_secs(5)).unwrap() {
+            (GuestMessage::Answer { request: 19, result: Err(reason) }, payload) => {
+                assert!(reason.contains("EmuPilot Tools service") && payload.is_empty());
+                break;
+            }
+            (GuestMessage::Clipboard { .. }, _) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     drop(input);
     let start = std::time::Instant::now();

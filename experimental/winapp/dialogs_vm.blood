@@ -2367,7 +2367,7 @@ pub fn wizard_form() -> Form {
     f.label("The guest shares the connection of this computer.", x + 12, 58, w - 12, 9)
     f.radio(WIZ_NET_BRIDGED, "Use b&ridged networking through:", false, x, 74, 130)
     f.combo(WIZ_NET_TAP, x + 136, 72, 156)
-    f.label("The guest gets its own address on your network. This needs a TAP adapter.", x + 12, 86, w - 12, 9)
+    f.label("Bridge a TAP adapter with your network adapter in Network Connections.", x + 12, 86, w - 12, 9)
     f.radio(WIZ_NET_HOST, "Use &host-only networking", false, x, 102, w)
     f.label("The guest can only reach this computer and other host-only guests.", x + 12, 114, w - 12, 9)
     f.radio(WIZ_NET_NONE, "D&o not use a network connection", false, x, 130, w)
@@ -3706,9 +3706,9 @@ pub fn settings_cpu_hint(arch: Arch, accel: AccelChoice, host: HostSpec) -> str 
     if arch != host.arch {
         "${arch.label()} programs are translated for this ${host.arch.label()} computer, which is many times slower than hardware acceleration."
     } else if accel == .Emulated {
-        "Emulation is much slower, but the memory can be saved, so Suspend and full snapshots work."
+        "Software emulation is slower and supports Suspend and full snapshots. Hardware acceleration can turn these off."
     } else if host.whpx {
-        "The guest runs directly on the processor of this computer."
+        "Hardware acceleration is fast. If QEMU cannot save the guest's memory, Suspend and full snapshots require software emulation."
     } else {
         "Hardware acceleration is not available, so the guest is emulated and slow. Turn on Windows Hypervisor Platform in Windows Features."
     }
@@ -3733,7 +3733,7 @@ pub fn settings_disk_size_text(size: Option<(u64, u64)>) -> str {
 
 pub fn settings_nic_hint(taps_empty: bool) -> str {
     if taps_empty {
-        "Bridged networking needs a TAP adapter, which comes with OpenVPN for example."
+        "Install a TAP adapter, then bridge it with your network adapter in Network Connections."
     } else {
         "Bridge the TAP adapter with your network adapter in Network Connections."
     }

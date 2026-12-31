@@ -39,11 +39,11 @@ impl Desktop {
                             let error = restart();
                             update::has_failed(&dir, &version);
                             update::undo(&exe)?;
-                            self.status = error.to_string();
+                            self.report_error(error.to_string());
                         }
                         Err(e) => {
                             update::could_not_install(&dir, &version);
-                            self.status = format!("{e:#}");
+                            self.report_error(format!("{e:#}"));
                         }
                     }
                 } else if auto {
@@ -96,9 +96,10 @@ impl Desktop {
             && let Ok(answer) = rx.try_recv()
         {
             self.updates.checking = None;
-            let message = answer.unwrap_or_else(|e| format!("Update check failed: {e:#}"));
-            if !message.is_empty() {
-                self.status = message;
+            match answer {
+                Ok(message) if !message.is_empty() => self.status = message,
+                Ok(_) => (),
+                Err(error) => self.report_error(format!("Update check failed: {error:#}")),
             }
         }
     }
@@ -115,7 +116,8 @@ impl Desktop {
             if (preview || auto)
                 && let Err(e) = prefs.save(&self.root.join(".preferences.json"))
             {
-                self.status = e.to_string();
+                drop(prefs);
+                self.report_error(e.to_string());
             }
         });
         ui.hyperlink_to("Release notes and downloads", update::PAGE);

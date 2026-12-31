@@ -80,6 +80,27 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "overlay-size" {
+        let bytes = overlay_bytes(".", std.text.from_utf8_slice(input.view_of())?)?
+        std.sys.Stdio.write_out("$bytes")?
+        return
+    }
+    if mode == "overlay-notice" {
+        let config = std.text.from_utf8_slice(input.view_of())?
+        let threshold: u64 = 1073741824
+        for size in [1073741823u64, 1073741824u64, 1073741824u64, 2147483648u64] {
+            std.sys.Stdio.write_out(growth_notice(size, mut threshold, config))?
+        }
+        return
+    }
+    if mode == "engine" {
+        let config = std.text.from_utf8_slice(input.view_of())?
+        let arch = std.json.Cursor.new(config).field("arch")?.as_str()?
+        let binary = std.sys.which("qemu-system-$arch", .BinaryOnly) ?? ""
+        let host = if binary.is_empty() { HostAccel.Software } else { available_accelerator(binary) }
+        std.sys.Stdio.write_out(preview_accel(config, host)? ?? "unavailable")?
+        return
+    }
     if mode == "agent-addresses" {
         let agent = agent_start("guest.sock", false)?
         defer agent.close()
@@ -223,6 +244,11 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
             let problem = check_identity(config, fields[0])
             if !problem.is_empty() { std.sys.Stdio.write_out(problem)?; return }
             std.sys.Stdio.write_out(after_power_off("saved.ftvm", config))?
+            return
+        }
+        if fields[1] == "check-restore" {
+            let config = std.sys.Fs.read_text("saved.ftvm")?
+            std.sys.Stdio.write_out(check_restore("saved.ftvm", config, fields[2], Qemu {}))?
             return
         }
         if fields[1] == "list" {
@@ -427,6 +453,17 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         std.sys.Stdio.write_out("{${fields[1..fields.len()]}}")?
         return
     }
+    if mode == "compact-disk" {
+        let path = std.sys.Fs.resolve("saved.ftvm")?
+        let request = CompactRequest { path, expected: input.to_str()?, disk: "disk0", qemu: Qemu {} }
+        provide { Encoder, Decoder } {
+            match request.run() {
+                .Ok(report) => std.sys.Stdio.write_out(report)?,
+                .Err(reason) => std.sys.Stdio.write_out(reason)?,
+            }
+        }
+        return
+    }
     if mode == "store-changes" {
         let path = std.sys.Fs.resolve("saved.ftvm")?
         provide { Encoder, Decoder } { std.sys.Stdio.write_out(store_changes(path, input.to_str()?))? }
@@ -463,8 +500,18 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         std.sys.Stdio.write_out(device_cycle(input.to_str()?)?)?
         return
     }
-    if mode == "capture-memory" || mode == "resume-memory" || mode == "suspend" || mode == "suspend-paused" {
-        std.sys.Stdio.write_out(memory_cycle(input.to_str()?, mode)?)?
+    if mode == "hibernate-capability" {
+        let request = std.json.Cursor.new(input.to_str()?)
+        let tools = request.bool_or("tools", false)?
+        let capability: Option<bool> = match request.opt_field("hibernation")? {
+            .Some(value) => .Some(value.as_bool()?),
+            .None => .None,
+        }
+        std.sys.Stdio.write_out(hibernation_blocker(tools, capability))?
+        return
+    }
+    if mode == "capture-memory" || mode == "resume-memory" || mode == "suspend" || mode == "suspend-paused" || mode == "hibernate-refused" {
+        provide { std.tasks.PoolTasks } { std.sys.Stdio.write_out(memory_cycle(input.to_str()?, mode)?)? }
         return
     }
     if mode == "saved" {

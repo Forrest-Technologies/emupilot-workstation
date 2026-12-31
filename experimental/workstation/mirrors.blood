@@ -173,7 +173,7 @@ fn update_mirrors(mut runner: ui.app.Runner<Surface, Msg>, mut s: State, mut liv
                 if pixels > 33554432 {
                     ungrab(mut s.console)
                     s.mirrors = Mirrors {}
-                    s.status = "Guest windows exceed the display limit. Returned to the guest screen."
+                    report_error(mut s, "Guest windows exceed the display limit. Returned to the guest screen.")
                     runner.invalidate(MAIN)
                     return
                 }
