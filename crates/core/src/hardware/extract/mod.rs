@@ -169,14 +169,29 @@ impl<'a> Eyes<'a> {
 
     /// What is mapped, in order. Without page tables, all memory is.
     pub fn mapped(&self, upper: bool, wanted: fn(Rights) -> bool) -> Vec<Range> {
+        self.mapping(upper, wanted).0
+    }
+
+    /// Keep track of scan limits and missing page table entries for memory accounting.
+    pub fn mapping(&self, upper: bool, wanted: fn(Rights) -> bool) -> (Vec<Range>, bool) {
         const MOST_RANGES: usize = 1 << 20;
         match &self.scheme {
-            Some(scheme) => scheme.ranges(upper, MOST_RANGES, wanted, |at| self.atlas.entry(at, scheme.width)).0,
+            Some(scheme) => {
+                let missing = std::cell::Cell::new(false);
+                let (ranges, cut) = scheme.ranges(upper, MOST_RANGES, wanted, |at| {
+                    let entry = self.atlas.entry(at, scheme.width);
+                    if entry.is_none() {
+                        missing.set(true);
+                    }
+                    entry
+                });
+                (ranges, cut || missing.get())
+            }
             None => {
                 let rights = Rights { write: true, user: true, run: true };
-                let Ok(view) = self.atlas.view() else { return Vec::new() };
+                let Ok(view) = self.atlas.view() else { return (Vec::new(), true) };
                 let memory = view.regions().iter().filter(|r| r.kind != Kind::Device);
-                memory.map(|r| Range { start: r.start, last: r.last, rights }).collect()
+                (memory.map(|r| Range { start: r.start, last: r.last, rights }).collect(), false)
             }
         }
     }

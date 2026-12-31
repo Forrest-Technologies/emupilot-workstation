@@ -177,6 +177,11 @@ fn program_latency() {
     assert!(place.inside.iter().any(|e| e.name == "malloc"), "{:?}", place.inside);
     let place = hw.look(&format!("programs/{key}/at/libc!malloc"), false).unwrap();
     assert_eq!(place.title, "libc.musl-x86_64.so.1!malloc");
+    vm.pause().unwrap();
+    let (areas, is_cut) = hw.areas(&getty).unwrap();
+    let page = hw.look(&format!("programs/{key}/footprint"), false).unwrap();
+    let footprint = page.footprint.unwrap().footprint;
+    assert_eq!(footprint, emupilot_core::hardware::running::Footprint::from_areas(&areas, is_cut));
     assert!(hw.look(&format!("programs/{key}/areas"), false).unwrap().inside.len() == areas.len());
     vm.power_off().unwrap();
 }

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
-use super::super::memory::Region;
+use super::super::memory::{Region, RegionCoverage, mapped_size};
 use super::super::{Hardware, Kind, Registers, Slot, Space, View, parse_address};
 use super::bits::{self, Bits, Form};
 use super::journal::{Home, register};
@@ -279,9 +279,9 @@ impl<'a> Atlas<'a> {
         // Both address spaces are in the same monitor response.
         let tree = self.hardware.monitor(None, "info mtree -f")?;
         let regions = super::super::memory::parse_map(&tree, false);
-        let size = |r: &Region| r.last.wrapping_sub(r.start).saturating_add(1);
-        let ram = regions.iter().filter(|r| r.kind == Kind::Ram).map(size).sum::<u64>();
-        place.enter("memory", format!("{} regions with {} MB of memory", regions.len(), ram >> 20));
+        let map = RegionCoverage::new(&regions);
+        let ram = map.kinds.iter().find(|(kind, _)| *kind == Kind::Ram).map_or(0, |(_, bytes)| *bytes);
+        place.enter("memory", format!("{} regions with {} mapped RAM", regions.len(), mapped_size(ram)));
         place.enter("pci", format!("{} devices", self.hardware.pci_devices()?.len()));
         if self.hardware.arch == Arch::X86_64 {
             place.enter("ioapic", "which device interrupt goes to which processor");
@@ -916,14 +916,32 @@ impl<'a> Atlas<'a> {
 
     fn memory(&self) -> Result<Place> {
         let mut place = Place::new("memory", "Memory map", "What is at which physical address.");
-        for region in self.view()?.regions() {
+        let view = self.view()?;
+        let map = RegionCoverage::new(view.regions());
+        place.add("mapped", mapped_size(map.total), "Distinct physical addresses");
+        for (kind, bytes) in map.kinds {
+            if bytes == 0 {
+                continue;
+            }
+            let (name, meaning) = match kind {
+                Kind::Ram => ("ram", "RAM"),
+                Kind::Rom => ("rom", "Read-only memory"),
+                Kind::Flash => ("flash", "Flash memory"),
+                Kind::Device => ("devices", "Device registers"),
+            };
+            place.add(name, mapped_size(bytes), meaning);
+        }
+        if map.overlap {
+            place.notes.push("Regions overlap. Each address counts once per type and once in the total.".into());
+        }
+        for region in view.regions() {
             let kind = match region.kind {
                 Kind::Ram => "memory",
                 Kind::Rom => "read-only memory",
                 Kind::Flash => "flash",
                 Kind::Device => "device",
             };
-            let size = super::pages::size(region.last.wrapping_sub(region.start).saturating_add(1));
+            let size = mapped_size((u128::from(region.last) + 1).saturating_sub(u128::from(region.start)));
             place.inside.push(Entry {
                 path: format!("physical/{:#x}", region.start),
                 name: format!("{:#x}", region.start),

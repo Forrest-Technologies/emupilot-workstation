@@ -69,7 +69,17 @@ impl Painter<'_> {
                 let name = programs.chosen.as_ref().map_or("", |p| p.name.as_str());
                 let about = "Click one to look at its bytes. Save writes it to a file that other tools open.";
                 let title = format!("What {name} has in memory");
-                (title, about.into(), vec![back, ("Unpack", Spot::Unpack(None), UNPACK)])
+                let mut buttons = vec![back];
+                if let Some(program) = programs.chosen.as_ref().filter(|p| p.table().is_some() || p.part.is_some()) {
+                    let path = format!("programs/{}/footprint", program.key());
+                    buttons.push((
+                        "Footprint",
+                        Spot::Visit(path),
+                        "Measure mapped memory and compare it with a baseline",
+                    ));
+                }
+                buttons.push(("Unpack", Spot::Unpack(None), UNPACK));
+                (title, about.into(), buttons)
             }
             Offer::Kept => {
                 let unpacked = programs.unpacked.as_ref();

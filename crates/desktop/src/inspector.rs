@@ -1,5 +1,5 @@
 use super::*;
-use emupilot_core::hardware::{Hardware, Kind, Property, Region, Space, parse_address};
+use emupilot_core::hardware::{Hardware, Kind, Property, Region, RegionCoverage, Space, mapped_size, parse_address};
 use serde_json::Value;
 
 #[derive(Clone)]
@@ -161,23 +161,35 @@ fn hardware_objects(hardware: &Hardware) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+fn region_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Ram => "RAM",
+        Kind::Rom => "ROM",
+        Kind::Flash => "flash",
+        Kind::Device => "device",
+    }
+}
+
 fn memory_map(regions: &[Region]) -> String {
     if regions.is_empty() {
         return "No memory regions were reported.".into();
     }
-    regions
-        .iter()
-        .map(|region| {
-            let kind = match region.kind {
-                Kind::Ram => "RAM",
-                Kind::Rom => "ROM",
-                Kind::Flash => "flash",
-                Kind::Device => "device",
-            };
-            format!("{:#018x} - {:#018x}  {:>6}  {}", region.start, region.last, kind, region.name)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let map = RegionCoverage::new(regions);
+    let mut lines = vec![format!("Mapped physical addresses  {}", mapped_size(map.total))];
+    for (kind, bytes) in map.kinds {
+        if bytes > 0 {
+            lines.push(format!("{:>6}  {}", region_label(kind), mapped_size(bytes)));
+        }
+    }
+    if map.overlap {
+        lines.push("Regions overlap. Each address counts once per type and once in the total.".into());
+    }
+    lines.push(String::new());
+    for region in regions {
+        let kind = region_label(region.kind);
+        lines.push(format!("{:#018x} - {:#018x}  {:>6}  {}", region.start, region.last, kind, region.name));
+    }
+    lines.join("\n")
 }
 
 impl Inspector {
@@ -438,6 +450,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_map_empty() {
+        assert_eq!(memory_map(&[]), "No memory regions were reported.");
+    }
+
+    #[test]
+    fn memory_map_counts_nested_and_cross_type_overlaps_once() {
+        let regions = [
+            Region { start: 7, last: 12, kind: Kind::Ram, name: "nested".into() },
+            Region { start: 0, last: 15, kind: Kind::Ram, name: "main".into() },
+            Region { start: 14, last: 18, kind: Kind::Device, name: "port".into() },
+            Region { start: 22, last: 22, kind: Kind::Ram, name: "extra".into() },
+        ];
+        let shown = memory_map(&regions);
+        assert!(shown.starts_with("Mapped physical addresses  20 B\n   RAM  17 B\ndevice  5 B\nRegions overlap."));
+        assert!(shown.find("nested").unwrap() < shown.find("main").unwrap());
+    }
+
+    #[test]
+    fn memory_map_counts_the_last_address() {
+        let regions = [
+            Region { start: 0, last: u64::MAX - 1, kind: Kind::Ram, name: "main".into() },
+            Region { start: u64::MAX, last: u64::MAX, kind: Kind::Rom, name: "end".into() },
+        ];
+        let shown = memory_map(&regions);
+        assert!(shown.starts_with("Mapped physical addresses  16 EiB"));
+        assert!(shown.contains("ROM  1 B"));
+        assert!(!shown.contains("overlap"));
+    }
+
+    #[test]
     fn memory_map_labels_every_region_kind() {
         let regions = [
             Region { start: 0, last: 0xff, kind: Kind::Ram, name: "main".into() },
@@ -446,6 +488,8 @@ mod tests {
             Region { start: 0x300, last: 0x3ff, kind: Kind::Device, name: "timer".into() },
         ];
         let shown = memory_map(&regions);
+        assert!(shown.starts_with("Mapped physical addresses  1 KiB"));
+        assert!(!shown.contains("overlap"));
         for expected in ["RAM  main", "ROM  boot", "flash  uefi", "device  timer"] {
             assert!(shown.contains(expected), "{shown}");
         }

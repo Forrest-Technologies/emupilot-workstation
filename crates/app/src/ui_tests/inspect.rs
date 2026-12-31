@@ -365,6 +365,23 @@ fn work_in_words(f: &Fixture, vm: &Arc<Vm>) {
         go(path);
         shot(name);
     }
+    // Some firmware runs without an address map. When paging is on, the paused map should stay unchanged.
+    let programs = hardware.programs().unwrap().programs;
+    if let Some(program) = programs.iter().find(|p| p.table().is_some() || p.part.is_some()) {
+        go(&format!("programs/{}/footprint", program.key()));
+        match value("coverage").as_str() {
+            "Complete" => {
+                click(Spot::PinBaseline);
+                click(Spot::Refresh);
+                assert!(i.coverage().ends_with("Added 0 B   ·   Removed 0 B"), "{}", i.coverage());
+                click(Spot::ClearBaseline);
+                assert!(i.coverage().is_empty());
+                assert_eq!(i.offers(|spot| *spot == Spot::ClearBaseline), 0);
+            }
+            "Partial" => assert_eq!(i.offers(|spot| *spot == Spot::PinBaseline), 0),
+            other => panic!("unexpected coverage {other:?} {}", i.message()),
+        }
+    }
     work_on_bytes(f, vm, &i);
     work_with_programs(f, vm, &i);
     place_window(&i, 930, 600);

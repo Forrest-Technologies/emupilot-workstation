@@ -283,29 +283,51 @@ impl Hardware {
         Some(if behind == 0 { label } else { format!("{label}+{behind:#x}") })
     }
 
+    fn program_ranges(
+        &self,
+        eyes: &Eyes<'_>,
+        running: &Running,
+        allow_fallback: bool,
+    ) -> (Vec<super::super::atlas::Range>, bool) {
+        let (mut ranges, partial) = match running.part {
+            Some((start, length)) => {
+                let last = start.saturating_add(length.saturating_sub(1));
+                let (mut all, partial) = eyes.mapping(false, |_| true);
+                all.retain(|r| length != 0 && r.start <= last && r.last >= start);
+                all.iter_mut().for_each(|r| (r.start, r.last) = (r.start.max(start), r.last.min(last)));
+                (all, partial)
+            }
+            None => {
+                // As for its programs and libraries: the half of the kernel is the same for every program.
+                let (mut own, partial) = eyes.mapping(false, |r| r.user);
+                own.retain(|r| r.start >> 63 == 0);
+                if own.is_empty() && self.arch == Arch::X86_64 && allow_fallback {
+                    eyes.mapping(false, |_| true)
+                } else {
+                    (own, partial)
+                }
+            }
+        };
+        let is_cut = partial || ranges.len() > MOST_AREAS;
+        ranges.truncate(MOST_AREAS);
+        (ranges, is_cut)
+    }
+
+    /// Count mapped addresses without reading program contents or attributing kernel mappings to an empty process.
+    pub(super) fn footprint(&self, running: &Running) -> Result<super::Footprint> {
+        let eyes = Eyes::new(self, running.space, 0)?;
+        ensure!(eyes.has_tables() || running.part.is_some(), "No program address map is available.");
+        let (ranges, partial) = self.program_ranges(&eyes, running, false);
+        Ok(super::Footprint::from_ranges(ranges.into_iter().map(|r| (r.start, r.last)), partial))
+    }
+
     /// The memory of a program in order, in pieces of one kind: each part of its own file and of its libraries, the
     /// stack that it is using, and the rest by what can be done with it. The second answer is whether there is more.
     pub fn areas(&self, running: &Running) -> Result<(Vec<Area>, bool)> {
         let modules = self.modules(running, false)?;
         let eyes = Eyes::whole(self, running.space, 0)?;
         let source = eyes.source();
-        let mut ranges = match running.part {
-            Some((start, length)) => {
-                let last = start + length.saturating_sub(1);
-                let mut all = eyes.mapped(false, |_| true);
-                all.retain(|r| r.start <= last && r.last >= start);
-                all.iter_mut().for_each(|r| (r.start, r.last) = (r.start.max(start), r.last.min(last)));
-                all
-            }
-            None => {
-                // As for its programs and libraries: the half of the kernel is the same for every program.
-                let mut own = eyes.mapped(false, |r| r.user);
-                own.retain(|r| r.start >> 63 == 0);
-                if own.is_empty() && self.arch == Arch::X86_64 { eyes.mapped(false, |_| true) } else { own }
-            }
-        };
-        let is_cut = ranges.len() > MOST_AREAS;
-        ranges.truncate(MOST_AREAS);
+        let (ranges, is_cut) = self.program_ranges(&eyes, running, true);
         // Where one kind ends and the next begins, inside of what has a name.
         let mut parts: Vec<(u64, u64, String)> = Vec::new();
         for module in &modules.all {
