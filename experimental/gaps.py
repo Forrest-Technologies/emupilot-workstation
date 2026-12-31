@@ -25,6 +25,8 @@ def code(path):
 # These checks cover specific behavior only. Keep them outside PORTS so
 # changes still flag unmapped files and never increase the mapping count.
 PARTIAL_CHECKS = {
+    "crates/desktop/src/integration.rs": ("guest integration and forwarding settings", "experimental/workstation/integration.blood"),
+    "crates/desktop/src/schedule.rs": ("scheduled snapshots and retention", "experimental/workstation/schedule.blood"),
     "crates/desktop/src/agents.rs": ("private workstation socket, one-time permission prompt and inventory", "experimental/workstation/bridge.blood"),
     "crates/mcp/src/protocol.rs": ("MCP initialization, listing, permission and error cases", "experimental/workstation/protocol.blood"),
     "crates/mcp/src/tools/machines.rs": ("inventory, settings, log selection, Tools guest metadata and guest agent readiness", "experimental/check-window.py"),
@@ -32,7 +34,6 @@ PARTIAL_CHECKS = {
     "crates/mcp/src/image.rs": ("QEMU capture, screen sizing, channel order and area averaging", "experimental/workstation/picture.blood"),
     "crates/mcp/src/tools/resources.rs": ("VM summary, templates, log tail, offline screen error and disabled access", "experimental/check-window.py"),
     "crates/desktop/src/seamless.rs": ("Tools window protocol, clipping and scaled guest input", "experimental/workstation/mirrors.blood"),
-    "crates/core/src/compress.rs": ("local and external disk conversion, shared source checks, folding and recovery", "experimental/blood/writer.blood"),
     "crates/machine/src/packed/nbd.rs": ("read-only NBD data and allocation queries", "experimental/blood/nbd.blood"),
     "crates/machine/src/packed/server.rs": ("packed overlay conversion and private socket lifecycle", "experimental/blood/export.blood"),
     "crates/machine/src/packed/mod.rs": ("two-slot headers, sparse indexes and Brotli blocks", "experimental/blood/packed.blood"),
@@ -41,7 +42,6 @@ PARTIAL_CHECKS = {
     "crates/core/src/hardware/cpu.rs": ("register counts and segmented PC and SP", "experimental/blood/processor.blood"),
     "crates/core/src/hardware/memory.rs": ("flat memory map parsing", "experimental/blood/memory_map.blood"),
     "crates/core/src/hardware/mod.rs": ("monitor reports and PCI bridge traversal", "experimental/blood/pci.blood"),
-    "crates/core/src/unix_host.rs": ("automatic TCG and explicit hardware selection", "experimental/blood/runtime.blood"),
     "crates/machine/src/host.rs": ("Unix audio driver selection and caching", "experimental/blood/runtime.blood"),
     "crates/core/src/vm.rs": ("offline drive and network edits, AutoProtect, guest port open state and background address polling", "experimental/blood/devices.blood"),
     "crates/desktop/src/tests.rs": ("Home and Create geometry", "experimental/check-window.py"),

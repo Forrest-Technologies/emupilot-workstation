@@ -1,0 +1,193 @@
+namespace workstation
+
+@derive(Copy, Eq)
+pub enum ForwardAction { Add, Remove(u64) }
+
+struct ForwardDraft {
+    host: str = "0",
+    guest: str = "",
+    udp: bool = false,
+}
+
+struct ForwardRule {
+    host: str,
+    host_port: u64,
+    guest_port: u64,
+    udp: bool,
+    raw: str,
+}
+
+priv fn first_nat(machine: Machine) -> Option<emupilot.Device> {
+    for device in machine.devices {
+        if device.network == "NAT" { return .Some(device.clone()) }
+    }
+    .None
+}
+
+priv fn rules(raw: str) -> Vec<ForwardRule> fails { std.json.Bad, std.Malformed } {
+    let result = Vec.new<ForwardRule>()
+    if std.json.Cursor.new(raw).opt_field("forwards")? is .Some(array) {
+        let reader = array
+        while reader.next_elem()? is .Some(item) {
+            result.push(ForwardRule { host: item.str_or("host_ip", "")?,
+                host_port: item.field("host_port")?.as_u64()?, guest_port: item.field("guest_port")?.as_u64()?,
+                udp: item.field("udp")?.as_bool()?, raw: std.text.from_utf8_slice(item.raw()?)? })
+        }
+    }
+    result
+}
+
+priv fn edit_forwards(raw: str, action: ForwardAction, draft: ForwardDraft) -> Result<str, str>
+    needs { std.os.Libc } fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(raw)
+    let nics = root.field("nics")?
+    let list = Vec.new<str>()
+    let found = false
+    while nics.next_elem()? is .Some(nic) {
+        let original = std.text.from_utf8_slice(nic.raw()?)?
+        if found || nic.field("network")?.field("kind")?.as_str()? != "nat" {
+            list.push(original.clone())
+            continue
+        }
+        found = true
+        let forwards = rules(original)?
+        let kept = Vec.new<str>()
+        if action is .Remove(index) && index >= forwards.len() { return .Err("The forwarding rule changed.") }
+        for i in 0..forwards.len() {
+            if action != .Remove(i) { kept.push(forwards[i].raw.clone()) }
+        }
+        if action == .Add {
+            let host = std.text.parse_u64(draft.host.trim()) ?? 65536
+            let guest = std.text.parse_u64(draft.guest.trim()) ?? 0
+            if host > 65535 || guest == 0 || guest > 65535 { return .Err("Enter valid host and guest ports.") }
+            for rule in forwards {
+                if rule.udp == draft.udp {
+                    if rule.guest_port == guest && (host == 0 || rule.host_port == host) { return .Ok(raw.clone()) }
+                    if rule.host_port == host { return .Err("This host port is already forwarded.") }
+                }
+            }
+            let wanted: Option<u16> = if host == 0 { .None } else { .Some(host.to_u16()) }
+            let port = match emupilot.free_port(wanted, draft.udp) {
+                .Ok(value) => value,
+                .Err(issue) => return .Err(move issue),
+            }
+            kept.push("{\"host_ip\":\"\",\"host_port\":$port,\"guest_port\":$guest,\"udp\":${std.json.encode(draft.udp)}}")
+        }
+        list.push(replace_field(std.json.Cursor.new(original), "forwards", "[${std.text.join(kept, ",")}]")?)
+    }
+    if !found { return .Err("Port forwarding requires a NAT network adapter.") }
+    .Ok(replace_field(root, "nics", "[${std.text.join(list, ",")}]")?)
+}
+
+fn save_forwards(machine: Machine, action: ForwardAction, draft: ForwardDraft) -> str needs { std.sys.Fs, std.os.Libc } {
+    let guard = std.sys.Fs.try_lock_path(machine.path) ?? { return "Could not lock the machine." }
+    let .Some(lock) = move guard else { return "The virtual machine is already powered on." }
+    defer lock.release()
+    let raw = read_config(machine.path) ?? { return "Cannot read the machine file." }
+    let issue = identity_problem(raw, machine.id) ?? { return "Cannot read the machine identity." }
+    if !issue.is_empty() { return issue }
+    let fresh = read_machine(machine.path) ?? { return "Could not read the machine settings." }
+    if fresh.power != .Off || first_nat(machine) != first_nat(fresh) { return "The machine settings changed. Reopen the machine." }
+    let result = edit_forwards(raw, action, draft) ?? { return "Could not read the forwarding rules." }
+    match move result {
+        .Err(error) => move error,
+        .Ok(updated) => {
+            let problem = emupilot.problems(updated) ?? { return "Could not validate the forwarding rules." }
+            if !problem.is_empty() { return problem }
+            save_config(machine.path, raw, updated)
+        },
+    }
+}
+
+fn integration_view(mut v: ui.View<Msg>, s: State, index: u64) {
+    let machine = s.machines[index]
+    disabled_button(mut v, "Shared folders", "The experimental workstation does not serve EmuPilot Tools shared-folder requests.")
+    button(mut v, "Port forwarding", s.forward_open, .ForwardToggle)
+    if !s.forward_open { return }
+    let .Some(nic) = first_nat(machine) else {
+        text(mut v, "Port forwarding requires a NAT network adapter.", 15.0, DIM, ui.FACE_REGULAR)
+        return
+    }
+    let forwards = rules(nic.original) ?? []
+    for i in 0..forwards.len() {
+        let rule = forwards[i]
+        let transport = if rule.udp { "UDP" } else { "TCP" }
+        let host = if rule.host.is_empty() { "127.0.0.1" } else { rule.host.clone() }
+        v.row("forward$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            text(mut v, "$transport $host:${rule.host_port} → guest port ${rule.guest_port}", 15.0, TEXT, ui.FACE_REGULAR)
+            if machine.power == .Off {
+                button(mut v, "Remove", false, .ForwardEdit { index, action: .Remove(i) })
+            }
+        }
+    }
+    if machine.power != .Off {
+        text(mut v, "Power off the machine to edit forwarding rules.", 12.0, DIM, ui.FACE_REGULAR)
+        return
+    }
+    let draft = s.forward_draft
+    v.row("forward-edit", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        text(mut v, "Host port", 15.0, TEXT, ui.FACE_REGULAR)
+        v.field("host", "Host port", draft.host, ui.FieldSpec { w: .Fixed(60.0), h: .Fixed(22.0) }) { move value =>
+            Msg.ForwardField { host: true, value: move value }
+        }
+        text(mut v, "Guest port", 15.0, TEXT, ui.FACE_REGULAR)
+        v.field("guest", "Guest port", draft.guest, ui.FieldSpec { w: .Fixed(60.0), h: .Fixed(22.0) }) { move value =>
+            Msg.ForwardField { host: false, value: move value }
+        }
+        checkbox(mut v, "UDP", draft.udp, .ForwardProtocol)
+        if !draft.guest.is_empty() { button(mut v, "Add", false, .ForwardEdit { index, action: .Add }) }
+    }
+    text(mut v, "New rules listen on this computer only. Host port 0 picks a free port.", 12.0, DIM, ui.FACE_REGULAR)
+}
+
+fn ssh_commands(machine: Machine) -> Vec<str> {
+    let commands = Vec.new<str>()
+    for device in machine.devices {
+        if device.network != "NAT" { continue }
+        for rule in rules(device.original) ?? [] {
+            if !rule.udp && rule.guest_port == 22 && (rule.host.is_empty() || rule.host == "127.0.0.1" || rule.host == "0.0.0.0") {
+                let command = "ssh -p ${rule.host_port} 127.0.0.1"
+                if !commands.contains(command) { commands.push(move command) }
+            }
+        }
+    }
+    for address in machine.identity.addresses {
+        // A copied command may be pasted into a shell. Only permit literal address characters.
+        if address.is_empty() || !(address.contains(":") || address.contains(".")) { continue }
+        let plain = for i in 0..address.len() {
+            let ch = address.byte(i)
+            if !std.text.is_ascii_hexdigit(ch) && ch != 46 && ch != 58 { break false }
+        } else { true }
+        let command = "ssh $address"
+        if plain && !commands.contains(command) { commands.push(move command) }
+    }
+    commands
+}
+
+fn ssh_controls(mut v: ui.View<Msg>, machine: Machine, index: u64) {
+    let commands = ssh_commands(machine)
+    if commands.is_empty() {
+        disabled_button(mut v, "Copy SSH command", "Requires a guest address or a loopback TCP forward to guest port 22.")
+    } else {
+        for command in commands {
+            button(mut v, "Copy $command", false, .CopySsh { index, command: command.clone() })
+        }
+    }
+}
+
+test "SSH suggestions reject shell characters and prefer the local forwarded port" {
+    let nic = emupilot.Device { id: "nic1", network: "NAT",
+        original: r#"{"forwards":[{"host_port":2222,"guest_port":22,"udp":false},{"host_port":2223,"guest_port":22,"udp":true}]}"# }
+    let m = Machine { name: "A", path: "A.ftvm", status: "", devices: [nic],
+        identity: emupilot.GuestIdentity { addresses: ["192.0.2.1", "fd00::a", "::1;echo bad", "-p 5"] } }
+    assert ssh_commands(m) == ["ssh -p 2222 127.0.0.1", "ssh 192.0.2.1", "ssh fd00::a"]
+}
+
+test "Editing a forward preserves unrelated config and rejects stale removal" {
+    let raw = r#"{"nics":[{"network":{"kind":"nat"},"forwards":[{"host_port":2222,"guest_port":22,"udp":false}],"future":42}],"unknown":true}"#
+    provide { std.os.Libc } {
+        let .Ok(next) = edit_forwards(raw, .Remove(0), ForwardDraft {})? else { assert false; return }
+        assert next.contains("\"forwards\":[]") && next.contains("\"future\":42") && next.contains("\"unknown\":true")
+        assert edit_forwards(raw, .Remove(1), ForwardDraft {})?.is_err()
+    }
+}

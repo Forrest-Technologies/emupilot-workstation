@@ -397,11 +397,22 @@ pub fn convert_disk(path: str, expected: str, requested: DiskChoice, qemu: Qemu 
     let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
     let .Some(lock) = move guard else { return "The virtual machine is already powered on." }
     defer lock.release()
+    let current = snap_read(path) ?? { return "Cannot read the machine file." }
+    let problem = check_identity(current, expected)
+    if !problem.is_empty() { return problem }
+    let budget = match move try_disk_work() {
+        .Ok(lease) => move lease,
+        .Err(reason) => { return reason },
+    }
+    defer budget.release()
+    let reservation = match move reserve_offline(expected) {
+        .Ok(lease) => move lease,
+        .Err(reason) => { return reason },
+    }
+    defer reservation.release()
     let correction = reconcile_conversion(path, expected) ?? { return "Could not check the disk configuration." }
     if !correction.is_empty() { return correction }
     let config = snap_read(path) ?? { return "Cannot read the machine file." }
-    let problem = check_identity(config, expected)
-    if !problem.is_empty() { return problem }
     if !(problems(config) ?? "invalid").is_empty() { return "Check the machine settings before converting a disk." }
     let tree = snap_field(config, "snapshots", "{}") ?? { return "Cannot read snapshots." }
     let items = snap_items(tree, "items") ?? { return "Cannot read snapshots." }
@@ -530,16 +541,44 @@ priv fn fold_overlay(path: str, config: str, disk: DiskChoice, qemu: Qemu, stop:
     ""
 }
 
+priv fn wait_for_disk_store(dir: str, stop: std.sync.Atomic<bool>) -> Option<std.sys.Fs.Lock>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    while !stop.load(.Acquire) {
+        let slot = std.sys.Fs.try_lock_path("$dir/disk-store")?
+        if move slot is .Some(lock) { return .Some(move lock) }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    .None
+}
+
+priv fn try_disk_work() -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs, std.os.Libc } {
+    let dir = lan_root()
+    if !private_lan_root(dir) { return .Err("Could not open the private host resource directory.") }
+    let slot = std.sys.Fs.try_lock_path("$dir/disk-store") ?? { return .Err("Could not reserve disk work.") }
+    let .Some(lock) = move slot else { return .Err("Another disk operation is in progress. Try again shortly.") }
+    .Ok(move lock)
+}
+
 pub fn store_changes(path: str, expected: str, qemu: Qemu = Qemu {}, stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder } {
+    let dir = lan_root()
+    if !private_lan_root(dir) { return "Could not open the private host resource directory." }
+    // The Rust shutdown watcher uses the same slot. Wait before locking the machine.
+    let slot = wait_for_disk_store(dir, stop) ?? { return "Could not reserve disk compression." }
+    let .Some(budget) = move slot else { return "" }
+    defer budget.release()
+    if stop.load(.Acquire) { return "" }
     let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
     let .Some(lock) = move guard else { return "" }
     defer lock.release()
+    let current = snap_read(path) ?? { return "Cannot read the machine file." }
+    let problem = check_identity(current, expected)
+    if !problem.is_empty() { return problem }
+    let .Ok(reservation) = move reserve_offline(expected) else { return "" }
+    defer reservation.release()
     let correction = reconcile_conversion(path, expected) ?? { return "Could not check the disk configuration." }
     if !correction.is_empty() { return correction }
     let config = snap_read(path) ?? { return "Cannot read the machine file." }
-    let problem = check_identity(config, expected)
-    if !problem.is_empty() { return problem }
     if !(problems(config) ?? "invalid").is_empty() { return "Check the machine settings before compressing changes." }
     let tree = snap_field(config, "snapshots", "{}") ?? { return "Cannot read snapshots." }
     let items = snap_items(tree, "items") ?? { return "Cannot read snapshots." }
@@ -558,4 +597,182 @@ pub fn store_changes(path: str, expected: str, qemu: Qemu = Qemu {}, stop: std.s
         if !issue.is_empty() { return issue }
     }
     ""
+}
+
+test "Disk storage shares one lock and a cancelled waiter leaves it reusable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("emupilot-disk-budget")?
+        defer dir.close_quiet()
+        let stop = std.sync.Atomic.new(false)
+        {
+            let .Some(first) = wait_for_disk_store(dir.path(), stop)? else { assert false; return }
+            defer first.release()
+            let busy = std.sys.Fs.try_lock_path(dir.join("disk-store")?)?
+            if move busy is .Some(unexpected) { unexpected.release(); assert false }
+            stop.store(true, .Release)
+            let cancelled = wait_for_disk_store(dir.path(), stop)?
+            if move cancelled is .Some(unexpected) { unexpected.release(); assert false }
+        }
+        stop.store(false, .Release)
+        let .Some(next) = wait_for_disk_store(dir.path(), stop)? else { assert false; return }
+        next.release()
+    }
+}
+
+pub fn overlay_bytes(folder: str, config: str) -> u64 needs { std.sys.Fs } fails { std.json.Bad } {
+    let total: u64 = 0
+    for disk in export_choices(config)? {
+        if !disk.packed || !snap_local(disk.file) || !snap_local(disk.base) { continue }
+        let file = std.sys.Fs.lstat("$folder/${disk.file}") ?? { continue }
+        if file.kind == .File { total = total.saturating_add(file.len) }
+    }
+    total
+}
+
+pub fn growth_notice(bytes: u64, mut threshold: u64, config: str) -> str {
+    if bytes < threshold { return "" }
+    threshold = bytes.saturating_mul(2)
+    let tree = snap_field(config, "snapshots", "{}") ?? { return "Check compressed disk changes." }
+    let items = snap_items(tree, "items") ?? { return "Check compressed disk changes." }
+    let action = if items.is_empty() { "Choose Shut down to let EmuPilot compress eligible changes after the guest stops." }
+        else { "Snapshots keep these layers in use. Review snapshots before shutting down." }
+    "Uncompressed disk changes now occupy ${bytes >> 20} MiB of overlay files. $action"
+}
+
+test "Disk warning waits for growth and respects snapshots" {
+    let threshold: u64 = 1073741824
+    assert growth_notice(1073741823, mut threshold, "{}").is_empty()
+    assert growth_notice(1073741824, mut threshold, "{}").contains("Shut down")
+    assert growth_notice(1073741824, mut threshold, "{}").is_empty()
+    assert growth_notice(2147483648, mut threshold, r#"{"snapshots":{"items":[{}]}}"#).contains("Snapshots")
+}
+
+pub struct CompactRequest {
+    path: str,
+    expected: str,
+    disk: str,
+    qemu: Qemu,
+}
+
+pub fn CompactRequest.run(request: CompactRequest, stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder } {
+    if stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
+    let path = std.sys.Fs.resolve(request.path) ?? { return .Err("Cannot locate the machine file.") }
+    let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
+    let .Some(lock) = move guard else {
+        return .Err("The virtual machine must be powered off to compact a disk.")
+    }
+    defer lock.release()
+    let config = snap_read(path) ?? { return .Err("Cannot read the machine file.") }
+    let issue = check_identity(config, request.expected)
+    if !issue.is_empty() { return .Err(move issue) }
+    let budget = match move try_disk_work() {
+        .Ok(lease) => move lease,
+        .Err(reason) => { return .Err(move reason) },
+    }
+    defer budget.release()
+    let reservation = match move reserve_offline(request.expected) {
+        .Ok(lease) => move lease,
+        .Err(reason) => { return .Err(move reason) },
+    }
+    defer reservation.release()
+    let saved = snap_field(config, "saved_state", "null") ?? { return .Err("Cannot read the saved state.") }
+    let tree = snap_field(config, "snapshots", "{}") ?? { return .Err("Cannot read snapshots.") }
+    let items = snap_items(tree, "items") ?? { return .Err("Cannot read snapshots.") }
+    if saved != "null" || !items.is_empty() {
+        return .Err("The virtual machine must be powered off and have no snapshots to compact a disk.")
+    }
+    let disks = export_choices(config) ?? { return .Err("Cannot read the machine disks.") }
+    for index in 0..disks.len() {
+        if disks[index].id != request.disk { continue }
+        let disk = disks[index].clone()
+        let file = std.text.lower(disk.file)
+        for other in disks {
+            if other.id != disk.id && std.text.lower(other.file) == file {
+                return .Err("Another disk uses the same disk file.")
+            }
+        }
+        if !request.qemu.ready() { return .Err("Could not verify qemu-img in the selected folder.") }
+        return compact_choice(path, config, disk, request.qemu, stop) ?? {
+            if stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
+            return .Err("Could not compact the disk. Check its files, snapshots and available space.")
+        }
+    }
+    .Err("The disk no longer exists.")
+}
+
+priv fn compact_usage(file: str, format: str, qemu: Qemu) -> (u64, u64)
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
+    let info = image_command(["info", "--output=json", "-f", format.clone(), file.clone()], qemu)?
+    if !snap_items(info, "snapshots")?.is_empty() { fail std.Malformed { at: 0 } }
+    let root = std.json.Cursor.new(info)
+    (root.field("actual-size")?.as_u64()?, root.field("virtual-size")?.as_u64()?)
+}
+
+priv fn compact_choice(path: str, config: str, disk: DiskChoice, qemu: Qemu, stop: std.sync.Atomic<bool>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.json.Bad } {
+    let folder = parent_dir(path)
+    if !snap_local(disk.file) { return .Err("The disk must be in the folder of the virtual machine.") }
+    let original = "$folder/${disk.file}"
+    let source = std.sys.Fs.lstat(original)?
+    if source.kind != .File || source.nlink != 1 || !conversion_private(folder, path, disk.file)? {
+        return .Err("The disk must be a regular file used only by this machine.")
+    }
+    let format = disk_format(disk.file)
+    let before: u64 = 0
+    let after: u64 = 0
+    if disk.packed {
+        if !snap_local(disk.base) { return .Err("The disk of a linked clone cannot be compacted.") }
+        let backing = "$folder/${disk.base}"
+        let base = std.sys.Fs.lstat(backing)?
+        let packed = packed_source(folder, disk, "")?
+        if base.kind != .File || base.nlink != 1 || packed.depth != 1 {
+            return .Err("The compressed disk must be used only by this overlay.")
+        }
+        let (used, _) = compact_usage(original, format, qemu)?
+        before = used.saturating_add(base.len)
+        let issue = fold_overlay(path, config, disk, qemu, stop)?
+        if !issue.is_empty() { return .Err(move issue) }
+        if stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
+        let (compacted, _) = compact_usage(original, format, qemu)?
+        after = compacted.saturating_add(std.sys.Fs.lstat(backing)?.len)
+    } else {
+        let depth: u64 = 0
+        let kind = inspect_chain(folder, disk.file, "", mut depth)?
+        if depth != 0 { return .Err("The disk of a linked clone cannot be compacted.") }
+        if kind != format { return .Err("The disk format does not match its filename.") }
+        let (used, capacity) = compact_usage(original, format, qemu)?
+        before = used
+        after = used
+        let directory = "$folder/.compact-${new_uuid()?}"
+        std.sys.Fs.create_dir_mode(directory, 448)?
+        let output = "$directory/image"
+        defer {
+            cleanup(output)
+            if (try std.os.rmdir(directory)).is_err() { std.sys.Stdio.eprintln("Could not remove $directory") }
+        }
+        let args: Vec<str> = ["convert", "-f", format.clone(), "-O", format.clone(), original.clone(), output.clone()]
+        run_disk_copy(qemu_image_command(args, qemu), stop)?
+        let (compacted, new_capacity) = compact_usage(output, format, qemu)?
+        if new_capacity != capacity { return .Err("Compaction changed the disk capacity.") }
+        if compacted < before {
+            let fd = std.sys.Fs.open(output, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.os.fchmod(fd.borrow().raw_fd(), (source.mode & 511).to_u32())?
+            std.sys.Fs.sync(fd, .Stable)?
+            let current = std.sys.Fs.lstat(original)?
+            if current.kind != .File || current.nlink != 1 || source.file_id().is_none() ||
+                current.file_id() != source.file_id() || current.len != source.len ||
+                current.modified.ns != source.modified.ns || snap_read(path)? != config ||
+                !conversion_private(folder, path, disk.file)? {
+                return .Err("The disk or machine changed during compaction.")
+            }
+            if stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
+            std.sys.Fs.rename(output, original)?
+            after = compacted
+        }
+    }
+    let saved = before - std.num.min(before, after)
+    .Ok("{\"disk\":${std.json.encode(disk.id)},\"bytes_before\":$before,\"bytes_after\":$after,\"bytes_saved\":$saved}")
 }

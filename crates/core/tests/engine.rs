@@ -26,6 +26,23 @@ fn files(dir: &Path) -> Vec<String> {
     names
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn automatic_uses_available_native_engine_and_preserves_it_on_reattach() {
+    let Some(lab) = Lab::new("auto-native") else { return };
+    let Ok(native) = lab.env.host.resolve_accel(AccelChoice::Hardware, Arch::HOST, &lab.qemu) else {
+        return eprintln!("skipped: no native accelerator");
+    };
+    let guest = if Arch::HOST == Arch::Aarch64 { "alpine-arm64" } else { "alpine-x64" };
+    let vm = lab.create(guest, |c| c.accel = AccelChoice::Auto);
+    vm.power_on(false).unwrap();
+    assert_eq!(vm.status().accel, Some(native));
+    vm.detach();
+    vm.reattach();
+    assert_eq!(vm.status().accel, Some(native));
+    vm.power_off().unwrap();
+}
+
 #[test]
 fn accelerated_machine_runs_pauses_snapshots_and_stops() {
     let Some(lab) = Lab::new("hw") else { return };
@@ -116,6 +133,7 @@ fn emulated_machine_suspends_and_snapshots_its_memory() {
     vm.suspend().unwrap();
     assert_eq!(vm.power(), Power::Suspended);
     let saved = vm.status().config.saved_state.unwrap();
+    assert_eq!(saved.accelerator.as_deref(), Some("tcg"));
     assert!(vm.folder().join(&saved.file).exists());
     // A suspended VM is recognised after the app restarts.
     assert_eq!(Vm::open(lab.env.clone(), &vm.file).unwrap().power(), Power::Suspended);
@@ -129,6 +147,15 @@ fn emulated_machine_suspends_and_snapshots_its_memory() {
     assert_eq!(vm.power(), Power::Running);
     let snapshot = vm.status().config.snapshots.items[0].clone();
     let memory = snapshot.memory.clone().expect("memory was captured");
+    assert_eq!(snapshot.accelerator.as_deref(), Some("tcg"));
+    vm.edit(false, |config| config.snapshots.items[0].accelerator = Some("unknown".into())).unwrap();
+    let before = std::fs::read(&vm.file).unwrap();
+    let layers = files(vm.folder());
+    assert!(vm.go_to_snapshot(snapshot.id).is_err());
+    assert_eq!(vm.power(), Power::Running);
+    assert_eq!(std::fs::read(&vm.file).unwrap(), before);
+    assert_eq!(files(vm.folder()), layers);
+    vm.edit(false, |config| config.snapshots.items[0].accelerator = Some("tcg".into())).unwrap();
     for _ in 0..2 {
         // Going back continues from the captured moment, as often as wanted.
         vm.go_to_snapshot(snapshot.id).unwrap();

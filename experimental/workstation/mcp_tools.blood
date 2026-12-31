@@ -5,13 +5,13 @@ pub fn mcp_tools_names() -> Vec<str> {
     for n in ["computer", "read_screen", "act_on", "windows", "wait_for", "clipboard",
               "run_command", "background_command", "read_file", "write_file", "list_files", "copy_files",
               "processor", "memory", "devices", "firmware", "trace",
-              "explore", "adjust", "teach", "extract"] {
+              "explore", "adjust", "teach", "extract", "compact_disk"] {
         names.push(n.clone())
     }
     move names
 }
 
-pub fn mcp_tools_count() -> u64 { 21 }
+pub fn mcp_tools_count() -> u64 { 22 }
 
 pub fn mcp_tool_action(name: str) -> Option<emupilot.AgentAction> {
     match name {
@@ -23,6 +23,7 @@ pub fn mcp_tool_action(name: str) -> Option<emupilot.AgentAction> {
         "firmware" => .Some(.Hardware), "trace" => .Some(.Hardware),
         "explore" => .Some(.Hardware), "adjust" => .Some(.Hardware), "teach" => .Some(.Hardware),
         "extract" => .Some(.Hardware),
+        "compact_disk" => .Some(.Operate),
         _ => .None,
     }
 }
@@ -40,6 +41,7 @@ pub fn mcp_tool_title(name: str) -> str {
         "trace" => "Record what the hardware does",
         "explore" => "Look around in the machine by names", "adjust" => "Change the machine by names",
         "teach" => "Teach names of a system", "extract" => "Take programs and data out of memory",
+        "compact_disk" => "Compact a virtual disk",
         _ => ""
     }
 }
@@ -1082,6 +1084,26 @@ fn norm_trace(args: std.json.Cursor, tool: str) -> Result<str, str> {
     .Ok(ok_preview(tool,args_json))
 }
 
+priv fn norm_compact_disk(args: std.json.Cursor, tool: str) -> Result<str, str> {
+    let fields = args
+    let disk: Option<str> = .None
+    let vm = "null"
+    while (fields.next_field() ?? { return .Err("The input of $tool is not valid JSON.") }) is .Some(field) {
+        let key = field.key_str() ?? { return .Err("The input of $tool is not valid JSON.") }
+        if key == "vm" {
+            if (field.value.kind() ?? .Null) != .Null {
+                let .Ok(value) = jstr(field.value) else { return .Err(wrong(tool, key, "string", field.value)) }
+                vm = std.json.encode(value)
+            }
+        } else if key == "disk" {
+            let .Ok(value) = jstr(field.value) else { return .Err(wrong(tool, key, "string", field.value)) }
+            disk = .Some(move value)
+        } else { return .Err(unknown(tool, key)) }
+    }
+    let .Some(id) = move disk else { return .Err(missing(tool, "disk")) }
+    .Ok(ok_preview(tool, "{\"vm\":$vm,\"disk\":${std.json.encode(id)}}"))
+}
+
 pub fn mcp_tools_dispatch_preview(name: str, args_json: str) -> Result<str, str> {
     let names = mcp_tools_names()
     if !names.contains(name) { return .Err("There is no tool '$name'.") }
@@ -1116,6 +1138,7 @@ pub fn mcp_tools_dispatch_preview(name: str, args_json: str) -> Result<str, str>
         "adjust" => (norm_adjust(cursor, name)),
         "teach" => (norm_teach(cursor, name)),
         "extract" => (norm_extract(cursor, name)),
+        "compact_disk" => norm_compact_disk(cursor, name),
         _ => .Err("There is no tool '$name'."),
     }
 }
@@ -1239,8 +1262,8 @@ test "permission classification covers all tools" {
 }
 
 test "tool count and names" {
-    assert mcp_tools_names().len() == 21
-    assert mcp_tools_count() == 21
+    assert mcp_tools_names().len() == 22
+    assert mcp_tools_count() == 22
 }
 
 test "dispatch rejects unknown tool and bad json" {

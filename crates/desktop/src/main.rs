@@ -7,7 +7,9 @@ mod console;
 mod icons;
 mod import;
 mod inspector;
+mod integration;
 mod machine;
+mod schedule;
 mod seamless;
 #[cfg(test)]
 mod tests;
@@ -33,7 +35,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -143,6 +145,8 @@ enum Page {
 }
 enum Reply {
     Done,
+    Notice(String),
+    Scheduled(Vec<String>),
     Started(Uuid),
     Stopped(closing::Target),
     Open(PathBuf),
@@ -184,9 +188,14 @@ struct Desktop {
     guest_folder: String,
     files: Vec<emupilot_tools_proto::FileEntry>,
     status: String,
+    errors: Vec<String>,
+    next_snapshot_check: Instant,
+    integration: integration::Integration,
+    engine_preview: Option<machine::EnginePreview>,
     issues: mpsc::Receiver<String>,
     stopped: mpsc::Receiver<(Uuid, bool)>,
     clipboard: Clipboard,
+    tools_ready: mpsc::Receiver<Uuid>,
     pending: Option<mpsc::Receiver<Result<Reply>>>,
     confirm: Option<(String, Job)>,
     closing: Option<closing::Target>,
@@ -228,6 +237,7 @@ impl Desktop {
         let windows = seamless.clone();
         let (tx, issues) = mpsc::channel();
         let (off, stopped) = mpsc::channel();
+        let (hello, tools_ready) = mpsc::channel();
         let mut prefs = Prefs::load(&root.join(".preferences.json"));
         prefs.vm_folder.get_or_insert_with(|| root.clone());
         if let Some(dir) = std::env::var_os("EMUPILOT_QEMU_BIN") {
@@ -249,6 +259,9 @@ impl Desktop {
                 VmEvent::PoweredOff(id, asked) => {
                     let _ = off.send((id, asked));
                 }
+                VmEvent::DiskGrowth(_, message) => {
+                    let _ = tx.send(message);
+                }
                 VmEvent::Problem { title, detail, .. } => {
                     let _ = tx.send(format!("{title}: {detail}"));
                 }
@@ -257,12 +270,17 @@ impl Desktop {
                         *incoming.lock().unwrap() = Some((id, text));
                     }
                 }
-                VmEvent::Tools(id, message, _) => seamless::receive(&windows, id, message),
+                VmEvent::Tools(id, message, _) => {
+                    if matches!(&message, GuestMessage::Hello { .. }) {
+                        let _ = hello.send(id);
+                    }
+                    seamless::receive(&windows, id, message);
+                }
                 _ => (),
             }),
         });
         let guest = GUESTS.iter().find(|g| g.arch == Arch::HOST && g.id.starts_with("alpine")).unwrap_or(&GUESTS[0]);
-        let draft = NewVm::recommended(guest, guest.name, root.clone(), env.host.cpus());
+        let draft = NewVm::for_host(guest, guest.name, root.clone(), &env.host);
         let mut app = Self {
             #[cfg(unix)]
             bridge: Default::default(),
@@ -293,9 +311,14 @@ impl Desktop {
             guest_folder: String::new(),
             files: vec![],
             status: String::new(),
+            errors: vec![],
+            next_snapshot_check: Instant::now() + schedule::CHECK_INTERVAL,
+            integration: Default::default(),
+            engine_preview: None,
             issues,
             stopped,
             clipboard,
+            tools_ready,
             pending: None,
             confirm: None,
             closing: None,
@@ -306,7 +329,7 @@ impl Desktop {
         app.refresh()?;
         for file in remembered.into_iter().filter(|p| p.is_file()) {
             if let Err(e) = app.add(file) {
-                app.status = format!("{e:#}");
+                app.report_error(format!("{e:#}"));
             }
         }
         for file in reopen {
@@ -348,7 +371,7 @@ impl Desktop {
     fn refresh(&mut self) -> Result<()> {
         for path in library(&self.root)? {
             if let Err(e) = self.add(path) {
-                self.status = format!("{e:#}");
+                self.report_error(format!("{e:#}"));
             }
         }
         Ok(())
@@ -412,11 +435,20 @@ impl Desktop {
         self.inspection.clear();
         self.guest_folder.clear();
         self.files.clear();
+        self.integration = Default::default();
+        self.engine_preview = None;
         self.page = if index.is_some() { Page::Machine } else { Page::Home };
     }
     fn vm(&self) -> Option<Arc<Vm>> {
         self.selected.map(|i| self.machines[i].clone())
     }
+    fn report_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        if !self.errors.contains(&message) {
+            self.errors.push(message);
+        }
+    }
+
     fn run(&mut self, job: impl FnOnce() -> Result<Reply> + Send + 'static) {
         if self.pending.is_some() {
             return;
@@ -506,6 +538,12 @@ impl Desktop {
                         }
                     }
                     Reply::Done => self.status = "Done".into(),
+                    Reply::Notice(message) => self.status = message,
+                    Reply::Scheduled(errors) => {
+                        for error in errors {
+                            self.report_error(error);
+                        }
+                    }
                     Reply::Scanned(paths) => {
                         let before = self.machines.len();
                         for path in paths {
@@ -541,7 +579,7 @@ impl Desktop {
         } else if let Some(path) = picker.add_filter("Machine", &["ftvm"]).pick_file()
             && let Err(e) = self.open(path)
         {
-            self.status = format!("{e:#}");
+            self.report_error(format!("{e:#}"));
         }
     }
     fn fullscreen(&mut self, ctx: &Context) {
@@ -551,17 +589,24 @@ impl Desktop {
     fn draw(&mut self, ctx: &Context) {
         if let Err(e) = self.poll(ctx) {
             self.exit_after_stop = false;
-            self.status = format!("{e:#}");
+            self.report_error(format!("{e:#}"));
         }
         self.process_stops(ctx);
+        while let Ok(id) = self.tools_ready.try_recv() {
+            if let Some(vm) = self.machines.iter().find(|vm| vm.id == id)
+                && let Err(error) = integration::announce_shared_folders(vm)
+            {
+                self.report_error(format!("Could not update shared folders for {}: {error:#}", vm.name()));
+            }
+        }
         if self.exit_after_stop && self.pending.is_none() {
             self.exit_after_stop = false;
             if self.machines.iter().all(|v| matches!(v.power(), Power::Off | Power::Suspended)) {
                 self.request_close(ctx, closing::Target::App);
             }
         }
-        for issue in self.issues.try_iter() {
-            self.status = issue;
+        while let Ok(issue) = self.issues.try_recv() {
+            self.report_error(issue);
         }
         if let Some((id, text)) = self.clipboard.lock().unwrap().take()
             && self.console.captured()
@@ -577,7 +622,7 @@ impl Desktop {
                 self.request_close(ctx, closing::Target::App);
             } else if let Err(e) = self.save_workspace() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.status = e.to_string();
+                self.report_error(e.to_string());
             }
         }
         ctx.request_repaint_after(Duration::from_millis(if self.vm().is_some_and(|v| v.power().is_live()) {
@@ -598,18 +643,24 @@ impl Desktop {
                     self.action(move |vm| vm.send_files(&paths).map(|_| ()));
                 } else if paths.len() == 1 && paths[0].extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ftvm")) {
                     if let Err(e) = self.open(paths[0].clone()) {
-                        self.status = format!("{e:#}");
+                        self.report_error(format!("{e:#}"));
                     }
                 } else if paths.len() == 1 {
                     self.read_import(paths[0].clone());
                 } else {
-                    self.status = "Drop one machine or disk here, or drop files onto a running guest.".into();
+                    self.report_error("Drop one machine or disk here, or drop files onto a running guest.");
                 }
             }
         }
-        if !self.fullscreen || self.page != Page::Machine {
-            self.chrome(ctx, enabled);
+        if enabled && !ctx.input(|i| i.viewport().close_requested()) {
+            self.scheduled_snapshots();
         }
+        if !self.fullscreen || self.page != Page::Machine {
+            self.chrome(ctx, enabled && self.pending.is_none());
+        } else if !self.errors.is_empty() {
+            self.status_bar(ctx);
+        }
+        let enabled = enabled && self.pending.is_none();
         CentralPanel::default().show(ctx, |ui| {
             if !enabled {
                 ui.disable();

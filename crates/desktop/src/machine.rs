@@ -1,5 +1,9 @@
 use super::*;
-use emupilot_core::model::{AccelChoice, Adapter, DiskBus, Firmware, OnPowerOff};
+use emupilot_core::{
+    host::Accel,
+    model::{AccelChoice, Adapter, DiskBus, Firmware, OnPowerOff},
+    vm::{Status, explain_blocker},
+};
 
 const POWER_OFF_ACTIONS: [(OnPowerOff, &str); 3] = [
     (OnPowerOff::Nothing, "Just power off"),
@@ -21,9 +25,76 @@ fn changed_checkbox(ui: &mut Ui, value: bool, label: &str) -> Option<bool> {
     ui.checkbox(&mut value, label).changed().then_some(value)
 }
 
+#[derive(PartialEq)]
+struct EngineKey {
+    arch: Arch,
+    choice: AccelChoice,
+    saved: Option<Option<String>>,
+    legacy_snapshot: bool,
+    qemu_dir: Option<PathBuf>,
+}
+
+pub(super) struct EnginePreview {
+    key: EngineKey,
+    result: std::result::Result<Accel, String>,
+}
+
+pub(super) fn restart_available(status: &Status) -> bool {
+    status.guest.tools.is_some() || status.guest.agent
+}
+
 impl Desktop {
+    fn virtualization_hint(&mut self, ui: &mut Ui, status: &Status) {
+        let config = &status.config;
+        let engine = if let Some(accel) = status.accel {
+            Ok(accel)
+        } else {
+            let key = EngineKey {
+                arch: config.arch,
+                choice: config.accel,
+                saved: config.saved_state.as_ref().map(|state| state.accelerator.clone()),
+                legacy_snapshot: config
+                    .snapshots
+                    .items
+                    .iter()
+                    .any(|snap| snap.memory.is_some() && snap.accelerator.is_none()),
+                qemu_dir: self.env.prefs.lock().unwrap().qemu_dir.clone(),
+            };
+            if self.engine_preview.as_ref().is_none_or(|preview| preview.key != key) {
+                let result = self.env.qemu().and_then(|qemu| {
+                    #[cfg(unix)]
+                    return self.env.host.resolve_config_accel(config, &qemu);
+                    #[cfg(windows)]
+                    self.env.host.resolve_accel(config.accel, config.arch, &qemu)
+                });
+                self.engine_preview = Some(EnginePreview { key, result: result.map_err(|error| format!("{error:#}")) });
+            }
+            self.engine_preview.as_ref().unwrap().result.clone()
+        };
+        match engine {
+            Ok(accel) => {
+                let prefix = if status.accel.is_some() { "Current engine" } else { "Engine at next power-on" };
+                ui.small(format!("{prefix}: {}", accel.label()));
+                let impact = if let Some(blocker) = &status.state_blocker {
+                    explain_blocker(blocker)
+                } else if accel == Accel::Whpx {
+                    "QEMU cannot suspend machines using Windows Hypervisor Platform.".into()
+                } else if status.accel.is_some() {
+                    "Suspend is available for this session.".into()
+                } else {
+                    "QEMU checks Suspend support when the machine starts.".into()
+                };
+                ui.small(impact);
+            }
+            Err(error) => {
+                ui.small(format!("Engine unavailable: {error}"));
+            }
+        }
+    }
+
     pub(super) fn controls(&mut self, ui: &mut Ui, vm: &Arc<Vm>) {
-        let power = vm.power();
+        let status = vm.status();
+        let power = status.power;
         ui.horizontal_wrapped(|ui| {
             match power {
                 Power::Off | Power::Suspended => {
@@ -40,13 +111,23 @@ impl Desktop {
                         if ui.button("Shut down").clicked() {
                             self.action(|v| v.shut_down_guest(false));
                         }
-                        if ui.button("Restart").clicked() {
+                        if ui
+                            .add_enabled(restart_available(&status), Button::new("Restart"))
+                            .on_disabled_hover_text("Restart needs EmuPilot Tools or the QEMU guest agent.")
+                            .clicked()
+                        {
                             self.action(|v| v.shut_down_guest(true));
                         }
                     } else if ui.button("Resume").clicked() {
                         self.action(|v| v.resume());
                     }
-                    if ui.button("Suspend").clicked() {
+                    if ui
+                        .add_enabled(status.state_blocker.is_none(), Button::new("Suspend"))
+                        .on_disabled_hover_text(
+                            status.state_blocker.as_deref().map(explain_blocker).unwrap_or_default(),
+                        )
+                        .clicked()
+                    {
                         self.action(|v| v.suspend());
                     }
                     if ui.button("Power off").clicked() {
@@ -55,6 +136,20 @@ impl Desktop {
                             format!("Force {} off? Unsaved work will be lost.", v.name()),
                             Box::new(move || {
                                 v.power_off()?;
+                                Ok(Reply::Done)
+                            }),
+                        ));
+                    }
+                    if power == Power::Running
+                        && status.state_blocker.is_some()
+                        && emupilot_core::vm::hibernate_blocker(&status.guest).is_none()
+                        && ui.button("Hibernate guest").clicked()
+                    {
+                        let v = vm.clone();
+                        self.confirm = Some((
+                            format!("Hibernate {}? Use Power on to continue where you left off.", v.name()),
+                            Box::new(move || {
+                                v.hibernate_guest()?;
                                 Ok(Reply::Done)
                             }),
                         ));
@@ -70,10 +165,16 @@ impl Desktop {
                 ui.selectable_value(&mut self.page, page, title);
             }
             if ui.selectable_label(self.page == Page::Settings, "Settings").on_hover_text("Ctrl+D").clicked() {
+                self.engine_preview = None;
                 self.page = Page::Settings;
             }
             if power.is_live() {
-                if ui.selectable_label(self.page == Page::Files, "Files").clicked() {
+                let access = vm.reach();
+                if ui
+                    .add_enabled(access.is_ok(), SelectableLabel::new(self.page == Page::Files, "Files"))
+                    .on_disabled_hover_text(access.err().map(|error| error.to_string()).unwrap_or_default())
+                    .clicked()
+                {
                     self.page = Page::Files;
                     self.list_files(vm.clone(), self.guest_folder.clone());
                 }
@@ -83,6 +184,7 @@ impl Desktop {
                 }
                 ui.menu_button("Devices", |ui| {
                     self.devices(ui, vm);
+                    self.integration_devices(ui, &status);
                     if ui.button("Send Ctrl+Alt+Del").clicked() {
                         self.action(|v| v.send_keys(&["ctrl", "alt", "delete"]));
                     }
@@ -218,7 +320,12 @@ impl Desktop {
         self.controls(ui, &vm);
         ui.separator();
         match self.page {
-            Page::Files => self.guest_files(ui, vm),
+            Page::Files => match vm.reach() {
+                Ok(_) => self.guest_files(ui, vm),
+                Err(error) => {
+                    ui.label(error.to_string());
+                }
+            },
             Page::Snapshots => {
                 ui.heading("Snapshots");
                 ui.horizontal(|ui| {
@@ -264,6 +371,8 @@ impl Desktop {
                     });
                     ui.label(&snap.description);
                 }
+                ui.separator();
+                self.snapshot_schedule(ui, &s);
             }
             Page::Inspector => {
                 ui.heading("Hardware Inspector");
@@ -379,6 +488,7 @@ impl Desktop {
                     if accel != c.accel {
                         self.action(move |v| v.edit(true, |c| c.accel = accel));
                     }
+                    self.virtualization_hint(ui, &s);
                     let mut adapter = c.display.adapter;
                     ComboBox::from_label("Graphics adapter").selected_text(adapter.label()).show_ui(ui, |ui| {
                         for choice in Adapter::choices(c.arch) {
@@ -461,6 +571,7 @@ impl Desktop {
                         }
                     });
                 });
+                self.integration_settings(ui, &s);
             }
         }
     }

@@ -248,11 +248,23 @@ fn segment_key(name: str) -> str {
     move hex
 }
 
+priv fn physical_interface(name: str) -> bool {
+    if !name.starts_with("en") || name.len() <= 2 { return false }
+    for i in 2..name.len() {
+        if !std.text.is_ascii_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
 priv fn network_backend(nic: std.json.Cursor, id: str, options: LaunchOptions) -> str fails { std.json.Bad } {
     let network = nic.field("network")?
     let kind = network.field("kind")?.as_str()?
     if kind == "bridged" {
         let tap = escaped_path(network.field("name")?.as_str()?)
+        if std.os.macos() && physical_interface(tap) {
+            return "vmnet-bridged,id=$id,ifname=$tap"
+        }
+        if std.os.linux() { return "tap,id=$id,ifname=$tap,script=no,downscript=no" }
         return "tap,id=$id,ifname=$tap"
     }
     if kind == "lan-segment" {
@@ -355,6 +367,10 @@ pub struct LaunchOptions {
     networks: Networks = Networks {},
 }
 
+fn translation_cache_mib(memory: u64) -> u64 {
+    std.num.max(64, std.num.min(512, memory / 8))
+}
+
 // The caller validates with problems(), checks setup_volume existence and sets QEMU's working directory.
 pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails { std.json.Bad } {
     let accel = options.accel
@@ -407,11 +423,12 @@ pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails {
     else if secure { machine = "q35,smm=on,vmport=off" }
     if sound && !arm { machine.push(",pcspk-audiodev=snd0") }
     pair(mut args, "-M", machine)
+    let ram = root.field("memory_mib")?.as_u64()?
     if accel != "tcg" {
         pair(mut args, "-accel", accel)
         pair(mut args, "-cpu", "host")
     } else {
-        pair(mut args, "-accel", "tcg,thread=multi,tb-size=1024")
+        pair(mut args, "-accel", "tcg,thread=multi,tb-size=${translation_cache_mib(ram)}")
         let processor = if arm { "max,pauth-impdef=on" } else { "max,la57=off" }
         if !guest[14].is_empty() { processor = guest[14].clone() }
         pair(mut args, "-cpu", processor)
@@ -419,8 +436,8 @@ pub fn launch_plan(raw: [u8], options: LaunchOptions) -> (Vec<str>, str) fails {
     let cpu = root.field("cpu")?
     let cores = cpu.field("cores")?.as_u64()?
     let sockets = cpu.field("sockets")?.as_u64()?
+    if cores == 0 || sockets == 0 || cores > 0xffffffff / sockets { return ([], "Invalid processor topology.") }
     let total = cores * sockets
-    let ram = root.field("memory_mib")?.as_u64()?
     pair(mut args, "-smp", "$total,sockets=$sockets,cores=$cores,threads=1")
     pair(mut args, "-m", "${ram}M")
     let rtc = "base=utc"
@@ -508,6 +525,7 @@ test "launch Windows on ARM with two faces of the installation disc" {
     let options = LaunchOptions { accel: "tcg", code: "code.fd", nvram: "vm.nvram", audio: "coreaudio" }
     let (args, error) = launch_plan(raw, options)?
     assert error == ""
+    assert args.contains("tcg,thread=multi,tb-size=128")
     assert args.contains("nvme,drive=disk0,serial=01234567disk0,bootindex=1")
     assert args.contains("ide-cd,bus=sata.0,drive=cd0,id=cd0-dev")
     assert args.contains("scsi-cd,bus=scsi.0,drive=cd0-boot,id=cd0-boot-dev,bootindex=2")

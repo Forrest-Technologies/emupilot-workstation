@@ -29,6 +29,9 @@ PORTS = {
     "crates/machine/src/display/clipboard.rs": "clipboard_proto.blood",
     "crates/machine/src/net.rs": "net_host.blood",
     "crates/core/src/forward.rs": "forward.blood",
+    "crates/core/src/unix_host.rs": "runtime.blood",
+    "crates/core/src/compress.rs": "writer.blood",
+    "crates/core/src/resources.rs": "resources.blood",
     "crates/core/src/host.rs": "host_env.blood",
     "crates/core/src/hardware/gdb.rs": "hw_gdb.blood",
     "crates/core/src/hardware/packets.rs": "hw_gdb.blood",
@@ -52,6 +55,9 @@ PORTS = {
 
 def port_units(port):
     shared = {
+        "runtime.blood": ["host_env.blood", "resources.blood", "launch.blood", "snapshot.blood"],
+        "writer.blood": ["export.blood", "snapshot.blood", "packed.blood", "nbd.blood"],
+        "resources.blood": ["host_env.blood", "runtime.blood", "launch.blood", "lan.blood"],
         "agents.blood": ["model.blood"],
         "launch.blood": ["nbd.blood", "packed.blood", "export.blood", "runtime.blood", "guest.blood", "catalog.blood", "lan.blood", "networks.blood"],
         "networks.blood": ["model.blood", "launch.blood", "runtime.blood"],

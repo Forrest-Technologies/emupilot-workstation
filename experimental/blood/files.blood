@@ -92,14 +92,19 @@ fn GuestCall.accept(mut call: GuestCall, header: [u8], payload: [u8]) fails { st
     call.received = true
 }
 
-fn GuestLink.ask(mut link: GuestLink, what: str, bytes: [u8], desktop: bool) -> bool
+@derive(Copy, Eq)
+enum GuestRequest { Desktop, File, Hibernate }
+
+fn GuestLink.ask(mut link: GuestLink, what: str, bytes: [u8], kind: GuestRequest) -> bool
     needs { std.sys.Clock, std.sys.Random } {
     if !link.ready || link.call.waiting || link.tx.len() > 67112960 || bytes.len() > 262144 { return false }
     let random = std.sys.Random.bytes(8) ?? { return false }
     let request = std.bytes.load_u64_le(random, 0)
-    let header = "{\"type\":\"ask\",\"request\":$request,\"system\":false,\"what\":$what}"
+    let system = kind == .Hibernate
+    let header = "{\"type\":\"ask\",\"request\":$request,\"system\":$system,\"what\":$what}"
     if header.len() > 1048576 { return false }
-    let deadline = std.sys.Clock.now() + (if desktop { 30000000000u64 } else { 60000000000u64 })
+    let timeout: u64 = match kind { .Desktop => 30000000000, .File => 60000000000, .Hibernate => 180000000000 }
+    let deadline = std.sys.Clock.now() + timeout
     link.call = GuestCall { request, waiting: true, deadline }
     append_frame(mut link.tx, header, bytes)
     true
@@ -263,7 +268,7 @@ priv fn Files.issue(mut files: Files, mut link: GuestLink) -> str needs { std.sy
         }
         let desktop = files.step == .Desktop
         let what = if desktop { "{\"ask\":\"desktop\"}" } else { "{\"ask\":\"file\",\"call\":$call}" }
-        if !link.ask(what, bytes.view_of(), desktop) { return "EmuPilot Tools is not responding." }
+        if !link.ask(what, bytes.view_of(), if desktop { .Desktop } else { .File }) { return "EmuPilot Tools is not responding." }
     }
     files.creating = files.step == .Create || files.step == .RetryCreate
     if files.step == .Write { files.offset += bytes.len() }

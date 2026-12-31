@@ -522,10 +522,11 @@ fn read(house: &House, call: &Call, input: Read) -> Result<Reply> {
         size(LARGEST_FILE as u64)
     );
     if bytes.starts_with(b"\x89PNG") {
-        let picture = Picture::from_png(&bytes).context("This picture is damaged")?;
+        let shot = Picture::from_png(&bytes)?;
+        let picture = shot.picture;
         let text = format!("A picture of {} x {} pixels.", picture.width, picture.height);
         let (w, h) = fit(picture.width, picture.height);
-        return Ok(Reply::text(text).and_image("image/png", &picture.shrunk_to(w, h).png()?));
+        return Reply::text(text).and_image(call, "image/png", &picture.shrunk_to(w, h).png()?);
     }
     let kind = match &bytes[..] {
         [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
@@ -534,7 +535,7 @@ fn read(house: &House, call: &Call, input: Read) -> Result<Reply> {
         _ => None,
     };
     if let Some(kind) = kind.filter(|_| bytes.len() < 5 << 20) {
-        return Ok(Reply::text(format!("A picture, {}.", size(bytes.len() as u64))).and_image(kind, &bytes));
+        return Reply::text(format!("A picture, {}.", size(bytes.len() as u64))).and_image(call, kind, &bytes);
     }
     let Ok(text) = std::str::from_utf8(&bytes) else {
         let start: Vec<String> = bytes.iter().take(32).map(|b| format!("{b:02x}")).collect();

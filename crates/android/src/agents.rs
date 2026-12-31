@@ -260,9 +260,9 @@ impl Agents {
         let server = self.server.clone();
         thread::Builder::new().name("on phone".into()).spawn(move || {
             for line in listener.incoming().flatten() {
-                let (server, output) = (server.clone(), line.try_clone());
-                let serve = move || output.map(|output| transport::serve(&server, line, output));
-                let _ = thread::Builder::new().name("on phone".into()).spawn(serve);
+                if let Ok(output) = line.try_clone() {
+                    transport::spawn(&server, line, output, || {});
+                }
             }
         })?;
         Ok(())

@@ -12,6 +12,7 @@ pub mod ovf;
 #[cfg_attr(unix, path = "unix_process.rs")]
 pub mod process;
 pub mod remote;
+mod resources;
 pub mod setup;
 pub mod shares;
 pub mod transfer;
@@ -23,3 +24,6 @@ pub use emupilot_machine::{
     agents, base64, catalog, display, guest, image, iso, keys, lan, model, net, packed, plan, prefs, qmp, settings,
     snapshot,
 };
+
+#[cfg(windows)]
+pub use emupilot_machine::host::local_app_data;

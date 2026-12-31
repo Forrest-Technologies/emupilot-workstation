@@ -126,7 +126,10 @@ fn tidying_drops_what_is_no_longer_used() {
     writer.put(1, vec![0; BLOCK]).unwrap();
     writer.commit().unwrap();
     let (before, id) = (std::fs::metadata(&path).unwrap().len(), Image::open(&path).unwrap().id());
-    assert!(tidy(&path, &AtomicBool::new(true), &|_| {}).is_err());
+    let data = std::fs::read(&path).unwrap();
+    let cancelled = AtomicBool::new(false);
+    assert!(tidy(&path, &cancelled, &|_| cancelled.store(true, Ordering::Relaxed)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), data);
     tidy(&path, &AtomicBool::new(false), &|_| {}).unwrap();
     let image = Image::open(&path).unwrap();
     let after = std::fs::metadata(&path).unwrap().len();
@@ -215,6 +218,7 @@ fn a_sink_takes_pieces_in_order_only() {
     sink.write(0, &noise(8)).unwrap();
     cancelled.store(true, Ordering::Relaxed);
     assert!(sink.write(B, &noise(8)).is_err());
+    assert!(sink.finish().is_err());
     drop(sink);
     assert!(block(&Image::open(&path).unwrap(), 0) == all[..BLOCK]);
 }
@@ -371,8 +375,20 @@ fn a_folder_is_served_until_it_is_dismissed() {
 
     let path = deep.join("a.brimg");
     write(&path, B, &[(0, noise(1))]);
-    server::ensure(&deep).unwrap();
-    server::ensure(&deep).unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::write(&socket, b"keep this file").unwrap();
+        assert!(server::ensure(&deep).is_err());
+        assert!(!server::dismiss(&deep));
+        assert_eq!(std::fs::read(&socket).unwrap(), b"keep this file");
+        std::fs::remove_file(&socket).unwrap();
+    }
+    std::thread::scope(|scope| {
+        let starts = (0..4).map(|_| scope.spawn(|| server::ensure(&deep))).collect::<Vec<_>>();
+        for start in starts {
+            start.join().unwrap().unwrap();
+        }
+    });
     assert!(std::fs::symlink_metadata(&socket).is_ok());
     let address = server::address(Image::open(&path).unwrap().id());
     assert_eq!(server::resolve(&deep, &address), Some(path));

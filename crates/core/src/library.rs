@@ -27,7 +27,7 @@ use crate::compress::packed_name;
 use crate::hardware::CAPTURES;
 #[cfg(unix)]
 const CAPTURES: &str = "captures";
-use crate::host::Qemu;
+use crate::host::{Host, Qemu};
 use crate::image::{Images, compressed_base, delete_file, is_bound_elsewhere};
 use crate::model::{
     AccelChoice, CONFIG_EXTENSION, Cpu, Disk, DiskBus, Display, FORMAT, Firmware, Media, MediaDrive, Network, Nic,
@@ -91,6 +91,14 @@ impl NewVm {
             setup_volume: None,
             compressed: false,
         }
+    }
+
+    /// Use the current host's budget for a new draft. Imported and user-edited
+    /// machines keep the processor and memory values supplied by their owner.
+    pub fn for_host(guest: &'static Guest, name: &str, folder: PathBuf, host: &Host) -> Self {
+        let mut vm = Self::recommended(guest, name, folder, host.cpus());
+        vm.memory_mib = host.suits(guest);
+        vm
     }
 
     pub fn config_path(&self) -> PathBuf {

@@ -211,6 +211,8 @@ pub enum Ask {
         text: String,
     },
     Windows,
+    /// Requests S4 through the guest service. A refusal is returned as an error.
+    Hibernate,
     /// What the controls in a window are and say. 0 stands for the active window with its menus, and [`TASKBAR`]
     /// for the taskbar and the icons on the desktop.
     Elements {
@@ -456,6 +458,9 @@ pub enum GuestMessage {
         /// The guest has a driver for our GPU, so the basic framebuffer is no longer needed.
         #[serde(default)]
         gpu_driver: bool,
+        /// Whether the guest service currently supports putting Windows into S4.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hibernation: Option<bool>,
     },
     Pong {
         token: u64,
@@ -606,6 +611,27 @@ pub fn is_plain_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hibernation_capability_and_request_are_backward_compatible() {
+        let mut hello = serde_json::json!({
+            "type": "hello", "protocol": PROTOCOL, "version": "1", "os": "Windows",
+            "hostname": "guest", "unity": false
+        });
+        let legacy: GuestMessage = serde_json::from_value(hello.clone()).unwrap();
+        assert!(matches!(legacy, GuestMessage::Hello { hibernation: None, .. }));
+        for supported in [true, false] {
+            hello["hibernation"] = supported.into();
+            let current: GuestMessage = serde_json::from_value(hello.clone()).unwrap();
+            assert!(matches!(current, GuestMessage::Hello { hibernation: Some(value), .. } if value == supported));
+        }
+        let request = HostMessage::Ask { request: 42, system: true, what: Ask::Hibernate };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &request, &[]).unwrap();
+        let (read, payload) = read_frame::<HostMessage>(&mut bytes.as_slice()).unwrap();
+        assert_eq!(read, request);
+        assert!(payload.is_empty());
+    }
 
     #[test]
     fn frames_round_trip_back_to_back() {

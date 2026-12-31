@@ -22,6 +22,8 @@ linear struct Live {
     listed_on_agent: bool = false,
     queries: Vec<emupilot.Agent>,
     next_addresses: u64 = 0,
+    disk_check: u64 = 0,
+    disk_threshold: u64 = 1073741824,
     agent_generation: u64 = 0,
     next_probe: u64 = 0,
     generation: u64 = 0,
@@ -47,26 +49,28 @@ fn start(mut sessions: Vec<Live>, mut state: State, index: u64)
     let id = state.machines[index].id
     let result = emupilot.start_vm(path, id, .Native, mut state.audio, state.networks, emupilot.Qemu { directory: state.qemu_dir.clone() }, workstation_version())
     match move result {
-        .Err(reason) => state.status = move reason,
+        .Err(reason) => report_error(mut state, reason),
         .Ok(vm) => {
             let connection: Option<emupilot.Display> = try emupilot.connect_display(vm.socket())
             let .Some(display) = move connection else {
                 vm.close()
-                state.status = "Could not connect to the guest display."
+                report_error(mut state, "Could not connect to the guest display.")
                 return
             }
             let running: Option<str> = try vm.begin_execution()
             if running.is_none() {
                 display.close()
                 vm.close()
-                state.status = "QEMU could not start the guest."
+                report_error(mut state, "QEMU could not start the guest.")
                 return
             }
+            state.machines[index].active_engine = vm.accelerator.clone()
             state.machines[index].devices = vm.devices() ?? []
             state.machines[index].settings = stored_settings(std.json.Cursor.new(vm.config)) ?? StoredSettings {}
             state.machines[index].disks = emupilot.export_choices(vm.config) ?? []
             state.machines[index].hardware = emupilot.hardware(vm.config) ?? state.machines[index].hardware
             state.machines[index].options = emupilot.machine_options(vm.config) ?? state.machines[index].options
+            state.machines[index].suspend_blocker = vm.suspend_blocker() ?? "Could not check suspend support."
             sessions.push(Live { index, vm: move vm, display: move display, pending: Vec.new<emupilot.Agent>(), tools: Vec.new<emupilot.GuestLink>(),
                 queries: Vec.new<emupilot.Agent>(), clipboard: ClipboardQueue { images: Vec.new<ImageCopy>() }, syncing: Vec.new<emupilot.Agent>(), file_link: Vec.new<emupilot.GuestLink>() })
             state.machines[index].power = .Running
@@ -293,7 +297,8 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
         !state.machines[index].power.is_live() {
         requested_device = .None
         if state.viewing == .Some(index) && (state.page == .Machine || state.page == .MachineSettings) {
-            state.status = offline_device(mut state.machines[index], action)
+            let issue = offline_device(mut state.machines[index], action)
+            report_error(mut state, issue)
             runner.invalidate(MAIN)
         }
     }
@@ -327,7 +332,7 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
                             }
                         }
                         if action == .Paste { sessions[i].keyboard.paste_deadline = std.sys.Clock.now() + 5000000000 }
-                        if action == .Skip { state.status = "Clipboard busy. Paste canceled." }
+                        if action == .Skip { report_error(mut state, "Clipboard busy. Paste canceled.") }
                     }
                     resolve_paste(mut state.console.inputs, 0, action)
                 }
@@ -341,7 +346,7 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
     state.input_pending = false
     for j in 0..sessions.len() {
         if !sessions[j].keyboard.pending.is_empty() || !sessions[j].display.tx.is_empty() {
-            if (try sessions[j].drain_input()).is_err() { state.status = "Guest input disconnected." }
+            if (try sessions[j].drain_input()).is_err() { report_error(mut state, "Guest input disconnected.") }
             if !sessions[j].keyboard.pending.is_empty() { state.input_pending = true }
         }
     }
@@ -355,15 +360,26 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
         let index = sessions[i].index
         let stop = state.stop_all
         if operation is .Some((target, op)) && target == index {
-            if op == .Off || op == .Suspend { stop = true }
+            if op == .Off && state.snapshots.pending is .Some((machine, .Restore, point)) && machine == index {
+                let problem = emupilot.check_restore(sessions[i].vm.path, sessions[i].vm.config, point,
+                    emupilot.Qemu { directory: state.qemu_dir.clone() })
+                if problem.is_empty() { stop = true }
+                else {
+                    state.snapshots.pending = .None
+                    state.busy = false
+                    report_error(mut state, problem)
+                    runner.invalidate(MAIN)
+                }
+            }
+            else if op == .Off || op == .Suspend { stop = true }
             else if op == .Shutdown || op == .Restart {
                 if state.machines[index].power == .Paused {
                     let resumed: Option<Power> = try operate(mut sessions[i], .Resume)
                     if resumed == .Some(.Running) { state.machines[index].power = .Running }
                 }
                 if state.machines[index].power == .Running {
-                    state.status = request_power(mut sessions[i], op == .Restart)
-                } else { state.status = "Could not resume the guest." }
+                    report_error(mut state, request_power(mut sessions[i], op == .Restart))
+                } else { report_error(mut state, "Could not resume the guest.") }
                 runner.invalidate(MAIN)
             }
             else if op != .Start {
@@ -371,13 +387,13 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
                 if power is .Some(value) {
                     state.machines[index].power = value
                 }
-                else { state.status = "QEMU did not complete the requested operation." }
+                else { report_error(mut state, "QEMU did not complete the requested operation.") }
                 runner.invalidate(MAIN)
             }
         }
         let _ = sessions[i].vm.poll_events() ?? false
         let exited = sessions[i].vm.exited() ?? {
-            state.status = "Could not determine whether QEMU exited."
+            report_error(mut state, "Could not determine whether QEMU exited.")
             false
         }
         if stop || exited {
@@ -387,7 +403,8 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
             }
             let suspended = operation == .Some((index, .Suspend))
             let restoring = state.snapshots.pending is .Some((target, .Restore, _)) && target == index
-            let requested = (stop || session.vm.ports.guest_shutdown) && !suspended && !restoring && !session.vm.switch_pending
+            let preserve_disk = session.vm.ports.hibernated || session.vm.ports.hibernating
+            let requested = (stop || session.vm.ports.guest_shutdown) && !suspended && !preserve_disk && !restoring && !session.vm.switch_pending
             let options = state.machines[index].options
             if requested && options.after != .Nothing {
                 state.machines[index].stopped = session.vm.config.clone()
@@ -396,6 +413,10 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
             state.machines[index].tools_ready = false
             state.machines[index].agent_ready = false
             state.machines[index].emulated = false
+            state.machines[index].active_engine = ""
+            state.machines[index].engine_preview = ""
+            state.machines[index].suspend_blocker = ""
+            state.machines[index].game_mouse = false
             state.machines[index].identity = emupilot.GuestIdentity {}
             state.machines[index].unity = false
             if state.mirrors.owner == .Some(index) { state.mirrors = Mirrors {} }
@@ -413,7 +434,7 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
             state.machines[index].send_image = false
             if state.fit is .Some((target, _)) && target == index { state.fit = .None }
             state.machines[index].power = if suspended { .Suspended } else { .Off }
-            if !restoring && state.machines[index].stopped.is_empty() { queue_storage(mut state, index) }
+            if !restoring && !preserve_disk && state.machines[index].stopped.is_empty() { queue_storage(mut state, index) }
             if visible == .Some(index) {
                 clear_frame(mut runner, mut state.console)
                 state.displayed = .None
@@ -425,12 +446,33 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
         if operation == .Some((index, .Resume)) && !sessions[i].tools.is_empty() {
             sessions[i].tools[0].sync_time()
         }
+        let tick = std.sys.Clock.now()
+        if tick >= sessions[i].disk_check {
+            sessions[i].disk_check = tick + 60000000000
+            let folder = emupilot.parent_dir(state.machines[index].path)
+            let bytes = emupilot.overlay_bytes(folder, sessions[i].vm.config) ?? 0
+            if bytes >= sessions[i].disk_threshold {
+                let threshold = sessions[i].disk_threshold
+                let notice = emupilot.growth_notice(bytes, mut threshold, sessions[i].vm.config)
+                sessions[i].disk_threshold = threshold
+                state.status = "${state.machines[index].name}: $notice"
+                runner.invalidate(MAIN)
+            }
+        }
         let generation = sessions[i].generation
         let foreground = runner.window(MAIN) is .Some(info) && accepts_clipboard(state, index, info.focused)
         let enabled = poll_tools(mut sessions[i], foreground, state.machines[index].identity)
-        state.machines[sessions[i].index].tools_ready = !sessions[i].tools.is_empty() && sessions[i].tools[0].ready
+        let tools_ready = !sessions[i].tools.is_empty() && sessions[i].tools[0].ready
+        let agent_ready = sessions[i].vm.ports.agent
+        if tools_ready != state.machines[index].tools_ready || agent_ready != state.machines[index].agent_ready {
+            state.machines[index].tools_ready = tools_ready
+            state.machines[index].agent_ready = agent_ready
+            state.hover_reason = ""
+            runner.invalidate(MAIN)
+        }
         state.machines[index].emulated = sessions[i].vm.accelerator == "tcg"
-        state.machines[index].agent_ready = sessions[i].vm.ports.agent
+        state.machines[index].game_mouse = sessions[i].vm.game_mouse
+        let identity_revision = state.machines[index].identity.revision
         if state.machines[index].tools_ready {
             let identity = sessions[i].tools[0].identity
             if generation != sessions[i].generation || state.machines[index].identity.revision != identity.revision {
@@ -449,7 +491,7 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
         if !sessions[i].clipboard.images.is_empty() { state.input_pending = true }
         if copy is .Some(value) {
             let _ = runner.with_window(MAIN) { mut window =>
-                if !window.clipboard_write(value) { state.status = "Could not copy guest text to the clipboard." }
+                if !window.clipboard_write(value) { report_error(mut state, "Could not copy guest text to the clipboard.") }
             }
         }
         if sessions[i].keyboard.paste_deadline != 0 {
@@ -458,7 +500,7 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
             let drained = allowed && sessions[i].tools[0].tx.is_empty()
             if !sessions[i].keyboard.finish_paste(std.sys.Clock.now(), if !allowed { .Cancel }
                 else if drained { .Sent } else { .Sending }) {
-                state.status = "Clipboard transfer interrupted. Paste canceled."
+                report_error(mut state, "Clipboard transfer interrupted. Paste canceled.")
                 runner.invalidate(MAIN)
             }
         }
@@ -466,13 +508,17 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
         let lost_agent = sessions[i].agent_generation != ports.agent_generation || !ports.agent
         sessions[i].agent_generation = ports.agent_generation
         poll_addresses(mut sessions[i], mut state.machines[index], lost_agent)
+        if identity_revision != state.machines[index].identity.revision { runner.invalidate(MAIN) }
         let stale = if sessions[i].listed_on_agent { lost_agent } else { lost_tools }
         if !files_idle(state.machines[index]) || sessions[i].file_route != .None ||
             (!state.machines[index].files.folder.is_empty() && stale) {
             poll_files(mut sessions[i], mut state.machines[index], FileDisconnect { tools: lost_tools, agent: lost_agent })
             if files_idle(state.machines[index]) {
                 let problem = state.machines[index].files.problem
-                if !problem.is_empty() { state.status = "${state.machines[index].name}: $problem" }
+                if !problem.is_empty() {
+                    let error = "${state.machines[index].name}: $problem"
+                    report_error(mut state, error)
+                }
                 runner.invalidate(MAIN)
             }
         }
@@ -484,13 +530,14 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
             if action == .Image {
                 state.status = if enabled { send_image(mut sessions[i].tools[0]) } else { "Requires EmuPilot Tools and clipboard sharing" }
             } else { state.status = device_action(mut sessions[i].vm, mut state.devices, action) }
-            if !state.status.is_empty() { state.popup = .None }
+            state.machines[index].game_mouse = sessions[i].vm.game_mouse
+            if !state.status.is_empty() { state.popup = .None; retain_status_error(mut state) }
             else if (try sessions[i].vm.devices()) is .Ok(items) { state.machines[index].devices = move items }
             runner.invalidate(MAIN)
         }
         let message = poll_agent(mut sessions[i])
         if !message.is_empty() {
-            state.status = move message
+            report_error(mut state, message)
             runner.invalidate(MAIN)
         }
         if visible == .Some(index) && state.mirrors.owner.is_none() { fit_guest(mut runner, mut state, mut sessions[i]) }
@@ -507,7 +554,7 @@ fn step_machines(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut 
                 let now = std.sys.Clock.now()
                 if sessions[i].display_lost is .Some(since) {
                     if now - since >= 500000000 && state.status != "The guest display disconnected." {
-                        state.status = "The guest display disconnected."
+                        report_error(mut state, "The guest display disconnected.")
                         runner.invalidate(MAIN)
                     }
                 } else { sessions[i].display_lost = .Some(now) }

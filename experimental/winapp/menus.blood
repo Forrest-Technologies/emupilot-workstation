@@ -357,7 +357,7 @@ pub fn state_of(cmd: Cmd, view: View) -> (bool, bool) {
         .PowerOn => ((stopped && !view.busy) || paused, false),
         .PowerOnToFirmware => (off, false),
         .PowerOff => (any_live, false),
-        .Suspend => (live && !view.blocker, false),
+        .Suspend => ((running || paused) && !view.busy, false),
         .Reset => (live, false),
         .ShutDownGuest => (live, false),
         .RestartGuest => (live && (view.tools || view.agent), false),
@@ -392,6 +392,56 @@ pub fn state_of(cmd: Cmd, view: View) -> (bool, bool) {
     }
 }
 
+// Explanations appear beside unavailable commands in both the top and context menus.
+pub fn disabled_reason(cmd: Cmd, view: View) -> str {
+    let (enabled, _) = state_of(cmd, view)
+    if enabled || cmd.informs() { return "" }
+    if cmd == .CloseTab { return "Open a tab first" }
+    if view.power.is_none() { return "Select a virtual machine" }
+    let wait = "Wait for the current operation"
+    let start = "Power on the guest first"
+    let live_reason = if view.busy { wait } else { start }
+    let live = match view.power { .Some(p) => p.is_live() && !view.busy, .None => false }
+    match cmd {
+        .ExportOvf | .Rename | .PowerOnToFirmware | .Delete | .Clone | .RemoveFromLibrary =>
+            if view.busy { wait } else { "Shut down the guest first" },
+        .ViewLog => "Start the machine to create its log",
+        .PowerOn => if view.busy { wait } else {
+            match view.power {
+                .Some(.Starting) => "Wait for the guest to power on",
+                .Some(.Restarting) => "Wait for the guest to restart",
+                .Some(.Suspending) => "Wait for the guest to suspend",
+                _ => "The guest is already running",
+            }
+        },
+        .PowerOff | .InspectHardware | .ConsoleView => start,
+        .Suspend | .Reset | .ShutDownGuest | .SendCad | .CaptureScreen | .TogglePause | .ToggleGameMouse => live_reason,
+        .RestartGuest => if !live { live_reason }
+            else if view.windows_guest { "Install EmuPilot Tools or the QEMU guest agent, or use Reset" }
+            else { "Install and start the QEMU guest agent, or use Reset" },
+        .GrabInput => if view.console_shown && view.power == .Some(.Paused) { "Unpause the guest first" }
+            else if live { "Show the guest console first" } else { start },
+        .FullScreen => if live { "Show the guest console first" } else { start },
+        .FitGuest | .FitWindow => if view.full_screen { "Leave full screen first" }
+            else if live { "Show the guest console first" } else { start },
+        .ToggleSeamless => if !live { live_reason }
+            else if !view.windows_guest { "Seamless needs a Windows guest with EmuPilot Tools" }
+            else if !view.tools { "Install EmuPilot Tools in the guest" }
+            else { "Sign in to Windows in the guest" },
+        .Ssh => if !live { live_reason }
+            else if !view.tools && !view.agent { "Start EmuPilot Tools or the QEMU guest agent to find the guest's IP address" }
+            else { "Connect the guest to a network so it gets an IP address" },
+        .TakeSnapshot => if view.busy { wait } else { "Resume the guest first" },
+        .RevertToSnapshot => if view.busy { wait } else { "Take or select a current snapshot first" },
+        .GoToSnapshot(_) | .ConnectMedia(_, _) | .ChooseMedia(_) | .SetMedia(_, _) | .ConnectNic(_, _) => wait,
+        .TransferFiles => if !live { live_reason }
+            else if view.windows_guest { "Install EmuPilot Tools in the guest" }
+            else { "Install and start the QEMU guest agent" },
+        .InstallTools => if !view.windows_guest { "EmuPilot Tools is available for Windows guests" } else { live_reason },
+        _ => "",
+    }
+}
+
 // What the last row of a Builder was, so that a separator is only written where it separates.
 @derive(Copy, Eq)
 pub enum Tail {
@@ -414,7 +464,9 @@ pub fn Builder.new(view: View) -> Builder {
 // An entry with text, shortcut, icon and command, enabled and checked as the app decides.
 pub fn Builder.full(mut b: Builder, move text: str, move keys: str, icon: Option<Icon>, cmd: Cmd) {
     let (enabled, checked) = state_of(cmd, b.view)
-    let item = Item { text: text, keys: keys, icon: icon, cmd: cmd.clone(), enabled: enabled, checked: checked }
+    let reason = disabled_reason(cmd, b.view)
+    let label = if reason.is_empty() { move text } else { "$text — $reason" }
+    let item = Item { text: move label, keys: keys, icon: icon, cmd: cmd.clone(), enabled: enabled, checked: checked }
     b.entries.push(Entry.Item(item))
     b.tail = .Row
 }
@@ -469,7 +521,7 @@ pub fn power_entries(menu: Menu) -> Vec<Entry> {
     let b = Builder.new(menu.view)
     b.full(power_text(menu), "Ctrl+B", .Some(.Play), .PowerOn)
     b.icon("Power &Off", .Stop, .PowerOff)
-    b.icon("&Suspend Guest", .Suspend, .Suspend)
+    b.icon(if menu.view.blocker { "&Suspend Guest..." } else { "&Suspend Guest" }, .Suspend, .Suspend)
     b.icon("R&eset", .Reset, .Reset)
     b.separator()
     b.item("Shut &Down Guest", .ShutDownGuest)
@@ -726,7 +778,11 @@ pub fn machine(menu: Menu, context: bool) -> Vec<Entry> {
         .None => false,
     }
     b.sub("&Power", power_entries(menu))
-    b.sub("&Removable Devices", removable(menu))
+    let devices = removable(menu)
+    if menu.vm.is_some() && devices.is_empty() {
+        devices.push(Entry.Item(Item { text: "Add a drive or network adapter in Settings" }))
+    }
+    b.sub(if menu.vm.is_some() { "&Removable Devices" } else { "&Removable Devices — Select a virtual machine" }, move devices)
     b.keys(if paused { "Un&pause" } else { "&Pause" }, "Ctrl+Shift+P", .TogglePause)
     b.separator()
     b.full("Send Ctrl+Alt+&Del", "Ctrl+Alt+Ins", .Some(.Keys), .SendCad)
@@ -1173,11 +1229,47 @@ test "state of a running guest matches the app" {
     assert state_of(.FullScreen, none) == (false, false)
     assert state_of(.TakeSnapshot, none) == (false, false)
     assert state_of(.Settings, none) == (false, false)
-    // A paused guest can be resumed but not suspended.
+    // A paused guest can resume or open Suspend.
     let paused = View { power: .Some(.Paused), ..none.clone() }
     assert state_of(.PowerOn, paused) == (true, false)
     assert state_of(.TogglePause, paused) == (true, true)
     assert state_of(.NewVm, paused) == (true, false)
+}
+
+priv fn disabled_items_explain(entries: Vec<Entry>) -> bool {
+    for entry in entries {
+        match entry {
+            .Item(item) => if !item.enabled && !item.cmd.informs() && !item.text.contains(" — ") { return false },
+            .Sub(_, _, children) => if !disabled_items_explain(children) { return false },
+            .Separator => {},
+        }
+    }
+    true
+}
+
+test "VM menus explain unavailable commands in every power state and agent combination" {
+    assert disabled_items_explain(machine(Menu {}, true))
+    let sample = sample_menu()
+    for power in [Power.Off, Power.Starting, Power.Running, Power.Paused, Power.Suspending, Power.Suspended, Power.Restarting] {
+        for tools in [false, true] {
+            for agent in [false, true] {
+                for windows in [false, true] {
+                    for busy in [false, true] {
+                        let view = View { power: .Some(power), tools, agent, windows_guest: windows, busy,
+                            reachable: tools || agent && !windows, blocker: true, ..sample.view.clone() }
+                        let menu = Menu { view: view.clone(), ..sample.clone() }
+                        assert disabled_items_explain(machine(menu, false))
+                        assert disabled_items_explain(machine(menu, true))
+                        if power == .Running && !busy {
+                            assert state_of(.Suspend, view).0
+                            assert state_of(.RestartGuest, view).0 == (tools || agent)
+                            assert state_of(.TransferFiles, view).0 == (tools || agent && !windows)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 test "the context menu adds the library entries" {
@@ -1231,7 +1323,7 @@ test "a popup numbers its identifiers in insertion order" {
     assert child.disabled == false
     let kids = child.submenu ?? Vec.new<Row>()
     assert kids.len() == 7
-    assert kids[0].text == "&Power On\tCtrl+B"
+    assert kids[0].text == "&Power On — The guest is already running\tCtrl+B"
     assert kids[1].separator_before == false && kids[4].separator_before
     // An empty submenu cannot be opened.
     let empty = Popup {}

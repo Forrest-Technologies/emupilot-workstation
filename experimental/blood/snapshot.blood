@@ -98,10 +98,7 @@ priv fn overlay_name(folder: str, file: str, reserved: Vec<str>) -> str needs { 
 
 priv fn snap_image(folder: str, args: Vec<str>, qemu: Qemu) -> str needs { std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero } {
-    let cmd = std.sys.command(qemu.program("qemu-img"))
-    cmd.args = args.clone()
-    cmd.cwd = folder.clone()
-    std.sys.Process.run(cmd)?.stdout
+    std.sys.Process.run(qemu_image_command(args, qemu, folder))?.stdout
 }
 
 priv fn snap_local(file: str) -> bool {
@@ -184,7 +181,7 @@ priv fn snapshot_files(config: str, items: Vec<str>) -> Vec<str> fails { std.jso
     result
 }
 
-priv fn SnapPlan.prepare_edit(mut plan: SnapPlan, path: str, config: str, action: SnapAction, id: str, name: str, memory: str, automatic: bool = false) -> str
+priv fn SnapPlan.prepare_edit(mut plan: SnapPlan, path: str, config: str, action: SnapAction, id: str, name: str, memory: str, automatic: bool = false, engine: str = "tcg") -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.json.Bad, std.Malformed, std.sys.IoError, std.os.Errno } {
     let tree = snap_field(config, "snapshots", "{}")?
@@ -213,7 +210,8 @@ priv fn SnapPlan.prepare_edit(mut plan: SnapPlan, path: str, config: str, action
         }
         plan.memory = memory.clone()
         let state = if memory.is_empty() { "null" } else { std.json.encode(memory) }
-        items.push("{\"id\":\"$uid\",\"name\":$label,\"description\":\"\",\"created\":\"$created\",\"parent\":$parent,\"auto\":$automatic,\"disks\":$frozen,\"nvram\":$nvram,\"memory\":$state,\"clones\":[],\"deleting\":false,\"config\":$saved}")
+        let marker = if memory.is_empty() { "" } else { ",\"accelerator\":${std.json.encode(engine)}" }
+        items.push("{\"id\":\"$uid\"$marker,\"name\":$label,\"description\":\"\",\"created\":\"$created\",\"parent\":$parent,\"auto\":$automatic,\"disks\":$frozen,\"nvram\":$nvram,\"memory\":$state,\"clones\":[],\"deleting\":false,\"config\":$saved}")
         plan.next = snapshot_tree(next, items, uid)?
         return ""
     }
@@ -248,6 +246,9 @@ priv fn SnapPlan.prepare_edit(mut plan: SnapPlan, path: str, config: str, action
         }
         let file = std.json.encode(plan.memory)
         state = "{\"file\":$file,\"shared\":true}"
+        if std.json.Cursor.new(item).opt_str("accelerator")? is .Some(saved_engine) {
+            state = snap_set(state, "accelerator", std.json.encode(saved_engine))?
+        }
     }
     let (next, _) = plan.switch_disks(folder, updated, frozen, false)?
     plan.next = snapshot_tree(snap_set(next, "saved_state", state)?, items, id)?
@@ -499,7 +500,7 @@ priv fn MergeStep.offline(step: MergeStep, folder: str, file: str, qemu: Qemu)
     let token = new_uuid() ?? { fail std.Malformed { at: 0 } }
     let disk = DiskChoice { id: step.device.clone(), file: file.clone(), packed: true, base: step.packed.clone() }
     let source = packed_source(root, disk, "/tmp/ep-merge-$token")?
-    let server = start_disk_server(source, true)?
+    let server = start_disk_server(source, .Merge)?
     defer server.close()
     let target = "$root/$file"
     if !step.commit.is_empty() {
@@ -553,7 +554,28 @@ priv fn snapshot_firmware(path: str, file: str, take: bool, mut backup: std.byte
     }
 }
 
-priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: str, qemu: Qemu) -> str
+// Run before asking QEMU to quit and repeat under the offline lock.
+pub fn check_restore(path: str, config: str, id: str, qemu: Qemu) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    if (snap_read(path) ?? "") != config { return "The machine file changed. Reopen it before restoring." }
+    let plan = SnapPlan {}
+    let problem = plan.prepare_edit(path, config, .Restore, id, "", "") ?? "Could not read the snapshot configuration."
+    if !problem.is_empty() { return problem }
+    plan.check_engine(qemu, host_accelerator())
+}
+
+priv fn SnapPlan.check_engine(plan: SnapPlan, qemu: Qemu, host: HostAccel) -> str
+    needs { std.sys.Process } {
+    if plan.memory.is_empty() { return "" }
+    let arch = snap_text(plan.next, "arch") ?? { return "Cannot read the snapshot architecture." }
+    let binary = qemu.program("qemu-system-$arch")
+    if probe_output(binary, ["--version"]).is_empty() { return "QEMU for this snapshot is missing." }
+    let engine = preview_accel(plan.next, advertised_accelerator(binary, host)) ?? { return "Cannot read the snapshot accelerator." }
+    if engine.is_none() { return "Hardware acceleration unavailable for the snapshot's saved memory." }
+    ""
+}
+
+priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: str, host: HostAccel, qemu: Qemu) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     if action == .Delete {
         return delete_snapshot(path, config, id, qemu) ?? "The snapshot could not be merged. Check the disks and retry deletion."
@@ -561,6 +583,10 @@ priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: 
     let plan = SnapPlan {}
     let issue = plan.prepare_edit(path, config, action, id, name, "") ?? "Could not read the snapshot configuration."
     if !issue.is_empty() { return issue }
+    if action == .Restore {
+        let problem = plan.check_engine(qemu, host)
+        if !problem.is_empty() { return problem }
+    }
     let folder = parent_dir(path)
     let created = Vec.new<str>()
     let success = false
@@ -591,7 +617,7 @@ priv fn offline_edit(path: str, config: str, action: SnapAction, id: str, name: 
     ""
 }
 
-pub fn snapshot_edit(path: str, expected: str, action: SnapAction, id: str, name: str, qemu: Qemu = Qemu {}) -> str
+pub fn snapshot_edit(path: str, expected: str, action: SnapAction, id: str, name: str, host: HostAccel, qemu: Qemu = Qemu {}) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     if !qemu.ready() { return "Could not verify qemu-img in the selected folder." }
     let guard = std.sys.Fs.try_lock_path(path) ?? { return "Could not lock the machine." }
@@ -600,7 +626,7 @@ pub fn snapshot_edit(path: str, expected: str, action: SnapAction, id: str, name
     let config = snap_read(path) ?? { return "Cannot read the machine file." }
     let problem = check_identity(config, expected)
     if !problem.is_empty() { return problem }
-    offline_edit(path, config, action, id, name, qemu)
+    offline_edit(path, config, action, id, name, host, qemu)
 }
 
 fn check_identity(config: str, expected: str) -> str {
@@ -610,11 +636,20 @@ fn check_identity(config: str, expected: str) -> str {
     ""
 }
 
-fn Vm.wait_memory(mut vm: Vm) -> bool needs { std.sys.Clock }
+fn Vm.wait_memory(mut vm: Vm, saving: bool = false) -> bool needs { std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let start = std.sys.Clock.now()
-    while std.sys.Clock.now() - start < 600000000000 {
-        let state = vm.command("query-migrate")?
+    let progress = start
+    let transferred: u64 = 0
+    while saving || std.sys.Clock.now() - start < 600000000000 {
+        let reply = vm.request("query-migrate", "{}", true)?
+        let state = std.json.Cursor.new(reply).str_or("status", "")?
+        if saving {
+            let ram = snap_field(reply, "ram", "{}")?
+            let bytes = std.json.Cursor.new(ram).u64_or("transferred", 0)?
+            if bytes > transferred { transferred = bytes; progress = std.sys.Clock.now() }
+            if state != "completed" && std.sys.Clock.now() - progress >= 30000000000 { return false }
+        }
         if state == "completed" { return true }
         if state == "failed" || state == "cancelled" { return false }
         std.sys.Clock.sleep(std.time.millis(50))
@@ -655,10 +690,10 @@ priv fn Vm.write_memory(mut vm: Vm, file: str) -> bool needs { std.sys.Clock, st
 
 priv fn Vm.transfer_memory(mut vm: Vm, file: str) -> bool needs { std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let _ = vm.execute("migrate-set-parameters", "{\"max-bandwidth\":0}")?
+    let _ = vm.execute("migrate-set-parameters", "{\"max-bandwidth\":268435456}")?
     let uri = std.json.encode("file:$file")
     let _ = vm.execute("migrate", "{\"uri\":$uri}")?
-    vm.wait_memory()?
+    vm.wait_memory(true)?
 }
 
 priv fn Vm.freeze(mut vm: Vm, name: str, automatic: bool) -> str
@@ -671,7 +706,7 @@ priv fn Vm.freeze(mut vm: Vm, name: str, automatic: bool) -> str
         memory = "${snap_stem(vm.path)}-${uid[0..8]}.vmsn"
     }
     let plan = SnapPlan {}
-    let problem = plan.prepare_edit(vm.path, vm.config, .Take, "", name, memory, automatic)?
+    let problem = plan.prepare_edit(vm.path, vm.config, .Take, "", name, memory, automatic, vm.accelerator)?
     if !problem.is_empty() { return problem }
     if plan.next.len() > 16777216 { return "The machine configuration is too large." }
     let folder = parent_dir(vm.path)
@@ -731,6 +766,8 @@ priv fn Vm.edit_snapshot(mut vm: Vm, action: SnapAction, id: str, name: str, kee
     if action != .Take { return "Power off the virtual machine before restoring a snapshot." }
     let state = vm.command("query-status") ?? { return "Could not check machine power." }
     if keep > 0 && state != "running" { return "" }
+    let input = vm.set_game_mouse(false)
+    if !input.is_empty() { return input }
     let _ = vm.command("stop") ?? { return "Could not pause the virtual machine." }
     let result = vm.freeze(name, keep > 0) ?? "The snapshot could not be taken."
     if vm.switch_pending {
@@ -916,17 +953,106 @@ test "Merge nodes distinguish the format node from its file and other disks" {
     assert stage == "concluded" && error == "full"
 }
 
+pub fn explain_suspend_blocker(blocker: str) -> str {
+    if blocker.contains("WHPX") {
+        return "QEMU cannot save the memory of hardware accelerated virtual machines on this computer yet. Use Pause or Shut Down Guest. To save memory to disk next time, shut down the guest, choose Software emulation in Settings > Processors, and power it on again."
+    }
+    "The memory of this virtual machine cannot be saved: $blocker. Use Pause or Shut Down Guest."
+}
+
+pub fn Vm.suspend_blocker(mut vm: Vm) -> str fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let status = vm.request("query-migrate", "{}", true)?
+    let blockers = snap_items(status, "blocked-reasons")?
+    let reason = ""
+    for blocker in blockers {
+        if !reason.is_empty() { reason.push("; ") }
+        reason.push(std.json.Cursor.new(blocker).as_str()?)
+    }
+    move reason
+}
+
+pub fn hibernation_blocker(tools: bool, capability: Option<bool>) -> str {
+    if !tools { return "Install EmuPilot Tools in a guest that supports hibernation to use that option." }
+    match capability {
+        .None => "Update EmuPilot Tools in the guest to use hibernation.",
+        .Some(false) => "This guest cannot hibernate. Check hibernation in the guest's Power Options.",
+        .Some(true) => "",
+    }
+}
+
+priv fn hibernation_reply(raw: str) -> str fails { std.json.Bad } {
+    let result = std.json.Cursor.new(raw).field("result")?
+    if result.opt_field("Err")? is .Some(error) {
+        let message = error.as_str()?
+        if !message.is_empty() { return limited_os(message) }
+        return "The guest refused to hibernate."
+    }
+    if result.field("Ok")?.field("answer")?.as_str()? == "done" {
+        return "The guest returned without hibernating. Check the guest's Power Options."
+    }
+    "EmuPilot Tools gave an unexpected answer. Update it in the guest."
+}
+
+test "Tools hibernation handles legacy capability, refusal, and wake without power-down" {
+    assert hibernation_blocker(false, .None).contains("Install")
+    assert hibernation_blocker(true, .None).contains("Update")
+    assert hibernation_blocker(true, .Some(false)).contains("Power Options")
+    assert hibernation_blocker(true, .Some(true)).is_empty()
+    assert hibernation_reply(r#"{"result":{"Err":"Windows refused to hibernate."}}"#)? == "Windows refused to hibernate."
+    assert hibernation_reply(r#"{"result":{"Ok":{"answer":"done"}}}"#)?.contains("without hibernating")
+}
+
+pub fn Vm.hibernate_guest(mut vm: Vm, mut link: GuestLink) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let blocker = hibernation_blocker(link.ready && !link.agent, link.identity.hibernation)
+    if !blocker.is_empty() { return blocker }
+    if (vm.command("query-status") ?? "") != "running" { return "Resume the guest before hibernating it." }
+    if vm.ports.hibernating { return "The guest's earlier hibernation request is still unconfirmed." }
+    if !link.ask(r#"{"ask":"hibernate"}"#, "", .Hibernate) { return "Could not ask EmuPilot Tools to hibernate." }
+    vm.ports.hibernating = true
+    let deadline = link.call.deadline
+    let disconnected: u64 = 0
+    let issue = "Hibernation could not be confirmed. The guest may still be hibernating."
+    while std.sys.Clock.now() < deadline {
+        let _ = vm.poll_events() ?? false
+        if vm.exited() ?? false {
+            issue = if vm.ports.hibernated { "" } else { "The virtual machine stopped without confirming hibernation." }
+            break
+        }
+        if disconnected == 0 && (try link.poll_clipboard(.Discard)).is_err() {
+            disconnected = std.sys.Clock.now() + 3000000000
+        }
+        if link.call.received {
+            let reply: Option<str> = try hibernation_reply(link.call.answer)
+            if reply is .Some(reason) {
+                vm.ports.resolve_hibernation(true)
+                issue = move reason
+            }
+            break
+        }
+        if disconnected != 0 && std.sys.Clock.now() >= disconnected {
+            issue = "The connection to EmuPilot Tools was lost. The guest may still be hibernating."
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    link.call = GuestCall {}
+    move issue
+}
+
 // The caller owns the stopped VM until close. Once RAM is published, no
 // command may resume this process and invalidate the saved disk state.
 pub fn Vm.suspend(mut vm: Vm) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if (snap_read(vm.path) ?? "") != vm.config { return "The machine file changed. Reopen it before suspending." }
-    let status = vm.request("query-migrate", "{}", true) ?? { return "Could not check suspend support." }
-    let blockers = snap_items(status, "blocked-reasons") ?? { return "Could not read suspend blockers." }
-    if !blockers.is_empty() { return "Cannot suspend this machine. ${blockers[0]}" }
+    let blocker = vm.suspend_blocker() ?? { return "Could not check suspend support." }
+    if !blocker.is_empty() { return explain_suspend_blocker(blocker) }
+    let input = vm.set_game_mouse(false)
+    if !input.is_empty() { return input }
     let state = vm.command("query-status") ?? { return "Could not check machine power." }
     let file = "${snap_stem(vm.path)}.vmss"
     let target = "${parent_dir(vm.path)}/$file"
     let saved = "{\"file\":${std.json.encode(file)},\"shared\":false}"
+    saved = snap_set(saved, "accelerator", std.json.encode(vm.accelerator)) ?? { return "Could not record the saved CPU." }
     let next = snap_set(vm.config, "saved_state", saved) ?? { return "Could not prepare the saved state." }
     let fd = std.sys.Fs.open(target, .CreateNew) ?? { return "Could not create $file. Check for an existing file or folder permissions." }
     std.sys.Fs.close_quiet(move fd)

@@ -36,13 +36,13 @@ fn apply_networks(mut s: State, folder: str) needs { std.sys.Fs } {
     s.apply_networks = false
     let result = emupilot.network_settings(s.network_fields)
     match move result {
-        .Err(error) => s.status = move error,
+        .Err(error) => report_error(mut s, error),
         .Ok(networks) => {
             let previous = s.networks.clone()
             s.networks = move networks
             if folder.is_empty() || !save(s, folder) {
                 s.networks = move previous
-                s.status = "Could not save network settings."
+                report_error(mut s, "Could not save network settings.")
             } else { s.status = "Network settings saved." }
         },
     }

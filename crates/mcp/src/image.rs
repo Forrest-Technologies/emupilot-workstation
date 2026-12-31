@@ -1,7 +1,9 @@
 //! Pictures of guest screens, small enough for models to see them as they are.
 
-use anyhow::{Context, Result};
+use crate::protocol::Permit;
+use anyhow::{Context, Result, ensure};
 use emupilot_core::display::{Area, CursorShape, Display};
+use std::sync::{Arc, LazyLock, atomic::AtomicUsize};
 
 /// Models scale larger pictures down by themselves, and then the coordinates they answer with are off.
 const LONGEST_EDGE: usize = 1568;
@@ -35,22 +37,63 @@ pub fn fit(width: usize, height: usize) -> (usize, usize) {
     scaled(fitting)
 }
 
-/// What an area of the screen shows right now, with the pointer drawn where the guest would show it.
-pub fn capture(display: &Display, area: Option<Area>, pointer: Option<(usize, usize)>) -> Picture {
-    let (area, pixels) = display.with_frame(|frame| {
+// Charge copies while the display is locked, before reading pixels. A resize
+// cannot turn a small reservation into a larger allocation. Two 8K frames
+// fit so a waiter can compare the last generation to the current one.
+const MAX_PIXELS: usize = 32 << 20;
+static COPIES: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Arc::default);
+
+pub struct Snapshot {
+    pub picture: Picture,
+    pub(crate) _bytes: Permit,
+}
+
+impl Snapshot {
+    /// Reserve both the source buffer and converted pixels before decoding.
+    pub fn load(width: usize, height: usize, read: impl FnOnce() -> Result<Vec<u32>>) -> Result<Self> {
+        ensure!((1..=16384).contains(&width) && (1..=16384).contains(&height), "Invalid picture dimensions.");
+        let count = width * height;
+        let bytes = reserve_pixels(&COPIES, count)?;
+        let _source = reserve_pixels(&COPIES, count)?;
+        let pixels = read()?;
+        ensure!(pixels.len() == count, "Unexpected picture dimensions.");
+        Ok(Self { picture: Picture { width, height, pixels }, _bytes: bytes })
+    }
+}
+
+fn reserve_pixels(used: &Arc<AtomicUsize>, pixels: usize) -> Result<Permit> {
+    ensure!(pixels <= MAX_PIXELS, "The screen is too large. Reduce the guest resolution.");
+    Permit::many(used, pixels * 4, 256 << 20).context("Screen capture is busy. Try again shortly.")
+}
+
+pub(crate) fn snapshot(display: &Display, area: Option<Area>) -> Result<Snapshot> {
+    display.with_frame(|frame| {
         let all = Area { x: 0, y: 0, w: frame.width, h: frame.height };
-        let area = area.filter(|a| frame.contains(a)).unwrap_or(all);
-        (area, frame.read(&area))
-    });
-    let mut picture = Picture { width: area.w, height: area.h, pixels };
+        let area = area.unwrap_or(all);
+        ensure!(frame.contains(&area), "The display changed size. Request a new screenshot.");
+        let bytes = reserve_pixels(&COPIES, area.w.saturating_mul(area.h))?;
+        let picture = Picture { width: area.w, height: area.h, pixels: frame.read(&area) };
+        Ok(Snapshot { picture, _bytes: bytes })
+    })
+}
+
+/// A busy screen can be checked on the next desktop readiness tick.
+pub fn has_content(display: &Display) -> bool {
+    capture(display, None, None).is_ok_and(|shot| !shot.picture.is_blank())
+}
+
+/// What an area of the screen shows right now, with the pointer drawn where the guest would show it.
+pub(crate) fn capture(display: &Display, area: Option<Area>, pointer: Option<(usize, usize)>) -> Result<Snapshot> {
+    let mut shot = snapshot(display, area)?;
+    let (left, top) = area.map_or((0, 0), |r| (r.x, r.y));
     let spot = match display.cursor_spot() {
         Some(spot) => spot,
         None => pointer.map(|(x, y)| (x as i32, y as i32)),
     };
     if let (Some((x, y)), Some(shape)) = (spot, display.cursor()) {
-        draw(&mut picture, &shape, x - area.x as i32, y - area.y as i32);
+        draw(&mut shot.picture, &shape, x - left as i32, y - top as i32);
     }
-    picture
+    Ok(shot)
 }
 
 fn draw(picture: &mut Picture, shape: &CursorShape, x: i32, y: i32) {
@@ -119,21 +162,25 @@ impl Picture {
         Picture { width: self.width * times, height: self.height * times, pixels }
     }
 
-    pub fn from_png(bytes: &[u8]) -> Result<Picture> {
+    pub fn from_png(bytes: &[u8]) -> Result<Snapshot> {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info()?;
+        let (w, h) = reader.info().size();
+        ensure!(u64::from(w) * u64::from(h) <= MAX_PIXELS as u64, "the picture is too large");
         let size = reader.output_buffer_size().filter(|s| *s <= 256 << 20).context("the picture is too large")?;
-        let mut bytes = vec![0; size];
-        let info = reader.next_frame(&mut bytes)?;
-        let channels = info.color_type.samples();
-        // Shades of grey have one channel, or two with transparency.
-        let pixel = |c: &[u8]| {
-            let (r, g, b) = if channels < 3 { (c[0], c[0], c[0]) } else { (c[0], c[1], c[2]) };
-            u32::from_be_bytes([0, r, g, b])
-        };
-        let pixels = bytes[..info.buffer_size()].chunks_exact(channels).map(pixel).collect();
-        Ok(Picture { width: info.width as usize, height: info.height as usize, pixels })
+        Snapshot::load(w as usize, h as usize, || {
+            let mut bytes = vec![0; size];
+            let info = reader.next_frame(&mut bytes)?;
+            let channels = info.color_type.samples();
+            // Shades of grey have one channel, or two with transparency.
+            let pixel = |c: &[u8]| {
+                let (r, g, b) = if channels < 3 { (c[0], c[0], c[0]) } else { (c[0], c[1], c[2]) };
+                u32::from_be_bytes([0, r, g, b])
+            };
+            let pixels = bytes[..info.buffer_size()].chunks_exact(channels).map(pixel).collect();
+            Ok(pixels)
+        })
     }
 
     pub fn png(&self) -> Result<Vec<u8>> {
@@ -168,6 +215,26 @@ fn shares(old: usize, new: usize) -> Vec<Vec<(usize, f32)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_copies_share_capacity_across_clients_and_release_it() {
+        let used = Arc::default();
+        let copies: Vec<_> = (0..6).map(|_| reserve_pixels(&used, 3840 * 2160).unwrap()).collect();
+        assert!(reserve_pixels(&used, MAX_PIXELS).is_err());
+        assert!(reserve_pixels(&used, MAX_PIXELS + 1).is_err());
+        drop(copies);
+        let first = reserve_pixels(&used, MAX_PIXELS).unwrap();
+        let second = reserve_pixels(&used, MAX_PIXELS).unwrap();
+        assert!(reserve_pixels(&used, 1).is_err());
+        drop((first, second));
+        assert_eq!(used.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn extreme_aspect_ratios_are_refused_before_allocating() {
+        assert!(Snapshot::load(1, MAX_PIXELS, || panic!("must not decode")).is_err());
+        assert!(Snapshot::load(MAX_PIXELS, 1, || panic!("must not decode")).is_err());
+    }
 
     #[test]
     fn pictures_fit_what_models_see() {
@@ -214,7 +281,8 @@ mod tests {
         assert_eq!((info.width, info.height), (6, 3));
         assert_eq!(bytes[..3], [0x12, 0x34, 0x56]);
         assert_eq!(bytes[bytes.len() - 3..], [0xFF, 0, 0]);
-        let again = Picture::from_png(&picture.png().unwrap()).unwrap();
+        let shot = Picture::from_png(&picture.png().unwrap()).unwrap();
+        let again = shot.picture;
         assert_eq!((again.width, again.height, again.pixels), (6, 3, picture.pixels));
     }
 }

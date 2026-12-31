@@ -1252,6 +1252,99 @@ fn mirrors() -> Vec<HWND> {
     found
 }
 
+#[test]
+#[ignore = "opens windows and boots a disposable firmware-only guest"]
+fn ui_suspend_and_resume() {
+    use emupilot_core::model::AccelChoice;
+    use emupilot_core::vm::Power;
+    let f = Fixture::start("suspend-resume");
+    let vm = f.add_vm("other-arm64", "Save guest");
+    vm.edit(true, |c| {
+        c.drives[0].media = Media::None;
+        c.accel = AccelChoice::Emulated;
+        c.memory_mib = 512;
+        c.cpu.cores = 1;
+        c.sound = false;
+    })
+    .unwrap();
+    f.app.run(Cmd::PowerOn, Some(vm.clone()));
+    f.wait("boot guest", 45, &|| vm.power() == Power::Running && vm.status().activity.is_none());
+    let menu = crate::menus::power(&f.app, Some(&vm));
+    assert!(
+        menu.iter().any(|entry| matches!(entry, crate::menus::Entry::Item { cmd: Cmd::Suspend, enabled: true, .. }))
+    );
+    f.app.run(Cmd::Suspend, Some(vm.clone()));
+    f.wait("save guest", 90, &|| vm.power() == Power::Suspended && vm.status().activity.is_none());
+    let saved = vm.status().config.saved_state.unwrap();
+    assert_eq!(saved.accelerator.as_deref(), Some("tcg"));
+    let image = vm.folder().join(saved.file);
+    assert!(image.is_file());
+    f.app.run(Cmd::PowerOn, Some(vm.clone()));
+    f.wait("resume guest", 90, &|| vm.power() == Power::Running && vm.status().activity.is_none());
+    assert!(vm.status().config.saved_state.is_none());
+    assert!(!image.exists());
+    vm.power_off().unwrap();
+}
+
+#[test]
+#[ignore = "opens a dialog and boots a disposable VM"]
+fn ui_blocked_suspend_offers_pause_and_cancel() {
+    use emupilot_core::vm::Power;
+    let native = Arch::HOST == Arch::Aarch64 && emupilot_core::host::Host::probe().whpx;
+    let f = Fixture::start("blocked-suspend");
+    let vm = f.add_vm("alpine-arm64", "Suspend test");
+    vm.edit(true, |c| {
+        c.drives[0].media = Media::None;
+        c.cpu.cores = 1;
+        c.memory_mib = 512;
+        c.sound = false;
+        if !native {
+            c.accel = emupilot_core::model::AccelChoice::Emulated;
+        }
+    })
+    .unwrap();
+    vm.power_on(false).unwrap();
+    let toolbar_menu = crate::menus::power(&f.app, Some(&vm));
+    if native {
+        assert!(vm.status().state_blocker.as_deref().is_some_and(|reason| reason.contains("WHPX")));
+        assert!(toolbar_menu.iter().any(|entry| matches!(entry, crate::menus::Entry::Item {
+            cmd: Cmd::Suspend, enabled: true, text, ..
+        } if text.contains("Suspend Guest..."))));
+    } else {
+        eprintln!("Testing dialog choices with a simulated WHPX reason and a real emulated guest.");
+    }
+    assert!(toolbar_menu.iter().any(|entry| matches!(entry, crate::menus::Entry::Item {
+        cmd: Cmd::RestartGuest, enabled: false, text, ..
+    } if text.contains("install") || text.contains("Install"))));
+    for (button, expect) in [(101, Power::Running), (100, Power::Paused)] {
+        let shown = vm.clone();
+        f.with(
+            move |driver| {
+                let window = driver.dialog(crate::APP_NAME);
+                assert_eq!(driver.text(window, 9), "Suspend Guest is unavailable");
+                let text = driver.text(window, 10);
+                for phrase in
+                    ["QEMU cannot save the memory", "RAM", "Shut Down Guest", "Software emulation", "power it on again"]
+                {
+                    assert!(text.contains(phrase), "{text}");
+                }
+                assert_eq!(driver.text(window, 100), "Pause Guest");
+                assert_eq!(driver.text(window, 101), "Cancel");
+                driver.click(window, button);
+            },
+            move |app| {
+                if native {
+                    app.run(Cmd::Suspend, Some(shown));
+                } else {
+                    app.blocked_suspend(&shown, "WHPX");
+                }
+            },
+        );
+        f.wait("blocked suspend choice", 10, &|| vm.power() == expect);
+    }
+    vm.power_off().unwrap();
+}
+
 /// A Linux guest plays the part of EmuPilot Tools with messages prepared here, through the real port.
 #[test]
 #[ignore = "opens windows and boots a guest"]
@@ -1280,6 +1373,7 @@ fn ui_tools_and_unity() {
         hostname: "guest-pc".into(),
         unity: true,
         gpu_driver: false,
+        hibernation: None,
     };
     let window = |id: u64, title: &str, rect: (i32, i32, i32, i32), popup: bool, owner: u64| GuestWindow {
         id,

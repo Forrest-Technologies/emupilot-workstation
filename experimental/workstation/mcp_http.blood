@@ -11,8 +11,6 @@ const UNSUPPORTED_VERSION: i32 = -32022
 const INVALID_REQUEST: i32 = -32600
 const UNKNOWN_METHOD: i32 = -32601
 const PARSE_ERROR: i32 = -32700
-// Enough for a file of 64 MB in Base64.
-const LONGEST_BODY: u64 = 96 << 20
 const LONGEST_HEAD: u64 = 64 << 10
 const CURRENT: str = "2026-07-28"
 const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
@@ -137,15 +135,16 @@ priv fn http_line(input: [u8], at: u64) -> Option<(str, u64)> {
     if at >= input.len() { return .None }
     let end = at
     while end < input.len() && input[end] != 10 { end += 1 }
+    if end == input.len() || end - at >= 1024 { return .None }
     let line = std.text.trim(std.text.from_utf8_lossy(input[at..end]))
-    let next = if end < input.len() { end + 1 } else { end }
-    .Some((line.clone(), next))
+    .Some((line.clone(), end + 1))
 }
 
 // Parses a request head. Ok(None) when nothing more came, Err when it is not
 // a request.
 fn read_head(text: str) -> Result<Option<Head>, str> {
     if text.is_empty() { return .Ok(.None) }
+    if text.len() > LONGEST_HEAD { return .Err("head") }
     if !text.ends_with("\r\n\r\n") && !text.ends_with("\n\n") { return .Err("eof") }
     let lines = text.split("\n")
     let first = std.text.trim_end(lines[0])
@@ -155,10 +154,8 @@ fn read_head(text: str) -> Result<Option<Head>, str> {
     let path = words[1].split("?")[0].clone()
     let is_old = words[2] == "HTTP/1.0"
     let headers = Vec.new<Header>()
-    let used = lines[0].len() + 1
     for i in 1..lines.len() {
         let line = std.text.trim_end(lines[i])
-        if used + line.len() > LONGEST_HEAD { return .Err("head") }
         if line.is_empty() { return .Ok(.Some(Head { method, path, is_old, headers })) }
         let at = try { std.text.find(line, ":")? } catch { std.NotFound { .. } => { return .Err("header") } }
         let name = std.text.lower(std.text.trim(line[0..at]))
@@ -182,10 +179,10 @@ priv fn copy_bytes(s: [u8]) -> Vec<u8> {
 }
 
 // Reads the body, which only somebody who may come in gets to send.
-fn read_body(head: Head, input: [u8]) -> Option<Vec<u8>> {
+fn read_body(head: Head, input: [u8], used: u64 = 0) -> Option<Vec<u8>> {
     if !head_says(head, "transfer-encoding", "chunked") {
         let length = std.text.parse_u64(std.text.trim(head_get(head, "content-length") ?? "0")) ?? { return .None }
-        if length > LONGEST_BODY { return .None }
+        if !transport_fits(length, used) { return .None }
         if input.len() < length { return .None }
         return .Some(copy_bytes(input[0..length]))
     }
@@ -204,7 +201,7 @@ fn read_body(head: Head, input: [u8]) -> Option<Vec<u8>> {
             }
             return .Some(move body)
         }
-        if size > LONGEST_BODY - body.len() { return .None }
+        if size > TRANSPORT_LONGEST_LINE - body.len() || !transport_fits(body.len() + size, used) { return .None }
         if at + size > input.len() { return .None }
         for i in at..at + size { body.push(input[i]) }
         at += size
@@ -318,6 +315,13 @@ test "Requests are read as they come" {
     assert head_get(read, "content-length") == .Some("5")
     assert read_body(read, "hello, more") == .Some(std.bytes.of_str("hello"))
     assert read_body(read, "hell").is_none()
+    assert read_body(read, "hello", TRANSPORT_LARGE_BYTES).is_some()
+    let .Ok(.Some(large)) = read_head("POST /mcp HTTP/1.1\r\nContent-Length: 65537\r\n\r\n") else { assert false; return }
+    let text = ""
+    for _ in 0..8192 { text.push("abcdefgh") }
+    text.push("!")
+    assert read_body(large, text, TRANSPORT_LARGE_BYTES).is_none()
+    assert read_body(large, text).is_some()
     let .Ok(none) = read_head("") else { assert false; return }
     assert none.is_none()
     for wrong in ["nonsense\r\n\r\n", "GET / HTTP/1.1\r\nno header\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\r\n"] {
@@ -330,7 +334,7 @@ test "Requests are read as they come" {
 
     let .Ok(.Some(chunked)) = read_head("POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") else { assert false; return }
     assert read_body(chunked, "5\r\nhello\r\n3;x=y\r\n, m\r\n0\r\n\r\n") == .Some(std.bytes.of_str("hello, m"))
-    for wrong in ["5\r\nhel", "x\r\n", "fffffffff\r\n", "2\r\nhello\r\n0\r\n\r\n"] {
+    for wrong in ["5\r\nhel", "x\r\n", "fffffffff\r\n", "0\r\n", "0\r\ntrailer", "2\r\nhello\r\n0\r\n\r\n"] {
         assert read_body(chunked, wrong).is_none()
     }
 }

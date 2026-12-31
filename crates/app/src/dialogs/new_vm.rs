@@ -165,7 +165,7 @@ pub fn show(app: &App) {
         edition: 0,
         product_key: String::new(),
         folder_chosen: false,
-        vm: NewVm::recommended(guest, "", parent.clone(), app.env.host.cpus),
+        vm: NewVm::for_host(guest, "", parent.clone(), &app.env.host),
         parent,
         power_on: true,
         history: Vec::new(),
@@ -284,7 +284,7 @@ fn form() -> Form {
         .label("The guest shares the connection of this computer.", X + 12, 58, W - 12, 9)
         .radio(NET_BRIDGED, "Use b&ridged networking through:", false, X, 74, 130)
         .combo(NET_TAP, X + 136, 72, 156)
-        .label("The guest gets its own address on your network. This needs a TAP adapter.", X + 12, 86, W - 12, 9)
+        .label("Bridge a TAP adapter with your network adapter in Network Connections.", X + 12, 86, W - 12, 9)
         .radio(NET_HOST, "Use &host-only networking", false, X, 102, W)
         .label("The guest can only reach this computer and other host-only guests.", X + 12, 114, W - 12, 9)
         .radio(NET_NONE, "D&o not use a network connection", false, X, 130, W)
@@ -346,7 +346,7 @@ impl Wizard<'_> {
     /// Another guest brings its own recommendations, but keeps the name and place.
     fn choose_guest(&mut self, guest: &'static Guest) {
         if self.vm.guest.id != guest.id {
-            let old = NewVm::recommended(guest, &self.vm.name, self.vm.folder.clone(), self.app.env.host.cpus);
+            let old = NewVm::for_host(guest, &self.vm.name, self.vm.folder.clone(), &self.app.env.host);
             let named_by_us = Self::is_suggestion(&self.vm.name, self.vm.guest);
             self.vm = old;
             if named_by_us {

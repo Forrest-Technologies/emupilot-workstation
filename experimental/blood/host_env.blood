@@ -29,7 +29,8 @@ pub fn host_memory_mib() -> u64 needs { std.sys.Process, std.sys.Fs } {
             if !line.starts_with("MemTotal:") { continue }
             let words = line.trim().split(" ")
             let kb = std.text.parse_u64(words[words.len() - 2]) ?? 0
-            return kb >> 10
+            let (limit, _) = cgroup_memory()
+            return std.num.min(kb >> 10, limit)
         }
         0
     } else {
@@ -37,33 +38,62 @@ pub fn host_memory_mib() -> u64 needs { std.sys.Process, std.sys.Fs } {
     }
 }
 
-// Largest guest that still leaves the system room to work. Android ends whoever
-// takes too much; the desktop keeps 4 GiB back.
+// Leave one eighth of physical memory free even when other applications
+// consume part of the host reserve. Tiny desktops keep half in total.
+fn memory_headroom(total: u64, free: u64) -> u64 {
+    free.saturating_sub(total / 8)
+}
+
 pub fn max_guest_memory_mib(memory_mib: u64) -> u64 {
-    let rest = memory_mib.saturating_sub(4096)
+    let rest = memory_mib.saturating_sub(std.num.max(4096, memory_mib / 8))
     std.num.max(rest, memory_mib / 2)
+}
+
+fn processor_budget(logical: u64) -> u64 {
+    let shared = std.num.max(1, logical.saturating_sub(logical.saturating_add(7) / 8))
+    shared.saturating_add(shared.saturating_add(1) / 2)
+}
+
+// QEMU, video RAM, four display buffers and each packed disk's cache and NBD transfer.
+fn overhead_mib(cpus: u64, devices: u64, packed: u64, pixels: u64, cache: u64) -> u64 {
+    let buffers = std.num.max(16, pixels.saturating_add(65535) / 65536)
+    (128 + 64 + buffers + cache).saturating_add(cpus.saturating_mul(8))
+        .saturating_add(devices.saturating_mul(4)).saturating_add(packed.saturating_mul(96))
 }
 
 // Memory for a new machine with this guest, in MiB. A phone leaves room for the
 // other apps that want to stay as well.
-pub fn suits(guest_memory_mib: u64, min_memory_mib: u64, max_guest: u64, phone: bool) -> u64 {
+pub fn suits(guest_memory_mib: u64, min_memory_mib: u64, max_guest: u64, phone: bool, cores: u64 = 4) -> u64 {
     let usual = if phone { max_guest / 2 } else { max_guest }
-    std.num.min(guest_memory_mib, std.num.min(std.num.max(usual, min_memory_mib), max_guest))
+    let fixed = overhead_mib(std.num.min(cores, 0xffffffff), 3, 1, 1280 * 800, 0)
+    let remaining = max_guest.saturating_sub(fixed)
+    let limit = remaining / 64 * 64
+    while limit > 0 && limit > remaining.saturating_sub(translation_cache_mib(limit)) { limit -= 64 }
+    std.num.min(guest_memory_mib, std.num.min(std.num.max(usual, min_memory_mib), limit))
 }
 
-// Faithful to resolve_accel on Unix: anything but an explicit hardware request
-// keeps the saved TCG state, and hardware needs the matching guest and host.
+// Saved-state constraints are applied by preview_accel before launch.
 pub fn resolve_accel(choice: AccelChoice, guest_arm: bool, host: HostAccel) -> Result<Accel, str> {
-    if choice != .Hardware { return .Ok(Accel.Tcg) }
+    if choice == .Emulated { return .Ok(Accel.Tcg) }
     if guest_arm && (host == .ArmHvf || host == .ArmKvm) {
         return .Ok(if host == .ArmHvf { Accel.Hvf } else { Accel.Kvm })
     }
     if !guest_arm && host == .X64Kvm { return .Ok(Accel.Kvm) }
+    if !guest_arm && host == .X64Hvf { return .Ok(Accel.Hvf) }
+    if choice == .Auto { return .Ok(Accel.Tcg) }
     .Err("Hardware virtualization requires a matching guest architecture.")
 }
 
+test "aggregate CPU sharing and live memory headroom scale with the host" {
+    assert processor_budget(1) == 2 && processor_budget(2) == 2
+    assert processor_budget(4) == 5 && processor_budget(8) == 11 && processor_budget(16) == 21
+    assert memory_headroom(2048, 768) == 512
+    assert memory_headroom(32768, 4095) == 0
+    assert memory_headroom(32768, 8192) == 4096
+}
+
 test "a desktop keeps memory back for itself" {
-    assert max_guest_memory_mib(49152) == 45056
+    assert max_guest_memory_mib(49152) == 43008
     assert max_guest_memory_mib(4096) == 2048
     assert max_guest_memory_mib(8192) == 4096
 }
@@ -71,7 +101,8 @@ test "a desktop keeps memory back for itself" {
 test "a guest never gets more than the host can spare" {
     // A modest guest that fits, and one that would not.
     assert suits(2048, 512, 45056, false) == 2048
-    assert suits(65536, 512, 45056, false) == 45056
+    assert suits(65536, 512, 45056, false) == 44160
+    assert suits(4096, 2048, 4096, false) == 3328
     // A phone leaves half of what remains for its other apps, but a guest's own
     // minimum still raises a small allowance.
     assert suits(65536, 512, 45056, true) == 22528
@@ -80,7 +111,7 @@ test "a guest never gets more than the host can spare" {
 
 test "saved machines keep their CPU and foreign guests require emulation" {
     for host in [HostAccel.Software, HostAccel.ArmHvf, HostAccel.ArmKvm, HostAccel.X64Kvm] {
-        assert resolve_accel(.Auto, true, host) == .Ok(Accel.Tcg)
+        assert resolve_accel(.Auto, true, host) == .Ok(match resolve_accel(.Hardware, true, host) { .Ok(a) => a, .Err(_) => Accel.Tcg })
         assert resolve_accel(.Emulated, false, host) == .Ok(Accel.Tcg)
     }
     assert resolve_accel(.Hardware, true, HostAccel.X64Kvm).is_err()

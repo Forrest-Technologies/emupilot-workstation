@@ -122,6 +122,7 @@ impl Sink {
 
     /// Makes everything that arrived the current contents of the disk.
     pub fn finish(&self) -> Result<()> {
+        anyhow::ensure!(!self.cancelled.load(Ordering::Relaxed), "cancelled");
         let mut state = self.state.lock().unwrap();
         for (block, data) in std::mem::take(&mut state.open) {
             self.put(block, data)?;
@@ -132,6 +133,7 @@ impl Sink {
             }
             self.put(block, self.initial(block)?)?;
         }
+        anyhow::ensure!(!self.cancelled.load(Ordering::Relaxed), "cancelled");
         self.writer.lock().unwrap().take().context("the disk is already complete")?.commit()
     }
 }

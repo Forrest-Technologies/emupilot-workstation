@@ -2,11 +2,14 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use anyhow::{Context, ensure};
+
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::*;
 use windows::Win32::Security::*;
+use windows::Win32::System::Power::{IsPwrHibernateAllowed, SetSuspendState};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Services::*;
 use windows::Win32::System::Shutdown::*;
@@ -135,6 +138,19 @@ pub fn shut_down(reboot: bool) -> Result<()> {
     enable_privilege(SE_SHUTDOWN_NAME)?;
     let reason = SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED;
     unsafe { InitiateSystemShutdownExW(None, None, 0, false, reboot, reason) }
+}
+
+pub fn can_hibernate() -> bool {
+    unsafe { IsPwrHibernateAllowed() != 0 }
+}
+
+pub fn hibernate() -> anyhow::Result<()> {
+    ensure!(can_hibernate(), "Windows cannot hibernate. Check hibernation in the guest's Power Options.");
+    enable_privilege(SE_SHUTDOWN_NAME).context("EmuPilot Tools could not obtain the guest shutdown privilege")?;
+    if unsafe { SetSuspendState(1, 0, 0) } == 0 {
+        return Err(Error::from_thread()).context("Windows refused to hibernate. Check the guest's Power Options");
+    }
+    Ok(())
 }
 
 /// Starts the part of Windows that connects to the shared folders, without its usual limits: 50 MB for a file

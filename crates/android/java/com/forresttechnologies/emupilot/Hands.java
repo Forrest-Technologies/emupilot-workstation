@@ -43,14 +43,12 @@ public class Hands extends AccessibilityService {
     public void onInterrupt() {}
 
     /** What is on the screen. Android has this since version 11, and only for a few pictures a second. */
-    public Bitmap picture() throws Exception {
-        CompletableFuture<Bitmap> picture = new CompletableFuture<>();
+    public int[] picture(int width, int height) throws Exception {
+        CompletableFuture<ScreenshotResult> picture = new CompletableFuture<>();
         takeScreenshot(Display.DEFAULT_DISPLAY, Runnable::run, new TakeScreenshotCallback() {
             @Override
             public void onSuccess(ScreenshotResult result) {
-                Bitmap shared = Bitmap.wrapHardwareBuffer(result.getHardwareBuffer(), result.getColorSpace());
-                picture.complete(shared.copy(Bitmap.Config.ARGB_8888, false));
-                result.getHardwareBuffer().close();
+                if (!picture.complete(result)) result.getHardwareBuffer().close();
             }
 
             @Override
@@ -58,7 +56,34 @@ public class Hands extends AccessibilityService {
                 picture.completeExceptionally(new IllegalStateException("Android gave no picture (" + error + ")."));
             }
         });
-        return picture.get(10, TimeUnit.SECONDS);
+        ScreenshotResult result;
+        try {
+            result = picture.get(10, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            // Close a result racing the timeout. Later deliveries close in onSuccess.
+            if (!picture.cancel(false)) picture.thenAccept(late -> late.getHardwareBuffer().close());
+            throw e;
+        }
+        try (android.hardware.HardwareBuffer buffer = result.getHardwareBuffer()) {
+            if (buffer.getWidth() != width || buffer.getHeight() != height)
+                throw new IllegalStateException("Screen size changed during capture.");
+            Bitmap shared = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
+            if (shared == null) throw new IllegalStateException("Unsupported screen format.");
+            Bitmap copy;
+            try {
+                copy = shared.copy(Bitmap.Config.ARGB_8888, false);
+            } finally {
+                shared.recycle();
+            }
+            if (copy == null) throw new IllegalStateException("Could not copy screen.");
+            try {
+                int[] pixels = new int[width * height];
+                copy.getPixels(pixels, 0, width, 0, 0, width, height);
+                return pixels;
+            } finally {
+                copy.recycle();
+            }
+        }
     }
 
     /** Everything on the screen, one thing on each line, by the names that 'uiautomator dump' has for all of it. */

@@ -55,7 +55,7 @@ struct State {
 pub struct Agents {
     env: Arc<Env>,
     me: Weak<Agents>,
-    server: Mutex<Option<Arc<Server>>>,
+    server: Mutex<Weak<Server>>,
     vms: Mutex<Vec<Arc<Vm>>>,
     state: Mutex<State>,
     answered: Condvar,
@@ -88,21 +88,22 @@ impl Agents {
     }
 
     /// Waits for agents from now on.
-    pub fn listen(self: &Arc<Self>, socket: PathBuf) {
+    pub fn listen(self: &Arc<Self>, socket: PathBuf, load: impl FnOnce()) {
+        // Queue early connections in the socket backlog, but do not serve a
+        // partial library while existing guests are being reattached.
+        let _ = std::fs::create_dir_all(socket.parent().unwrap_or(Path::new(".")));
+        let listener = Listener::bind(&socket);
+        load();
+        let Ok(listener) = listener else { return };
         let server = Server::new(self.clone());
-        *self.server.lock().unwrap() = Some(server.clone());
+        *self.server.lock().unwrap() = Arc::downgrade(&server);
         std::thread::spawn(move || {
-            let _ = std::fs::create_dir_all(socket.parent().unwrap_or(Path::new(".")));
-            // Nothing else depends on this, so agents are the only ones who notice when it does not work.
-            let Ok(listener) = Listener::bind(&socket) else { return };
             loop {
                 let Ok(stream) = listener.wait() else {
                     std::thread::sleep(Duration::from_secs(1));
                     continue;
                 };
-                let server = server.clone();
-                std::thread::spawn(move || {
-                    transport::serve(&server, stream.clone(), stream.clone());
+                transport::spawn(&server, stream.clone(), stream.clone(), move || {
                     stream.shutdown();
                 });
             }
@@ -116,7 +117,7 @@ impl Agents {
 
     /// Whether an agent waits for something, or may soon want more.
     pub fn is_working(&self) -> bool {
-        self.server.lock().unwrap().as_ref().is_some_and(|s| s.is_working())
+        self.server.lock().unwrap().upgrade().is_some_and(|s| s.is_working())
     }
 
     /// When an agent last did something.
@@ -418,8 +419,21 @@ pub fn serve_standard_streams(data_dir: &Path) -> io::Result<()> {
         let stream = match Stream::connect(&socket) {
             Ok(stream) => stream,
             Err(_) => {
-                launch::in_background()?;
-                wait_for(&socket)?
+                // Only one cold relay starts the owner. Others can connect as
+                // soon as it listens, even before the first relay releases the lock.
+                std::fs::create_dir_all(data_dir)?;
+                let gate = std::fs::File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(data_dir.join("mcp-start.lock"))?;
+                wait_for(&socket, &gate, || {
+                    use std::os::windows::io::AsRawHandle;
+                    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+                    use windows::Win32::System::Threading::WaitForSingleObject;
+                    let child = launch::in_background()?;
+                    Ok(move || unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 0) == WAIT_OBJECT_0 })
+                })?
             }
         };
         Ok(Connection { from: Box::new(stream.clone()), to: Box::new(stream) })
@@ -427,13 +441,43 @@ pub fn serve_standard_streams(data_dir: &Path) -> io::Result<()> {
     relay(connect, io::stdin().lock(), io::stdout())
 }
 
-fn wait_for(socket: &Path) -> io::Result<Stream> {
+fn wait_for<F: Fn() -> bool>(
+    socket: &Path,
+    gate: &std::fs::File,
+    launch_owner: impl Fn() -> io::Result<F>,
+) -> io::Result<Stream> {
     let start = Instant::now();
+    let mut owner_exited: Option<F> = None;
+    let mut handoff = None;
     loop {
         match Stream::connect(socket) {
             Ok(stream) => return Ok(stream),
             Err(e) if start.elapsed() > Duration::from_secs(30) => return Err(e),
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => {
+                if owner_exited.as_ref().is_some_and(|exited| exited()) {
+                    // The desktop may have handed off to a different owner.
+                    // Release this gate so a later client can recover a failed launch.
+                    gate.unlock()?;
+                    owner_exited = None;
+                    handoff = Some(Instant::now());
+                }
+                if handoff.is_some_and(|at| at.elapsed() >= Duration::from_secs(3)) {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Workstation exited during startup"));
+                }
+                if handoff.is_none() && owner_exited.is_none() {
+                    match gate.try_lock() {
+                        Ok(()) => {
+                            if let Ok(stream) = Stream::connect(socket) {
+                                return Ok(stream);
+                            }
+                            owner_exited = Some(launch_owner()?);
+                        }
+                        Err(std::fs::TryLockError::WouldBlock) => {}
+                        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }
@@ -441,6 +485,33 @@ fn wait_for(socket: &Path) -> io::Result<Stream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_relays_start_one_owner() {
+        use std::sync::{Barrier, OnceLock};
+        let folder = std::env::temp_dir().join(format!("ep-start-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("agent.sock");
+        let gate = folder.join("start.lock");
+        let ready = Barrier::new(6);
+        let listener = OnceLock::new();
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    let file = std::fs::File::options().write(true).create(true).truncate(false).open(&gate).unwrap();
+                    ready.wait();
+                    let _connection = wait_for(&path, &file, || {
+                        std::thread::sleep(Duration::from_millis(150));
+                        assert!(listener.set(Listener::bind(&path)?).is_ok());
+                        Ok(|| false)
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        drop(listener.into_inner().unwrap());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn long_paths_are_shown_completely() {

@@ -112,8 +112,7 @@ impl Agent {
     fn connect(server: &Arc<Server>) -> Self {
         let (theirs, output) = std::io::pipe().unwrap();
         let (input, answers) = std::io::pipe().unwrap();
-        let server = server.clone();
-        std::thread::spawn(move || transport::serve(&server, theirs, answers));
+        transport::spawn(server, theirs, answers, || {});
         Self { output, input: BufReader::new(input), last: 0, progress: Vec::new() }
     }
 
@@ -289,6 +288,7 @@ fn a_machine_from_beginning_to_end() {
     ]);
     let outcome = agent.try_tool("computer", json!({ "actions": actions }));
     assert!(outcome.failed && outcome.text.contains("Action 4 of 5 (left_click)"), "{}", outcome.text);
+    assert!(outcome.text.contains("Do not repeat completed actions"));
     assert_eq!(size_of(&outcome.pictures[0]), (400, 200));
     assert_eq!(outcome.pictures.len(), 2);
     let noticed = site.noticed.lock().unwrap().clone();
@@ -314,7 +314,12 @@ fn a_machine_from_beginning_to_end() {
     let copy = agent.data("clone_vm", json!({ "name": "Two", "snapshot": "first" }));
     assert_eq!(copy["power"], "Powered off");
     let reverted = agent.data("snapshots", json!({ "vm": "One", "action": "revert", "snapshot": "First" }));
-    assert_eq!(reverted["power"], "Powered off");
+    if list["snapshots"][0]["with_memory"] == true {
+        assert_eq!(reverted["power"], "Powered on");
+        agent.tool("set_power", json!({ "vm": "One", "action": "power_off" }));
+    } else {
+        assert_eq!(reverted["power"], "Powered off");
+    }
     assert_eq!(agent.data("get_vm", json!({ "vm": "one" }))["name"], "One");
 
     let resources = agent.ask("resources/list", json!({}));
@@ -326,6 +331,70 @@ fn a_machine_from_beginning_to_end() {
     agent.tool("delete_vm", json!({ "vm": "Two" }));
     agent.tool("delete_vm", json!({ "vm": "One" }));
     assert!(site.vms().is_empty() && !lab.dir.join("One").exists());
+}
+
+#[test]
+fn compact_disk_requires_approval_and_a_powered_off_vm() {
+    let Some(lab) = Lab::new("mcp-compact") else { return };
+    let site = Site::new(lab.env.clone());
+    let vm = lab.create("linux-arm64", |c| c.accel = AccelChoice::Emulated);
+    site.vms.lock().unwrap().push(vm.clone());
+    let server = Server::new(site.clone());
+    let mut agent = Agent::connect(&server);
+    agent.ask("initialize", json!({ "clientInfo": { "name": "Tester" } }));
+
+    let disk = vm.status().config.disks.remove(0);
+    let image = vm.folder().join(&disk.file);
+    let io = |commands: &[&str]| {
+        let mut cmd = std::process::Command::new(lab.qemu.dir.join(format!("qemu-io{}", std::env::consts::EXE_SUFFIX)));
+        cmd.args(["-f", "qcow2"]);
+        for command in commands {
+            cmd.args(["-c", command]);
+        }
+        let output = cmd.arg(&image).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    io(&["write -P 0 0 8M", "write -P 0x57 8M 64k"]);
+    let before = vm.disk_info(&disk.file).unwrap();
+    let reserved = vm.folder().join(format!("{}.compact", disk.file));
+    std::fs::write(&reserved, b"keep this file").unwrap();
+    let args = json!({ "vm": vm.id, "disk": disk.id });
+
+    site.denied.lock().unwrap().insert("Operate");
+    assert!(agent.refusal("compact_disk", args.clone()).contains("does not allow"));
+    site.denied.lock().unwrap().clear();
+    assert_eq!(vm.disk_info(&disk.file).unwrap().actual_size, before.actual_size);
+
+    vm.power_on(false).unwrap();
+    assert!(agent.refusal("compact_disk", args.clone()).contains("powered off"));
+    vm.power_off().unwrap();
+    assert!(agent.refusal("compact_disk", json!({ "disk": "missing" })).contains("no longer exists"));
+
+    let report = agent.data("compact_disk", args.clone());
+    let after = vm.disk_info(&disk.file).unwrap();
+    assert_eq!(report["disk"], disk.id);
+    assert_eq!(report["bytes_before"], before.actual_size);
+    assert_eq!(report["bytes_after"], after.actual_size);
+    assert_eq!(report["bytes_saved"], before.actual_size - after.actual_size);
+    assert!(before.actual_size > after.actual_size);
+    assert_eq!(before.virtual_size, after.virtual_size);
+    assert_eq!(std::fs::read(&reserved).unwrap(), b"keep this file");
+    io(&["read -P 0 0 8M", "read -P 0x57 8M 64k"]);
+    assert!(site.noticed.lock().unwrap().contains(&"Tester: Compacting a disk true".to_owned()));
+
+    let img = |action| {
+        let output = std::process::Command::new(lab.qemu.img())
+            .args(["snapshot", action, "internal"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    img("-c");
+    assert!(agent.refusal("compact_disk", args.clone()).contains("internal snapshots"));
+    img("-d");
+    vm.take_snapshot("Before compaction", "", false).unwrap();
+    assert!(agent.refusal("compact_disk", args).contains("no snapshots"));
 }
 
 #[test]
@@ -346,14 +415,31 @@ fn hardware_from_the_outside() {
     agent.tool("set_power", json!({ "vm": arm, "action": "start" }));
     agent.tool("wait_for", json!({ "vm": arm, "event": "screen_change", "timeout_seconds": 60 }));
 
+    // A screen update can happen while UEFI is still executing from flash.
+    let ready = |agent: &mut Agent, vm: &str| {
+        let variables = json!({ "vm": vm, "action": "variables", "name": "Boot" });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let result = agent.try_tool("firmware", variables.clone());
+            if !result.failed && result.text.contains("BootOrder") {
+                break;
+            }
+            // During boot both ARM and PC flash chips briefly reject reads.
+            assert!(Instant::now() < deadline, "BootOrder unavailable on {vm}: {}", result.text);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    ready(&mut agent, arm);
+
     let map = agent.tool("memory", json!({ "vm": arm, "action": "map" })).text;
     assert!(map.contains("ram mach-virt.ram") && map.contains("flash"), "{map}");
-    let write = json!({ "vm": arm, "action": "write", "address": "0x5f000000", "text": "needle in RAM" });
+    // Leave both ends of RAM to UEFI, as in lab::free_place.
+    let write = json!({ "vm": arm, "action": "write", "address": "0x4c000000", "text": "needle in RAM" });
     agent.tool("memory", write);
-    let read = agent.tool("memory", json!({ "vm": arm, "action": "read", "address": "0x5f000000", "length": 32 }));
+    let read = agent.tool("memory", json!({ "vm": arm, "action": "read", "address": "0x4c000000", "length": 32 }));
     assert!(read.text.contains("|needle in RAM"), "{}", read.text);
     let search = json!({ "vm": arm, "action": "search", "bytes": "6e 65 65 64 6c 65 20 69 6e 20 52 41 4d" });
-    assert!(agent.tool("memory", search).text.contains("0x5f000000"));
+    assert!(agent.tool("memory", search).text.contains("0x4c000000"));
     // PL011: the identification registers of the serial port.
     let device = json!({ "vm": arm, "action": "read", "address": 0x0900_0fe0, "length": 4, "as": "words" });
     assert_eq!(agent.tool("memory", device).text, "9000fe0: 0x00000011\n");
@@ -386,13 +472,6 @@ fn hardware_from_the_outside() {
     assert!(recorded.contains("0xfe4") || recorded.contains("fe4"), "{recorded}");
     assert!(agent.tool("trace", json!({ "vm": arm, "action": "stop_events" })).text.contains(".log"));
 
-    // Variables of the running and of the stopped machine.
-    let variables = json!({ "vm": arm, "action": "variables", "name": "Boot" });
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !agent.tool("firmware", variables.clone()).text.contains("BootOrder") {
-        assert!(Instant::now() < deadline, "the firmware stores nothing");
-        std::thread::sleep(Duration::from_millis(500));
-    }
     let set = json!({ "vm": arm, "action": "set_variable", "name": "TestNote", "text": "hi", "wide": true });
     assert!(agent.refusal("firmware", set.clone()).contains("powered off"));
     agent.tool("set_power", json!({ "vm": arm, "action": "power_off" }));
@@ -405,6 +484,7 @@ fn hardware_from_the_outside() {
     let pc = "linux-x64";
     agent.tool("set_power", json!({ "vm": pc, "action": "start" }));
     agent.tool("wait_for", json!({ "vm": pc, "event": "screen_change", "timeout_seconds": 60 }));
+    ready(&mut agent, pc);
     let stepped = agent.tool("processor", json!({ "vm": pc, "action": "step", "count": 2 })).text;
     assert!(stepped.contains("paused"), "{stepped}");
     agent.tool("processor", json!({ "vm": pc, "action": "set_register", "register": "rax", "value": "0x1234" }));
@@ -687,4 +767,80 @@ fn a_cloud_image_becomes_a_machine() {
     assert!(who.starts_with("root\n"), "{who}");
     let off = agent.data("set_power", json!({ "action": "shut_down", "wait_seconds": 90 }));
     assert_eq!(off["power"], "Powered off", "{off}");
+}
+
+#[test]
+fn six_clients_share_one_guest_and_release_their_workers() {
+    let Some(lab) = Lab::new("mcp-six") else {
+        assert!(std::env::var_os("EMUPILOT_MEASURE_GUEST_MIB").is_none(), "QEMU required for measurement");
+        return;
+    };
+    let site = Site::new(lab.env.clone());
+    let measurement = std::env::var("EMUPILOT_MEASURE_GUEST_MIB").ok();
+    let ram = if measurement.as_deref() == Some("8192") { 8192 } else { 512 };
+    let measure = |stage: &str| {
+        if cfg!(windows) && measurement.is_some() {
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/host-processes.ps1");
+            let status = std::process::Command::new("pwsh")
+                .args(["-NoProfile", "-File"])
+                .arg(script)
+                .args([
+                    "-GuestTestPid",
+                    &std::process::id().to_string(),
+                    "-GuestMiB",
+                    &ram.to_string(),
+                    "-Stage",
+                    stage,
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "Windows memory check failed at {stage}");
+        }
+    };
+    let vm = lab.create("linux-arm64", |c| {
+        c.accel = AccelChoice::Emulated;
+        c.memory_mib = ram;
+    });
+    measure("before");
+    site.vms.lock().unwrap().push(vm.clone());
+    let server = Server::new(site);
+    vm.power_on(false).unwrap();
+    let session = vm.session().unwrap();
+    for _ in 0..2 {
+        let mut clients: Vec<_> = (0..6).map(|_| Agent::connect(&server)).collect();
+        for agent in &mut clients {
+            agent.ask("initialize", json!({ "clientInfo": { "name": "Watcher" } }));
+            agent.send(
+                "tools/call",
+                json!({
+                    "name": "wait_for",
+                    "arguments": { "event": "screen_still", "timeout_seconds": 60, "screenshot": false }
+                }),
+            );
+        }
+        for agent in &mut clients {
+            let answer = agent.answer(agent.last);
+            assert!(
+                answer["result"]["content"][0]["text"].as_str().is_some_and(|s| s.contains("happened")),
+                "{answer}"
+            );
+        }
+        // Issue all six captures before reading any replies. Each writer
+        // must retain its budget until the corresponding pipe is drained.
+        for agent in &mut clients {
+            agent.send("resources/read", json!({"uri": format!("vm://{}/screen", vm.id)}));
+        }
+        for mut agent in clients {
+            let answer = agent.answer(agent.last);
+            let blob = &answer["result"]["contents"][0]["blob"];
+            assert!(blob.as_str().is_some_and(|s| s.starts_with("iVBOR")), "screen read failed: {}", answer["error"]);
+        }
+        lab::until("screen workers released", || !server.is_working());
+        assert!(Arc::ptr_eq(&session, &vm.session().unwrap()));
+        measure("active");
+    }
+    drop(session);
+    vm.power_off().unwrap();
+    assert!(vm.session().is_none());
+    measure("after");
 }

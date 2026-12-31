@@ -181,11 +181,24 @@ impl Hardware {
         if let Some(cpu) = cpu {
             arguments["cpu-index"] = cpu.into();
         }
-        let answer = self.session.qmp.execute("human-monitor-command", arguments)?;
+        let answer = self.monitor_reply(arguments)?;
         let Value::String(answer) = answer else { return Ok(String::new()) };
         let mut text = if answer.contains('\r') { answer.replace('\r', "") } else { answer };
         text.truncate(text.trim_end().len());
         Ok(text)
+    }
+
+    fn monitor_reply(&self, arguments: Value) -> Result<Value> {
+        // On ARM HVF, cpu_dump_state can wait for a vCPU that is itself
+        // waiting for the main loop to finish a virtio GPU reset.
+        #[cfg(target_os = "macos")]
+        if self.arch == Arch::Aarch64
+            && self.session.accel == crate::host::Accel::Hvf
+            && arguments["command-line"].as_str().is_some_and(reads_registers)
+        {
+            return self.session.qmp.paused_monitor(arguments);
+        }
+        self.session.qmp.execute("human-monitor-command", arguments)
     }
 
     /// The monitor for somebody who is not trusted with the host.
@@ -382,6 +395,12 @@ fn collect_devices(devices: &Value, found: &mut Vec<Value>) {
 /// Commands that only look, or only touch the guest.
 const HARMLESS: [&str; 8] = ["info", "x", "xp", "print", "gva2gpa", "qom-list", "qom-get", "help"];
 
+#[cfg(any(target_os = "macos", test))]
+fn reads_registers(command: &str) -> bool {
+    let mut words = command.split_ascii_whitespace();
+    words.next() == Some("info") && words.next() == Some("registers")
+}
+
 fn is_harmless(command: &str) -> bool {
     let word = command.trim_start().split([' ', '/', '\t']).next().unwrap_or("");
     // One command each time: the monitor takes the rest of the line as arguments.
@@ -405,6 +424,14 @@ pub fn parse_address(text: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_register_dumps_with_cpu_options_and_whitespace() {
+        assert!(reads_registers("info registers"));
+        assert!(reads_registers("  info\tregisters -a"));
+        assert!(!reads_registers("info cpus"));
+        assert!(!reads_registers("help info registers"));
+    }
 
     #[test]
     fn untrusted_commands_only_look() {

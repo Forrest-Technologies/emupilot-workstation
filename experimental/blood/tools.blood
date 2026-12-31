@@ -13,6 +13,7 @@ fn append_frame(mut bytes: std.bytes.Bytes, header: str, payload: [u8]) {
 
 pub struct GuestIdentity {
     os: str = "",
+    hibernation: Option<bool> = .None,
     addresses: Vec<str> = [],
     revision: u64 = 0,
 }
@@ -93,6 +94,10 @@ priv fn greeting(header: [u8], mut seamless: Seamless, mut info: GuestIdentity) 
     let os = root.field("os")?.as_str()?
     let available = root.field("unity")?.as_bool()?
     let _ = root.bool_or("gpu_driver", false)?
+    info.hibernation = match root.opt_field("hibernation")? {
+        .Some(value) => .Some(value.as_bool()?),
+        .None => .None,
+    }
     info.os = limited_os(os)
     info.revision += 1
     seamless.windows.clear()

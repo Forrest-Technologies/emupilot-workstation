@@ -46,6 +46,44 @@ const RECORD: usize = 24;
 /// The largest disk the app creates, 32 TiB.
 const MAX_SIZE: u64 = 32 << 40;
 
+/// Dedicated compression and private conversion threads can yield CPU and I/O to live guests.
+fn background_thread() {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn setpriority(which: std::ffi::c_int, who: u32, priority: std::ffi::c_int) -> std::ffi::c_int;
+        }
+
+        const PRIO_PROCESS: std::ffi::c_int = 0;
+        // SAFETY: On Linux, zero selects the calling thread. The arguments are scalar values.
+        unsafe { setpriority(PRIO_PROCESS, 0, 10) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative_priority: std::ffi::c_int) -> std::ffi::c_int;
+        }
+
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        // SAFETY: This changes only the calling thread; utility uses a relative priority of zero.
+        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+        }
+
+        const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+        // SAFETY: The pseudo-handle identifies this dedicated thread and does not need closing.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    }
+}
+
 /// Where a block is stored. No length means that it holds zeros, the full length that it is not compressed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Entry {

@@ -90,6 +90,29 @@ impl Calls {
     }
 }
 
+pub(crate) struct PendingAnswer {
+    calls: Arc<Calls>,
+    request: u64,
+    answer: std::sync::mpsc::Receiver<Outcome>,
+}
+
+impl PendingAnswer {
+    /// The outer error reports a lost or timed-out exchange. The inner error is an explicit guest refusal.
+    pub(crate) fn wait(self, timeout: Duration) -> Result<Outcome> {
+        match self.answer.recv_timeout(timeout) {
+            Ok(answer) => Ok(answer.map_err(|problem| vm::limited(&problem, 500))),
+            Err(RecvTimeoutError::Timeout) => bail!("The guest did not answer within {} seconds.", timeout.as_secs()),
+            Err(RecvTimeoutError::Disconnected) => bail!("The connection to the guest was lost."),
+        }
+    }
+}
+
+impl Drop for PendingAnswer {
+    fn drop(&mut self) {
+        self.calls.0.lock().unwrap().remove(&self.request);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Command {
     /// A command line: for Windows starting with the program, for Linux as in a shell.
@@ -188,6 +211,14 @@ impl Run {
             state.took.get_or_insert(self.started.elapsed());
         }
         self.changed.notify_all();
+    }
+
+    /// Allocated command and output storage, including space left after trimming a stream.
+    pub fn retained_bytes(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        self.line.capacity()
+            + state.problem.as_ref().map_or(0, String::capacity)
+            + state.streams.iter().map(|stream| stream.text.capacity()).sum::<usize>()
     }
 
     pub fn status(&self) -> RunStatus {
@@ -289,24 +320,23 @@ impl Vm {
 
     /// Asks EmuPilot Tools for something. With `system` the service answers, which has all rights but no desktop.
     pub fn ask(&self, system: bool, what: Ask, payload: &[u8], timeout: Duration) -> Result<(Answer, Vec<u8>)> {
+        self.start_ask(system, what, payload)?.wait(timeout)?.map_err(|problem| anyhow!("{problem}"))
+    }
+
+    pub(crate) fn start_ask(&self, system: bool, what: Ask, payload: &[u8]) -> Result<PendingAnswer> {
         let (outbox, calls) = self.tools_line()?;
         let request = new_request();
         let (sender, answer) = channel();
         calls.0.lock().unwrap().insert(request, Waiting::Answer(sender));
+        let pending = PendingAnswer { calls, request, answer };
         let message = HostMessage::Ask { request, system, what };
         // Files must not hold up anything else.
-        let sent =
-            if payload.len() > 4096 { outbox.send_bulk(&message, payload) } else { outbox.send(&message, payload) };
-        let outcome = sent.and_then(|_| match answer.recv_timeout(timeout) {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(problem)) => Err(anyhow!("{}", vm::limited(&problem, 500))),
-            Err(RecvTimeoutError::Timeout) => {
-                Err(anyhow!("The guest did not answer within {} seconds.", timeout.as_secs()))
-            }
-            Err(RecvTimeoutError::Disconnected) => Err(anyhow!("The connection to the guest was lost.")),
-        });
-        calls.0.lock().unwrap().remove(&request);
-        outcome
+        if payload.len() > 4096 {
+            outbox.send_bulk(&message, payload)?;
+        } else {
+            outbox.send(&message, payload)?;
+        }
+        Ok(pending)
     }
 
     /// Starts a program in the guest. It is over at once if that fails.
@@ -710,6 +740,7 @@ mod tests {
         let status = run.wait(Duration::from_secs(9), |_| false);
         assert_eq!((status.pid, status.code), (Some(77), Some(3)));
         assert_eq!(run.output(true, 0).text, "bad");
+        assert!(run.retained_bytes() >= "xone zwöbad".len());
         assert!(calls.take(GuestMessage::Pong { token: 1 }, Vec::new()).is_some());
 
         let mut stream = Stream::default();

@@ -32,6 +32,7 @@ use crate::{Caller, Host};
 /// One use of a tool.
 pub struct Call<'a> {
     pub server: &'a Server,
+    pub(crate) request: &'a crate::protocol::Request,
     pub caller: Caller,
     /// The agent does not want the answer anymore.
     pub gone: Arc<AtomicBool>,
@@ -449,9 +450,20 @@ impl Reply {
         self
     }
 
-    pub fn and_image(mut self, mime: &str, bytes: &[u8]) -> Self {
-        self.content.push(json!({ "type": "image", "data": base64::encode(bytes), "mimeType": mime }));
-        self
+    pub fn and_image(mut self, call: &Call, mime: &str, bytes: &[u8]) -> Result<Self> {
+        call.request.reserve_picture(bytes.len())?;
+        let mut part = json!({ "type": "image", "mimeType": mime });
+        part["data"] = Value::String(base64::encode(bytes));
+        self.content.push(part);
+        Ok(self)
+    }
+
+    /// A missing follow-up image must not invite a second click or keystroke.
+    pub fn after_action(self, screenshot: Result<Self>) -> Self {
+        match screenshot {
+            Ok(image) => self.and(image),
+            Err(e) => self.and_text(format!("Actions completed. Do not repeat them. Screenshot unavailable: {e:#}")),
+        }
     }
 
     /// This and then the other one.
@@ -478,7 +490,9 @@ impl Reply {
     }
 
     pub fn into_result(self) -> Value {
-        json!({ "content": self.content, "isError": self.failed })
+        let mut result = json!({ "isError": self.failed });
+        result["content"] = Value::Array(self.content);
+        result
     }
 }
 

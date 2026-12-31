@@ -89,6 +89,26 @@ You can't drag files out of the guest's window. Copy and paste them, or use **Tr
 
 Update EmuPilot Tools in guests that have an older version. Text, pictures and dropped files work without that, but copying and pasting files does not.
 
+## Suspend and resume
+
+On Windows, choose **Suspend Guest** while a VM is running to save its memory and stop the VM. Power it on again to resume. If QEMU cannot save the current hardware state, EmuPilot explains why and offers the options available for that guest.
+
+- **Pause Guest** leaves memory in use. Powering off the computer or VM loses that state.
+- **Hibernate Guest** uses the guest's own disk. It requires updated EmuPilot Tools and hibernation enabled in the guest. Wait for the guest to power off before shutting down the host. Power it on to continue.
+- **Cancel** leaves the guest running. For full memory saves on a machine where Windows Hypervisor Platform blocks them, shut down the guest normally, select **Settings → Processors → Software emulation**, and start it again. Software emulation can be slower.
+
+A disk-only snapshot does not save running programs. Resume a hardware memory image with the same accelerator used to save it.
+
+## Running multiple machines
+
+Starting a VM reserves capacity for its virtual CPUs, configured RAM, device overhead and caches. A paused VM still holds its reservation. If a start is refused, stop another machine, close other applications or reduce the requested resources while the machine is off. The launch check leaves the saved configuration unchanged.
+
+Desktop guests run at reduced CPU priority. Several VMs can share processors. The launch check reserves at least one eighth of physical memory for other work and checks available Windows commit capacity. It counts the full promise to each guest even when some pages are already resident, so a later start can be refused conservatively. This check runs at startup and cannot prevent memory pressure from applications opened later.
+
+Each MCP client uses a small relay process. The workstation limits active requests across clients and serializes heavy disk rewrites. A busy response means the caller can retry after other work finishes.
+
+See [the platform and verification matrix](docs/feature-parity.md) for current gaps and host responsiveness checks.
+
 ## Snapshots
 
 <img align="right" width="320" src="docs/screenshots/snapshots.png" alt="Snapshot history with Clean install, Configured and Current state">
@@ -110,6 +130,8 @@ A compressed disk stays compressed. QEMU reads it through a small server in EmuP
 - **Existing machine**: power it off, then choose **Compress** for the disk in the settings. **Decompress** goes back to an ordinary disk.
 
 What a guest writes goes to an ordinary qcow2 file first. When you power the machine off, EmuPilot moves those changes into the compressed disk. You can start the machine again at any time, and the rest moves after the next power off. While a machine has snapshots, new changes stay in ordinary files.
+
+EmuPilot checks the size of the write layers once a minute. It warns at 1 GiB and again when the size doubles. You can keep working. A normal shutdown lets EmuPilot compress eligible changes. Check the snapshot tree first if layers stay large.
 
 The compressed part is a `.brimg` file next to the machine. Only EmuPilot can read it, so export the machine or decompress the disk to use it elsewhere. To back a machine up, power it off and copy its whole folder. The `.qcow2` file is of no use without the `.brimg` file.
 
@@ -185,7 +207,9 @@ The Linux and macOS archives include both programs. Install QEMU, unpack the arc
 
 New machines, imports and clones default to `~/EmuPilot`. Change the default in **Edit → Preferences**. To import a machine, choose **Import a machine** or drop a VMX, OVF, OVA or disk image on Home. Review the guest OS, firmware, location and disk compression before starting the copy.
 
-Click a running guest or press **Ctrl+G** to capture input. Press **Ctrl+Alt** to release it. **Edit → Preferences** controls whether clicks, pointer movement and key presses capture input automatically. When closing a running guest, choose **Run in Background** to keep it running or **Cancel** to return to it. Closing the whole app in background mode minimizes its window. **Power Off** cuts power immediately and can lose unsaved work. Set the default under **Edit → Preferences**. Machines default to software emulation. For a matching guest CPU, choose **Hardware acceleration only** under **Virtualization engine** while powered off to request KVM on Linux or Hypervisor.framework on macOS. This requires a compatible QEMU build.
+For **Bridged** networking on Linux, enter the name of a TAP interface already attached to a host bridge and accessible to your account. EmuPilot leaves interface setup and teardown to the host. On macOS, enter a physical interface such as `en0` for QEMU’s vmnet backend. QEMU needs vmnet support and permission to use it. A bridged guest joins the external network directly. Use NAT if the host has no configured bridge or vmnet access.
+
+Click a running guest or press **Ctrl+G** to capture input. Press **Ctrl+Alt** to release it. **Edit → Preferences** controls whether clicks, pointer movement and key presses capture input automatically. When closing a running guest, choose **Run in Background** to keep it running or **Cancel** to return to it. Closing the whole app in background mode minimizes its window. **Power Off** cuts power immediately and can lose unsaved work. Set the default under **Edit → Preferences**. **Automatic** uses KVM on Linux or Hypervisor.framework on macOS when the CPU matches and both the host and QEMU support it. Otherwise it uses software emulation. Automatic keeps older suspended machines and memory snapshots on emulation. New hardware memory images require their original accelerator. Select **Hardware acceleration only** to require acceleration or **Software emulation** to keep the same virtual CPU across hosts.
 
 Use **File → Scan for Virtual Machines** to add existing machines and **Edit → Virtual Network Editor** to change the NAT and host-only networks or name LAN segments. The **View** menu controls display fitting, stretching and Seamless mode. With a guest that advertises Seamless support, open its applications from the launcher. Returning to Console View or changing tabs ends Seamless mode.
 

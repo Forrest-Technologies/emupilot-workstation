@@ -376,6 +376,9 @@ impl Session {
                 let paths = paths.iter().map(|p| remote::resolve(p)).collect();
                 let _ = self.clips.send(Clip::Copy(request, paths));
             }
+            Some(Ask::Hibernate) => {
+                self.remote.answer(request, Err("Guest hibernation needs the EmuPilot Tools service.".into()));
+            }
             Some(Ask::Desktop) => {
                 let folder = files::desktop().map(|f| Answer::Folder { path: f.to_string_lossy().into_owned() });
                 self.remote.answer(request, folder.map(|a| (a, Vec::new())).map_err(|e| e.to_string()));

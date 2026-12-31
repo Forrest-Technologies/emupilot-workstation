@@ -3,10 +3,12 @@
 //! See <https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md>.
 
 use std::io::{self, BufReader, IoSlice, Read, Write};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 
 use crate::net::Stream;
+
+use super::background_thread;
 
 const GREETING: &[u8; 16] = b"NBDMAGICIHAVEOPT";
 const FIXED_NEWSTYLE: u16 = 1;
@@ -81,23 +83,46 @@ enum Job {
 
 /// Serves one client until it leaves.
 pub fn serve(stream: Stream, find: &dyn Fn(&str) -> Option<Arc<dyn Export>>) -> io::Result<()> {
+    serve_with_priority(stream, find, false)
+}
+
+pub(super) fn serve_private(stream: Stream, find: &dyn Fn(&str) -> Option<Arc<dyn Export>>) -> io::Result<()> {
+    background_thread();
+    serve_with_priority(stream, find, true)
+}
+
+fn serve_with_priority(
+    stream: Stream,
+    find: &dyn Fn(&str) -> Option<Arc<dyn Export>>,
+    background: bool,
+) -> io::Result<()> {
     let mut reader = BufReader::with_capacity(256 << 10, stream.clone());
     let mut writer = stream.clone();
     let Some((export, structured)) = negotiate(&mut reader, &mut writer, find)? else { return Ok(()) };
     let replies = Replies { stream: Mutex::new(writer), structured };
-    let (jobs, queue) = channel();
-    let queue = Mutex::new(queue);
+    // Backpressure queued reads, and stop retaining work if every writer exits.
+    let (jobs, queue) = sync_channel(128);
+    let queue = Arc::new(Mutex::new(queue));
     let result = std::thread::scope(|scope| {
-        let count = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-        for _ in 0..if export.is_writable() { 1 } else { count } {
-            scope.spawn(|| work(&*export, &queue, &replies));
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 4));
+        for _ in 0..if export.is_writable() || background { 1 } else { count } {
+            let (export, queue, replies) = (&*export, queue.clone(), &replies);
+            scope.spawn(move || {
+                if background {
+                    background_thread();
+                }
+                work(export, &queue, replies);
+            });
         }
+        drop(queue);
         let mut data = Vec::new();
         let result = loop {
             match request(&mut reader, &*export, &replies, &mut data) {
                 Ok(Next::Read { cookie, offset, length }) => {
-                    let _ = jobs.send(Job::Read { cookie, offset, length });
-                    let _ = jobs.send(Job::Ahead(offset + u64::from(length)));
+                    if jobs.send(Job::Read { cookie, offset, length }).is_err() {
+                        break Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                    let _ = jobs.try_send(Job::Ahead(offset + u64::from(length)));
                 }
                 Ok(Next::Continue) => {}
                 Ok(Next::Stop) => break Ok(()),

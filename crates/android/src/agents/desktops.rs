@@ -316,7 +316,7 @@ fn open(house: &House, call: &Call, space: &Space, input: &Arrange, limit: Durat
     if is_new {
         // The programs of a desktop need a moment before anything is to be seen.
         let _watching = view.display.watch();
-        let is_drawn = || !image::capture(&view.display, None, None).is_blank();
+        let is_drawn = || image::has_content(&view.display);
         wait(call, WINDOW, || (is_drawn() || desktop.result().is_some()).then_some(()))?;
     }
     show(house, call, &desktop, view)

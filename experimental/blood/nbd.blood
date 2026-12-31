@@ -252,7 +252,10 @@ fn PackedServer.close(move server: PackedServer) needs { std.sys.Fs, std.sys.Pro
     clear_server(dir)
 }
 
-fn start_disk_server(source: PackedSource, merge: bool = false) -> PackedServer
+@derive(Copy)
+enum DiskServerRole { Guest, Export, Merge }
+
+fn start_disk_server(source: PackedSource, role: DiskServerRole = .Guest) -> PackedServer
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.Malformed } {
     let dir = source.directory
@@ -260,8 +263,9 @@ fn start_disk_server(source: PackedSource, merge: bool = false) -> PackedServer
     errdefer clear_server(dir)
     let server = std.sys.command(std.sys.Process.self_path()?)
     server.cwd = dir.clone()
-    server.args = [if merge { "--disk-merge" } else { "--disk-server" }, source.path.clone()]
-    let child = std.sys.spawn_io(server, std.sys.SpawnOptions {
+    server.args = [if role is .Merge { "--disk-merge" } else { "--disk-server" }, source.path.clone()]
+    let command = if role is .Export { scheduled_guest(server) } else { move server }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
     })?
     errdefer child.abort()

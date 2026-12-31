@@ -1,8 +1,8 @@
-//! Compresses blocks on all processors and adds them to a compressed disk.
+//! Compresses blocks with a bounded worker pool and adds them to a compressed disk.
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -11,10 +11,16 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, anyhow, ensure};
 use uuid::Uuid;
 
-use super::{BLOCK, DATA_START, Entry, Header, Image, Index, MAX_SIZE, SLOT, WINDOW, decompress, slot, write_at};
+use crate::image::ImageStage;
+
+use super::{
+    BLOCK, DATA_START, Entry, Header, Image, Index, MAX_SIZE, SLOT, WINDOW, background_thread, decompress, slot,
+    write_at,
+};
 
 /// Beyond this, Brotli takes several times as long to save another percent.
 const QUALITY: i32 = 5;
+const MAX_WORKERS: usize = 2;
 
 type Stored = Vec<(u64, Entry)>;
 
@@ -61,13 +67,16 @@ impl Writer {
     }
 
     fn start(file: File, header: Header, index: Index, end: u64) -> Self {
-        let count = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, MAX_WORKERS));
         let (blocks, queue) = sync_channel(count * 2);
         let queue = Arc::new(Mutex::new(queue));
         let shared = Arc::new(Shared { file, end: AtomicU64::new(end), problem: Mutex::default() });
         let workers = (0..count).map(|_| {
             let (queue, shared) = (queue.clone(), shared.clone());
-            std::thread::spawn(move || shared.work(&queue))
+            std::thread::spawn(move || {
+                background_thread();
+                shared.work(&queue)
+            })
         });
         Self { workers: workers.collect(), shared, blocks: Some(blocks), header, index, start: Some(end) }
     }
@@ -178,10 +187,9 @@ fn is_zero(data: &[u8]) -> bool {
 /// Copies a disk without what earlier contents left behind. The blocks stay as they are, so this only takes as
 /// long as copying a file. The copy replaces the original at the end.
 pub fn tidy(path: &Path, cancelled: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
-    let mut target = path.as_os_str().to_owned();
-    target.push(".tidy");
-    let target = PathBuf::from(target);
-    let _ = std::fs::remove_file(&target);
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let stage = ImageStage::new(folder)?;
+    let target = stage.file();
     let copy = || -> Result<()> {
         let image = Image::open(path)?;
         let mut writer = Writer::create(&target, image.size())?;
@@ -197,9 +205,7 @@ pub fn tidy(path: &Path, cancelled: &AtomicBool, progress: &dyn Fn(f32)) -> Resu
         }
         writer.commit()
     };
-    let result = copy().and_then(|()| Ok(std::fs::rename(&target, path)?));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&target);
-    }
-    result
+    copy()?;
+    ensure!(!cancelled.load(Ordering::Relaxed), "cancelled");
+    Ok(std::fs::rename(&target, path)?)
 }

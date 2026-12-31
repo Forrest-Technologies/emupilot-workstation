@@ -98,6 +98,7 @@ struct Count {
 }
 
 struct Site {
+    server: Arc<Server>,
     door: Option<Door>,
     address: SocketAddr,
     /// The last number that was reached.
@@ -120,8 +121,9 @@ fn site() -> Site {
     assert_eq!(count.faults(), [""; 0]);
     let face = Face { name: "bare", title: "Bare", instructions: "Count.".into(), tools: vec![count] };
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let door = Door::open(Server::with(Bare::new(heard.clone()), face), listener, "secret").unwrap();
-    Site { address: door.address(), door: Some(door), reached, heard }
+    let server = Server::with(Bare::new(heard.clone()), face);
+    let door = Door::open(server.clone(), listener, "secret").unwrap();
+    Site { server, address: door.address(), door: Some(door), reached, heard }
 }
 
 struct Answer {
@@ -365,4 +367,184 @@ fn a_crowd_of_strangers_does_not_block_the_door() {
     assert_eq!(Line::to(&site).ask("", &request("ping", json!({}))).status, 200, "there is room for another");
     assert_eq!(agent.ask("", &request("ping", json!({}))).status, 200, "one that showed the token stays");
     drop(crowd);
+}
+
+#[test]
+fn stdio_clients_share_workers_with_http_and_can_cancel_at_capacity() {
+    let site = site();
+    let stream = || {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let server = site.server.clone();
+        std::thread::spawn(move || emupilot_mcp::transport::serve(&server, socket.try_clone().unwrap(), socket));
+        BufReader::new(client)
+    };
+    let read = |client: &mut BufReader<TcpStream>| {
+        let mut line = String::new();
+        assert!(client.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let wait = |condition: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut first = stream();
+    let mut second = stream();
+    for client in [&mut first, &mut second] {
+        for id in 0..8 {
+            let mut slow = request("tools/call", json!({ "name": "count", "arguments": { "to": 1, "pause": 30000 } }));
+            slow["id"] = id.into();
+            writeln!(client.get_mut(), "{slow}").unwrap();
+        }
+        writeln!(client.get_mut(), "{}", json!({ "id": 8, "method": "ping" })).unwrap();
+        let busy = read(client);
+        assert_eq!(busy["id"], 8);
+        assert_eq!(busy["error"]["code"], -32000);
+    }
+    wait(&|| site.heard.lock().unwrap().len() == 16);
+    let mut http = Line::to(&site);
+    let ping = request("ping", json!({}));
+    assert_eq!(http.ask("", &ping).json()["error"]["code"], -32000);
+    writeln!(first.get_mut(), "{}", json!({ "method": "notifications/cancelled", "params": { "requestId": 0 } }))
+        .unwrap();
+    let cancelled = read(&mut first);
+    assert_eq!(cancelled["id"], 0);
+    assert_eq!(cancelled["result"]["isError"], true);
+    wait(&|| http_available(&site, &ping));
+    drop(first);
+    drop(second);
+    wait(&|| !site.server.is_working());
+    assert!(http.ask("", &ping).json()["result"].is_object());
+}
+
+fn http_available(site: &Site, ping: &Value) -> bool {
+    Line::to(site).ask("", ping).json()["result"].is_object()
+}
+
+#[test]
+fn a_partial_large_http_body_releases_its_reservation_on_disconnect() {
+    let site = site();
+    let mut first = Line::to(&site);
+    let head = "POST /mcp HTTP/1.1\r\nAuthorization: Bearer secret\r\nContent-Length: 100663296\r\n";
+    write!(first.0.get_mut(), "{head}Expect: 100-continue\r\n\r\n").unwrap();
+    let mut interim = String::new();
+    first.0.read_line(&mut interim).unwrap();
+    assert!(interim.contains("100 Continue"));
+    let mut other = Line::to(&site);
+    write!(other.0.get_mut(), "{head}\r\n").unwrap();
+    assert_eq!(other.read().status, 503);
+    drop(first);
+    let start = Instant::now();
+    loop {
+        let mut retry = Line::to(&site);
+        write!(retry.0.get_mut(), "{head}Expect: 100-continue\r\n\r\n").unwrap();
+        let mut status = String::new();
+        retry.0.read_line(&mut status).unwrap();
+        if status.contains("100 Continue") {
+            break;
+        }
+        assert!(status.contains("503") && start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut next = Line::to(&site);
+    next.write("POST", "Authorization: Bearer secret\r\n", "not JSON");
+    assert_eq!(next.read().json()["error"]["code"], -32700);
+    let large = request("ping", json!({ "data": "x".repeat(100_000) }));
+    assert!(next.ask("", &large).json()["result"].is_object());
+}
+
+#[test]
+fn stream_capacity_is_reserved_before_spawn_and_reused_after_disconnect() {
+    let site = site();
+    let connect = || {
+        let (input, writer) = std::io::pipe().unwrap();
+        let (closed, notice) = std::sync::mpsc::channel();
+        emupilot_mcp::transport::spawn(&site.server, input, std::io::sink(), move || {
+            let _ = closed.send(());
+        });
+        (writer, notice)
+    };
+    let mut clients: Vec<_> = (0..16).map(|_| connect()).collect();
+    let (_, excess) = connect();
+    assert_eq!(excess.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    let (writer, notice) = clients.pop().unwrap();
+    drop(writer);
+    notice.recv_timeout(Duration::from_secs(5)).unwrap();
+    clients.push(connect());
+    for (writer, notice) in clients {
+        drop(writer);
+        notice.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+}
+
+#[test]
+fn dropping_a_legacy_event_stream_cancels_only_its_own_request() {
+    let site = site();
+    let mut control = Line::to(&site);
+    let hello = json!({ "protocolVersion": "2025-06-18", "clientInfo": { "name": "Older" } });
+    let answer = control.ask("", &request("initialize", hello));
+    let session =
+        format!("Mcp-Session-Id: {}\r\nMCP-Protocol-Version: 2025-06-18\r\n", answer.header("Mcp-Session-Id").unwrap());
+    let headers = format!("Authorization: Bearer secret\r\nAccept: text/event-stream\r\n{session}");
+    let mut stream = Line::to(&site);
+    let slow = request(
+        "tools/call",
+        json!({
+            "name": "count", "arguments": { "to": 1000, "pause": 20 }, "_meta": { "progressToken": "first" }
+        }),
+    );
+    stream.write("POST", &headers, &slow.to_string());
+    let mut event = String::new();
+    while !event.contains("notifications/progress") {
+        assert!(stream.0.read_line(&mut event).unwrap() > 0);
+    }
+    let mut other = Line::to(&site);
+    let mut second = request("tools/call", json!({ "name": "count", "arguments": { "to": 1, "pause": 1200 } }));
+    second["id"] = 8.into();
+    other.write("POST", &headers, &second.to_string());
+    let start = Instant::now();
+    while site.heard.lock().unwrap().len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(stream);
+    assert_eq!(other.read().json()["result"]["content"][0]["text"], "Older says 1");
+    while site.server.is_working() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the disconnected request kept its worker");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(site.heard.lock().unwrap().iter().any(|s| s == "Older is done: Cancelled."));
+    assert!(control.ask(&session, &request("ping", json!({}))).json()["result"].is_object());
+}
+
+#[test]
+fn image_batches_stop_at_capacity_and_the_next_call_can_capture() {
+    let batch = tool("batch", "Batch", "Capture images.", Effect::Looks, |call, input: Count| {
+        let bytes = vec![42; 768 * 1024];
+        let mut reply = Reply::default();
+        for _ in 0..input.to {
+            reply = reply.and_image(call, "image/png", &bytes)?;
+        }
+        Ok(reply)
+    });
+    let server = Server::with(Bare::new(Arc::default()), Face { tools: vec![batch], ..Face::default() });
+    let link = emupilot_mcp::Link::new(|_| {});
+    let ask = |to: u32| {
+        server
+            .answer(
+                &link,
+                &json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":"batch","arguments":{"to":to}}}),
+            )
+            .unwrap()
+    };
+    let refused = ask(20);
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("fewer screenshots"));
+    let next = ask(1);
+    assert_eq!(next["result"]["content"][0]["data"].as_str().unwrap().len(), 1 << 20);
 }

@@ -69,6 +69,14 @@ pub fn tools() -> Vec<Tool> {
             change,
         ),
         tool(
+            "compact_disk",
+            "Compact a virtual disk",
+            "Reclaims unused host space in a disk of a powered-off virtual machine without snapshots. \
+             Use the disk ID from get_vm. Reports bytes used before and after, and bytes saved.",
+            Effect::Changes,
+            compact_disk,
+        ),
+        tool(
             "set_power",
             "Start, stop or wait for a virtual machine",
             "Starts, stops, restarts, pauses or suspends a virtual machine, or waits for it.\n\
@@ -250,6 +258,28 @@ fn details(vm: &Vm) -> Value {
         all["cannot_suspend"] = explain_blocker(blocker).into();
     }
     all
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CompactDisk {
+    /// Name or ID of the virtual machine.
+    vm: Option<String>,
+    /// Disk ID from get_vm, for example disk0.
+    disk: String,
+}
+
+fn compact_disk(call: &Call, input: CompactDisk) -> Result<Reply> {
+    let vm = call.vm(input.vm.as_deref(), "Compacting a disk", true)?;
+    call.is_wanted()?;
+    call.tell("Compacting the disk");
+    let (before, after) = vm.compact_disk_cancellable(&input.disk, &call.gone)?;
+    Reply::json(&json!({
+        "disk": input.disk,
+        "bytes_before": before,
+        "bytes_after": after,
+        "bytes_saved": before.saturating_sub(after),
+    }))
 }
 
 // ---- New ones ------------------------------------------------------------------------------------------
