@@ -153,7 +153,7 @@
       "rust": "e47e9b73b4713341de6275ab2016de91f923d8452a2f5d5d8ce5ef9b0c82e152"
     },
     "crates/machine/src/qmp.rs": {
-      "blood": "653c36873162fa3b02ff087e096ba5340243d025ece9a452adec296304a23f1c",
+      "blood": "21ccc0af11572aafa23429da6bdad03e853fc70ec423174166580a21317a7a25",
       "rust": "8f74e95866156b227d1e0ac10d17d0c2b97e0f4adc5e2619cfd949d20552601a"
     },
     "crates/machine/src/settings.rs": {
@@ -187,7 +187,7 @@
     "core": "996025d3e9602abd118152bb21a86dba8cc0a327460194943abad01271ae91c0",
     "desktop": "81b879176995bef0456518bdd3141eb24876b43105271e9d223fa30a63fc3887",
     "experimental/android": "b61b17a743bb428519da33cb52abc17b123268cba1983896e696ef03008d7fe8",
-    "experimental/blood": "692b02c4886754c8b484c77eda96c6872aca896412549bb62904a67860eab52c",
+    "experimental/blood": "8a375c8b4552bbd4b0c88b1a0c5d235ce5efa0210d438a2efe0843b1ef8a413f",
     "experimental/space": "644c06c8c56ea6bfbb2fe5c997aca741ce401f7cc0e5ea8a6eeb693f3eb613d0",
     "experimental/tools": "043d7d5fd58981f33e0a5d092873dfd345bf149aab08ae195533174918bfe5d1",
     "experimental/winapp": "c7ba983e9bb49834dfca7151f2a57024281897f2b5eda722b458ab5653e02e04",

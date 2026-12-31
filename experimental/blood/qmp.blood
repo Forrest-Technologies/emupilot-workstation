@@ -35,6 +35,24 @@ pub fn lifecycle(arm: bool) -> str needs { std.sys.Process }
     states
 }
 
+priv fn has_ram_map(report: str) -> bool {
+    if !report.starts_with("Mapped physical addresses  ") || !report.contains("\n   RAM  ") { return false }
+    for line in report.split("\n") {
+        if line.starts_with("0x") && line.contains(" - 0x") && line.contains(" RAM  ") { return true }
+    }
+    false
+}
+
+test "Saved guest inspection requires a summary and a detailed RAM range" {
+    let header = "FlatView #0\n AS \"memory\", root: system\n"
+    let device = "  0-ff (prio 0, i/o): timer\n"
+    let ram = "  100-1ff (prio 0, ram): system.ram\n"
+    assert has_ram_map(memory_map_report("$header$device$ram"))
+    assert !has_ram_map(memory_map_report("$header$device"))
+    assert !has_ram_map("Mapped physical addresses  512 B\n   RAM  256 B\n\n0x0 - 0xff  device  timer")
+    assert !has_ram_map("0x100 - 0x1ff     RAM  system.ram")
+}
+
 // The saved-machine fixtures have a disk, no NIC and a PCI bus. An empty
 // network report is valid. All seven queries must leave power unchanged.
 priv fn check_inspector(mut vm: Vm, expected: str) fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -58,7 +76,7 @@ priv fn check_inspector(mut vm: Vm, expected: str) fails { std.sys.IoError, std.
     let objects = vm.inspect_hardware(.Objects)
     if !objects.starts_with("/machine\n") || objects.split("\n").len() > 257 { fail std.Malformed { at: 10 } }
     let map = vm.inspect_hardware(.MemoryMap)
-    if !map.starts_with("0x") || !map.contains(" RAM  ") { fail std.Malformed { at: 9 } }
+    if !has_ram_map(map) { fail std.Malformed { at: 9 } }
     let devices = vm.inspect_hardware(.PciDevices)
     if !devices.contains("00:") { fail std.Malformed { at: 8 } }
     let count = h.cores * h.sockets
