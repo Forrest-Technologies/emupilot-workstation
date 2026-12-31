@@ -112,7 +112,7 @@ priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool,
     let root = std.sys.Fs.resolve(folder)?
     let dir = "/tmp/emupilot-${new_uuid()?}"
     let source = packed_source(root, disk, dir)?
-    let server = start_disk_server(source)?
+    let server = start_disk_server(source, .Export)?
     defer server.close()
     let format = if raw { "raw" } else if appliance { "vmdk" } else { "qcow2" }
     let args: Vec<str> = ["convert", "-p", "-O", format.clone()]
@@ -122,21 +122,7 @@ priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool,
     args.push("$root/${disk.file}")
     args.push(target.clone())
     if raw {
-        let cmd = std.sys.command(qemu.program("qemu-img"))
-        cmd.args = move args
-        cmd.cwd = dir.clone()
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
-        })?
-        defer child.abort()
-        loop {
-            if stop.load(.Acquire) { fail std.Malformed { at: 0 } }
-            if child.try_wait()? is .Some(status) {
-                if status != (.Code { code: 0 }) { fail std.Malformed { at: 0 } }
-                break
-            }
-            std.sys.Clock.sleep(std.time.millis(10))
-        }
+        run_disk_copy(qemu_image_command(args, qemu, dir), stop)?
     } else {
         let _ = snap_image(dir, args, qemu)?
     }

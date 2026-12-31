@@ -3,7 +3,7 @@
 //! Whoever wants in needs the token. Pages in a browser are kept out even with it, because nobody means to let them in.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use emupilot_core::base64;
 use serde_json::{Value, json};
 
-use crate::protocol::{self, CURRENT, INVALID_REQUEST, Link, Server, UNKNOWN_METHOD, UNSUPPORTED_VERSION, VERSION};
+use crate::protocol::{
+    self, CURRENT, INVALID_REQUEST, Link, Permit, Request, Server, UNKNOWN_METHOD, UNSUPPORTED_VERSION, VERSION,
+};
 
 /// The path agents use. Others lead nowhere.
 pub const PATH: &str = "/mcp";
@@ -23,7 +25,7 @@ const HEADER_MISMATCH: i32 = -32020;
 const LONGEST_BODY: u64 = 96 << 20;
 const LONGEST_HEAD: u64 = 64 << 10;
 /// What all agents together can have open at the same time.
-const MOST_LINES: usize = 128;
+const MOST_LINES: usize = 32;
 const MOST_SESSIONS: usize = 64;
 /// How long a connection may be silent between two requests, and in the middle of one.
 const IDLE: Duration = Duration::from_secs(120);
@@ -87,12 +89,17 @@ impl Door {
                     lines.insert(number, (copy, false));
                 }
                 let house = inside.clone();
-                thread::spawn(move || {
-                    // A connection that breaks concerns nobody but the agent, who knows.
-                    let _ = house.talk(number, &line);
-                    let _ = line.shutdown(Shutdown::Both);
-                    lock(&house.lines).remove(&number);
-                });
+                if thread::Builder::new()
+                    .spawn(move || {
+                        // A connection that breaks concerns nobody but the agent, who knows.
+                        let _ = house.talk(number, &line);
+                        let _ = line.shutdown(Shutdown::Both);
+                        lock(&house.lines).remove(&number);
+                    })
+                    .is_err()
+                {
+                    lock(&inside.lines).remove(&number);
+                }
             }
         })?;
         Ok(Self { house, address, keeper: Some(keeper) })
@@ -203,18 +210,53 @@ impl Head {
         self.get(name).is_some_and(|value| value.to_ascii_lowercase().contains(word))
     }
 
-    /// Reads the body, which only somebody who may come in gets to send.
-    fn body(&self, input: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    fn length(&self) -> io::Result<Option<usize>> {
+        if self.says("transfer-encoding", "chunked") {
+            return Ok(None);
+        }
+        let length = self.get("content-length").unwrap_or("0").parse::<u64>().ok().filter(|n| *n <= LONGEST_BODY);
+        Ok(Some(length.ok_or(io::ErrorKind::InvalidData)? as usize))
+    }
+
+    /// Read only received bytes into memory, even for a very large declared length.
+    fn body(
+        &self,
+        input: &mut impl BufRead,
+        bytes: &mut Permit,
+        proceed: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Vec<u8>> {
         let mut body = Vec::new();
-        if !self.says("transfer-encoding", "chunked") {
-            let length = self.get("content-length").unwrap_or("0").parse().ok().filter(|n| *n <= LONGEST_BODY);
-            let length: u64 = length.ok_or(io::ErrorKind::InvalidData)?;
-            input.take(length).read_to_end(&mut body)?;
-            return if body.len() as u64 == length { Ok(body) } else { Err(io::ErrorKind::UnexpectedEof.into()) };
+        let fixed = self.length()?;
+        if let Some(length) = fixed {
+            bytes.reserve(length)?;
+        }
+        proceed()?;
+        let append = |input: &mut dyn BufRead, body: &mut Vec<u8>, length: usize| -> io::Result<()> {
+            while body.len() < length {
+                let chunk = input.fill_buf()?;
+                if chunk.is_empty() {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                let n = chunk.len().min(length - body.len());
+                if body.len() + n > body.capacity() {
+                    let capacity = (body.len() + n).max(body.capacity() * 2).min(length);
+                    body.reserve_exact(capacity - body.len());
+                }
+                body.extend_from_slice(&chunk[..n]);
+                input.consume(n);
+            }
+            Ok(())
+        };
+        if let Some(length) = fixed {
+            append(input, &mut body, length)?;
+            return Ok(body);
         }
         let line = |input: &mut dyn BufRead| -> io::Result<String> {
             let mut line = Vec::new();
             input.take(1024).read_until(b'\n', &mut line)?;
+            if line.last() != Some(&b'\n') {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             Ok(String::from_utf8_lossy(&line).trim().to_owned())
         };
         loop {
@@ -229,9 +271,15 @@ impl Head {
             if size > LONGEST_BODY - body.len() as u64 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            let before = body.len() as u64;
-            input.take(size).read_to_end(&mut body)?;
-            if body.len() as u64 != before + size || !line(input)?.is_empty() {
+            let before = body.len();
+            let length = before + size as usize;
+            if length > body.capacity() {
+                let capacity = length.max(body.capacity() * 2).min(LONGEST_BODY as usize);
+                bytes.reserve(capacity)?;
+                body.reserve_exact(capacity - before);
+            }
+            append(input, &mut body, length)?;
+            if !line(input)?.is_empty() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
         }
@@ -330,21 +378,44 @@ struct Pen<'a> {
     ends: bool,
 }
 
+// Compute Content-Length without building a second copy of a large reply.
+#[derive(Default)]
+struct Length(usize);
+
+impl Write for Length {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Pen<'_> {
     fn reply(&mut self, status: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<()> {
-        let mut text = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
+        self.headers(status, headers, body.len())?;
+        self.line.write_all(body)
+    }
+
+    fn headers(&mut self, status: &str, headers: &[(&str, &str)], length: usize) -> io::Result<()> {
+        let mut text = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n");
         for (name, value) in headers {
             text += &format!("{name}: {value}\r\n");
         }
         text += if self.ends { "Connection: close\r\n\r\n" } else { "\r\n" };
-        let mut whole = text.into_bytes();
-        whole.extend(body);
-        self.line.write_all(&whole)
+        self.line.write_all(text.as_bytes())
     }
 
     fn json(&mut self, status: &str, headers: &[(&str, &str)], body: &Value) -> io::Result<()> {
         let headers = [&[("Content-Type", "application/json"), ("Cache-Control", "no-store")], headers].concat();
-        self.reply(status, &headers, body.to_string().as_bytes())
+        let mut length = Length::default();
+        serde_json::to_writer(&mut length, body)?;
+        self.headers(status, &headers, length.0)?;
+        let mut output = BufWriter::new(self.line);
+        serde_json::to_writer(&mut output, body)?;
+        output.flush()
     }
 
     /// Refuses with words for a person. Nothing more is read, because nobody knows where the next request begins.
@@ -364,7 +435,11 @@ impl Pen<'_> {
     }
 
     fn event(&mut self, message: &Value) -> io::Result<()> {
-        self.line.write_all(format!("event: message\ndata: {message}\n\n").as_bytes())
+        let mut output = BufWriter::new(self.line);
+        output.write_all(b"event: message\ndata: ")?;
+        serde_json::to_writer(&mut output, message)?;
+        output.write_all(b"\n\n")?;
+        output.flush()
     }
 }
 
@@ -454,10 +529,16 @@ impl House {
                 return pen.refuse("405 Method Not Allowed", &[("Allow", "POST, DELETE")], why);
             }
         }
-        if head.says("expect", "100-continue") {
-            pen.line.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-        }
-        let body = match head.body(input) {
+        let mut bytes = self.server.frame();
+        let body = match head.body(input, &mut bytes, || {
+            if head.says("expect", "100-continue") {
+                pen.line.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            }
+            Ok(())
+        }) {
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+                return pen.refuse("503 Service Unavailable", &[], "Too many transfers. Try again later.");
+            }
             Ok(body) => body,
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 return pen.refuse("413 Content Too Large", &[], "This is too much, or not a body.");
@@ -492,7 +573,11 @@ impl House {
         // Without a session, everything that was held down is let go of after the request.
         let link = link.unwrap_or_else(Link::outside);
         let begins = message["method"] == "initialize" && !is_known && !is_current;
-        let result = self.answer(head, pen, &link, message, is_current, begins);
+        let result = match self.server.prepare(&link, &message, bytes) {
+            Err(None) => pen.reply("202 Accepted", &[], &[]),
+            Err(Some(answer)) => pen.json(status(&answer, is_current), &[], &answer),
+            Ok(request) => self.answer(head, pen, &link, (request, message), is_current, begins),
+        };
         if !is_known && !begins {
             self.server.close(&link);
         }
@@ -505,23 +590,28 @@ impl House {
         head: &Head,
         pen: &mut Pen,
         link: &Arc<Link>,
-        message: Value,
+        (request, message): (Request, Value),
         is_current: bool,
         begins: bool,
     ) -> io::Result<()> {
         enum Word {
             Said(Value),
-            Done(Option<Value>),
+            Done(Value),
         }
         let streams = head.says("accept", "text/event-stream") || head.says("accept", "*/*");
-        let (tell, hear) = mpsc::channel();
+        let (tell, hear) = mpsc::sync_channel(2);
+        // Both the worker and the writer can outlive the other on disconnect.
+        let request = Arc::new(request);
+        let work = request.clone();
         let (server, worker) = (self.server.clone(), link.clone());
-        thread::spawn(move || {
-            let said = Mutex::new(tell.clone());
-            let say = |message: Value| drop(lock(&said).send(Word::Said(message)));
-            let answer = server.answer_through(&worker, &message, &say);
+        thread::Builder::new().spawn(move || {
+            let say = |message: Value| drop(tell.send(Word::Said(message)));
+            let answer = server.run(&worker, &work, message, &say);
+            // The writer still owns the permit. Release the worker's copy before
+            // publishing completion so the next request can reuse the same id.
+            drop(work);
             let _ = tell.send(Word::Done(answer));
-        });
+        })?;
         let start = Instant::now();
         let (mut said, mut looked) = (None::<Instant>, start);
         let answer = loop {
@@ -550,16 +640,10 @@ impl House {
                 }
             }
             if result.is_err() {
-                // An agent that hangs up does not want it any more. Before 2026-07-28 it had to say so.
-                if is_current {
-                    self.server.close(link);
-                }
+                // Other requests may still be using this session.
+                request.cancel();
                 return result;
             }
-        };
-        let Some(answer) = answer else {
-            // Nobody waits for an answer to a notification.
-            return pen.reply("202 Accepted", &[], &[]);
         };
         if said.is_some() {
             return pen.event(&answer);
@@ -596,11 +680,12 @@ mod tests {
 
     #[test]
     fn requests_are_read_as_they_come() {
+        let mut bytes = Permit::default();
         let read = head("POST /mcp?x=1 HTTP/1.1\r\nHost: a\r\nCONTENT-length:  5 \r\n\r\nhello").unwrap().unwrap();
         assert_eq!((read.method.as_str(), read.path.as_str(), read.is_old), ("POST", "/mcp", false));
         assert_eq!(read.get("content-length"), Some("5"));
-        assert_eq!(read.body(&mut &b"hello, more"[..]).unwrap(), b"hello");
-        assert!(read.body(&mut &b"hell"[..]).is_err());
+        assert_eq!(read.body(&mut &b"hello, more"[..], &mut bytes, || Ok(())).unwrap(), b"hello");
+        assert!(read.body(&mut &b"hell"[..], &mut bytes, || Ok(())).is_err());
         assert!(head("").unwrap().is_none());
         for wrong in ["nonsense\r\n\r\n", "GET / HTTP/1.1\r\nno header\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\r\n"] {
             assert!(head(wrong).is_err(), "{wrong}");
@@ -611,9 +696,12 @@ mod tests {
         assert!(head(&endless).is_err());
 
         let read = head("POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap().unwrap();
-        assert_eq!(read.body(&mut &b"5\r\nhello\r\n3;x=y\r\n, m\r\n0\r\n\r\n"[..]).unwrap(), b"hello, m");
+        assert_eq!(
+            read.body(&mut &b"5\r\nhello\r\n3;x=y\r\n, m\r\n0\r\n\r\n"[..], &mut bytes, || Ok(())).unwrap(),
+            b"hello, m"
+        );
         for wrong in ["5\r\nhel", "x\r\n", "fffffffff\r\n", "2\r\nhello\r\n0\r\n\r\n"] {
-            assert!(read.body(&mut wrong.as_bytes()).is_err(), "{wrong}");
+            assert!(read.body(&mut wrong.as_bytes(), &mut bytes, || Ok(())).is_err(), "{wrong}");
         }
     }
 

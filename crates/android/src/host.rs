@@ -198,6 +198,7 @@ impl Home {
             prefs: Mutex::new(prefs),
             sink: Box::new(move |event| {
                 let news = match event {
+                    Event::DiskGrowth(_, message) => Happened::Problem("Disk changes are growing".into(), message),
                     Event::Problem { title, detail, .. } => Happened::Problem(title, detail),
                     Event::Changed(_) | Event::PoweredOff(..) => Happened::Changed,
                     _ => return,

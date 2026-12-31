@@ -21,6 +21,7 @@ struct Conversation {
     caller: str = "An agent",
     question: Option<AgentRequest> = .None,
     measuring: Option<AgentRequest> = .None,
+    compacting: Option<AgentRequest> = .None,
     screen: Option<AgentRequest> = .None,
     approved: Option<AgentRequest> = .None,
     notice: str = "",
@@ -56,7 +57,10 @@ fn agent_dialog(mut v: ui.View<Msg>, q: AgentRequest) {
             text(mut v, "Requested by ${q.caller}", 15.0, TEXT, ui.FACE_REGULAR)
             let action = if !q.tool.is_empty() {
                 let title = mcp_tool_title(q.tool)
-                if title.is_empty() { "Use ${q.tool} on" } else { "$title on" }
+                if q.tool == "compact_disk" {
+                    let disk = mcp_child(std.json.Cursor.new(q.args), "arguments").str_or("disk", "") ?? ""
+                    "Compact disk $disk on"
+                } else if title.is_empty() { "Use ${q.tool} on" } else { "$title on" }
             } else {
                 match q.part { "settings" => if q.lines > 0 { "Read settings and the QEMU log for" } else { "Read settings for" }, "log" => "Read the QEMU log for", "screen" => "View the screen of", _ => "Read the machine summary for" }
             }

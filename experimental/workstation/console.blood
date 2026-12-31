@@ -134,7 +134,10 @@ priv fn guest_size(w: f32, h: f32, width: u64, height: u64) -> ui.Size {
 }
 
 fn available(s: State, width: f32, height: f32, controls_height: f32) -> (f32, f32) {
-    if !s.chrome() { return (width - 16.0, height - 16.0 - controls_height) }
+    if !s.chrome() {
+        let errors = if s.errors.is_empty() { 0.0 } else { 34.0 }
+        return (width - 16.0, height - 16.0 - controls_height - errors)
+    }
     let w = width - (if s.sidebar { s.panel } else { 0.0 }) - 16.0
     let h = height - 50.0 - controls_height - (if s.show_tabs { 32.0 } else { 0.0 }) -
         (if s.status_visible() { 34.0 } else { 0.0 })
@@ -369,7 +372,7 @@ priv fn controls_height(mut runner: ui.app.Runner<Surface, Msg>, power: Power, w
     let rows: f32 = 1.0
     let _ = runner.with_window(MAIN) { mut window =>
         let used: f32 = 0.0
-        for label in actions(power, unity) {
+        for label in actions(power, PowerActions { unity }) {
             let item = window.measure_text(label, 15.0, 0, "") + 10.0
             if used > 0.0 && used + item > w { rows += 1.0; used = 0.0 }
             used += item + 8.0
@@ -425,7 +428,7 @@ fn fit_guest(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut live
             posted = window.post_event(ui.engine.EV_RESIZE, 0, ww.to_i32() * 16, wh.to_i32() * 16)
             if posted { window.set_logical_size(ww.to_u32(), wh) }
         }
-        if !posted { state.status = "Could not resize the workstation." }
+        if !posted { report_error(mut state, "Could not resize the workstation.") }
         state.fit = .None
         return
     }

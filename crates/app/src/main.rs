@@ -69,7 +69,7 @@ pub fn init_controls() {
 /// Preferences, run records and downloads. The variable lets tests use a place of their own.
 fn data_dir() -> PathBuf {
     std::env::var_os("EMUPILOT_DATA").map(PathBuf::from).unwrap_or_else(|| {
-        let local = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+        let local = emupilot_core::local_app_data().unwrap_or_else(std::env::temp_dir);
         local.join("EmuPilotWorkstation")
     })
 }
@@ -152,8 +152,7 @@ fn main() {
     let app = App::start(data_dir.clone());
     app.shell.create(&app);
     let _ = unsafe { SetPropW(app.hwnd.get(), &mark, Some(HANDLE(std::ptr::without_provenance_mut(1)))) };
-    app.load_library();
-    app.agents.listen(agents::socket(&data_dir));
+    app.agents.listen(agents::socket(&data_dir), || app.load_library());
     if in_background {
         app.hide();
     } else {

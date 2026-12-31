@@ -37,8 +37,13 @@ impl<'a> Builder<'a> {
     }
 
     fn full(&mut self, text: impl Into<String>, keys: &'static str, icon: Option<Icon>, cmd: Cmd) -> &mut Self {
-        let (enabled, checked) = self.app.state_of(&cmd, self.vm);
-        self.entries.push(Entry::Item { text: text.into(), keys, icon, cmd, enabled, checked });
+        let state = self.app.command_state(&cmd, self.vm);
+        let mut text = text.into();
+        if let Some(reason) = state.reason {
+            text.push_str(" — ");
+            text.push_str(&escape(reason));
+        }
+        self.entries.push(Entry::Item { text, keys, icon, cmd, enabled: state.enabled, checked: state.checked });
         self
     }
 
@@ -73,10 +78,12 @@ impl<'a> Builder<'a> {
 
 pub fn power(app: &App, vm: Option<&Arc<Vm>>) -> Vec<Entry> {
     let suspended = vm.is_some_and(|v| matches!(v.power(), Power::Suspended | Power::Paused));
+    let suspend =
+        if vm.is_some_and(|v| v.status().state_blocker.is_some()) { "&Suspend Guest..." } else { "&Suspend Guest" };
     Builder::new(app, vm)
         .full(if suspended { "&Resume Guest" } else { "&Power On" }, "Ctrl+B", Some(Icon::Play), Cmd::PowerOn)
         .icon("Power &Off", Icon::Stop, Cmd::PowerOff)
-        .icon("&Suspend Guest", Icon::Suspend, Cmd::Suspend)
+        .icon(suspend, Icon::Suspend, Cmd::Suspend)
         .icon("R&eset", Icon::Reset, Cmd::Reset)
         .separator()
         .item("Shut &Down Guest", Cmd::ShutDownGuest)
@@ -254,7 +261,21 @@ pub fn machine(app: &App, vm: Option<&Arc<Vm>>, context: bool) -> Vec<Entry> {
     let mut b = Builder::new(app, vm);
     let paused = vm.is_some_and(|v| v.power() == Power::Paused);
     b.sub("&Power", power(app, vm))
-        .sub("&Removable Devices", removable(app, vm))
+        .sub(if vm.is_some() { "&Removable Devices" } else { "&Removable Devices — Select a virtual machine" }, {
+            let entries = removable(app, vm);
+            if vm.is_some() && entries.is_empty() {
+                vec![Entry::Item {
+                    text: "Add a drive or network adapter in Settings".into(),
+                    keys: "",
+                    icon: None,
+                    cmd: Cmd::Nothing,
+                    enabled: false,
+                    checked: false,
+                }]
+            } else {
+                entries
+            }
+        })
         .keys(if paused { "Un&pause" } else { "&Pause" }, "Ctrl+Shift+P", Cmd::TogglePause)
         .separator()
         .full("Send Ctrl+Alt+&Del", "Ctrl+Alt+Ins", Some(Icon::Keys), Cmd::SendCad)

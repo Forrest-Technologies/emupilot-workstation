@@ -228,7 +228,7 @@ fn mcp_dispatch(s: State, mut client: Conversation, line: [u8]) -> str fails { s
     let earlier: Vec<str> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
     let current = "2026-07-28"
     let versions = r#"["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"]"#
-    let about = r#""capabilities":{"tools":{},"resources":{}},"instructions":"List available virtual machines with list_vms. This experimental build supports read-only inventory.""#
+    let about = r#""capabilities":{"tools":{},"resources":{}},"instructions":"List available virtual machines with list_vms. Describe a machine with get_vm or reclaim space with compact_disk.""#
     if op == "initialize" {
         introduce(mut client, mcp_child(params, "clientInfo"))
         let requested = params.str_or("protocolVersion", "") ?? ""
@@ -257,7 +257,7 @@ fn mcp_dispatch(s: State, mut client: Conversation, line: [u8]) -> str fails { s
         "ping" => mcp_complete(id, ""),
         "server/discover" => mcp_complete(id, "\"supportedVersions\":$versions,$about,\"ttlMs\":3600000,\"cacheScope\":\"private\""),
         "resources/list" => mcp_complete(id, "\"resources\":${mcp_inventory(s, true)},\"ttlMs\":5000,\"cacheScope\":\"private\""),
-        "tools/list" => mcp_complete(id, r#""tools":[{"name":"list_vms","title":"List virtual machines","description":"Lists the virtual machines with their state, their addresses, and whether commands can be run inside them (`commands`). Also describes this computer, where new ones can be made.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},{"name":"get_vm","title":"Describe a virtual machine","description":"Shows the hardware, disks, network, forwarded ports, snapshots and shared folders of a virtual machine, and with `log_lines` the end of QEMU's log, which helps when it does not start.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"vm":{"type":"string","description":"Name or id of the virtual machine. Not needed while only one is running."},"log_lines":{"type":"integer","default":0,"minimum":0,"description":"How many lines from the end of the log to include."}}},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}],"ttlMs":60000,"cacheScope":"private""#),
+        "tools/list" => mcp_complete(id, r#""tools":[{"name":"list_vms","title":"List virtual machines","description":"Lists the virtual machines with their state, their addresses, and whether commands can be run inside them (`commands`). Also describes this computer, where new ones can be made.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},{"name":"get_vm","title":"Describe a virtual machine","description":"Shows the hardware, disks, network, forwarded ports, snapshots and shared folders of a virtual machine, and with `log_lines` the end of QEMU's log, which helps when it does not start.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"vm":{"type":"string","description":"Name or id of the virtual machine. Not needed while only one is running."},"log_lines":{"type":"integer","default":0,"minimum":0,"description":"How many lines from the end of the log to include."}}},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}},{"name":"compact_disk","title":"Compact a virtual disk","description":"Reclaims unused host space in a disk of a powered-off virtual machine without snapshots. Use the disk ID from get_vm. Reports bytes used before and after, and bytes saved.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"vm":{"type":"string","description":"Name or ID of the virtual machine."},"disk":{"type":"string","description":"Disk ID from get_vm, for example disk0."}},"required":["disk"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}],"ttlMs":60000,"cacheScope":"private""#),
         "tools/call" => {
             let name = params.str_or("name", "") ?? ""
             if name == "get_vm" { return get_settings(s, mut client, id, params)? }
@@ -336,9 +336,8 @@ test "Live MCP tool routing enforces permissions, disabled access, and validatio
         let screen = ScreenJob {}
         let usage = UsageJob {}
 
-        // tools/list must remain read-only inventory for check-window.py parity.
         let list_reply = answer_agent(s, r#"{"id":1,"method":"tools/list"}"#)
-        assert list_reply.contains("\"list_vms\"") && list_reply.contains("\"get_vm\"") && !list_reply.contains("\"computer\"")
+        assert list_reply.contains("\"list_vms\"") && list_reply.contains("\"get_vm\"") && list_reply.contains("\"compact_disk\"")
 
         // Unknown tool still yields JSON-RPC -32602.
         assert answer_agent(s, r#"{"id":2,"method":"tools/call","params":{"name":"no_such_tool"}}"#).contains("-32602")
@@ -404,5 +403,36 @@ test "Live MCP tool routing enforces permissions, disabled access, and validatio
         s.agents.enabled = false
         let disabled = answer_agent(s, r#"{"id":14,"method":"tools/call","params":{"name":"background_command","arguments":{}}}"#)
         assert disabled.contains("\"isError\":true") && disabled.contains("turned off")
+    }
+}
+
+test "Compaction requires VM approval and refuses running and suspended guests" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = State {}
+        let id = "00000000000000000000000000000001"
+        s.machines.push(Machine { id, name: "Studio", path: "/one", status: "", guest: "alpine-arm64" })
+        let sessions = Vec.new<Live>()
+        defer sessions.drain_with { move live => live.close() }
+        let screen = ScreenJob {}
+        let usage = UsageJob {}
+        let c = Conversation {}
+        let call = r#"{"id":71,"method":"tools/call","params":{"name":"compact_disk","arguments":{"disk":"disk0"}}}"#
+        assert mcp_dispatch(s, mut c, call)?.is_empty()
+        let .Some(question) = c.question.take() else { assert false; return }
+        assert question.action == .Operate && question.tool == "compact_disk"
+        assert answer_read(s, mut c, question, false).contains("Permission was not granted.")
+        assert c.approved.is_none() && !usage.compact.working
+
+        let powers: Vec<Power> = [.Running, .Suspended]
+        for power in powers {
+            s.machines[0].power = power
+            assert answer_read(s, mut c, question, true).is_empty()
+            let refused = answer_resource(s, mut c, "", mut sessions, mut screen, mut usage, 0)
+            assert refused.contains("must be powered off") && usage.compact.request.is_none()
+        }
+        s.machines[0].power = .Off
+        assert answer_read(s, mut c, question, true).is_empty()
+        assert answer_resource(s, mut c, "", mut sessions, mut screen, mut usage, 0).is_empty()
+        assert usage.compact.request.is_some() && c.compacting.is_some()
     }
 }

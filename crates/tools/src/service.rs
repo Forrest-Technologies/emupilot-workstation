@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use emupilot_tools_proto::{
-    Answer, FileCall, FileError, FileReply, GuestMessage, HostMessage, PROTOCOL, read_frame, write_frame,
+    Answer, Ask, FileCall, FileError, FileReply, GuestMessage, HostMessage, PROTOCOL, read_frame, write_frame,
 };
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Environment::*;
@@ -239,6 +239,11 @@ fn has_ended(process: &OwnedHandle) -> bool {
     unsafe { WaitForSingleObject(raw(process), 2000) == WAIT_OBJECT_0 }
 }
 
+fn hibernate_answer(request: u64, hibernate: impl FnOnce() -> anyhow::Result<()>) -> GuestMessage {
+    let result = hibernate().map(|_| Answer::Done).map_err(|error| format!("{error:#}"));
+    GuestMessage::Answer { request, result }
+}
+
 impl Relay {
     fn tell_host(&self, message: &GuestMessage, payload: &[u8]) {
         let host = self.host.lock().unwrap().clone();
@@ -255,6 +260,7 @@ impl Relay {
             hostname: machine::host_name(),
             unity: self.session.lock().unwrap().is_some(),
             gpu_driver: machine::has_gpu_driver(),
+            hibernation: Some(machine::can_hibernate()),
         };
         self.tell_host(&hello, &[]);
         let ips = self.addresses.lock().unwrap().clone();
@@ -311,6 +317,12 @@ impl Relay {
                 self.desk().remote.stop_all();
                 self.tell_session(&message, &[]);
                 self.greet();
+            }
+            HostMessage::Ask { request, system: true, what: Ask::Hibernate } => {
+                let relay = self.clone();
+                std::thread::spawn(move || {
+                    relay.tell_host(&hibernate_answer(request, machine::hibernate), &[]);
+                });
             }
             HostMessage::Ask { request, system: true, what } => {
                 let desk = self.desk();
@@ -478,5 +490,18 @@ fn new_job() -> Result<OwnedHandle> {
             size_of_val(&limits) as u32,
         )?;
         Ok(job)
+    }
+}
+
+#[cfg(test)]
+mod hibernation_tests {
+    use super::*;
+
+    #[test]
+    fn service_reports_guest_hibernation_refusal_to_the_waiting_request() {
+        let reason = "Windows refused to hibernate";
+        let answer = hibernate_answer(42, || Err(anyhow::anyhow!("{reason}")));
+        assert_eq!(answer, GuestMessage::Answer { request: 42, result: Err(reason.into()) });
+        assert_eq!(hibernate_answer(17, || Ok(())), GuestMessage::Answer { request: 17, result: Ok(Answer::Done) });
     }
 }

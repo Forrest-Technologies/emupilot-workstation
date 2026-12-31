@@ -40,3 +40,14 @@ fn qemu_status(directory: str, arm: bool, host: emupilot.HostAccel) -> str needs
     }
     move status
 }
+
+
+fn configured_engine(machine: Machine, directory: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Env } {
+    if directory.is_empty() { return "unavailable" }
+    let name = if machine.hardware.arm { "qemu-system-aarch64" } else { "qemu-system-x86_64" }
+    let binary = "$directory/$name"
+    if !emupilot.regular_file(binary) { return "unavailable" }
+    let config = read_config(machine.path) ?? { return "unavailable" }
+    (emupilot.preview_accel(config, emupilot.available_accelerator(binary)) ?? .None) ?? "unavailable"
+}

@@ -28,6 +28,11 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target aarch64-pc-windows-msvc
+      - name: Check Windows host process classification
+        shell: pwsh
+        run: |
+          ./.github/host-processes.ps1 -SelfTest
+          ./.github/host-processes.ps1 | Out-Null
       - run: python .github/check-cargo.py +stable fmt --all --check
       - run: python .github/check-cargo.py +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: python .github/check-cargo.py +stable build --locked --workspace
@@ -66,6 +71,17 @@ jobs:
           }
           Add-Content $env:GITHUB_PATH $bin
       - run: python .github/check-cargo.py +stable build --locked -p emupilot-workstation
+      - name: Exercise six simultaneous MCP relays and check disconnects
+        run: python -B -W error .github/check-mcp-clients.py target/debug/emupilot-workstation.exe
+      - name: Watch a single QEMU guest from six concurrent clients twice
+        shell: pwsh
+        run: |
+          $memory = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Memory
+          $spare = ($memory.CommitLimit - $memory.CommittedBytes) / 1MB
+          $env:EMUPILOT_MEASURE_GUEST_MIB = if ($memory.AvailableMBytes -ge 14336 -and $spare -ge 14336) { '8192' } else { '512' }
+          python .github/check-cargo.py +stable test --locked -p emupilot-mcp --test server six_clients_share_one_guest_and_release_their_workers -- --exact --nocapture
+      - name: Exercise suspend, reconnect and resource cleanup with QEMU
+        run: python .github/check-cargo.py +stable test --locked -p emupilot-core --test engine --test resources -- --test-threads=1
       - name: Work with compressed disks
         run: python .github/check-cargo.py +stable test --locked -p emupilot-core --test compressed -- --test-threads=1
       - name: The same with the disk server of the app
@@ -82,7 +98,7 @@ jobs:
         run: |
           $env:EMUPILOT_UI_SHOTS = Join-Path $env:RUNNER_TEMP 'shots'
           $env:EMUPILOT_DISK_SERVER = Join-Path $PWD 'target\debug\emupilot-workstation.exe'
-          foreach ($name in 'ui_dialogs', 'ui_new_vm_wizard', 'ui_compressed_disks') {
+          foreach ($name in 'ui_dialogs', 'ui_new_vm_wizard', 'ui_compressed_disks', 'ui_suspend_and_resume', 'ui_blocked_suspend_offers_pause_and_cancel') {
             python .github/check-cargo.py +stable test --locked -p emupilot-workstation "ui_tests::$name" -- --ignored
             if ($LASTEXITCODE -ne 0) { $failed = $LASTEXITCODE }
           }

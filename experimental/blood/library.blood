@@ -43,6 +43,8 @@ pub fn create_recommended(profile: str, name: str, host_cpus: u64, disk: NewDisk
         },
         _ => owned = true,
     }
+    // Compare catalog defaults with NewVm::recommended. The desktop supplies
+    // its own memory budget when creating an interactive draft.
     let draft = recommended(profile, host_cpus)
     draft.name = name.clone()
     let config = machine_config(draft, file, setup.is_some())?

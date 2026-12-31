@@ -383,3 +383,21 @@ fn creation_geometry() {
     }
     fs::remove_dir(&app.root).unwrap();
 }
+
+#[test]
+fn successful_jobs_leave_errors_available_until_dismissed() {
+    let (mut app, ctx) = desktop();
+    app.report_error("Restart failed");
+    app.report_error("Restart failed");
+    app.report_error("Snapshot failed");
+
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(Reply::Done)).unwrap();
+    app.pending = Some(rx);
+    app.poll(&ctx).unwrap();
+    assert_eq!(app.status, "Done");
+    assert_eq!(app.errors, ["Restart failed", "Snapshot failed"]);
+    assert!(app.pending.is_none());
+
+    fs::remove_dir(&app.root).unwrap();
+}

@@ -42,6 +42,8 @@ pub fn main() {
     let _ = PORT_NAME
     let s = service_transition(.StartPending, .Start)
     let _ = service_spawn_helper(s, .Some(1))
+    let _ = service_hibernate(r#"{"type":"ask","request":1,"system":true,"what":{"ask":"hibernate"}}"#, true)
+        ?? .None
     let _ = SERVICE_NAME
     let _ = SERVICE_DISPLAY_NAME
     let _ = setup_parse_arg("--install")

@@ -10,7 +10,7 @@ fn guest_name(profile: str) -> str {
 fn change_guest(mut s: State, index: u64) {
     let profiles = emupilot.catalog()
     if index >= profiles.len() { return }
-    let next = emupilot.recommended(profiles[index], s.cpus)
+    let next = emupilot.recommended(profiles[index], s.cpus, s.max_memory)
     if !s.draft.profile.is_empty() && s.draft.name != s.draft.profile.split("|")[1] {
         next.name = s.draft.name.clone()
     }
@@ -75,6 +75,7 @@ fn edit(mut s: State, control: u64, value: str) {
         3 => s.draft.firmware = value.clone(),
         4 => s.draft.bus = value.clone(),
         5 => {
+            if value == "bridged" && s.draft.network != value { s.draft.segment = "" }
             s.draft.network = value.clone()
             if value == "lan-segment" { s.draft.segment = "Private" }
         },
@@ -171,7 +172,7 @@ fn menu_top(index: u64, height: f32, s: State) -> f32 {
     let top = if arm { 267.0 } else { 301.0 }
     if index == 8 {
         top += 122.0
-        if s.draft.network == "lan-segment" { top += 34.0 }
+        if s.draft.network == "lan-segment" || s.draft.network == "bridged" { top += 34.0 }
     }
     if top + 240.0 > height { return height - 240.0 }
     top
@@ -395,15 +396,17 @@ fn create_page(mut v: ui.View<Msg>, s: State) {
     if !arm { buttons(mut v, "Firmware", d.firmware, 3, ["bios|BIOS", "uefi|UEFI", "uefi-secure|Secure Boot"]) }
     combo(mut v, d, arm, false)
     checkbox(mut v, "Compress disk", d.compressed, .Compressed { value: !d.compressed })
-    buttons(mut v, "Network", d.network, 5, ["none|None", "nat|NAT", "host-only|Host-only", "lan-segment|LAN segment"])
-    if d.network != "lan-segment" { v.spacer("empty segment row", .Fill, .Fixed(14.0)) }
-    if d.network == "lan-segment" {
+    buttons(mut v, "Network", d.network, 5, ["none|None", "nat|NAT", "host-only|Host-only", "bridged|Bridged", "lan-segment|LAN segment"])
+    if d.network != "lan-segment" && d.network != "bridged" { v.spacer("empty segment row", .Fill, .Fixed(14.0)) }
+    if d.network == "lan-segment" || d.network == "bridged" {
+        let caption = if d.network == "lan-segment" { "Segment name" }
+            else if std.os.macos() { "Network interface (e.g. en0)" } else { "Bridged TAP (e.g. tap0)" }
         v.row("segment", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            text(mut v, "Segment name", 15.0, TEXT, ui.FACE_REGULAR)
-            v.field("input", "Segment name", d.segment, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value =>
+            text(mut v, caption, 15.0, TEXT, ui.FACE_REGULAR)
+            v.field("input", caption, d.segment, ui.FieldSpec { w: .Fixed(288.0), h: .Fixed(21.0) }) { move value =>
                 Msg.Change { control: 7, value: move value }
             }
-            if !s.networks.segments.is_empty() { selector(mut v, "Saved segments", 13) }
+            if d.network == "lan-segment" && !s.networks.segments.is_empty() { selector(mut v, "Saved segments", 13) }
         }
     }
     if d.network != "none" { combo(mut v, d, arm, true) }

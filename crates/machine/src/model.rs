@@ -58,7 +58,7 @@ pub struct Cpu {
 
 impl Cpu {
     pub fn total(&self) -> u32 {
-        self.sockets * self.cores
+        self.sockets.saturating_mul(self.cores)
     }
 }
 
@@ -544,6 +544,9 @@ impl Default for Options {
 /// Memory image written by Suspend, or borrowed from a snapshot that captured memory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedState {
+    /// Memory images must be restored with the accelerator that wrote them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerator: Option<String>,
     pub file: String,
     /// True when the file belongs to a snapshot and must survive a resume.
     #[serde(default)]
@@ -647,6 +650,8 @@ impl VmConfig {
         }
         if self.cpu.sockets == 0 || self.cpu.cores == 0 {
             problems.push("The virtual machine needs at least one processor.".into());
+        } else if self.cpu.sockets.checked_mul(self.cpu.cores).is_none() {
+            problems.push("The processor topology is too large.".into());
         }
         let least = if self.arch == Arch::Aarch64 { 64 } else { 4 };
         if self.memory_mib < least {
@@ -703,6 +708,11 @@ impl VmConfig {
             problems.push("Only one network adapter can be on the ISA bus, where each has a fixed place.".into());
         }
         for nic in &self.nics {
+            if let Network::Bridged(name) = &nic.network
+                && name.trim().is_empty()
+            {
+                problems.push("Choose a network interface for bridged networking.".into());
+            }
             if !is_valid_mac(&nic.mac) {
                 problems.push(format!("'{}' is not a valid unicast MAC address.", nic.mac));
             }

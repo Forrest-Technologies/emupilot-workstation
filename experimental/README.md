@@ -16,6 +16,11 @@ with `get_vm` to include the end of the log. Blood refuses offline log
 requests if multiple machine files share the directory. A background worker
 measures local disk sizes and space used with qemu-img. A missing or unreadable
 image still appears without measurements. Only one disk inquiry runs at a time.
+The desktop relay also supports `compact_disk` with operating permission.
+Choose a disk ID from `get_vm` on a powered-off VM without snapshots. The
+operation rewrites the disk and reports bytes before and after compaction.
+Rust and Blood coordinate disk work and VM launches on the same Unix account.
+Wait for a busy operation to finish before trying again.
 External disk paths, suspension blockers and legacy device defaults remain gaps.
 As in Rust, machines set to Ask appear by name and ID. A settings or
 resource read prompts for one-time approval. Deny hides the machine. Disable agent access
@@ -32,9 +37,17 @@ reads the private stderr file and saves it with the command header on shutdown.
 If archiving fails, it retains the private file and reports its path. Blood
 declines offline log requests when the folder contains multiple configurations.
 Screen reads request a fresh QEMU frame and apply the Rust MCP sizing rules in a worker.
-The desktop accepts one capture at a time and stops waiting for the client after ten seconds.
+The desktop accepts one capture at a time. Requests for the same live guest
+can share that capture. The desktop stops waiting for the client after ten seconds.
 If QEMU never replies, the capture slot stays reserved until that VM exits.
-Cursor behavior still needs a live comparison. Requests are limited to 1 MiB and replies to 8 MiB.
+Cursor behavior still needs a live comparison. The desktop bridge serves up
+to 16 clients. Requests are limited to 1 MiB, replies to 8 MiB, and queued
+replies to 16 MiB across clients. It checks available queue space before
+copying a shared screenshot into a reply. Both engines limit an MCP screen
+copy to 32 megapixels (33,554,432 pixels). Rust allows up to 256 MiB of
+simultaneous raw screen copies per process and 128 MiB of encoded screenshot
+data per server, with at most 16 MiB in one response. Request fewer screenshots
+per batch if the limit is reached.
 
 The comparison suite exercises permissions with temporary files and machine
 IDs. Blood refuses resolved paths that cannot be represented as UTF-8.
@@ -93,8 +106,9 @@ Power on (Ctrl+B) runs the selected VM with the selected QEMU installation. Runn
 can change its disks and create UEFI variables. The macOS preview supports
 TCG and ARM64 HVF, a local RFB display, keyboard and pointer input, pause
 and resume (Ctrl+Shift+P), guest shutdown, restart and confirmed forced power off.
-Automatic on Unix keeps TCG so saved CPU state stays compatible with Rust.
-Select hardware explicitly on a matching host. Older Blood previews could
+Automatic on Unix checks the host CPU, KVM or Hypervisor.framework, and QEMU's
+advertised accelerators. It retains TCG for unmarked Automatic memory images
+and snapshots. Hardware saves record their accelerator and require it on resume. Older Blood previews could
 use HVF automatically. Resume those saved guests with their original build
 and shut them down before changing builds.
 When sound is enabled, the Mac preview checks the selected QEMU binary for
@@ -116,7 +130,10 @@ power state and retention.
 Hardware Inspector shows QEMU registers, processors, devices, PCI, memory
 map, disks and network while running or paused. Reports stay with their
 machine and clear on stop. The comparison suite queries every view in both
-power states. Enter a zero-based CPU number to read its registers. PCI
+power states. ARM64 guests using Hypervisor.framework must be paused for
+registers and processor overview. Both workstations ask you to pause first
+because a live register read can deadlock QEMU during a graphics reset.
+Enter a zero-based CPU number to read its registers. PCI
 devices lists controllers and their assigned address ranges, including
 devices behind bridges. The detailed Memory map filters the address space
 and sorts regions. Hardware objects follows the Rust limits of three levels

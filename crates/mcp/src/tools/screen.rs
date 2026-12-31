@@ -1,12 +1,13 @@
 //! The screen of a guest: pictures of it, mouse and keyboard, and the controls in its windows.
 
+use std::collections::HashMap;
 use std::fmt::Write;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use emupilot_core::base64;
-use emupilot_core::display::{Area, Display, button};
+use emupilot_core::display::{Display, button};
 use emupilot_core::model::Arch;
 use emupilot_core::vm::{Power, Session, Vm};
 use emupilot_tools_proto::copied::CopiedFiles;
@@ -162,7 +163,7 @@ pub fn session_of(vm: &Vm) -> Result<Arc<Session>> {
 }
 
 /// The whole screen as the agent gets it.
-pub fn picture(call: &Call, vm: &Arc<Vm>, session: &Arc<Session>) -> Result<(Picture, String)> {
+pub fn picture(call: &Call, vm: &Arc<Vm>, session: &Arc<Session>) -> Result<(image::Snapshot, String)> {
     seat::picture(call, &Machine { call, vm, session })
 }
 
@@ -460,7 +461,7 @@ fn act_on(call: &Call, input: ActOn) -> Result<Reply> {
         None => "The element is gone now.".into(),
     };
     if input.screenshot {
-        return show(call, &machine, Reply::text(text));
+        return Ok(Reply::text(text).after_action(show(call, &machine, Reply::default())));
     }
     if let Some(window) = active_window(&vm) {
         text += &format!("\n{window}");
@@ -625,18 +626,25 @@ fn wait_for(call: &Call, input: WaitFor) -> Result<Reply> {
     let _watching = display.watch();
     let start = Instant::now();
     let found = match input.event {
-        Awaited::ScreenChange => {
-            let before = look(display);
-            call.until(patience, || Ok(differ(&before, &look(display)).then_some(())))?.is_some()
-        }
-        Awaited::ScreenStill => {
-            let (mut last, mut since) = (look(display), Instant::now());
+        Awaited::ScreenChange | Awaited::ScreenStill => {
+            let frames = shared_frames(display);
+            let mut generation = display.updates();
+            let mut last = frames.sample(generation, || image::snapshot(display, None))?;
+            let mut since = Instant::now();
             call.until(patience, || {
-                let now = look(display);
-                if differ(&last, &now) {
-                    (last, since) = (now, Instant::now());
+                let current = display.updates();
+                if current != generation {
+                    generation = current;
+                    let now = frames.sample(current, || image::snapshot(display, None))?;
+                    if differ(&last.picture, &now.picture) {
+                        if input.event == Awaited::ScreenChange {
+                            return Ok(Some(()));
+                        }
+                        last = now;
+                        since = Instant::now();
+                    }
                 }
-                Ok((since.elapsed() > Duration::from_secs(2)).then_some(()))
+                Ok((input.event == Awaited::ScreenStill && since.elapsed() > Duration::from_secs(2)).then_some(()))
             })?
             .is_some()
         }
@@ -684,12 +692,43 @@ fn wait_for(call: &Call, input: WaitFor) -> Result<Reply> {
     if input.screenshot { show(call, &machine, reply) } else { Ok(reply) }
 }
 
-fn look(display: &Display) -> Picture {
-    let (width, height, pixels) = display.with_frame(|frame| {
-        let all = Area { x: 0, y: 0, w: frame.width, h: frame.height };
-        (frame.width, frame.height, frame.read(&all))
-    });
-    Picture { width, height, pixels }
+/// A waiter owns the session for its entire lifetime. Never keep a frame alive
+/// after the last waiter leaves, or reuse one across a display reconnect.
+#[derive(Default)]
+struct Samples(Mutex<Option<(u32, Arc<image::Snapshot>)>>);
+
+impl Samples {
+    fn sample(
+        &self,
+        generation: u32,
+        capture: impl FnOnce() -> Result<image::Snapshot>,
+    ) -> Result<Arc<image::Snapshot>> {
+        let mut latest = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((seen, frame)) = &*latest
+            && *seen == generation
+        {
+            return Ok(frame.clone());
+        }
+        // Release a cache-only copy before charging its replacement.
+        // Waiters that still compare against it retain their own Arc.
+        *latest = None;
+        let frame = Arc::new(capture()?);
+        *latest = Some((generation, frame.clone()));
+        Ok(frame)
+    }
+}
+
+fn shared_frames(display: &Display) -> Arc<Samples> {
+    static WATCHED: LazyLock<Mutex<HashMap<usize, Weak<Samples>>>> = LazyLock::new(Mutex::default);
+    let key = std::ptr::from_ref(display).addr();
+    let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    watched.retain(|_, entry| entry.strong_count() != 0);
+    if let Some(frames) = watched.get(&key).and_then(Weak::upgrade) {
+        return frames;
+    }
+    let frames = Arc::new(Samples::default());
+    watched.insert(key, Arc::downgrade(&frames));
+    frames
 }
 
 /// Whether more has changed than a blinking cursor or a clock.
@@ -697,8 +736,7 @@ fn differ(a: &Picture, b: &Picture) -> bool {
     if (a.width, a.height) != (b.width, b.height) {
         return true;
     }
-    let changed = a.pixels.iter().zip(&b.pixels).filter(|(a, b)| (*a ^ *b) & 0xFF_FFFF != 0).count();
-    changed > a.pixels.len() / STILL
+    a.pixels.iter().zip(&b.pixels).filter(|(a, b)| (*a ^ *b) & 0xFF_FFFF != 0).nth(a.pixels.len() / STILL).is_some()
 }
 
 // ---- Clipboard -----------------------------------------------------------------------------------------
@@ -744,7 +782,8 @@ fn clipboard(call: &Call, input: Clipboard) -> Result<Reply> {
         (None, None) => None,
     };
     if let Some(png) = picture {
-        let picture = Picture::from_png(&png).context("This is not a PNG file.")?;
+        let shot = Picture::from_png(&png)?;
+        let picture = shot.picture;
         put(&vm, ClipboardKind::Image, &png)?;
         let (w, h) = (picture.width, picture.height);
         return Ok(Reply::text(format!("The picture of {w} x {h} pixels is in the clipboard of the guest.")));
@@ -771,10 +810,11 @@ fn clipboard(call: &Call, input: Clipboard) -> Result<Reply> {
             Ok(if saved.is_empty() { reply } else { reply.and_text(format!("[{}]", saved.trim())) })
         }
         Some(ClipboardKind::Image) => {
-            let picture = Picture::from_png(&content).context("The guest sent a damaged picture.")?;
+            let shot = Picture::from_png(&content)?;
+            let picture = shot.picture;
             let (w, h) = image::fit(picture.width, picture.height);
             let text = format!("A picture of {} x {} pixels.{}", picture.width, picture.height, save(&content)?);
-            Ok(Reply::text(text).and_image("image/png", &picture.shrunk_to(w, h).png()?))
+            Reply::text(text).and_image(call, "image/png", &picture.shrunk_to(w, h).png()?)
         }
         Some(ClipboardKind::Files) => {
             ensure!(target.is_none(), "Files were copied, not a text or a picture. Fetch them with copy_files.");
@@ -852,6 +892,28 @@ mod tests {
         element.states.push("offscreen".into());
         assert_eq!(middle(&element, (2000, 1000)), None);
         assert!(mentions(&element, "name") && !mentions(&element, "xyz"));
+    }
+
+    #[test]
+    fn six_screen_waiters_share_one_copy_and_release_old_frames() {
+        let frames = Samples::default();
+        let capture = || {
+            Ok(image::Snapshot {
+                picture: Picture { width: 1, height: 1, pixels: vec![0] },
+                _bytes: Default::default(),
+            })
+        };
+        let first = frames.sample(42, capture).unwrap();
+        let prior = Arc::downgrade(&first);
+        for _ in 1..6 {
+            let next = frames.sample(42, || panic!("copied an unchanged display")).unwrap();
+            assert!(Arc::ptr_eq(&first, &next));
+        }
+        drop(first);
+        let latest = Arc::downgrade(&frames.sample(43, capture).unwrap());
+        assert!(prior.upgrade().is_none());
+        drop(frames);
+        assert!(latest.upgrade().is_none());
     }
 
     #[test]

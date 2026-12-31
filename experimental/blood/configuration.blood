@@ -36,18 +36,27 @@ pub struct Draft {
     compressed: bool = false,
 }
 
-pub fn recommended(profile: str, host_cpus: u64) -> Draft {
+pub fn recommended(profile: str, host_cpus: u64, budget: u64 = 0) -> Draft {
     let fields = profile.split("|")
     let cores = std.text.parse_u64(fields[7]) ?? 1
     if host_cpus == 0 { cores = 1 } else if host_cpus < cores { cores = host_cpus }
+    let memory = std.text.parse_u64(fields[4]) ?? 512
+    if budget > 0 { memory = suits(memory, 0, budget, false, cores) }
     Draft {
         profile: profile.clone(), name: fields[1].clone(), cores,
-        memory: std.text.parse_u64(fields[4]) ?? 512,
+        memory,
         gib: std.text.parse_u64(fields[6]) ?? 1,
         firmware: lower_ascii(fields[8], false),
         bus: lower_ascii(fields[9], false),
         nic: lower_ascii(fields[10], false),
     }
+}
+
+test "a new draft includes emulation overhead on an eight GiB host" {
+    let profile = "other-x64|Other|Other|X86_64|4096|2048|32|4|Bios|Nvme|E1000"
+    let draft = recommended(profile, 8, max_guest_memory_mib(8192))
+    assert draft.memory == 3328 && draft.cores == 4
+    assert recommended(profile, 8).memory == 4096
 }
 
 pub fn machine_config(draft: Draft, disk: str, setup: bool) -> str
@@ -95,7 +104,7 @@ pub fn machine_config(draft: Draft, disk: str, setup: bool) -> str
     if draft.network != "none" {
         let kind = std.json.encode(draft.network)
         let network = "{\"kind\":$kind}"
-        if draft.network == "lan-segment" {
+        if draft.network == "lan-segment" || draft.network == "bridged" {
             let segment = std.json.encode(draft.segment)
             network = "{\"kind\":$kind,\"name\":$segment}"
         }
@@ -164,6 +173,7 @@ pub fn create_machine(root: str, draft: Draft, account: Option<Account>, qemu: Q
     let problem = name_problem(name)
     if !problem.is_empty() { return problem }
     if root.is_empty() { return "No machine folder is available." }
+    if draft.network == "bridged" && draft.segment.trim().is_empty() { return "Choose a network interface for bridged networking." }
     if draft.gib == 0 || draft.gib > 2048 { return "Choose a disk size from 1 to 2048 GiB." }
     qemu.require_image_tool()?
     if root.starts_with("/") { ensure_location(root)? }

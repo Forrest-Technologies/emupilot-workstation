@@ -16,15 +16,17 @@ pub enum Msg {
     Fullscreen, StretchGuest { mode: Stretch }, FitGuest, FitWindow,
     MachineSettings { index: u64 }, Options { index: u64, value: emupilot.MachineOptions },
     Schedule { index: u64, value: Schedule },
+    ForwardToggle, ForwardProtocol, ForwardField { host: bool, value: str },
+    ForwardEdit { index: u64, action: ForwardAction }, CopySsh { index: u64, command: str },
     InspectorCpu { index: u64, value: str }, ReadCpu { index: u64 },
     Inspector { index: u64 }, Inspect { index: u64, view: emupilot.Inspection },
     Snapshots { index: u64 }, SnapshotName { value: str },
     Snapshot { index: u64, action: emupilot.SnapAction, id: str },
     Files { index: u64 }, Folder { index: u64, path: str }, Browse { index: u64, path: str },
     PickFiles { index: u64, choice: FileChoice },
-    Console { event: ConsoleEvent }, Tick, Ask { decision: Decision }, Confirm, Background,
+    Console { event: ConsoleEvent }, Tick, Ask { decision: Decision }, Confirm, Background, PauseForSuspend,
     Devices { index: u64, x: f32, y: f32 }, DeviceAction { index: u64, action: DeviceAction },
-    Power { index: u64, op: Operation },
+    Power { index: u64, op: Operation }, Hibernate { index: u64 }, DismissError, HoverReason { reason: str, x: f32, y: f32 },
     PollCreation, Ready, User { value: str }, Password { value: str }, PasswordEdit { action: PasswordAction, extend: bool }, PasswordFocus { active: bool },
     StepNumber { control: u64, up: bool }, Number { control: u64, value: str }, EndNumber { control: u64, clear: bool },
     DraftName { value: str }, Change { control: u64, value: str }, Compressed { value: bool },
@@ -66,9 +68,13 @@ pub struct State {
     hardware_edit: Option<(u64, emupilot.HardwareEdit)> = .None,
     option_edit: Option<(u64, emupilot.MachineOptions)> = .None,
     schedule: Schedule = Schedule {},
+    forward_open: bool = false,
+    forward_draft: ForwardDraft = ForwardDraft {},
+    forward_edit: Option<(u64, ForwardAction)> = .None,
+    copy_ssh: Option<str> = .None,
     schedule_loaded: Option<u64> = .None,
     schedule_edit: Option<(u64, Schedule)> = .None,
-    suspending: Option<u64> = .None,
+    suspending: Option<(u64, bool)> = .None,
     inspecting: Option<(u64, emupilot.Inspection)> = .None,
     snapshots: Snapshots = Snapshots {},
     devices: Vec<emupilot.Device> = [],
@@ -124,6 +130,10 @@ pub struct State {
     search_focused: bool = false,
     menu: Option<u64> = .None,
     status: str = "",
+    errors: Vec<str> = [],
+    hover_reason: str = "",
+    hover_x: f32 = 0.0,
+    hover_y: f32 = 0.0,
     host: str = "",
     qemu: str = "",
     qemu_dir: str = "",
@@ -301,7 +311,7 @@ priv fn tabs(mut v: ui.View<Msg>, s: State) {
 
 fn State.chrome(s: State) -> bool { !s.fullscreen || s.page != .Machine }
 
-fn State.status_visible(s: State) -> bool { s.show_status || !s.status.is_empty() }
+fn State.status_visible(s: State) -> bool { s.show_status || !s.status.is_empty() || !s.errors.is_empty() }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
     if !s.console.grab {
@@ -366,12 +376,31 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 }
                 if s.chrome() && s.sidebar { machines(mut v, s) }
             }
-            if s.chrome() && s.status_visible() {
+            if (s.chrome() && s.status_visible()) || !s.errors.is_empty() {
                 v.row("status", ui.Box { style: fill(mut v, PANEL), h: .Fixed(34.0), pad: ui.Insets.all(3.0), gap: 8.0, align: .Center }) { mut v =>
                     if s.viewing is .Some(i) { text(mut v, power_label(s.machines[i].power), 15.0, RED, ui.FACE_REGULAR) }
-                    text(mut v, s.status, 15.0, TEXT, ui.FACE_REGULAR)
+                    if !s.errors.is_empty() {
+                        button(mut v, "Dismiss", false, .DismissError)
+                        if s.errors.len() > 1 { text(mut v, "(${s.errors.len()} errors)", 15.0, TEXT, ui.FACE_REGULAR) }
+                        text(mut v, s.errors[0], 15.0, RED, ui.FACE_REGULAR)
+                    } else { text(mut v, s.status, 15.0, TEXT, ui.FACE_REGULAR) }
                     v.space()
                     text(mut v, "BLOOD  /  EXPERIMENTAL", 12.0, 0xff8ca1, ui.FACE_BOLD)
+                }
+            }
+        }
+        if !s.hover_reason.is_empty() {
+            let x = s.hover_x
+            let y = s.hover_y
+            let width = std.num.min(520.0, v.measure_text(s.hover_reason, ui.Font.sized(14.0, ui.FACE_REGULAR)) + 16.0)
+            let max_left = std.num.max(0.0, v.width() - width - 4.0)
+            let left = std.num.min(std.num.max(4.0, x), max_left)
+            let top = if y + 66.0 < v.height() { y + 4.0 } else { std.num.max(0.0, y - 66.0) }
+            let overlay = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ink(PANEL)),
+                border: .Some(ink(DIM)), border_w: 1.0, radius: 4.0 })
+            v.col("reason-position", ui.Box { w: .Hug, pad: ui.Insets { left, top } }) { mut v =>
+                v.col("capability-reason", ui.Box { w: .Fixed(width), pad: ui.Insets.xy(8.0, 4.0), style: overlay }) { mut v =>
+                    text(mut v, s.hover_reason, 14.0, TEXT, ui.FACE_REGULAR)
                 }
             }
         }
@@ -381,9 +410,21 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         if s.decision is .Some(decision) { confirmation(mut v, s, decision) }
         if can_ask(s) && s.question is .Some(q) { agent_dialog(mut v, q) }
     }
+    clear_hover_outside_controls(mut v, s)
+}
+
+fn clear_hover_outside_controls(mut v: ui.View<Msg>, s: State) {
+    if s.hover_reason.is_empty() { return }
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move _ =>
+        .Send(Msg.HoverReason { reason: "", x: 0.0, y: 0.0 })
+    }
 }
 
 fn select(mut s: State, next: Option<u64>) {
+    if s.viewing != next {
+        s.forward_draft = ForwardDraft {}
+        s.forward_open = false
+    }
     // Mirror Rust: selecting a machine (or Home) leaves Seamless and releases console input.
     ungrab(mut s.console)
     s.mirrors = Mirrors {}
@@ -395,7 +436,33 @@ fn select(mut s: State, next: Option<u64>) {
     s.viewing = next
 }
 
+fn report_error(mut s: State, message: str) {
+    if !message.is_empty() && !s.errors.contains(message) { s.errors.push(message.clone()) }
+    s.status = message.clone()
+}
+
+fn retain_status_error(mut s: State) {
+    let error = s.status.clone()
+    report_error(mut s, error)
+}
+
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .DismissError {
+        if !s.errors.is_empty() {
+            let remaining = Vec.new<str>()
+            for i in 1..s.errors.len() { remaining.push(s.errors[i].clone()) }
+            if s.status == s.errors[0] { s.status = "" }
+            s.errors = move remaining
+        }
+        return
+    }
+    if msg is .HoverReason { reason, x, y } {
+        s.hover_reason = reason.clone()
+        s.hover_x = x
+        s.hover_y = y
+        return
+    }
+
     if msg is .AnswerAgent { ticket, allow } {
         if can_ask(s) && s.question is .Some(q) && q.ticket == ticket && s.response.is_none() {
             s.response = .Some((ticket, allow))
@@ -422,6 +489,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         return
     }
     if msg is .Console { event } {
+        s.hover_reason = ""
         route_console(mut s, event.clone(), mut cmds)
         return
     }
@@ -450,20 +518,26 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         if msg is .Dismiss { s.decision = .None; s.deletion = .None }
         if msg is .Confirm { decide(mut s, decision, false) }
         if msg is .Background { decide(mut s, decision, true) }
+        if msg is .PauseForSuspend && decision is .SuspendFallback(index) {
+            s.decision = .None
+            if index < s.machines.len() && s.machines[index].power == .Running { s.operation = .Some((index, .Pause)) }
+        }
         return
     }
     if s.busy || s.close_after_stop.is_some() || s.hide || s.closing {
-        if msg is .Quit { s.status = "Finish the current operation before closing." }
+        if msg is .Quit { report_error(mut s, "Finish the current operation before closing.") }
         if msg is .PollCreation { cmds.after(std.time.millis(80), .PollCreation) }
         return
     }
     if msg is .PollCreation { return }
     s.popup = .None
+    s.hover_reason = ""
     s.menu_anchor = .None
     let old = s.menu
     s.menu = .None
     s.status = ""
     match move msg {
+        .DismissError | .HoverReason { .. } => {},
         .Inspector { index } => {
             if index < s.machines.len() {
                 select(mut s, .Some(index))
@@ -478,7 +552,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 let m = s.machines[index]
                 let cpu = std.text.parse_u64(std.text.trim(m.inspection_cpu)) ?? 18446744073709551615u64
                 if cpu >= m.hardware.cores * m.hardware.sockets {
-                    s.status = "Processor index out of range."
+                    report_error(mut s, "Processor index out of range.")
                 } else {
                     s.inspecting = .Some((index, .CpuRegisters(cpu)))
                     s.busy = true
@@ -495,12 +569,14 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if index < s.machines.len() {
                 select(mut s, .Some(index))
                 s.page = .Snapshots
+                s.schedule_loaded = .None
                 s.snapshots = Snapshots { reload: true }
             }
         },
         .MachineSettings { index } => {
             if index < s.machines.len() {
                 select(mut s, .Some(index))
+                s.machines[index].engine_preview = ""
                 s.page = .MachineSettings
             }
         },
@@ -523,8 +599,25 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.option_edit = .Some((index, value))
             }
         },
+        .ForwardToggle => s.forward_open = !s.forward_open,
+        .ForwardProtocol => s.forward_draft.udp = !s.forward_draft.udp,
+        .ForwardField { host, value } => {
+            if host { s.forward_draft.host = move value }
+            else { s.forward_draft.guest = move value }
+        },
+        .ForwardEdit { index, action } => {
+            if s.viewing == .Some(index) && index < s.machines.len() && s.machines[index].power == .Off &&
+                (s.page == .MachineSettings || s.page == .Machine) {
+                s.forward_edit = .Some((index, action))
+            }
+        },
+        .CopySsh { index, command } => {
+            if index < s.machines.len() && s.machines[index].power.is_live() &&
+                ssh_commands(s.machines[index]).contains(command) { s.copy_ssh = .Some(move command) }
+        },
         .Schedule { index, value } => {
-            if s.viewing == .Some(index) && index < s.machines.len() && s.page == .Snapshots {
+            if s.viewing == .Some(index) && s.schedule_loaded == .Some(index) &&
+                index < s.machines.len() && s.page == .Snapshots {
                 s.schedule_edit = .Some((index, value))
             }
         },
@@ -571,7 +664,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .FitWindow => { if s.viewing is .Some(i) { s.fit = .Some((i, .Window)) } },
         .CaptureOptions { value } => { s.capture = value; s.save_preferences = true },
         .Files { index } => {
-            if index < s.machines.len() && s.machines[index].power.is_live() {
+            if index < s.machines.len() && s.machines[index].power.is_live() &&
+                action_blocker(s.machines[index], "Files").is_empty() {
                 select(mut s, .Some(index))
                 s.page = .Files
                 let folder = s.machines[index].files.folder.clone()
@@ -601,20 +695,23 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .DeviceAction { index, action } => s.device_action = .Some((index, action)),
         .Ask { decision } => s.decision = .Some(decision),
+        .Hibernate { index } => {
+            if index < s.machines.len() && hibernate_available(s.machines[index]) { request_suspend(mut s, index) }
+        },
         .Power { index, op } => {
             if index < s.machines.len() {
                 let power = s.machines[index].power
+                if power.is_live() && ((op == .Restart && !action_blocker(s.machines[index], "Restart").is_empty()) ||
+                    (op == .Suspend && !action_blocker(s.machines[index], "Suspend").is_empty())) { return }
                 if op == .Suspend && power.is_live() {
-                    s.suspending = .Some(index)
-                    s.busy = true
-                    s.status = "Suspending…"
+                    request_suspend(mut s, index)
                 } else if op == .Start || (op == .Resume && power == .Suspended) {
                     s.operation = .Some((index, .Start))
                     select(mut s, .Some(index))
                 } else if power.is_live() { s.operation = .Some((index, op)) }
             }
         },
-        .SaveFailed => s.status = "Could not save workspace. Check folder permissions and available space.",
+        .SaveFailed => report_error(mut s, "Could not save workspace. Check folder permissions and available space."),
         .AnswerAgent { .. } => {},
         .CopyAgent => { s.copy_agent = true },
         .AgentEnabled { value } => { s.permissions_epoch += 1; s.agents.enabled = value; s.save_preferences = true },
@@ -628,7 +725,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Reopen { value } => { s.reopen = value; s.save_preferences = true },
         .ClosePolicy { choice } => { s.on_close = choice; s.save_preferences = true },
-        .PickerFailed => s.status = "Could not open the selection dialog. Check permissions and try again.",
+        .PickerFailed => report_error(mut s, "Could not open the selection dialog. Check permissions and try again."),
         .Choose { folder } => s.chooser = .Some(if folder { Chooser.Scan } else { Chooser.Open }),
         .ReviewLog => s.page = .ReviewLog,
         .OpenLog => { if s.page == .ReviewLog { s.chooser = .Some(.Log) } },
@@ -650,6 +747,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.page == .Settings && !status.is_empty() {
                 s.configured_qemu = path.clone()
                 s.qemu_dir = move path
+                for i in 0..s.machines.len() { s.machines[i].engine_preview = "" }
                 s.qemu = move status
                 s.save_preferences = true
             }
@@ -695,13 +793,14 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.status = emupilot.name_problem(s.draft.name)
             if s.status.is_empty() && s.ready { s.status = emupilot.account_problem(s.account) }
             s.submitting = s.status.is_empty()
+            if !s.submitting { retain_status_error(mut s) }
             if s.submitting {
                 s.busy = true
                 s.status = "Working…"
                 cmds.after(std.time.millis(80), .PollCreation)
             }
         },
-        .Failed { reason } => s.status = move reason,
+        .Failed { reason } => report_error(mut s, reason),
         .Networks => {
             if s.network_fields.is_empty() { s.network_fields = s.networks.fields() }
             s.page = .Networks
@@ -719,13 +818,13 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Status => s.show_status = !s.show_status,
         .Tabs => s.show_tabs = !s.show_tabs,
         .Search { value } => s.search = move value,
-        .Dismiss => {},
+        .Dismiss | .PauseForSuspend => {},
         .Dropdown { index, rect } => {
             s.menu = .Some(index)
             s.menu_anchor = .Some(rect)
         },
         .Menu { index } => { if old != .Some(index) { s.menu = .Some(index) } },
-        .Pending { name } => s.status = "$name is unavailable in this experimental build.",
+        .Pending { name } => report_error(mut s, "$name is unavailable in this experimental build."),
         .Close { index } => {
             request_close(mut s, .Tab(index))
         },
@@ -885,7 +984,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
         }
     }
     if (try restore(mut state, folder)) is .Err(_) {
-        state.status = "Could not read the Blood workspace. Changes will not be saved."
+        report_error(mut state, "Could not read the Blood workspace. Changes will not be saved.")
         folder = ""
     }
     if std.sys.Env.arg(0) is .Some(path) && !path.starts_with("-") {
@@ -899,8 +998,8 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
     let cpus = std.os.cpu_count()
     let bytes = host_memory()
     state.cpus = cpus
-    let mib = bytes >> 20
-    state.max_memory = if mib > 8192 { mib - 4096 } else if mib < 1024 { 512 } else { mib / 2 }
+    let mib = emupilot.host_memory_mib()
+    state.max_memory = std.num.max(512, emupilot.max_guest_memory_mib(if mib == 0 { bytes >> 20 } else { mib }))
     change_guest(mut state, state.selected)
     if std.sys.Env.var("EMUPILOT_BLOOD_CREATE") == .Some("1") { state.page = .Create }
     if std.sys.Env.var("EMUPILOT_BLOOD_PAGE") is .Some(page_name) {
@@ -958,11 +1057,15 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
             let usage = UsageJob {}
             let requests = std.sync.Channel.new<emupilot.UsageRequest>(1)
             defer requests.release()
+            let compactions = std.sync.Channel.new<emupilot.CompactRequest>(1)
+            defer compactions.release()
             let storage = std.sync.Channel.new<(str, str, str)>(1)
             defer storage.release()
             let stop_storage = std.sync.Atomic.new(false)
+            let stop_compaction = std.sync.Atomic.new(false)
             scope {
                 let probes = Vec.new<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+                let compacting = Vec.new<std.tasks.Task<Result<str, str>, std.tasks.NoError>>()
                 let captures = Vec.new<std.tasks.Task<str, std.tasks.NoError>>()
                 let jobs = Vec.new<std.tasks.Task<str, std.tasks.NoError>>()
                 while next_frame(mut runner, mut state, small) {
@@ -970,7 +1073,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                     if !jobs.is_empty() && (jobs[0].is_finished() || stop_storage.load(.Acquire)) {
                         if (try jobs.pop()) is .Ok(job) {
                             let issue = job.join_ok()
-                            if !issue.is_empty() { state.status = move issue; runner.invalidate(MAIN) }
+                            if !issue.is_empty() { report_error(mut state, issue); runner.invalidate(MAIN) }
                         }
                         state.storing = false
                     }
@@ -984,7 +1087,19 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         usage.results = probe.join_ok()
                         usage.done = true
                     }
-                    if !bridges.is_empty() && bridges[0].step(mut state, mut sessions, mut screen, mut usage) { runner.invalidate(MAIN) }
+                    if !compacting.is_empty() && compacting[0].is_finished() && (try compacting.pop()) is .Ok(task) {
+                        usage.compact.result = .Some(task.join_ok())
+                    }
+                    if !bridges.is_empty() && bridges[0].step(mut state, mut sessions, mut screen, mut usage, stop_compaction) { runner.invalidate(MAIN) }
+                    if usage.compact.request.take() is .Some(request) {
+                        stop_compaction.store(false, .Release)
+                        let _ = compactions.try_send(move request)
+                        let task = fork {
+                            if compactions.try_recv() is .Ok(work) { work.run(stop_compaction) }
+                            else { Result<str, str>.Err("Could not schedule disk compaction.") }
+                        }
+                        compacting.push(move task)
+                    }
                     if usage.request.take() is .Some(request) {
                         let _ = requests.try_send(move request)
                         let task = fork {
@@ -1001,10 +1116,25 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         }
                         captures.push(move task)
                     }
+                    if state.copy_ssh.take() is .Some(command) {
+                        let _ = runner.with_window(MAIN) { mut window =>
+                            if !window.clipboard_write(command) { report_error(mut state, "Could not copy the SSH command.") }
+                        }
+                    }
+                    if state.forward_edit.take() is .Some((index, action)) {
+                        let issue = save_forwards(state.machines[index], action, state.forward_draft)
+                        if issue.is_empty() {
+                            let refreshed: Option<Machine> = try read_machine(state.machines[index].path)
+                            if move refreshed is .Some(machine) {
+                                state.machines[index] = move machine
+                            } else { report_error(mut state, "Forwarding rules saved. Reopen the machine to refresh its settings.") }
+                        } else { report_error(mut state, issue) }
+                        runner.invalidate(MAIN)
+                    }
                     if state.copy_agent {
                         state.copy_agent = false
                         let _ = runner.with_window(MAIN) { mut window =>
-                            if !window.clipboard_write(state.agent_config) { state.status = "Could not copy the configuration." }
+                            if !window.clipboard_write(state.agent_config) { report_error(mut state, "Could not copy the configuration.") }
                         }
                     }
                     if !state.busy && jobs.is_empty() && (try state.pending_storage.pop()) is .Ok(item) {
@@ -1048,7 +1178,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         state.save_preferences = false
                         if folder.is_empty() || !save(state, folder) {
                             state.hide = false
-                            state.status = "Could not save preferences."
+                            report_error(mut state, "Could not save preferences.")
                         } else if state.hide {
                             let _ = runner.with_window(MAIN) { mut window =>
                                 if !window.hide_to_app(0) { state.status = "Guests are running. Minimize this window to continue in the background." }
@@ -1094,20 +1224,27 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                                 let refreshed: Option<Machine> = try read_machine(m.path)
                                 if move refreshed is .Some(machine) && machine.id == m.id {
                                     state.machines[index] = move machine
-                                } else { state.status = "Hardware saved. Reopen the machine to refresh its settings." }
-                            }
+                                } else { report_error(mut state, "Hardware saved. Reopen the machine to refresh its settings.") }
+                            } else { retain_status_error(mut state) }
                             runner.invalidate(MAIN)
                         }
+                    }
+                    if state.viewing is .Some(i) && (state.page == .MachineSettings ||
+                        (state.page == .Machine && !state.machines[i].power.is_live())) && state.machines[i].engine_preview.is_empty() {
+                        state.machines[i].engine_preview = configured_engine(state.machines[i], state.qemu_dir)
+                        runner.invalidate(MAIN)
                     }
                     if state.option_edit is .Some((index, value)) {
                         state.option_edit = .None
                         state.status = apply_options(mut state.machines[index], index, value, mut sessions)
+                        if !state.status.is_empty() && !state.status.starts_with("Saved.") { retain_status_error(mut state) }
                         runner.invalidate(MAIN)
                     }
                     if state.schedule_edit is .Some((index, value)) {
                         state.schedule_edit = .None
                         state.status = apply_schedule(state.machines[index], index, value, mut sessions)
                         if state.status.is_empty() { state.schedule = value }
+                        else { retain_status_error(mut state) }
                         runner.invalidate(MAIN)
                     }
                     if state.page == .Snapshots && state.viewing is .Some(i) && state.schedule_loaded != .Some(i) {
@@ -1123,14 +1260,14 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         state.busy = false
                         runner.invalidate(MAIN)
                     }
-                    if state.suspending is .Some(index) {
+                    if state.suspending is .Some((index, hibernate)) {
                         provide { std.tasks.PoolTasks } {
-                            live_job(mut runner, mut state, mut sessions, small, index, .Suspend)
+                            live_job(mut runner, mut state, mut sessions, small, index, if hibernate { .Hibernate } else { .Suspend })
                         }
                         if state.status.is_empty() {
-                            state.operation = .Some((index, .Suspend))
+                            if !hibernate { state.operation = .Some((index, .Suspend)) }
                             step_machines(mut runner, mut state, mut sessions)
-                        }
+                        } else { retain_status_error(mut state) }
                         state.suspending = .None
                         state.busy = false
                         runner.invalidate(MAIN)
@@ -1167,7 +1304,10 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                         }
                         state.picking = false
                         finish_picker(mut state.machines[index], result)
-                        if result.is_none() { state.status = state.machines[index].files.problem.clone() }
+                        if result.is_none() {
+                            let issue = state.machines[index].files.problem.clone()
+                            report_error(mut state, issue)
+                        }
                         runner.invalidate(MAIN)
                         break
                     }
@@ -1226,7 +1366,9 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                     }
                 }
                 stop_storage.store(true, .Release)
+                stop_compaction.store(true, .Release)
                 probes.drain_with { move task => let _ = task.join_ok() }
+                compacting.drain_with { move task => let _ = task.join_ok() }
                 captures.drain_with { move task => let _ = task.join_ok() }
                 jobs.drain_with { move job => let _ = job.join_ok() }
             }
@@ -1461,4 +1603,18 @@ test "Inspector fits the minimum workstation and routes its first monitor button
     scene.input_with(mut s, .Down { x: 40.0, y: 185.0 }, draw, dispatch)
     scene.input_with(mut s, .Up { x: 40.0, y: 185.0 }, draw, dispatch)
     assert s.inspecting == .Some((0, .Registers))
+}
+
+test "Navigation and successful updates leave errors visible until dismissed" {
+    let state = State { show_status: false }
+    let commands = ui.Cmds.new<Msg>()
+    report_error(mut state, "Restart failed")
+    report_error(mut state, "Restart failed")
+    report_error(mut state, "Snapshot failed")
+    on(mut state, .Home, mut commands)
+    assert state.status_visible() && state.errors == ["Restart failed", "Snapshot failed"]
+    on(mut state, .DismissError, mut commands)
+    assert state.status_visible() && state.errors == ["Snapshot failed"]
+    on(mut state, .DismissError, mut commands)
+    assert !state.status_visible()
 }

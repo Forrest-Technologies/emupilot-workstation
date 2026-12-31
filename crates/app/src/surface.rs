@@ -190,19 +190,19 @@ impl Surface {
 
     #[allow(clippy::too_many_arguments)]
     pub fn tool_button(&self, c: &Canvas, app: &App, x: &mut f32, r: Rect, icon: Icon, cmd: Cmd, tip: &str) {
-        let (enabled, checked) = app.state_of(&cmd, app.current_vm().as_ref());
+        let state = app.command_state(&cmd, app.current_vm().as_ref());
         let side = c.u(26.0);
         let area = Rect::new(*x, r.y + ((r.h - side) / 2.0).floor(), side, side);
         let target = Target::Cmd(cmd);
-        if checked {
+        if state.checked {
             c.round(area, 3.0, color::PRESSED);
-        } else if enabled {
+        } else if state.enabled {
             self.highlight(c, area, &target);
         }
         let size = c.u(18.0);
         let inset = ((side - size) / 2.0).floor();
-        c.icon(icon, area.x + inset, area.y + inset, size, !enabled);
-        self.add(area, target, tip);
+        c.icon(icon, area.x + inset, area.y + inset, size, !state.enabled);
+        self.add(area, target, state.reason.unwrap_or(tip));
         *x += side + c.u(2.0);
     }
 

@@ -55,6 +55,8 @@ pub struct Snapshot {
     /// Memory image, when the VM was running and its accelerator can save state.
     #[serde(default)]
     pub memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerator: Option<String>,
     /// Configuration files of linked clones that depend on this snapshot.
     #[serde(default)]
     pub clones: Vec<PathBuf>,
@@ -91,6 +93,7 @@ impl SnapshotTree {
 /// What the caller captured from a running machine.
 #[derive(Default)]
 pub struct Captured {
+    pub accelerator: Option<String>,
     pub nvram: Option<String>,
     pub memory: Option<String>,
 }
@@ -182,6 +185,7 @@ impl Snapshots<'_> {
             disks: frozen,
             nvram: captured.nvram,
             memory: captured.memory,
+            accelerator: captured.accelerator,
             clones: Vec::new(),
             deleting: false,
             config: saved_config,
@@ -209,7 +213,11 @@ impl Snapshots<'_> {
         next.options.auto_protect = config.options.auto_protect.clone();
         next.snapshots = config.snapshots.clone();
         next.snapshots.current = Some(id);
-        next.saved_state = snapshot.memory.clone().map(|file| SavedState { file, shared: true });
+        next.saved_state = snapshot.memory.clone().map(|file| SavedState {
+            file,
+            shared: true,
+            accelerator: snapshot.accelerator.clone(),
+        });
 
         let mut created: Vec<String> = Vec::new();
         for disk in &mut next.disks {

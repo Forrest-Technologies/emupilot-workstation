@@ -101,14 +101,55 @@ impl Desktop {
                 *prefs = next;
                 Ok(())
             };
-            self.status = match save() {
-                Ok(()) => "Network settings saved.".into(),
-                Err(e) => e.to_string(),
-            };
+            match save() {
+                Ok(()) => self.status = "Network settings saved.".into(),
+                Err(e) => self.report_error(e.to_string()),
+            }
         }
         if ui.button("Close").clicked() {
             self.networks = None;
             self.page = Page::Home;
+        }
+    }
+    pub(super) fn status_bar(&mut self, ctx: &Context) {
+        if self.env.prefs.lock().unwrap().show_status_bar
+            || !self.status.is_empty()
+            || self.pending.is_some()
+            || !self.errors.is_empty()
+        {
+            TopBottomPanel::bottom("status").frame(Frame::new().fill(PANEL).inner_margin(3)).show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.pending.is_some() {
+                        ui.spinner();
+                        if let Some(progress) = &self.import_progress {
+                            ui.label(format!("Importing… {}%", progress.load(std::sync::atomic::Ordering::Relaxed)));
+                        } else {
+                            ui.label("Working…");
+                        }
+                    }
+                    if let Some(vm) = self.vm() {
+                        let s = vm.status();
+                        ui.colored_label(MINT, s.power.label());
+                        if let Some(a) = s.activity {
+                            ui.label(a.label);
+                            if let Some(p) = a.percent {
+                                ui.label(format!("{p:.0}%"));
+                            }
+                        }
+                    }
+                    if let Some(error) = self.errors.first() {
+                        ui.colored_label(Color32::LIGHT_RED, error);
+                        if self.errors.len() > 1 {
+                            ui.label(format!("({} errors)", self.errors.len()));
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            self.errors.remove(0);
+                        }
+                    } else {
+                        ui.label(&self.status);
+                    }
+                });
+            });
         }
     }
     fn cycle(&mut self, forward: bool) {
@@ -194,7 +235,7 @@ impl Desktop {
                     }
                     if ui.button("Refresh library").clicked() {
                         if let Err(e) = self.refresh() {
-                            self.status = e.to_string();
+                            self.report_error(e.to_string());
                         }
                         ui.close_menu();
                     }
@@ -305,31 +346,7 @@ impl Desktop {
                 }
             });
         });
-        if self.env.prefs.lock().unwrap().show_status_bar || !self.status.is_empty() || self.pending.is_some() {
-            TopBottomPanel::bottom("status").frame(Frame::new().fill(PANEL).inner_margin(3)).show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if self.pending.is_some() {
-                        ui.spinner();
-                        if let Some(progress) = &self.import_progress {
-                            ui.label(format!("Importing… {}%", progress.load(std::sync::atomic::Ordering::Relaxed)));
-                        } else {
-                            ui.label("Working…");
-                        }
-                    }
-                    if let Some(vm) = self.vm() {
-                        let s = vm.status();
-                        ui.colored_label(MINT, s.power.label());
-                        if let Some(a) = s.activity {
-                            ui.label(a.label);
-                            if let Some(p) = a.percent {
-                                ui.label(format!("{p:.0}%"));
-                            }
-                        }
-                    }
-                    ui.label(&self.status);
-                });
-            });
-        }
+        self.status_bar(ctx);
         if self.sidebar {
             SidePanel::right("machines").default_width(230.).width_range(150. ..=350.).show(ctx, |ui| {
                 if !enabled {
@@ -514,7 +531,8 @@ impl Desktop {
             if rules != &before
                 && let Err(e) = prefs.save(&self.root.join(".preferences.json"))
             {
-                self.status = format!("Could not save preferences: {e:#}");
+                drop(prefs);
+                self.report_error(format!("Could not save preferences: {e:#}"));
             }
         } else {
             ui.heading("Preferences");
@@ -544,7 +562,8 @@ impl Desktop {
                     != (prefs.reopen_tabs, prefs.on_close, prefs.grab_on_motion, prefs.grab_on_click, prefs.grab_on_key)
                     && let Err(e) = prefs.save(&self.root.join(".preferences.json"))
                 {
-                    self.status = format!("Could not save preferences: {e:#}");
+                    drop(prefs);
+                    self.report_error(format!("Could not save preferences: {e:#}"));
                 }
             }
             ui.heading("Locations");
@@ -555,7 +574,7 @@ impl Desktop {
             {
                 self.env.prefs.lock().unwrap().vm_folder = Some(dir);
                 if let Err(e) = self.save_workspace() {
-                    self.status = format!("{e:#}");
+                    self.report_error(format!("{e:#}"));
                 }
             }
             ui.label(&self.qemu);
@@ -567,10 +586,10 @@ impl Desktop {
                         self.env.prefs.lock().unwrap().qemu_dir = Some(dir);
                         self.qemu = Self::probe(&self.env);
                         if let Err(e) = self.save_workspace() {
-                            self.status = format!("{e:#}");
+                            self.report_error(format!("{e:#}"));
                         }
                     }
-                    Err(e) => self.status = format!("{e:#}"),
+                    Err(e) => self.report_error(format!("{e:#}")),
                 }
             }
         }
@@ -585,6 +604,7 @@ impl Desktop {
                 for g in GUESTS {
                     if ui.selectable_label(g.id == vm.guest.id, format!("{} · {}", g.name, g.arch.label())).clicked() {
                         change_guest(vm, g, self.env.host.cpus());
+                        vm.memory_mib = self.env.host.suits(g);
                         self.ready = false;
                     }
                 }
@@ -622,11 +642,24 @@ impl Desktop {
             ui.selectable_value(&mut vm.network, None, "None");
             ui.selectable_value(&mut vm.network, Some(Network::Nat), "NAT");
             ui.selectable_value(&mut vm.network, Some(Network::HostOnly), "Host-only");
+            if ui.selectable_label(matches!(vm.network, Some(Network::Bridged(_))), "Bridged").clicked()
+                && !matches!(vm.network, Some(Network::Bridged(_)))
+            {
+                vm.network = Some(Network::Bridged(String::new()));
+            }
             if ui.selectable_label(matches!(vm.network, Some(Network::LanSegment(_))), "LAN segment").clicked() {
                 vm.network = Some(Network::LanSegment("Private".into()));
             }
         });
         ui.horizontal(|ui| {
+            if let Some(Network::Bridged(name)) = &mut vm.network {
+                ui.label(if cfg!(target_os = "macos") {
+                    "Network interface (e.g. en0)"
+                } else {
+                    "Bridged TAP (e.g. tap0)"
+                });
+                ui.text_edit_singleline(name);
+            }
             if let Some(Network::LanSegment(name)) = &mut vm.network {
                 ui.label("Segment name");
                 ui.text_edit_singleline(&mut *name);
@@ -678,6 +711,7 @@ impl Desktop {
                 if let Some(guest) = self.suggested {
                     if guest.id != vm.guest.id && ui.button(format!("Use {} defaults", guest.name)).clicked() {
                         change_guest(vm, guest, self.env.host.cpus());
+                        vm.memory_mib = self.env.host.suits(guest);
                     }
                 } else {
                     ui.label("Unknown disc. Choose a guest OS or a generic profile above.");

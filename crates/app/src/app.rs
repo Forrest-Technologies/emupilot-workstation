@@ -16,7 +16,7 @@ use emupilot_core::host::Host;
 use emupilot_core::model::{DriveKind, Media, OnPowerOff, VmConfig};
 use emupilot_core::prefs::{OnClose, Prefs, Stretch};
 use emupilot_core::setup::{self, Software};
-use emupilot_core::vm::{Env, Event, Power, Vm};
+use emupilot_core::vm::{Env, Event, Power, Status, Vm, explain_blocker, hibernate_blocker};
 use uuid::Uuid;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -108,6 +108,203 @@ pub enum Cmd {
     Nothing,
 }
 
+pub struct CommandState {
+    pub enabled: bool,
+    pub checked: bool,
+    pub reason: Option<&'static str>,
+}
+
+impl CommandState {
+    fn when(enabled: bool, reason: &'static str) -> Self {
+        Self { enabled, checked: false, reason: (!enabled).then_some(reason) }
+    }
+
+    fn checked(checked: bool) -> Self {
+        Self { enabled: true, checked, reason: None }
+    }
+
+    fn with_check(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+}
+
+#[derive(Default)]
+struct CommandView<'a> {
+    status: Option<&'a Status>,
+    shown: bool,
+    full_screen: bool,
+    unity_active: bool,
+    log_exists: bool,
+    favorite: bool,
+}
+
+impl CommandView<'_> {
+    fn of(&self, cmd: &Cmd) -> CommandState {
+        let unavailable = "Select a virtual machine";
+        let when = CommandState::when;
+        if matches!(cmd, Cmd::Nothing) {
+            return CommandState { enabled: false, checked: false, reason: None };
+        }
+        let requires_vm = matches!(
+            cmd,
+            Cmd::ExportOvf
+                | Cmd::Rename
+                | Cmd::Delete
+                | Cmd::Clone
+                | Cmd::RemoveFromLibrary
+                | Cmd::ToggleFavorite
+                | Cmd::Settings
+                | Cmd::DeviceSettings(_)
+                | Cmd::OpenFolder
+                | Cmd::ViewLog
+                | Cmd::PowerOn
+                | Cmd::PowerOnToFirmware
+                | Cmd::PowerOff
+                | Cmd::Suspend
+                | Cmd::Reset
+                | Cmd::ShutDownGuest
+                | Cmd::RestartGuest
+                | Cmd::TogglePause
+                | Cmd::SendCad
+                | Cmd::CaptureScreen
+                | Cmd::InspectHardware
+                | Cmd::GrabInput
+                | Cmd::FullScreen
+                | Cmd::ToggleGameMouse
+                | Cmd::FitGuest
+                | Cmd::FitWindow
+                | Cmd::ConsoleView
+                | Cmd::ToggleSeamless
+                | Cmd::ToggleAutofit
+                | Cmd::Ssh
+                | Cmd::TakeSnapshot
+                | Cmd::SnapshotManager
+                | Cmd::RevertToSnapshot
+                | Cmd::GoToSnapshot(_)
+                | Cmd::TransferFiles
+                | Cmd::InstallTools
+                | Cmd::ConnectMedia(..)
+                | Cmd::ChooseMedia(_)
+                | Cmd::SetMedia(..)
+                | Cmd::ConnectNic(..)
+                | Cmd::LaunchApp(_)
+        );
+        let Some(status) = self.status else { return when(!requires_vm, unavailable) };
+        let power = status.power;
+        let guest = &status.guest;
+        let busy = status.is_busy();
+        let live = power.is_live() && !busy;
+        let off = power == Power::Off && !busy;
+        let stopped = matches!(power, Power::Off | Power::Suspended);
+        let windows = catalog::guest(&status.config.guest, status.config.arch).family == Family::Windows;
+        let wait = "Wait for the current operation";
+        let start = "Power on the guest first";
+        let live_reason = if busy { wait } else { start };
+        let off_reason = if busy { wait } else { "Shut down the guest first" };
+        let console_reason = if power.is_live() { "Show the guest console first" } else { start };
+        match cmd {
+            Cmd::ExportOvf | Cmd::Rename | Cmd::PowerOnToFirmware => when(off, off_reason),
+            Cmd::Delete | Cmd::Clone | Cmd::RemoveFromLibrary => when(stopped && !busy, off_reason),
+            Cmd::ToggleFavorite => CommandState::checked(self.favorite),
+            Cmd::ViewLog => when(self.log_exists, "Start the machine to create its log"),
+            Cmd::PowerOn => when(
+                stopped && !busy || power == Power::Paused,
+                if busy {
+                    wait
+                } else {
+                    match power {
+                        Power::Starting => "Wait for the guest to power on",
+                        Power::Restarting => "Wait for the guest to restart",
+                        Power::Suspending => "Wait for the guest to suspend",
+                        _ => "The guest is already running",
+                    }
+                },
+            ),
+            Cmd::PowerOff | Cmd::InspectHardware => when(power.is_live(), start),
+            // Suspend also opens the explanation or offers hibernation when QEMU cannot save memory.
+            Cmd::Suspend => when(matches!(power, Power::Running | Power::Paused) && !busy, live_reason),
+            Cmd::Reset | Cmd::ShutDownGuest | Cmd::SendCad | Cmd::CaptureScreen => when(live, live_reason),
+            Cmd::RestartGuest => when(
+                live && (guest.tools.is_some() || guest.agent),
+                if live {
+                    if windows {
+                        "Install EmuPilot Tools or the QEMU guest agent, or use Reset"
+                    } else {
+                        "Install and start the QEMU guest agent, or use Reset"
+                    }
+                } else {
+                    live_reason
+                },
+            ),
+            Cmd::TogglePause => when(live, live_reason).with_check(power == Power::Paused),
+            Cmd::GrabInput => when(
+                self.shown && power == Power::Running,
+                if self.shown && power == Power::Paused { "Unpause the guest first" } else { console_reason },
+            ),
+            Cmd::FullScreen => when(self.shown, console_reason),
+            Cmd::ToggleGameMouse => when(live, live_reason).with_check(status.game_mouse),
+            Cmd::FitGuest | Cmd::FitWindow => when(
+                self.shown && !self.full_screen,
+                if self.full_screen { "Leave full screen first" } else { console_reason },
+            ),
+            Cmd::ConsoleView => when(power.is_live(), start).with_check(self.shown),
+            Cmd::ToggleSeamless => when(
+                self.unity_active || live && guest.unity,
+                if !live {
+                    live_reason
+                } else if !windows {
+                    "Seamless needs a Windows guest with EmuPilot Tools"
+                } else if guest.tools.is_none() {
+                    "Install EmuPilot Tools in the guest"
+                } else {
+                    "Sign in to Windows in the guest"
+                },
+            )
+            .with_check(self.unity_active),
+            Cmd::ToggleAutofit => CommandState::checked(status.config.options.autofit_guest),
+            Cmd::Ssh => when(
+                live && !guest.addresses.is_empty(),
+                if !live {
+                    live_reason
+                } else if guest.tools.is_none() && !guest.agent {
+                    "Start EmuPilot Tools or the QEMU guest agent to find the guest's IP address"
+                } else {
+                    "Connect the guest to a network so it gets an IP address"
+                },
+            ),
+            Cmd::TakeSnapshot => {
+                when(!busy && power != Power::Suspended, if busy { wait } else { "Resume the guest first" })
+            }
+            Cmd::RevertToSnapshot => when(
+                !busy && status.config.snapshots.current.is_some(),
+                if busy { wait } else { "Take or select a current snapshot first" },
+            ),
+            Cmd::GoToSnapshot(id) => when(!busy, wait).with_check(status.config.snapshots.current == Some(*id)),
+            Cmd::TransferFiles => when(
+                live && (guest.tools.is_some() || guest.agent && !windows),
+                if !live {
+                    live_reason
+                } else if windows {
+                    "Install EmuPilot Tools in the guest"
+                } else {
+                    "Install and start the QEMU guest agent"
+                },
+            ),
+            Cmd::InstallTools => when(
+                live && windows,
+                if !windows { "EmuPilot Tools is available for Windows guests" } else { live_reason },
+            ),
+            Cmd::LaunchApp(_) => when(
+                live && guest.tools.is_some(),
+                if live { "Install EmuPilot Tools in the guest" } else { live_reason },
+            ),
+            Cmd::ConnectMedia(..) | Cmd::ChooseMedia(_) | Cmd::SetMedia(..) | Cmd::ConnectNic(..) => when(!busy, wait),
+            _ => CommandState::checked(false),
+        }
+    }
+}
+
 /// The file of the preferences in the data folder.
 pub const PREFERENCES: &str = "preferences.json";
 
@@ -193,6 +390,21 @@ fn on_event(event: Event) {
         }),
         Event::Tools(id, message, payload) => on_ui(move || seamless::on_tools(&app(), id, message, payload)),
         Event::PoweredOff(id, asked) => on_ui(move || app().on_powered_off(id, asked)),
+        Event::DiskGrowth(id, message) => on_ui(move || {
+            let app = app();
+            if let Some(vm) = app.vm(id).filter(|vm| vm.power() == Power::Running)
+                && ask(
+                    app.hwnd.get(),
+                    "Disk changes are growing",
+                    &message,
+                    Tone::Info,
+                    &["Keep running", "Shut down"],
+                    0,
+                ) == Some(1)
+            {
+                app.run(Cmd::ShutDownGuest, Some(vm));
+            }
+        }),
         Event::Problem { vm, title, detail } => on_ui(move || {
             let app = app();
             let buttons: &[&str] = if app.vm(vm).is_some() { &["OK", "View Log"] } else { &["OK"] };
@@ -703,68 +915,29 @@ impl App {
 
     // ---- Commands ------------------------------------------------------------------------------------
 
-    /// Whether a command applies right now, and whether it shows a check mark.
     pub fn state_of(&self, cmd: &Cmd, vm: Option<&Arc<Vm>>) -> (bool, bool) {
+        let state = self.command_state(cmd, vm);
+        (state.enabled, state.checked)
+    }
+
+    pub fn command_state(&self, cmd: &Cmd, vm: Option<&Arc<Vm>>) -> CommandState {
         let status = vm.map(|v| v.status());
-        let power = status.as_ref().map(|s| s.power);
-        let busy = status.as_ref().is_some_and(|s| s.is_busy());
-        let live = power.is_some_and(|p| p.is_live()) && !busy;
-        let off = matches!(power, Some(Power::Off)) && !busy;
-        let idle = status.is_some() && !busy;
-        let shown = vm.is_some_and(|v| self.shows_console(v));
-        let enabled = |e| (e, false);
+        let state = CommandView {
+            status: status.as_ref(),
+            shown: vm.is_some_and(|v| self.shows_console(v)),
+            full_screen: self.full_screen.get().is_some(),
+            unity_active: vm.is_some_and(|v| self.unity.borrow().contains_key(&v.id)),
+            log_exists: matches!(cmd, Cmd::ViewLog) && vm.is_some_and(|v| v.log_file().exists()),
+            favorite: matches!(cmd, Cmd::ToggleFavorite)
+                && vm.is_some_and(|v| self.prefs(|p| p.favorites.contains(&v.file))),
+        };
         match cmd {
-            Cmd::Nothing => (false, false),
-            Cmd::CloseTab => enabled(!self.tabs.borrow().is_empty()),
-            Cmd::ExportOvf | Cmd::Rename => enabled(off),
-            Cmd::Delete | Cmd::Clone => enabled(matches!(power, Some(Power::Off | Power::Suspended)) && !busy),
-            Cmd::RemoveFromLibrary => enabled(matches!(power, Some(Power::Off | Power::Suspended)) && !busy),
-            Cmd::ToggleFavorite => (vm.is_some(), vm.is_some_and(|v| self.prefs(|p| p.favorites.contains(&v.file)))),
-            Cmd::Settings | Cmd::DeviceSettings(_) | Cmd::OpenFolder => enabled(vm.is_some()),
-            Cmd::ViewLog => enabled(vm.is_some_and(|v| v.log_file().exists())),
-            Cmd::PowerOn => {
-                enabled(matches!(power, Some(Power::Off | Power::Suspended)) && !busy || power == Some(Power::Paused))
-            }
-            Cmd::PowerOnToFirmware => enabled(off),
-            Cmd::PowerOff => enabled(power.is_some_and(|p| p.is_live())),
-            Cmd::Suspend => enabled(live && status.as_ref().is_some_and(|s| s.state_blocker.is_none())),
-            Cmd::Reset | Cmd::ShutDownGuest => enabled(live),
-            Cmd::RestartGuest => {
-                enabled(live && status.as_ref().is_some_and(|s| s.guest.tools.is_some() || s.guest.agent))
-            }
-            Cmd::TogglePause => (live, power == Some(Power::Paused)),
-            Cmd::SendCad | Cmd::CaptureScreen => enabled(live),
-            Cmd::InspectHardware => enabled(power.is_some_and(|p| p.is_live())),
-            Cmd::GrabInput => enabled(shown && power == Some(Power::Running)),
-            Cmd::FullScreen => enabled(shown),
-            Cmd::ToggleGameMouse => (live, status.as_ref().is_some_and(|s| s.game_mouse)),
-            Cmd::FitGuest | Cmd::FitWindow => enabled(shown && self.full_screen.get().is_none()),
-            Cmd::ConsoleView => (power.is_some_and(|p| p.is_live()), shown),
-            Cmd::ToggleSeamless => {
-                let active = vm.is_some_and(|v| self.unity.borrow().contains_key(&v.id));
-                (active || (live && status.as_ref().is_some_and(|s| s.guest.unity)), active)
-            }
-            Cmd::ToggleAutofit => (vm.is_some(), status.as_ref().is_some_and(|s| s.config.options.autofit_guest)),
-            Cmd::ToggleLibrary => (true, self.prefs(|p| p.show_library)),
-            Cmd::ToggleThumbnails => (true, self.prefs(|p| p.show_thumbnails)),
-            Cmd::ToggleStatusBar => (true, self.prefs(|p| p.show_status_bar)),
-            Cmd::SetStretch(s) => (true, self.prefs(|p| p.stretch == *s)),
-            Cmd::Ssh => enabled(live && status.as_ref().is_some_and(|s| !s.guest.addresses.is_empty())),
-            Cmd::TakeSnapshot => enabled(idle && power != Some(Power::Suspended)),
-            Cmd::SnapshotManager => enabled(vm.is_some()),
-            Cmd::RevertToSnapshot => {
-                enabled(idle && status.as_ref().is_some_and(|s| s.config.snapshots.current.is_some()))
-            }
-            Cmd::GoToSnapshot(id) => (idle, status.as_ref().is_some_and(|s| s.config.snapshots.current == Some(*id))),
-            Cmd::TransferFiles => enabled(live && vm.is_some_and(|v| v.reach().is_ok())),
-            Cmd::InstallTools => {
-                let windows = status
-                    .as_ref()
-                    .is_some_and(|s| catalog::guest(&s.config.guest, s.config.arch).family == Family::Windows);
-                enabled(live && windows)
-            }
-            Cmd::ConnectMedia(..) | Cmd::ChooseMedia(_) | Cmd::SetMedia(..) | Cmd::ConnectNic(..) => enabled(idle),
-            _ => enabled(true),
+            Cmd::CloseTab => CommandState::when(!self.tabs.borrow().is_empty(), "Open a tab first"),
+            Cmd::ToggleLibrary => CommandState::checked(self.prefs(|p| p.show_library)),
+            Cmd::ToggleThumbnails => CommandState::checked(self.prefs(|p| p.show_thumbnails)),
+            Cmd::ToggleStatusBar => CommandState::checked(self.prefs(|p| p.show_status_bar)),
+            Cmd::SetStretch(which) => CommandState::checked(self.prefs(|p| p.stretch == *which)),
+            _ => state.of(cmd),
         }
     }
 
@@ -822,6 +995,44 @@ impl App {
         }
     }
 
+    fn suspend(&self, vm: &Arc<Vm>) {
+        let status = vm.status();
+        let Some(blocker) = status.state_blocker.as_deref() else {
+            self.task(vm, "The virtual machine could not be suspended", |vm| vm.suspend());
+            return;
+        };
+        self.blocked_suspend(vm, blocker);
+    }
+
+    pub(crate) fn blocked_suspend(&self, vm: &Arc<Vm>, blocker: &str) {
+        let status = vm.status();
+        let paused = status.power == Power::Paused;
+        let alternative =
+            hibernate_blocker(&status.guest).or_else(|| paused.then_some("Resume the guest before hibernating it."));
+        let hibernate =
+            "EmuPilot Tools can hibernate the guest to its own disk. Use Power On to continue where you left off.";
+        let detail = format!(
+            "{}\n\nPause keeps the guest in RAM. Turning off the virtual machine or host loses that state. Cancel leaves the guest as it is.\n\n{}",
+            explain_blocker(blocker),
+            alternative.unwrap_or(hibernate),
+        );
+        let buttons: &[&str] = if paused {
+            &["Keep Paused"]
+        } else if alternative.is_some() {
+            &["Pause Guest", "Cancel"]
+        } else {
+            &["Hibernate Guest", "Pause Guest", "Cancel"]
+        };
+        let choice =
+            ask(self.hwnd.get(), "Suspend Guest is unavailable", &detail, Tone::Warning, buttons, buttons.len() - 1)
+                .map(|index| buttons[index]);
+        match choice {
+            Some("Hibernate Guest") => self.task(vm, "The guest could not be hibernated", |vm| vm.hibernate_guest()),
+            Some("Pause Guest") => self.task(vm, "The guest could not be paused", |vm| vm.pause()),
+            _ => {}
+        }
+    }
+
     fn toggle(&self, change: impl FnOnce(&mut Prefs)) {
         self.change_prefs(change);
         self.refresh();
@@ -863,7 +1074,7 @@ impl App {
                     self.task(&vm, "The virtual machine could not be reset", |vm| vm.reset());
                 }
             }
-            Cmd::Suspend => self.task(&vm, "Suspend", |vm| vm.suspend()),
+            Cmd::Suspend => self.suspend(&vm),
             Cmd::ShutDownGuest => self.task(&vm, "The guest could not be shut down", |vm| vm.shut_down_guest(false)),
             Cmd::RestartGuest => self.task(&vm, "The guest could not be restarted", |vm| vm.shut_down_guest(true)),
             Cmd::TogglePause => self.task(&vm, "The virtual machine did not respond", |vm| match vm.power() {
@@ -1113,3 +1324,113 @@ pub fn image_files(floppy: bool) -> (&'static str, &'static [(&'static str, &'st
 
 const FLOPPY_FILES: &[(&str, &str)] = &[("Floppy images", "*.img;*.ima;*.flp;*.vfd;*.dsk"), ("All files", "*.*")];
 pub const DISC_FILES: &[(&str, &str)] = &[("Disc images", "*.iso;*.img"), ("All files", "*.*")];
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+    use emupilot_core::vm::{Activity, GuestInfo};
+    use serde_json::json;
+
+    #[test]
+    fn each_unavailable_vm_command_explains_what_to_do() {
+        let current = Uuid::nil();
+        let commands = [
+            Cmd::PowerOn,
+            Cmd::PowerOff,
+            Cmd::Suspend,
+            Cmd::Reset,
+            Cmd::ShutDownGuest,
+            Cmd::RestartGuest,
+            Cmd::PowerOnToFirmware,
+            Cmd::TogglePause,
+            Cmd::SendCad,
+            Cmd::GrabInput,
+            Cmd::ToggleGameMouse,
+            Cmd::ConnectMedia("cd0".into(), true),
+            Cmd::ChooseMedia("cd0".into()),
+            Cmd::SetMedia("cd0".into(), Media::None),
+            Cmd::ConnectNic("net0".into(), true),
+            Cmd::Ssh,
+            Cmd::TransferFiles,
+            Cmd::TakeSnapshot,
+            Cmd::RevertToSnapshot,
+            Cmd::GoToSnapshot(current),
+            Cmd::SnapshotManager,
+            Cmd::CaptureScreen,
+            Cmd::InspectHardware,
+            Cmd::Clone,
+            Cmd::ExportOvf,
+            Cmd::OpenFolder,
+            Cmd::ViewLog,
+            Cmd::Delete,
+            Cmd::InstallTools,
+            Cmd::Rename,
+            Cmd::ToggleFavorite,
+            Cmd::RemoveFromLibrary,
+            Cmd::Settings,
+            Cmd::DeviceSettings("cd0".into()),
+            Cmd::ToggleSeamless,
+            Cmd::ConsoleView,
+            Cmd::FullScreen,
+            Cmd::FitGuest,
+            Cmd::FitWindow,
+            Cmd::ToggleAutofit,
+            Cmd::LaunchApp("test.exe".into()),
+        ];
+        let check = |view: CommandView<'_>| {
+            for cmd in &commands {
+                let state = view.of(cmd);
+                assert_eq!(state.reason.is_some_and(|reason| !reason.is_empty()), !state.enabled, "{cmd:?}");
+            }
+        };
+        check(CommandView::default());
+
+        for guest in ["windows11-arm64", "alpine-arm64"] {
+            let config: VmConfig = serde_json::from_value(json!({
+                "format": 1, "id": current, "name": "Test", "guest": guest, "arch": "aarch64",
+                "firmware": "uefi", "cpu": { "sockets": 1, "cores": 1 }, "memory_mib": 512
+            }))
+            .unwrap();
+            for power in [
+                Power::Off,
+                Power::Starting,
+                Power::Running,
+                Power::Paused,
+                Power::Suspending,
+                Power::Suspended,
+                Power::Restarting,
+            ] {
+                for (tools, agent) in [(false, false), (false, true), (true, false), (true, true)] {
+                    for busy in [false, true] {
+                        let live = power.is_live() && !busy;
+                        let status = Status {
+                            config: config.clone(),
+                            power,
+                            activity: busy.then(|| Activity {
+                                label: "Working".into(),
+                                percent: None,
+                                gives_way: false,
+                            }),
+                            guest: GuestInfo { tools: tools.then(|| "1".into()), agent, ..Default::default() },
+                            accel: None,
+                            state_blocker: Some("WHPX".into()),
+                            game_mouse: false,
+                        };
+                        let view = CommandView { status: Some(&status), shown: power.is_live(), ..Default::default() };
+                        assert_eq!(view.of(&Cmd::RestartGuest).enabled, live && (tools || agent));
+                        assert_eq!(
+                            view.of(&Cmd::TransferFiles).enabled,
+                            live && (tools || agent && guest == "alpine-arm64")
+                        );
+                        assert_eq!(view.of(&Cmd::InstallTools).enabled, live && guest == "windows11-arm64");
+                        assert_eq!(
+                            view.of(&Cmd::Suspend).enabled,
+                            !busy && matches!(power, Power::Running | Power::Paused)
+                        );
+                        check(view);
+                    }
+                }
+            }
+        }
+    }
+}

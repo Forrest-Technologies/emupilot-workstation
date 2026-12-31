@@ -32,6 +32,19 @@ impl Host {
         }
     }
 
+    pub(crate) fn memory_mib(&self) -> u64 {
+        self.memory_mib
+    }
+
+    pub(crate) fn available_memory(&self) -> Option<crate::resources::MemorySample> {
+        let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        unsafe { GlobalMemoryStatusEx(&mut memory) }.ok()?;
+        Some(crate::resources::MemorySample {
+            physical: memory.ullAvailPhys >> 20,
+            commit: Some(memory.ullAvailPageFile >> 20),
+        })
+    }
+
     /// Logical processors of this computer, as on the other systems.
     pub fn cpus(&self) -> u32 {
         self.cpus
@@ -39,15 +52,29 @@ impl Host {
 
     /// Largest guest that still leaves Windows room to work.
     pub fn max_guest_memory_mib(&self) -> u64 {
-        self.memory_mib.saturating_sub(4096).max(self.memory_mib / 2)
+        crate::resources::desktop_budget(self.memory_mib)
     }
 
     /// Memory for a new machine with this guest, in MiB.
     pub fn suits(&self, guest: &Guest) -> u64 {
-        guest.memory_mib.min(self.max_guest_memory_mib())
+        let cores = guest.cores.min(self.cpus().max(1));
+        guest.memory_mib.min(crate::resources::recommended_limit(self.max_guest_memory_mib(), cores))
     }
 
     /// An explicit choice is never silently downgraded.
+    pub fn resolve_config_accel(&self, config: &crate::model::VmConfig, qemu: &Qemu) -> Result<Accel> {
+        let Some(saved) = &config.saved_state else {
+            return self.resolve_accel(config.accel, config.arch, qemu);
+        };
+        match saved.accelerator.as_deref() {
+            Some("tcg") => Ok(Accel::Tcg),
+            Some("whpx") => self.resolve_accel(AccelChoice::Hardware, config.arch, qemu),
+            Some(engine) => bail!("Saved memory requires {engine}. Resume on the original host."),
+            None if config.accel == AccelChoice::Auto => Ok(Accel::Tcg),
+            None => self.resolve_accel(config.accel, config.arch, qemu),
+        }
+    }
+
     pub fn resolve_accel(&self, choice: AccelChoice, arch: Arch, qemu: &Qemu) -> Result<Accel> {
         let blocker = if arch != Arch::HOST {
             Some(format!(
@@ -76,6 +103,7 @@ impl Host {
 /// `WinHvPlatform.dll` only exists once the Windows feature is enabled. Importing it normally would stop
 /// the whole app from loading on machines without it, so it is looked up at run time.
 fn whpx_present() -> bool {
+    use windows::Win32::Foundation::FreeLibrary;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     use windows::core::{s, w};
     type GetCapability = unsafe extern "system" fn(code: i32, buffer: *mut u64, size: u32, written: *mut u32) -> i32;
@@ -84,11 +112,14 @@ fn whpx_present() -> bool {
         let Ok(library) = LoadLibraryExW(w!("WinHvPlatform.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
             return false;
         };
-        let Some(address) = GetProcAddress(library, s!("WHvGetCapability")) else { return false };
-        let get_capability: GetCapability = std::mem::transmute(address);
-        let mut present = 0u64;
-        get_capability(HYPERVISOR_PRESENT, &mut present, size_of::<u64>() as u32, std::ptr::null_mut()) >= 0
-            && present as u32 != 0
+        let present = GetProcAddress(library, s!("WHvGetCapability")).is_some_and(|address| {
+            let get_capability: GetCapability = std::mem::transmute(address);
+            let mut present = 0u64;
+            get_capability(HYPERVISOR_PRESENT, &mut present, size_of::<u64>() as u32, std::ptr::null_mut()) >= 0
+                && present as u32 != 0
+        });
+        let _ = FreeLibrary(library);
+        present
     }
 }
 
@@ -157,9 +188,29 @@ mod tests {
     }
 
     #[test]
+    fn automatic_resume_does_not_switch_a_software_image_to_whpx() {
+        let host = Host { cpus: 8, memory_mib: 16384, whpx: true };
+        let mut config = crate::model::fixtures::sample();
+        config.arch = Arch::HOST;
+        config.accel = AccelChoice::Auto;
+        let q = qemu((11, 0, 0));
+        assert_eq!(host.resolve_config_accel(&config, &q).unwrap(), Accel::Whpx);
+        for engine in [None, Some("tcg")] {
+            config.saved_state = Some(crate::model::SavedState {
+                file: "guest.vmss".into(),
+                shared: false,
+                accelerator: engine.map(String::from),
+            });
+            assert_eq!(host.resolve_config_accel(&config, &q).unwrap(), Accel::Tcg);
+        }
+        config.saved_state.as_mut().unwrap().accelerator = Some("hvf".into());
+        assert!(host.resolve_config_accel(&config, &q).is_err());
+    }
+
+    #[test]
     fn leaves_memory_for_the_host() {
         let host = |memory_mib| Host { cpus: 1, memory_mib, whpx: false };
-        assert_eq!(host(49152).max_guest_memory_mib(), 45056);
+        assert_eq!(host(49152).max_guest_memory_mib(), 43008);
         assert_eq!(host(4096).max_guest_memory_mib(), 2048);
     }
 

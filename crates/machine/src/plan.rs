@@ -123,6 +123,11 @@ pub fn drive_port(config: &VmConfig) -> &'static str {
     if is_windows_on_arm(config) || has_old_usb(config) { "ehci.0" } else { "xhci.0" }
 }
 
+/// QEMU's translation cache is in addition to guest RAM. Keep it small for small guests.
+pub fn translation_cache_mib(memory_mib: u64) -> u64 {
+    (memory_mib / 8).clamp(64, if cfg!(target_os = "android") { 128 } else { 512 })
+}
+
 /// Whether QEMU can restart the guest without starting over itself. On ARM it cannot under WHPX (seen with
 /// 11.1.0): processors other than the one that asked keep their old state or keep running, and Windows hangs.
 pub fn restarts_in_place(accel: Accel, arch: Arch) -> bool {
@@ -186,6 +191,7 @@ pub fn command_line(input: &PlanInput) -> Vec<String> {
     // Old and small systems beep.
     let speaker = if c.sound && c.arch == Arch::X86_64 { ",pcspk-audiodev=snd0" } else { "" };
     a.add("-M", format!("{machine}{speaker}"));
+    let tcg = format!("tcg,thread=multi,tb-size={}", translation_cache_mib(c.memory_mib));
     a.add(
         "-accel",
         match input.accel {
@@ -194,8 +200,7 @@ pub fn command_line(input: &PlanInput) -> Vec<String> {
             #[cfg(target_os = "macos")]
             Accel::Hvf => "hvf",
             Accel::Whpx => "whpx",
-            Accel::Tcg if cfg!(target_os = "android") => "tcg,thread=multi,tb-size=128",
-            Accel::Tcg => "tcg,thread=multi,tb-size=1024",
+            Accel::Tcg => &tcg,
         },
     );
     a.add(
@@ -472,7 +477,16 @@ fn network(a: &mut Args, input: &PlanInput) {
             match &nic.network {
                 Network::Nat => user(&input.networks.nat, false),
                 Network::HostOnly => user(&input.networks.host_only, true),
-                Network::Bridged(tap) => format!("tap,id={id},ifname={}", esc(tap)),
+                #[cfg(target_os = "macos")]
+                Network::Bridged(name)
+                    if name.starts_with("en") && name.len() > 2 && name[2..].bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    format!("vmnet-bridged,id={id},ifname={name}")
+                }
+                Network::Bridged(tap) => {
+                    let scripts = if cfg!(target_os = "linux") { ",script=no,downscript=no" } else { "" };
+                    format!("tap,id={id},ifname={}{scripts}", esc(tap))
+                }
                 Network::LanSegment(name) => format!(
                     "stream,id={id},server=off,reconnect-ms=1000,addr.type=unix,addr.path={}",
                     path_arg(&lan_socket(input.run_dir, name))
@@ -634,6 +648,9 @@ mod tests {
         assert_has(&plan(&c, Accel::Whpx), ",restrict=on");
         c.nics[0].network = Network::Bridged("My TAP".into());
         assert_has(&plan(&c, Accel::Whpx), "tap,id=net0,ifname=My TAP");
+        c.nics[0].network = Network::Bridged("en0".into());
+        let backend = if cfg!(target_os = "macos") { "vmnet-bridged" } else { "tap" };
+        assert_has(&plan(&c, Accel::Whpx), &format!("{backend},id=net0,ifname=en0"));
         c.nics[0].network = Network::LanSegment("Lab".into());
         assert_has(
             &plan(&c, Accel::Whpx),

@@ -35,6 +35,26 @@ pub fn service_spawn_helper(state: ServiceState, active_session: Option<u32>) ->
     state == .Running && active_session.is_some()
 }
 
+// The experimental service models routing and capability checks. Windows owns the S4 transition.
+pub fn service_hibernate(header: str, available: bool) -> Option<(u64, str)> fails { std.json.Bad } {
+    let message = std.json.Cursor.new(header)
+    if message.field("type")?.as_str()? != "ask" { return .None }
+    if message.field("what")?.field("ask")?.as_str()? != "hibernate" { return .None }
+    let request = message.field("request")?.as_u64()?
+    let refusal = if !message.bool_or("system", false)? { "Guest hibernation needs the EmuPilot Tools service." }
+        else if !available { "Windows cannot hibernate. Check hibernation in the guest's Power Options." }
+        else { "" }
+    .Some((request, refusal))
+}
+
+test "Hibernate is a privileged Tools request and reports an unsupported guest" {
+    let header = r#"{"type":"ask","request":42,"system":true,"what":{"ask":"hibernate"}}"#
+    assert service_hibernate(header, true)? == .Some((42, ""))
+    assert service_hibernate(header, false)? == .Some((42, "Windows cannot hibernate. Check hibernation in the guest's Power Options."))
+    assert service_hibernate(header.replace("true", "false"), true)? == .Some((42, "Guest hibernation needs the EmuPilot Tools service."))
+    assert service_hibernate(r#"{"type":"ping"}"#, true)?.is_none()
+}
+
 test "service state transitions match tools/service.rs" {
     assert SERVICE_NAME == "EmuPilotTools" && SERVICE_DISPLAY_NAME == "EmuPilot Guest Tools"
     assert service_transition(.StartPending, .Start) == .Running

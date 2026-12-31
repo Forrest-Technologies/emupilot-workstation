@@ -146,9 +146,8 @@ impl Desktop {
         self.bridge = Bridge { requests: Some(rx), socket: Some(path), _lock: Some(lock), waiting: Default::default() };
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let server = server.clone();
                 if let Ok(reader) = stream.try_clone() {
-                    thread::spawn(move || transport::serve(&server, reader, stream));
+                    transport::spawn(&server, reader, stream, || {});
                 }
             }
         });

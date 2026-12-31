@@ -1,11 +1,13 @@
 //! Disk images, through `qemu-img`.
 
+use std::fs::{self, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -20,6 +22,7 @@ use crate::packed::{self, Image};
 /// Once this much of a compressed disk is left over from earlier contents, and it is a quarter of the file, the
 /// file is written anew.
 const TIDY: u64 = 64 << 20;
+const CONVERSION_CONCURRENCY: &str = "2";
 
 /// Images that may build on each other. This also ends a circle.
 const DEEPEST: usize = 100;
@@ -38,6 +41,8 @@ pub struct ImageInfo {
     pub backing_filename: Option<String>,
     #[serde(default)]
     full_backing_filename: Option<String>,
+    #[serde(default)]
+    snapshots: Vec<serde_json::Value>,
     #[serde(default)]
     backing_filename_format: Option<String>,
 }
@@ -206,6 +211,39 @@ fn known_format(file: &str) -> Option<&'static str> {
     ["raw", "img"].iter().any(|e| extension.eq_ignore_ascii_case(e)).then_some("raw")
 }
 
+/// An output on the same filesystem as the disk, in a directory owned by this operation.
+pub(crate) struct ImageStage(PathBuf);
+
+impl ImageStage {
+    pub(crate) fn new(folder: &Path) -> Result<Self> {
+        let path = folder.join(format!(".disk-{}", uuid::Uuid::new_v4()));
+        let directory = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let directory = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut directory = directory;
+            directory.mode(0o700);
+            directory
+        };
+        directory.create(&path)?;
+        Ok(Self(path))
+    }
+
+    pub(crate) fn file(&self) -> PathBuf {
+        self.0.join("image")
+    }
+
+    fn relative_file(&self) -> String {
+        format!("{}/image", self.0.file_name().unwrap().to_str().unwrap())
+    }
+}
+
+impl Drop for ImageStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct Images<'a> {
     pub qemu: &'a Qemu,
     /// Relative image and backing-file names resolve against this folder, which keeps VMs movable.
@@ -215,11 +253,27 @@ pub struct Images<'a> {
 impl Images<'_> {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(self.qemu.img());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let nice = Path::new("/usr/bin/nice");
+            if nice.is_file() {
+                command = Command::new(nice);
+                command.args(["-n", "10"]).arg(self.qemu.img());
+            }
+        }
         #[cfg(target_os = "android")]
         crate::host::packaged(&mut command);
         #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, crate::host::CREATE_NO_WINDOW);
-        command.args(args).current_dir(self.folder).stdin(Stdio::null());
+        {
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            let flags = crate::host::CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
+            std::os::windows::process::CommandExt::creation_flags(&mut command, flags);
+        }
+        match args.split_first() {
+            Some((&"convert", rest)) => command.args(["convert", "-m", CONVERSION_CONCURRENCY]).args(rest),
+            _ => command.args(args),
+        };
+        command.current_dir(self.folder).stdin(Stdio::null());
         command
     }
 
@@ -311,6 +365,7 @@ impl Images<'_> {
                 format,
                 backing_filename: None,
                 full_backing_filename: None,
+                snapshots: Vec::new(),
                 backing_filename_format: None,
             });
         }
@@ -347,6 +402,78 @@ impl Images<'_> {
             **name = known.or_else(|| recognize(self.folder, home, name)).with_context(unclear)?;
         }
         Ok(())
+    }
+
+    /// A compaction target must belong to the machine and be an ordinary file.
+    pub fn compact_file(folder: &Path, file: &str) -> Result<Metadata> {
+        ensure!(
+            is_own_file(file) && !file.starts_with('-') && !file.contains(':'),
+            "'{file}' is not in the folder of the virtual machine."
+        );
+        let metadata = fs::symlink_metadata(folder.join(file))?;
+        ensure!(metadata.is_file(), "'{file}' must be a regular file to compact it.");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(metadata.nlink() == 1, "'{file}' has other links.");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(metadata.file_attributes() & 0x400 == 0, "'{file}' is a reparse point.");
+        }
+        Ok(metadata)
+    }
+
+    pub fn compact_info(&self, file: &str, format: &str) -> Result<ImageInfo> {
+        ensure!(
+            format == "raw" || parts_inside(&self.folder.join(file), Some(format))?.is_empty(),
+            "'{file}' has external data files and cannot be compacted."
+        );
+        let info = self.info_as(file, Some(format))?;
+        ensure!(info.snapshots.is_empty(), "'{file}' has internal snapshots and cannot be compacted.");
+        Ok(info)
+    }
+
+    pub fn compact_standalone(
+        &self,
+        file: &str,
+        format: &str,
+        before: &ImageInfo,
+        progress: &dyn Fn(f32),
+        still_offline: impl FnOnce() -> Result<()>,
+        cancelled: &AtomicBool,
+    ) -> Result<u64> {
+        let original = Self::compact_file(self.folder, file)?;
+        let stage = ImageStage::new(self.folder)?;
+        let output = stage.relative_file();
+        self.run_image(&["convert", "-p", "-f", format, "-O", format, file, &output], progress, Some(cancelled))?;
+        let after = self.info_as(&output, Some(format))?;
+        ensure!(after.virtual_size == before.virtual_size, "Compaction changed the disk capacity.");
+        if after.actual_size >= before.actual_size {
+            return Ok(before.actual_size);
+        }
+        let target = stage.file();
+        let disk = fs::File::options().write(true).open(&target)?;
+        disk.set_permissions(original.permissions())?;
+        disk.sync_all()?;
+        drop(disk);
+        let current = Self::compact_file(self.folder, file)?;
+        ensure!(
+            current.len() == original.len() && current.modified()? == original.modified()?,
+            "The disk changed during compaction."
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                current.ino() == original.ino() && current.dev() == original.dev(),
+                "The disk changed during compaction."
+            );
+        }
+        still_offline()?;
+        fs::rename(target, self.folder.join(file))?;
+        Ok(after.actual_size)
     }
 
     /// Copies any supported image, flattening its backing chain. `progress` receives 0 to 100.
@@ -446,7 +573,7 @@ impl Images<'_> {
         let source = self.source(from)?;
         let format = if source._export.is_some() { "raw" } else { format };
         let writer = Writer::create(to, size)?;
-        let result = self.fill(&["-f", format, &source.name], Sink::new(writer, None, Arc::default()), progress);
+        let result = self.fill(&["-f", format, &source.name], Sink::new(writer, None, Arc::default()), progress, None);
         if result.is_err() {
             let _ = std::fs::remove_file(to);
         }
@@ -515,32 +642,25 @@ impl Images<'_> {
         ensure!(is_own_file(file), "'{file}' is not in the folder of the virtual machine.");
         let image = Image::open(packed)?;
         let (address, size) = (server::address(image.id()), image.size().to_string());
-        let temporary = format!("{file}.new");
-        let target = self.folder.join(&temporary);
-        // QEMU would follow a link.
-        let _ = std::fs::remove_file(&target);
+        let stage = ImageStage::new(self.folder)?;
+        let temporary = stage.relative_file();
+        let target = stage.file();
         self.run(&["create", "-q", "-u", "-f", "qcow2", "-b", &address, "-F", "raw", &temporary, &size])?;
         // What `file` held is gone afterwards, so QEMU has to be able to open everything first.
-        let checked = server::ensure(self.folder)
-            .and_then(|()| self.run(&["info", "-U", "--backing-chain", &temporary]).map(drop));
-        if let Err(e) = checked {
-            let _ = std::fs::remove_file(&target);
-            return Err(e);
-        }
-        let result = std::fs::File::options()
+        server::ensure(self.folder)?;
+        self.run(&["info", "-U", "--backing-chain", &temporary])?;
+        let result = fs::File::options()
             .write(true)
             .open(&target)
             .and_then(|f| f.sync_all())
-            .and_then(|()| std::fs::rename(&target, self.folder.join(file)));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&target);
-        }
+            .and_then(|()| fs::rename(&target, self.folder.join(file)));
         result.with_context(|| format!("replacing '{file}'"))
     }
 
     /// Moves what an overlay holds into the compressed disk `packed` below it, and empties the overlay. Only
-    /// blocks that changed are compressed. Setting `cancelled` stops this early, with nothing changed.
+    /// blocks that changed are compressed. Cancellation keeps the overlay and its guest data intact.
     pub fn fold(&self, file: &str, packed: &str, cancelled: &Arc<AtomicBool>, progress: &dyn Fn(f32)) -> Result<()> {
+        ensure!(!cancelled.load(Ordering::Relaxed), "cancelled");
         let info = self.info(file)?;
         let path = self.folder.join(packed);
         let image = Image::open(&path)?;
@@ -562,13 +682,15 @@ impl Images<'_> {
         }
         let writer = Writer::append(&path, info.virtual_size)?;
         let sink = Sink::new(writer, Some(Below { image, replaced }), cancelled.clone());
-        self.fill(&alone.arguments(), sink, progress)?;
+        self.fill(&alone.arguments(), sink, progress, Some(cancelled))?;
         // From here on both hold the same, so it does no harm when this is interrupted.
+        ensure!(!cancelled.load(Ordering::Relaxed), "cancelled");
         self.cover(file, &path)
     }
 
     /// Frees what earlier contents of a compressed disk still occupy, if it is worth the time or `always`.
     pub fn tidy(&self, packed: &str, always: bool, cancelled: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
+        ensure!(!cancelled.load(Ordering::Relaxed), "cancelled");
         let path = self.folder.join(packed);
         let (length, live) = (std::fs::metadata(&path)?.len(), Image::open(&path)?.live_bytes());
         let excess = length.saturating_sub(live);
@@ -579,15 +701,15 @@ impl Images<'_> {
     }
 
     /// Hands the contents of an image, given by arguments of `qemu-img`, to `sink`.
-    fn fill(&self, from: &[&str], sink: Sink, progress: &dyn Fn(f32)) -> Result<()> {
+    fn fill(&self, from: &[&str], sink: Sink, progress: &dyn Fn(f32), cancelled: Option<&AtomicBool>) -> Result<()> {
         let sink = Arc::new(sink);
         let export = Private::new(sink.clone())?;
         let to = export.address();
         // The target starts out empty. QEMU writes in order, which the sink relies on.
-        let mut args = vec!["convert", "-p", "-n", "--target-is-zero", "-m", "16", "-O", "raw"];
+        let mut args = vec!["convert", "-p", "-n", "--target-is-zero", "-O", "raw"];
         args.extend(from);
         args.push(&to);
-        let copied = self.run_with_progress(&args, progress).map_err(|e| match sink.problem() {
+        let copied = self.run_image(&args, progress, cancelled).map_err(|e| match sink.problem() {
             Some(problem) => e.context(problem),
             None => e,
         });
@@ -600,6 +722,10 @@ impl Images<'_> {
     }
 
     fn run_with_progress(&self, args: &[&str], progress: &dyn Fn(f32)) -> Result<()> {
+        self.run_image(args, progress, None)
+    }
+
+    fn run_image(&self, args: &[&str], progress: &dyn Fn(f32), cancelled: Option<&AtomicBool>) -> Result<()> {
         let mut child =
             self.command(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("running qemu-img")?;
         let mut stderr = child.stderr.take().unwrap();
@@ -609,24 +735,50 @@ impl Images<'_> {
             text_of(&text)
         });
         // qemu-img repeats "    (12.34/100%)\r", so only the end of the output matters.
-        let mut stdout = child.stdout.take().unwrap();
-        let mut chunk = [0u8; 256];
-        let mut tail = Vec::new();
-        while let Ok(n @ 1..) = stdout.read(&mut chunk) {
-            tail.extend_from_slice(&chunk[..n]);
-            if let Some(percent) = last_percent(&String::from_utf8_lossy(&tail)) {
-                progress(percent);
+        let stdout = child.stdout.take().unwrap();
+        let read = move || {
+            let mut stdout = stdout;
+            let mut chunk = [0u8; 256];
+            let mut tail = Vec::new();
+            while let Ok(n @ 1..) = stdout.read(&mut chunk) {
+                tail.extend_from_slice(&chunk[..n]);
+                if let Some(percent) = last_percent(&String::from_utf8_lossy(&tail)) {
+                    progress(percent);
+                }
+                let excess = tail.len().saturating_sub(32);
+                tail.drain(..excess);
             }
-            let excess = tail.len().saturating_sub(32);
-            tail.drain(..excess);
-        }
-        let status = child.wait()?;
+        };
+        let status = if let Some(cancelled) = cancelled {
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(move || wait_for_conversion(child, cancelled));
+                read();
+                waiter.join().expect("waiting for qemu-img")
+            })
+        } else {
+            read();
+            child.wait()
+        }?;
         let errors = errors.join().unwrap_or_default();
+        ensure!(!cancelled.is_some_and(|stop| stop.load(Ordering::Relaxed)), "cancelled");
         if !status.success() {
             bail!("{}", image_error(&errors));
         }
         Ok(())
     }
+}
+
+fn wait_for_conversion(mut child: Child, cancelled: &AtomicBool) -> std::io::Result<ExitStatus> {
+    while !cancelled.load(Ordering::Relaxed) {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    // Reap the child after cancellation, including when it never writes progress or reaches the sink.
+    let _ = child.kill();
+    child.wait()
 }
 
 /// Overlays that a machine in `folder` could use, and that refer to a compressed disk by an address that is
@@ -854,6 +1006,23 @@ fn image_error(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn cancellation_reaps_a_conversion_without_progress() {
+        use std::time::Instant;
+
+        let child = Command::new("/bin/sleep").arg("15").spawn().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| wait_for_conversion(child, &cancelled));
+            std::thread::sleep(Duration::from_millis(50));
+            cancelled.store(true, Ordering::Relaxed);
+            assert!(!waiter.join().unwrap().unwrap().success());
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn reads_the_latest_progress_figure() {

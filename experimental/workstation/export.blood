@@ -66,7 +66,7 @@ fn run_export(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut ses
         }
         job.join_ok()
     }
-    let .Some(destination) = move selected else { state.status = "Could not open the destination chooser."; return }
+    let .Some(destination) = move selected else { report_error(mut state, "Could not open the destination chooser."); return }
     if destination.is_empty() || state.closing { return }
     state.status = if single { "Copying the disk…" } else { "Exporting…" }
     runner.invalidate(MAIN)
@@ -79,7 +79,7 @@ fn run_export(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut ses
         }
         job.join_ok()
     }
-    state.status = move result
+    report_error(mut state, result)
 }
 
 test "Disk export targets a specific offline machine and disk" {
@@ -137,7 +137,7 @@ fn run_conversion(mut runner: ui.app.Runner<Surface, Msg>, mut state: State, mut
         }
         job.join_ok()
     }
-    state.status = move result
+    report_error(mut state, result)
     let refreshed = read_machine(path) ?? { return }
     if refreshed.id == key && index < state.machines.len() && state.machines[index].id == key {
         state.machines[index].settings = move refreshed.settings

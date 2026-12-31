@@ -316,6 +316,9 @@ fn changes_are_compressed_after_power_off() {
     };
     vm.power_on(false).unwrap();
     write(&vm, "write -P 1 0 32M");
+    let bytes = emupilot_core::compress::overlay_bytes(vm.folder(), &vm.status().config);
+    assert_eq!(bytes, overlay(&vm));
+    assert!(bytes >= 32 * MIB);
     // The snapshot is taken and merged again while everything is in use.
     vm.take_snapshot("live", "", false).unwrap();
     write(&vm, "write -P 2 1M 6M");
@@ -421,7 +424,7 @@ fn files_of_others_are_left_alone() {
         std::os::unix::fs::symlink(&victim, vm.folder().join("B.qcow2.new")).unwrap();
         vm.store_changes().unwrap();
         lab.io(&vm, &["read -P 1 0 6M"]);
-        std::os::unix::fs::symlink(&victim, vm.folder().join("B.qcow2.new")).unwrap();
+        assert_eq!(std::fs::read_link(vm.folder().join("B.qcow2.new")).unwrap(), victim);
         vm.decompress_disk("disk0").unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
         lab.io(&vm, &["read -P 1 0 6M"]);
