@@ -715,25 +715,28 @@ pub fn ExplorerState.clear_baseline(mut e: ExplorerState) {
     e.baseline = .None
 }
 
-pub fn ExplorerState.coverage(e: ExplorerState, identity: str, partial: bool, base: str, peak: str, added: str, removed: str) -> str {
+struct CoverageLabels { base: str, peak: str, added: str, removed: str }
+
+fn ExplorerState.coverage(e: ExplorerState, identity: str, partial: bool, labels: CoverageLabels) -> str {
     let pinned = e.baseline ?? { return "" }
     if partial { return "Comparison paused until a complete map is available." }
     if pinned != identity { return "The current program does not match the baseline." }
-    "Baseline $base   ·   Peak $peak   ·   Added $added   ·   Removed $removed"
+    "Baseline ${labels.base}   ·   Peak ${labels.peak}   ·   Added ${labels.added}   ·   Removed ${labels.removed}"
 }
 
 test "partial and unrelated observations never replace the pinned comparison" {
     let e = ExplorerState.new()
+    let labels = CoverageLabels { base: "8 KiB", peak: "16 KiB", added: "4 KiB", removed: "4 KiB" }
     e.pin_baseline("first", true)
     assert e.baseline == .None
     e.pin_baseline("first", false)
     e.pin_baseline("second", true)
-    assert e.coverage("first", false, "8 KiB", "16 KiB", "4 KiB", "4 KiB") ==
+    assert e.coverage("first", false, labels) ==
         "Baseline 8 KiB   ·   Peak 16 KiB   ·   Added 4 KiB   ·   Removed 4 KiB"
-    assert e.coverage("first", true, "", "", "", "").contains("paused")
-    assert e.coverage("second", false, "", "", "", "").contains("does not match")
+    assert e.coverage("first", true, labels).contains("paused")
+    assert e.coverage("second", false, labels).contains("does not match")
     e.clear_baseline()
-    assert e.coverage("first", false, "", "", "", "") == ""
+    assert e.coverage("first", false, labels) == ""
 }
 
 pub fn ExplorerState.path(e: ExplorerState) -> str {
@@ -1924,7 +1927,11 @@ pub fn inspector_views_cli(word: Option<str>) needs { std.sys.Stdio } fails { st
     mut_bad.path = "cpu0/cr0"
     let around_ok = alone_ok && around == .Some(("cpu0/cr0", "a")) && surroundings(mut_bad).is_none()
     let explorer = ExplorerState.new()
-    let trail_ok = !explorer.can_go(true)
+    let labels = CoverageLabels { base: "8 KiB", peak: "16 KiB", added: "4 KiB", removed: "4 KiB" }
+    explorer.pin_baseline("worker", false)
+    let compared_ok = explorer.coverage("worker", false, labels).contains("Peak 16 KiB")
+    explorer.clear_baseline()
+    let trail_ok = compared_ok && explorer.baseline.is_none() && !explorer.can_go(true)
     explorer.go("cr0")
     explorer.take(sample_place("cpu0/cr0", "1", ""), 1000)
     explorer.go("cpu0/cr3")
