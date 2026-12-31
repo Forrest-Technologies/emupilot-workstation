@@ -7,9 +7,13 @@ use super::screen::{Scale, describe};
 use crate::java::{self, ask, items, own, service, text, with};
 use android_activity::AndroidApp;
 use anyhow::{Context, Result, bail, ensure};
-use emupilot_mcp::{Call, Effect, Reply, Stakes, Tool, image::Picture, tool};
+use emupilot_mcp::{
+    Call, Effect, Reply, Stakes, Tool,
+    image::{Picture, Snapshot},
+    tool,
+};
 use emupilot_space::{power::Power, space::Shelf, sys};
-use jni::objects::{JFloatArray, JObjectArray, JValue};
+use jni::objects::{JFloatArray, JIntArray, JObjectArray, JValue};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -267,7 +271,7 @@ impl Phone {
             return Ok(Reply::text(said));
         }
         call.pause(Duration::from_millis(800))?;
-        Ok(Reply::text(said).and(self.see(call, Nothing {})?))
+        Ok(Reply::text(said).after_action(self.see(call, Nothing {})))
     }
 
     // ---- What it is and what it shows ---------------------------------------------------------------------
@@ -302,14 +306,15 @@ impl Phone {
         Reply::json(&all)
     }
 
-    fn see(&self, _: &Call, _: Nothing) -> Result<Reply> {
-        let picture = match self.power() {
+    fn see(&self, call: &Call, _: Nothing) -> Result<Reply> {
+        let shot = match self.power() {
             Some(power) => {
                 let answer = power.run(&["screencap", "-p"], &[])?;
                 Picture::from_png(&answer.output).context("Android gave no picture")?
             }
             None => self.picture()?,
         };
+        let picture = shot.picture;
         let (w, h) = self.scale()?.shown;
         // The screen may have been turned since it was measured.
         let (w, h) = if (w > h) == (picture.width > picture.height) { (w, h) } else { (h, w) };
@@ -317,27 +322,23 @@ impl Phone {
             true => "There is nothing to see. The screen is off, or the app on it does not want to be seen.".into(),
             false => format!("The screen, {w} x {h}."),
         };
-        Ok(Reply::text(text).and_image("image/png", &picture.shrunk_to(w, h).png()?))
+        Reply::text(text).and_image(call, "image/png", &picture.shrunk_to(w, h).png()?)
     }
 
     /// The same without adb.
-    fn picture(&self) -> Result<Picture> {
-        with(|env, _| {
-            let hands = java::hands(env)?;
-            ensure!(!hands.is_null(), "{HOW}");
-            ensure!(AndroidApp::sdk_version() >= 30, "Before Android 11, this takes the rights of adb.");
-            let picture = env.call_method(&hands, "picture", "()Landroid/graphics/Bitmap;", &[])?.l()?;
-            let width = env.call_method(&picture, "getWidth", "()I", &[])?.i()?;
-            let height = env.call_method(&picture, "getHeight", "()I", &[])?.i()?;
-            let pixels = env.new_int_array(width * height)?;
-            let zero = JValue::Int(0);
-            let args =
-                [(&pixels).into(), zero, JValue::Int(width), zero, zero, JValue::Int(width), JValue::Int(height)];
-            env.call_method(&picture, "getPixels", "([IIIIIII)V", &args)?;
-            let mut all = vec![0; (width * height) as usize];
-            env.get_int_array_region(&pixels, 0, &mut all)?;
-            let pixels = all.into_iter().map(|pixel| pixel as u32).collect();
-            Ok(Picture { width: width as usize, height: height as usize, pixels })
+    fn picture(&self) -> Result<Snapshot> {
+        let (width, height) = java::screen()?.size;
+        Snapshot::load(width, height, || {
+            with(|env, _| {
+                let hands = java::hands(env)?;
+                ensure!(!hands.is_null(), "{HOW}");
+                ensure!(AndroidApp::sdk_version() >= 30, "Before Android 11, this takes the rights of adb.");
+                let args = [JValue::Int(width as i32), JValue::Int(height as i32)];
+                let pixels = JIntArray::from(env.call_method(&hands, "picture", "(II)[I", &args)?.l()?);
+                let mut all = vec![0; width * height];
+                env.get_int_array_region(&pixels, 0, &mut all)?;
+                Ok(all.into_iter().map(|pixel| pixel as u32).collect())
+            })
         })
     }
 

@@ -172,13 +172,20 @@ priv fn service_client(mut c: AgentClient, s: State, now: u64, mut sessions: Vec
         c.generation = s.permissions_epoch
     }
     if c.conversation.screen is .Some(req) {
+        // Leave the request pending until even an error can be delivered.
+        let envelope = req.rpc_id.len() + std.json.encode(req.uri).len() + 1024
+        if room < envelope { return true }
         let .Some(cancelled) = cancelled_read(mut c, req.rpc_id) else { return false }
         let valid = !cancelled && req.generation == s.permissions_epoch && now < screen.deadline
         if valid && !screen.done { return true }
         let .Some(q) = c.conversation.screen.take() else { return false }
         c.start = 0
         c.checked = 0
-        let result = if valid { screen_response(s, q, sessions, screen) } else { read_error(q.rpc_id, q.uri, "The screen request expired or was cancelled.") }
+        // Avoid copying the shared image into JSON when other slow readers
+        // have already consumed the outgoing budget. Keep the link usable.
+        let result = if !valid { read_error(q.rpc_id, q.uri, "The screen request expired or was cancelled.") }
+            else if !screen_reply_fits(screen.result.len(), room, envelope) { read_error(q.rpc_id, q.uri, "Screen capture is busy. Try again shortly.") }
+            else { screen_response(s, q, sessions, screen) }
         if result.len() > BRIDGE_REPLY { return false }
         c.output.push_bytes(result)
         c.output.push_bytes("\n")
@@ -487,6 +494,8 @@ test "Slow screen requests yield to cancellation, timeout and permission changes
                 std.sys.Net.send(peer, "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}\n")?
             }
             if reason == 1 { s.permissions_epoch += 1 }
+            assert service_client(mut c, s, 100, mut sessions, mut screen, mut usage, 0)
+            assert c.conversation.screen.is_some() && c.output.is_empty()
             assert service_client(mut c, s, if reason == 2 { 100 } else { 99 }, mut sessions, mut screen, mut usage)
             assert c.conversation.screen.is_none()
             let buf = std.bytes.Bytes.new()

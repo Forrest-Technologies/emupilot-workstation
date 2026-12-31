@@ -1,6 +1,7 @@
 # Local, read-only host snapshot. Never print command lines, paths or guest names.
 [CmdletBinding()]
-param([switch] $SelfTest, [switch] $VerifySixClients, [string] $TestExecutable)
+param([switch] $SelfTest, [switch] $VerifySixClients, [string] $TestExecutable,
+      [int] $GuestTestPid, [int] $GuestMiB, [string] $Stage)
 $ErrorActionPreference = 'Stop'
 
 function Get-EmuPilotRole {
@@ -33,6 +34,37 @@ if ($SelfTest) {
         @('other.exe', 'other.exe mcp', $null)
     )) {
         if ((Get-EmuPilotRole $case[0] $case[1]) -ne $case[2]) { throw 'Unexpected process role' }
+    }
+    return
+}
+
+if ($GuestTestPid) {
+    # Measure only the test process and its own QEMU. Working set overlaps
+    # private commit and must never be added to it.
+    $owner = Get-Process -Id $GuestTestPid
+    $guests = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $GuestTestPid AND Name LIKE 'qemu-system-%.exe'")
+    $live = $Stage -eq 'active'
+    if ($guests.Count -ne [int]$live) { throw "Unexpected QEMU count at $Stage" }
+    $memory = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Memory
+    $guest = if ($live) { Get-Process -Id $guests[0].ProcessId }
+    [pscustomobject]@{
+        Stage = $Stage
+        GuestMiB = $GuestMiB
+        OwnerPrivateMiB = [math]::Round($owner.PrivateMemorySize64 / 1MB)
+        OwnerPeakCommitMiB = [math]::Round($owner.PeakPagedMemorySize64 / 1MB)
+        OwnerPeakWorkingSetMiB = [math]::Round($owner.PeakWorkingSet64 / 1MB)
+        QemuPrivateMiB = [math]::Round($guest.PrivateMemorySize64 / 1MB)
+        QemuPeakCommitMiB = [math]::Round($guest.PeakPagedMemorySize64 / 1MB)
+        QemuPeakWorkingSetMiB = [math]::Round($guest.PeakWorkingSet64 / 1MB)
+        QemuWorkingSetMiB = [math]::Round($guest.WorkingSet64 / 1MB)
+        AvailableMiB = $memory.AvailableMBytes
+        CommittedMiB = [math]::Round($memory.CommittedBytes / 1MB)
+    } | ConvertTo-Json -Compress
+    if ($owner.PeakPagedMemorySize64 -gt 768MB -or $owner.PrivateMemorySize64 -gt 512MB -or $owner.PeakWorkingSet64 -gt 768MB) {
+        throw 'Six screen readers exceeded the test owner memory envelope'
+    }
+    if ($live -and [math]::Max($guest.PrivateMemorySize64, $guest.PeakPagedMemorySize64) -gt (($GuestMiB + 1536) * 1MB)) {
+        throw 'QEMU exceeded guest RAM plus the emulation and device allowance'
     }
     return
 }

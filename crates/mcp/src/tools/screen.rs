@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use emupilot_core::base64;
-use emupilot_core::display::{Area, Display, button};
+use emupilot_core::display::{Display, button};
 use emupilot_core::model::Arch;
 use emupilot_core::vm::{Power, Session, Vm};
 use emupilot_tools_proto::copied::CopiedFiles;
@@ -163,7 +163,7 @@ pub fn session_of(vm: &Vm) -> Result<Arc<Session>> {
 }
 
 /// The whole screen as the agent gets it.
-pub fn picture(call: &Call, vm: &Arc<Vm>, session: &Arc<Session>) -> Result<(Picture, String)> {
+pub fn picture(call: &Call, vm: &Arc<Vm>, session: &Arc<Session>) -> Result<(image::Snapshot, String)> {
     seat::picture(call, &Machine { call, vm, session })
 }
 
@@ -461,7 +461,7 @@ fn act_on(call: &Call, input: ActOn) -> Result<Reply> {
         None => "The element is gone now.".into(),
     };
     if input.screenshot {
-        return show(call, &machine, Reply::text(text));
+        return Ok(Reply::text(text).after_action(show(call, &machine, Reply::default())));
     }
     if let Some(window) = active_window(&vm) {
         text += &format!("\n{window}");
@@ -629,14 +629,14 @@ fn wait_for(call: &Call, input: WaitFor) -> Result<Reply> {
         Awaited::ScreenChange | Awaited::ScreenStill => {
             let frames = shared_frames(display);
             let mut generation = display.updates();
-            let mut last = frames.sample(generation, || look(display));
+            let mut last = frames.sample(generation, || image::snapshot(display, None))?;
             let mut since = Instant::now();
             call.until(patience, || {
                 let current = display.updates();
                 if current != generation {
                     generation = current;
-                    let now = frames.sample(current, || look(display));
-                    if differ(&last, &now) {
+                    let now = frames.sample(current, || image::snapshot(display, None))?;
+                    if differ(&last.picture, &now.picture) {
                         if input.event == Awaited::ScreenChange {
                             return Ok(Some(()));
                         }
@@ -695,19 +695,26 @@ fn wait_for(call: &Call, input: WaitFor) -> Result<Reply> {
 /// A waiter owns the session for its entire lifetime. Never keep a frame alive
 /// after the last waiter leaves, or reuse one across a display reconnect.
 #[derive(Default)]
-struct Samples(Mutex<Option<(u32, Arc<Picture>)>>);
+struct Samples(Mutex<Option<(u32, Arc<image::Snapshot>)>>);
 
 impl Samples {
-    fn sample(&self, generation: u32, capture: impl FnOnce() -> Picture) -> Arc<Picture> {
+    fn sample(
+        &self,
+        generation: u32,
+        capture: impl FnOnce() -> Result<image::Snapshot>,
+    ) -> Result<Arc<image::Snapshot>> {
         let mut latest = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((seen, frame)) = &*latest
             && *seen == generation
         {
-            return frame.clone();
+            return Ok(frame.clone());
         }
-        let frame = Arc::new(capture());
+        // Release a cache-only copy before charging its replacement.
+        // Waiters that still compare against it retain their own Arc.
+        *latest = None;
+        let frame = Arc::new(capture()?);
         *latest = Some((generation, frame.clone()));
-        frame
+        Ok(frame)
     }
 }
 
@@ -722,14 +729,6 @@ fn shared_frames(display: &Display) -> Arc<Samples> {
     let frames = Arc::new(Samples::default());
     watched.insert(key, Arc::downgrade(&frames));
     frames
-}
-
-fn look(display: &Display) -> Picture {
-    let (width, height, pixels) = display.with_frame(|frame| {
-        let all = Area { x: 0, y: 0, w: frame.width, h: frame.height };
-        (frame.width, frame.height, frame.read(&all))
-    });
-    Picture { width, height, pixels }
 }
 
 /// Whether more has changed than a blinking cursor or a clock.
@@ -783,7 +782,8 @@ fn clipboard(call: &Call, input: Clipboard) -> Result<Reply> {
         (None, None) => None,
     };
     if let Some(png) = picture {
-        let picture = Picture::from_png(&png).context("This is not a PNG file.")?;
+        let shot = Picture::from_png(&png)?;
+        let picture = shot.picture;
         put(&vm, ClipboardKind::Image, &png)?;
         let (w, h) = (picture.width, picture.height);
         return Ok(Reply::text(format!("The picture of {w} x {h} pixels is in the clipboard of the guest.")));
@@ -810,10 +810,11 @@ fn clipboard(call: &Call, input: Clipboard) -> Result<Reply> {
             Ok(if saved.is_empty() { reply } else { reply.and_text(format!("[{}]", saved.trim())) })
         }
         Some(ClipboardKind::Image) => {
-            let picture = Picture::from_png(&content).context("The guest sent a damaged picture.")?;
+            let shot = Picture::from_png(&content)?;
+            let picture = shot.picture;
             let (w, h) = image::fit(picture.width, picture.height);
             let text = format!("A picture of {} x {} pixels.{}", picture.width, picture.height, save(&content)?);
-            Ok(Reply::text(text).and_image("image/png", &picture.shrunk_to(w, h).png()?))
+            Reply::text(text).and_image(call, "image/png", &picture.shrunk_to(w, h).png()?)
         }
         Some(ClipboardKind::Files) => {
             ensure!(target.is_none(), "Files were copied, not a text or a picture. Fetch them with copy_files.");
@@ -896,15 +897,20 @@ mod tests {
     #[test]
     fn six_screen_waiters_share_one_copy_and_release_old_frames() {
         let frames = Samples::default();
-        let capture = || Picture { width: 1, height: 1, pixels: vec![0] };
-        let first = frames.sample(42, capture);
+        let capture = || {
+            Ok(image::Snapshot {
+                picture: Picture { width: 1, height: 1, pixels: vec![0] },
+                _bytes: Default::default(),
+            })
+        };
+        let first = frames.sample(42, capture).unwrap();
         let prior = Arc::downgrade(&first);
         for _ in 1..6 {
-            let next = frames.sample(42, || panic!("copied an unchanged display"));
+            let next = frames.sample(42, || panic!("copied an unchanged display")).unwrap();
             assert!(Arc::ptr_eq(&first, &next));
         }
         drop(first);
-        let latest = Arc::downgrade(&frames.sample(43, capture));
+        let latest = Arc::downgrade(&frames.sample(43, capture).unwrap());
         assert!(prior.upgrade().is_none());
         drop(frames);
         assert!(latest.upgrade().is_none());

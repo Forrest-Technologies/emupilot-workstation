@@ -385,15 +385,16 @@ fn read_file(call: &Call, input: ReadFile) -> Result<Reply> {
         let bytes = vm.read_guest_file(input.system, &path, 0, entry.size)?;
         let about = format!("{path}, {}.", size(entry.size));
         // Only for this kind a smaller one can be made here.
-        let small = (mime == "image/png").then(|| Picture::from_png(&bytes)).and_then(Result::ok);
+        let small = (mime == "image/png").then(|| Picture::from_png(&bytes)).transpose()?;
         let bytes = match small {
-            Some(picture) => {
+            Some(shot) => {
+                let picture = shot.picture;
                 let (w, h) = image::fit(picture.width, picture.height);
                 picture.shrunk_to(w, h).png()?
             }
             None => bytes,
         };
-        return Ok(Reply::text(about).and_image(mime, &bytes));
+        return Reply::text(about).and_image(call, mime, &bytes);
     }
     let bytes = vm.read_guest_file(input.system, &path, offset, input.length.clamp(1, LARGEST_READ))?;
     let end = offset + bytes.len() as u64;

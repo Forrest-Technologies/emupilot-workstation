@@ -378,20 +378,44 @@ struct Pen<'a> {
     ends: bool,
 }
 
+// Compute Content-Length without building a second copy of a large reply.
+#[derive(Default)]
+struct Length(usize);
+
+impl Write for Length {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Pen<'_> {
     fn reply(&mut self, status: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<()> {
-        let mut text = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
+        self.headers(status, headers, body.len())?;
+        self.line.write_all(body)
+    }
+
+    fn headers(&mut self, status: &str, headers: &[(&str, &str)], length: usize) -> io::Result<()> {
+        let mut text = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n");
         for (name, value) in headers {
             text += &format!("{name}: {value}\r\n");
         }
         text += if self.ends { "Connection: close\r\n\r\n" } else { "\r\n" };
-        self.line.write_all(text.as_bytes())?;
-        self.line.write_all(body)
+        self.line.write_all(text.as_bytes())
     }
 
     fn json(&mut self, status: &str, headers: &[(&str, &str)], body: &Value) -> io::Result<()> {
         let headers = [&[("Content-Type", "application/json"), ("Cache-Control", "no-store")], headers].concat();
-        self.reply(status, &headers, body.to_string().as_bytes())
+        let mut length = Length::default();
+        serde_json::to_writer(&mut length, body)?;
+        self.headers(status, &headers, length.0)?;
+        let mut output = BufWriter::new(self.line);
+        serde_json::to_writer(&mut output, body)?;
+        output.flush()
     }
 
     /// Refuses with words for a person. Nothing more is read, because nobody knows where the next request begins.

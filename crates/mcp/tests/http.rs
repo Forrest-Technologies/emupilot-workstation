@@ -521,3 +521,30 @@ fn dropping_a_legacy_event_stream_cancels_only_its_own_request() {
     assert!(site.heard.lock().unwrap().iter().any(|s| s == "Older is done: Cancelled."));
     assert!(control.ask(&session, &request("ping", json!({}))).json()["result"].is_object());
 }
+
+#[test]
+fn image_batches_stop_at_capacity_and_the_next_call_can_capture() {
+    let batch = tool("batch", "Batch", "Capture images.", Effect::Looks, |call, input: Count| {
+        let bytes = vec![42; 768 * 1024];
+        let mut reply = Reply::default();
+        for _ in 0..input.to {
+            reply = reply.and_image(call, "image/png", &bytes)?;
+        }
+        Ok(reply)
+    });
+    let server = Server::with(Bare::new(Arc::default()), Face { tools: vec![batch], ..Face::default() });
+    let link = emupilot_mcp::Link::new(|_| {});
+    let ask = |to: u32| {
+        server
+            .answer(
+                &link,
+                &json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":"batch","arguments":{"to":to}}}),
+            )
+            .unwrap()
+    };
+    let refused = ask(20);
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("fewer screenshots"));
+    let next = ask(1);
+    assert_eq!(next["result"]["content"][0]["data"].as_str().unwrap().len(), 1 << 20);
+}

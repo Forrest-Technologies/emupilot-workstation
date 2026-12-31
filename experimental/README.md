@@ -42,7 +42,12 @@ can share that capture. The desktop stops waiting for the client after ten secon
 If QEMU never replies, the capture slot stays reserved until that VM exits.
 Cursor behavior still needs a live comparison. The desktop bridge serves up
 to 16 clients. Requests are limited to 1 MiB, replies to 8 MiB, and queued
-replies to 16 MiB across clients.
+replies to 16 MiB across clients. It checks available queue space before
+copying a shared screenshot into a reply. Both engines limit an MCP screen
+copy to 32 megapixels (33,554,432 pixels). Rust allows up to 256 MiB of
+simultaneous raw screen copies per process and 128 MiB of encoded screenshot
+data per server, with at most 16 MiB in one response. Request fewer screenshots
+per batch if the limit is reached.
 
 The comparison suite exercises permissions with temporary files and machine
 IDs. Blood refuses resolved paths that cannot be represented as UTF-8.

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::state::Desk;
 use super::{Call, Reply, shortened};
-use crate::image::{self, Picture};
+use crate::image;
 
 /// Between the parts of a click, so that programs that look only now and then notice them.
 pub const BEAT: Duration = Duration::from_millis(40);
@@ -114,12 +114,12 @@ impl Scale {
 }
 
 /// The whole screen as the agent gets it, and what there is to say about it.
-pub fn picture(call: &Call, seat: &dyn Seat) -> Result<(Picture, String)> {
+pub fn picture(call: &Call, seat: &dyn Seat) -> Result<(image::Snapshot, String)> {
     let display = seat.display();
     Scale::of(display)?;
     let desk = call.server.state.desk(call.caller.connection, seat);
     let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
-    let whole = image::capture(display, None, desk.pointer);
+    let image::Snapshot { picture: whole, _bytes } = image::capture(display, None, desk.pointer)?;
     desk.seen = Some((whole.width, whole.height));
     drop(desk);
     let scale = Scale::new(whole.width, whole.height);
@@ -127,7 +127,7 @@ pub fn picture(call: &Call, seat: &dyn Seat) -> Result<(Picture, String)> {
     if whole.is_blank() {
         text += &format!(" There is nothing on the screen.{}", seat.why_blank());
     }
-    Ok((whole.shrunk_to(scale.shown.0, scale.shown.1), text))
+    Ok((image::Snapshot { picture: whole.shrunk_to(scale.shown.0, scale.shown.1), _bytes }, text))
 }
 
 /// Adds the screen, and in words what a picture does not say.
@@ -139,7 +139,8 @@ pub fn show(call: &Call, seat: &dyn Seat, reply: Reply) -> Result<Reply> {
     if let Some(front) = seat.front() {
         text += &format!(" {front}");
     }
-    Ok(reply.and_text(text).and_image("image/png", &picture.png()?))
+    let png = picture.picture.png()?;
+    reply.and_text(text).and_image(call, "image/png", &png)
 }
 
 /// A text of a guest, with quotes and on one line.
@@ -307,8 +308,17 @@ pub fn operate(call: &Call, seat: &dyn Seat, actions: &[Step], screenshot: bool)
                         i + 1
                     );
                 }
+                if actions[..i].iter().any(|step| !step.action.looks()) {
+                    text.push_str(" Do not repeat completed actions.");
+                }
                 let failed = before.and_text(text).with_failure();
-                return if screenshot { show(call, seat, failed) } else { Ok(failed) };
+                if screenshot
+                    && !matches!(step.action, Action::Screenshot | Action::Zoom)
+                    && let Ok(extra) = show(call, seat, Reply::default())
+                {
+                    return Ok(failed.and(extra));
+                }
+                return Ok(failed);
             }
         }
     }
@@ -317,6 +327,7 @@ pub fn operate(call: &Call, seat: &dyn Seat, actions: &[Step], screenshot: bool)
     }
     let has_picture = matches!(actions.last(), Some(s) if matches!(s.action, Action::Screenshot | Action::Zoom));
     match screenshot && !has_picture {
+        true if acts => Ok(reply.after_action(show(call, seat, Reply::default()))),
         true => show(call, seat, reply),
         false if reply.is_empty() => Ok(reply.and_text("Done.")),
         false => Ok(reply),
@@ -337,7 +348,12 @@ impl Hand<'_> {
             Err(e) => return Err((reply, e)),
             Ok(Outcome::Done) => return Ok(reply),
             Ok(Outcome::Say(text)) => return Ok(reply.and_text(text)),
-            Ok(Outcome::Show(text, png)) => return Ok(reply.and_text(text).and_image("image/png", &png)),
+            Ok(Outcome::Show(text, png)) => {
+                return match Reply::text(text).and_image(self.call, "image/png", &png) {
+                    Ok(image) => Ok(reply.and(image)),
+                    Err(e) => Err((reply, e)),
+                };
+            }
             Ok(Outcome::Screen) => Reply::default(),
         };
         match show(self.call, self.seat, text) {
@@ -604,7 +620,7 @@ impl Hand<'_> {
         ensure!(x < x2 && y < y2, "The region is outside of the picture.");
         let area = Area { x, y, w: x2 - x, h: y2 - y };
         let pointer = self.desk().pointer;
-        let part = image::capture(display, Some(area), pointer);
+        let image::Snapshot { picture: part, _bytes } = image::capture(display, Some(area), pointer)?;
         let (w, h) = image::fit(part.width, part.height);
         let times = (1024 / w.max(h)).clamp(1, 4);
         let text = format!("The part from {left}, {top} to {right}, {bottom}, enlarged.");

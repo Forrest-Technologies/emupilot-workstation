@@ -73,8 +73,8 @@ impl Site {
                 true
             }),
         };
-        let tap = tool("phone_tap", "Tap", "Taps. Or not.", Effect::Changes, |_, Tap { x, y }| {
-            Ok(Reply::text(format!("tapped {x} {y}")).and_image("image/png", b"\x89PNG\0\xff"))
+        let tap = tool("phone_tap", "Tap", "Taps. Or not.", Effect::Changes, |call, Tap { x, y }| {
+            Reply::text(format!("tapped {x} {y}")).and_image(call, "image/png", b"\x89PNG\0\xff")
         });
         let agents = Agents::new(house, vec![tap]);
         agents.listen().unwrap();

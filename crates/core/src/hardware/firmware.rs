@@ -198,6 +198,16 @@ fn split_tables(bytes: &[u8]) -> Vec<AcpiTable> {
     found
 }
 
+// Some ARM EDK II builds install ACPI just below the end of the first
+// 128 MiB bank. Probe that small window before the usual top of low RAM.
+// Keep the total scan bounded even on hosts with large guests.
+fn acpi_windows(start: u64, end: u64) -> impl Iterator<Item = std::ops::Range<u64>> {
+    let high = start.max(end.saturating_sub(128 << 20));
+    let bank = start.saturating_add(128 << 20);
+    let early = bank.saturating_sub(2 << 20)..bank.min(high);
+    [early, high..end].into_iter().filter(|range| !range.is_empty())
+}
+
 impl Hardware {
     /// ACPI tables from QEMU, or from the firmware once installed on macOS.
     pub fn acpi_tables(&self) -> Result<Vec<AcpiTable>> {
@@ -234,11 +244,9 @@ impl Hardware {
             }
             (bytes.iter().copied().fold(0u8, u8::wrapping_add) == 0).then_some(bytes)
         };
-        // EDK II puts its system tables near the high end of low RAM.
-        for region in view.regions().iter().filter(|r| r.kind == super::Kind::Ram && r.start < 1 << 32).rev() {
-            let end = region.last.saturating_add(1);
-            let start = region.start.max(end.saturating_sub(128 << 20));
-            for at in self.search(b"XSDT", start..end, 64)? {
+        let ram = view.regions().iter().filter(|r| r.kind == super::Kind::Ram && r.start < 1 << 32);
+        for window in ram.rev().flat_map(|r| acpi_windows(r.start, r.last.saturating_add(1))) {
+            for at in self.search(b"XSDT", window, 64)? {
                 let Some(root) = table(at) else { continue };
                 if !root.starts_with(b"XSDT") || root.len() > 36 + 256 * 8 || !(root.len() - 36).is_multiple_of(8) {
                     continue;
@@ -439,6 +447,15 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acpi_search_covers_both_firmware_layouts_without_scanning_the_guest() {
+        let ranges: Vec<_> = acpi_windows(0x4000_0000, 0x6000_0000).collect();
+        assert!(ranges[0].contains(&0x47ff_3f18));
+        assert!(ranges[1].contains(&0x5fff_0000));
+        assert!(ranges.iter().map(|r| r.end - r.start).sum::<u64>() <= 130 << 20);
+        assert_eq!(acpi_windows(0, 64 << 20).count(), 1);
+    }
 
     fn chip(authenticated: bool) -> Vec<u8> {
         let mut chip = vec![0xFF; 4096];

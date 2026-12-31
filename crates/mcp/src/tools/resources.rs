@@ -45,7 +45,11 @@ pub fn read(call: &Call, uri: &str) -> Result<Value> {
             let session = screen::session_of(&vm)?;
             let _watching = session.display.watch();
             let (picture, _) = screen::picture(call, &vm, &session)?;
-            json!({ "uri": uri, "mimeType": "image/png", "blob": base64::encode(&picture.png()?) })
+            let png = picture.picture.png()?;
+            call.request.reserve_picture(png.len())?;
+            let mut item = json!({ "uri": uri, "mimeType": "image/png" });
+            item["blob"] = Value::String(base64::encode(&png));
+            item
         }
         _ => json!({ "uri": uri, "mimeType": "text/plain", "text": machines::end_of_log(&vm, LOG_LINES) }),
     })
