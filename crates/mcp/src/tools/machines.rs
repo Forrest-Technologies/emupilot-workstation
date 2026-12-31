@@ -273,7 +273,7 @@ fn compact_disk(call: &Call, input: CompactDisk) -> Result<Reply> {
     let vm = call.vm(input.vm.as_deref(), "Compacting a disk", true)?;
     call.is_wanted()?;
     call.tell("Compacting the disk");
-    let (before, after) = vm.compact_disk_with_savings(&input.disk)?;
+    let (before, after) = vm.compact_disk_cancellable(&input.disk, &call.gone)?;
     Reply::json(&json!({
         "disk": input.disk,
         "bytes_before": before,

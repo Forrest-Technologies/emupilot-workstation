@@ -88,7 +88,7 @@ fn lock_start(folder: &Path) -> Result<File> {
         for byte in Sha256::digest(folder.as_os_str().as_encoded_bytes()) {
             write!(&mut key, "{byte:02x}").expect("formatting a disk server lock name");
         }
-        let dir = std::env::temp_dir().join("emupilot-disk-servers");
+        let dir = crate::host::local_app_data().context("Missing local app data folder")?.join("EmuPilot/disk-servers");
         std::fs::create_dir_all(&dir)?;
         File::options().read(true).write(true).create(true).truncate(false).open(dir.join(key))?
     };

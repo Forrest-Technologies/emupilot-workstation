@@ -276,7 +276,7 @@ fn claim_with_probe(
 
 /// Holds a VM's launch reservation while its offline disks are being rewritten.
 pub(crate) fn reserve_offline(run_dir: &Path, id: Uuid) -> Result<Slot> {
-    claim(&resource_dir(run_dir)?, id, Usage::default(), None, None)
+    HOST.reserve_offline(&resource_dir(run_dir)?, id)
 }
 
 struct Entry {
@@ -300,13 +300,25 @@ pub(crate) struct Reservation<'a> {
 }
 
 impl Pool {
-    fn reserve(&self, dir: &Path, id: Uuid, usage: Usage, capacity: Capacity) -> Result<Reservation<'_>> {
+    // A failed attach can leave a committed entry without an exit watcher.
+    fn active_entries(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Entry>> {
         let mut entries = self.0.lock().unwrap();
         for (_, entry) in entries.extract_if(|_, entry| {
             entry.process.is_some_and(|(pid, created)| matches!(still_running(pid, created), Ok(false)))
         }) {
             entry.slot.release_exited();
         }
+        entries
+    }
+
+    fn reserve_offline(&self, dir: &Path, id: Uuid) -> Result<Slot> {
+        let entries = self.active_entries();
+        ensure!(!entries.contains_key(&id), "The virtual machine is already running or starting.");
+        claim(dir, id, Usage::default(), None, None)
+    }
+
+    fn reserve(&self, dir: &Path, id: Uuid, usage: Usage, capacity: Capacity) -> Result<Reservation<'_>> {
+        let mut entries = self.active_entries();
         ensure!(!entries.contains_key(&id), "The virtual machine is already running or starting.");
         let slot = claim(dir, id, usage, Some(&capacity), None)?;
         entries.insert(id, Entry { slot, detached: None, usage, process: None });
@@ -617,6 +629,32 @@ mod tests {
         assert!(claim_with_probe(&dir, id, oversized, Some(&capacity()), None, |_, _| Ok(false)).is_err());
         assert!(!path.exists());
         assert!(check(id, capacity().limit).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn offline_reservation_reclaims_an_unwatched_exit_after_failed_attach() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().simple().to_string());
+        fs::create_dir(&dir).unwrap();
+        let id = Uuid::new_v4();
+        let pool = Pool::default();
+        let launch = pool.reserve(&dir, id, capacity().limit, capacity()).unwrap();
+        assert!(pool.reserve_offline(&dir, id).is_err());
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = Process::from_child(child);
+        launch.commit(&process).unwrap();
+        assert!(process.wait(std::time::Duration::from_secs(10)));
+        // No exit callback or intervening launch.
+        let offline = pool.reserve_offline(&dir, id).unwrap();
+        assert!(!pool.0.lock().unwrap().contains_key(&id));
+        assert_eq!(offline.path, dir.join("guest-0"));
+        assert!(pool.reserve(&dir, id, capacity().limit, capacity()).is_err());
+        drop(offline);
+        assert!(pool.reserve(&dir, id, capacity().limit, capacity()).is_ok());
         fs::remove_dir_all(dir).unwrap();
     }
 

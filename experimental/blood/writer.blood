@@ -652,10 +652,12 @@ pub struct CompactRequest {
     expected: str,
     disk: str,
     qemu: Qemu,
+    stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
 }
 
 pub fn CompactRequest.run(request: CompactRequest) -> Result<str, str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder } {
+    if request.stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
     let path = std.sys.Fs.resolve(request.path) ?? { return .Err("Cannot locate the machine file.") }
     let guard = std.sys.Fs.try_lock_path(path) ?? { return .Err("Could not lock the machine.") }
     let .Some(lock) = move guard else {
@@ -692,8 +694,10 @@ pub fn CompactRequest.run(request: CompactRequest) -> Result<str, str>
             }
         }
         if !request.qemu.ready() { return .Err("Could not verify qemu-img in the selected folder.") }
-        return compact_choice(path, config, disk, request.qemu) ??
-            .Err("Could not compact the disk. Check its files, snapshots and available space.")
+        return compact_choice(path, config, disk, request.qemu, request.stop) ?? {
+            if request.stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
+            return .Err("Could not compact the disk. Check its files, snapshots and available space.")
+        }
     }
     .Err("The disk no longer exists.")
 }
@@ -706,7 +710,7 @@ priv fn compact_usage(file: str, format: str, qemu: Qemu) -> (u64, u64)
     (root.field("actual-size")?.as_u64()?, root.field("virtual-size")?.as_u64()?)
 }
 
-priv fn compact_choice(path: str, config: str, disk: DiskChoice, qemu: Qemu) -> Result<str, str>
+priv fn compact_choice(path: str, config: str, disk: DiskChoice, qemu: Qemu, stop: std.sync.Atomic<bool>) -> Result<str, str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Encoder, Decoder }
     fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed, std.json.Bad } {
     let folder = parent_dir(path)
@@ -729,8 +733,9 @@ priv fn compact_choice(path: str, config: str, disk: DiskChoice, qemu: Qemu) -> 
         }
         let (used, _) = compact_usage(original, format, qemu)?
         before = used.saturating_add(base.len)
-        let issue = fold_overlay(path, config, disk, qemu, std.sync.Atomic.new(false))?
+        let issue = fold_overlay(path, config, disk, qemu, stop)?
         if !issue.is_empty() { return .Err(move issue) }
+        if stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
         let (compacted, _) = compact_usage(original, format, qemu)?
         after = compacted.saturating_add(std.sys.Fs.lstat(backing)?.len)
     } else {
@@ -748,7 +753,8 @@ priv fn compact_choice(path: str, config: str, disk: DiskChoice, qemu: Qemu) -> 
             cleanup(output)
             if (try std.os.rmdir(directory)).is_err() { std.sys.Stdio.eprintln("Could not remove $directory") }
         }
-        let _ = image_command(["convert", "-f", format.clone(), "-O", format.clone(), original.clone(), output.clone()], qemu)?
+        let args: Vec<str> = ["convert", "-f", format.clone(), "-O", format.clone(), original.clone(), output.clone()]
+        run_disk_copy(qemu_image_command(args, qemu), stop)?
         let (compacted, new_capacity) = compact_usage(output, format, qemu)?
         if new_capacity != capacity { return .Err("Compaction changed the disk capacity.") }
         if compacted < before {
@@ -763,6 +769,7 @@ priv fn compact_choice(path: str, config: str, disk: DiskChoice, qemu: Qemu) -> 
                 !conversion_private(folder, path, disk.file)? {
                 return .Err("The disk or machine changed during compaction.")
             }
+            if stop.load(.Acquire) { return .Err("The compaction request was cancelled.") }
             std.sys.Fs.rename(output, original)?
             after = compacted
         }

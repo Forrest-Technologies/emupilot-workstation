@@ -20,6 +20,23 @@ test "Disk conversion command limits QEMU coroutines and preserves paths" {
     assert cmd.args == ["-n", "10", "/some QEMU/qemu-img", "convert", "-m", "2", "one disk.raw", "other disk.qcow2"]
 }
 
+fn run_disk_copy(cmd: std.sys.Command, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if stop.load(.Acquire) { fail std.Malformed { at: 0 } }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    defer child.abort()
+    loop {
+        if stop.load(.Acquire) { fail std.Malformed { at: 0 } }
+        if child.try_wait()? is .Some(status) {
+            if status != (.Code { code: 0 }) { fail std.Malformed { at: 0 } }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 fn image_command(args: Vec<str>, qemu: Qemu = Qemu {}) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let cmd = qemu_image_command(args, qemu)
     if args[0] != "convert" { cmd.timeout_ns = 20000000000 }

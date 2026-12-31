@@ -142,6 +142,12 @@ impl Vm {
 
     /// Returns the bytes used on the host before and after compaction.
     pub fn compact_disk_with_savings(&self, id: &str) -> Result<(u64, u64)> {
+        self.compact_disk_cancellable(id, &Arc::default())
+    }
+
+    /// Returns host space used before and after compaction, with cancellation before publishing the replacement.
+    pub fn compact_disk_cancellable(&self, id: &str, cancelled: &Arc<AtomicBool>) -> Result<(u64, u64)> {
+        ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled.");
         let _operation = self.begin("Compacting disk")?;
         ensure!(self.power().is_editable(), "The virtual machine must be powered off to compact a disk.");
         let _budget = self.try_disk_work()?;
@@ -149,6 +155,7 @@ impl Vm {
         let (config, disk) = self.compressible(id, "compact")?;
         ensure!(config.saved_state.is_none(), "The virtual machine must be powered off to compact a disk.");
         let offline = || -> Result<()> {
+            ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled.");
             let current = VmConfig::load(&self.file)?;
             ensure!(
                 current.id == config.id && current.saved_state.is_none() && current.snapshots.is_empty(),
@@ -195,8 +202,8 @@ impl Vm {
                     && !is_used_by_machines(self.folder(), packed, &self.file),
                 "Another disk uses '{packed}'."
             );
-            images.fold(&disk.file, packed, &Arc::default(), &progress)?;
-            images.tidy(packed, true, &AtomicBool::new(false), &progress)?;
+            images.fold(&disk.file, packed, cancelled, &progress)?;
+            images.tidy(packed, true, cancelled, &progress)?;
             let used = images.info_as(&disk.file, Some(format))?.actual_size;
             let packed_size = std::fs::metadata(self.folder().join(packed))?.len();
             return Ok((before.actual_size.saturating_add(base.len()), used.saturating_add(packed_size)));
@@ -205,7 +212,7 @@ impl Vm {
             disk.compressed.is_none() && before.backing_filename.is_none(),
             "The disk of a linked clone cannot be compacted."
         );
-        let after = images.compact_standalone(&disk.file, format, &before, &progress, offline)?;
+        let after = images.compact_standalone(&disk.file, format, &before, &progress, offline, cancelled)?;
         Ok((before.actual_size, after))
     }
 

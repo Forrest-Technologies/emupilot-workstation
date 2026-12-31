@@ -442,11 +442,12 @@ impl Images<'_> {
         before: &ImageInfo,
         progress: &dyn Fn(f32),
         still_offline: impl FnOnce() -> Result<()>,
+        cancelled: &AtomicBool,
     ) -> Result<u64> {
         let original = Self::compact_file(self.folder, file)?;
         let stage = ImageStage::new(self.folder)?;
         let output = stage.relative_file();
-        self.run_with_progress(&["convert", "-p", "-f", format, "-O", format, file, &output], progress)?;
+        self.run_image(&["convert", "-p", "-f", format, "-O", format, file, &output], progress, Some(cancelled))?;
         let after = self.info_as(&output, Some(format))?;
         ensure!(after.virtual_size == before.virtual_size, "Compaction changed the disk capacity.");
         if after.actual_size >= before.actual_size {
@@ -689,6 +690,7 @@ impl Images<'_> {
 
     /// Frees what earlier contents of a compressed disk still occupy, if it is worth the time or `always`.
     pub fn tidy(&self, packed: &str, always: bool, cancelled: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
+        ensure!(!cancelled.load(Ordering::Relaxed), "cancelled");
         let path = self.folder.join(packed);
         let (length, live) = (std::fs::metadata(&path)?.len(), Image::open(&path)?.live_bytes());
         let excess = length.saturating_sub(live);

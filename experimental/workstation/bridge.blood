@@ -122,11 +122,18 @@ priv fn reset_measurement(mut usage: UsageJob) {
 }
 
 priv fn service_client(mut c: AgentClient, s: State, now: u64, mut sessions: Vec<Live>, mut screen: ScreenJob, mut usage: UsageJob, room: u64 = BRIDGE_QUEUED) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Fs, std.os.Libc } {
-    if c.output.len() > 0 && c.generation != s.permissions_epoch { return false }
+    if c.output.len() > 0 && c.generation != s.permissions_epoch {
+        if c.conversation.compacting.is_some() { usage.compact.stop.store(true, .Release) }
+        return false
+    }
     if c.conversation.compacting is .Some(req) {
-        let .Some(cancelled) = cancelled_read(mut c, req.rpc_id) else { return false }
+        let .Some(cancelled) = cancelled_read(mut c, req.rpc_id) else {
+            usage.compact.stop.store(true, .Release)
+            return false
+        }
         let valid = !cancelled && req.generation == s.permissions_epoch &&
             s.agents.enabled && s.agents.decide(.Operate, req.machine) != .Deny
+        if !valid { usage.compact.stop.store(true, .Release) }
         if valid && usage.compact.result.is_none() { return true }
         let .Some(q) = c.conversation.compacting.take() else { return false }
         c.start = 0
@@ -515,6 +522,27 @@ test "Slow disk requests yield to cancellation, timeout and permission changes" 
             let response = std.text.from_utf8_slice(buf.view_of())?
             assert response.contains("\"isError\":true") && !response.contains("disks")
         }
+    }
+}
+
+test "Cancelling an MCP compact request stops its disk worker" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move peer)
+        let c = AgentClient { fd }
+        defer c.close()
+        let s = State {}
+        let sessions = Vec.new<Live>()
+        defer sessions.drain_with { move live => live.close() }
+        let usage = UsageJob { compact: CompactJob { working: true } }
+        let screen = ScreenJob {}
+        c.conversation.compacting = .Some(AgentRequest { ticket: 1, generation: s.permissions_epoch,
+            caller: "Test", machine: "00000000000000000000000000000001", name: "Studio", path: "/one", uri: "",
+            rpc_id: "7", until: 0, part: "" })
+        assert !usage.compact.stop.load(.Acquire)
+        std.sys.Net.send(peer, "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}\n")?
+        assert service_client(mut c, s, 1, mut sessions, mut screen, mut usage)
+        assert usage.compact.stop.load(.Acquire) && c.conversation.compacting.is_none()
     }
 }
 

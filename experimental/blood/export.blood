@@ -122,19 +122,7 @@ priv fn export_disk(folder: str, disk: DiskChoice, target: str, appliance: bool,
     args.push("$root/${disk.file}")
     args.push(target.clone())
     if raw {
-        let cmd = qemu_image_command(args, qemu, dir)
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
-        })?
-        defer child.abort()
-        loop {
-            if stop.load(.Acquire) { fail std.Malformed { at: 0 } }
-            if child.try_wait()? is .Some(status) {
-                if status != (.Code { code: 0 }) { fail std.Malformed { at: 0 } }
-                break
-            }
-            std.sys.Clock.sleep(std.time.millis(10))
-        }
+        run_disk_copy(qemu_image_command(args, qemu, dir), stop)?
     } else {
         let _ = snap_image(dir, args, qemu)?
     }

@@ -206,5 +206,6 @@ pub fn tidy(path: &Path, cancelled: &AtomicBool, progress: &dyn Fn(f32)) -> Resu
         writer.commit()
     };
     copy()?;
+    ensure!(!cancelled.load(Ordering::Relaxed), "cancelled");
     Ok(std::fs::rename(&target, path)?)
 }

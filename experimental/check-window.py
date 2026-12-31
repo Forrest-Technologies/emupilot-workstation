@@ -310,11 +310,11 @@ def check_agents(program, source, reference=None):
         for enabled, policy in [(True, "allow"), (True, "ask"), (False, "allow")]:
             rules = {"enabled": enabled, "operate": policy, "machines": {machines[1]["id"]: {"operate": "deny"}}}
             prefs.write_text(json.dumps({"agents": rules}))
-            # Simulated frame rates differ across Metal and Vulkan. End the run
-            # after the final reply instead of racing a platform-specific frame count.
+            # The UI host clamps the frame limit and can quit between requests.
+            # Keep the daemon alive until the stop file signals normal shutdown.
             stop = home / f"stop-{enabled}-{policy}"
             env["EMUPILOT_BLOOD_STOP_FILE"] = str(stop)
-            cmd = [program, "--headless-render", home / "test.png", "--frames", "3000000"]
+            cmd = [program, "--headless-render", home / "test.png", "--headless-daemon"]
             with subprocess.Popen(cmd, cwd=home, env=env, stdin=subprocess.DEVNULL) as desktop:
                 try:
                     until = time.monotonic() + 15

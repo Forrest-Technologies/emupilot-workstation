@@ -16,6 +16,11 @@ with `get_vm` to include the end of the log. Blood refuses offline log
 requests if multiple machine files share the directory. A background worker
 measures local disk sizes and space used with qemu-img. A missing or unreadable
 image still appears without measurements. Only one disk inquiry runs at a time.
+The desktop relay also supports `compact_disk` with operating permission.
+Choose a disk ID from `get_vm` on a powered-off VM without snapshots. The
+operation rewrites the disk and reports bytes before and after compaction.
+Rust and Blood coordinate disk work and VM launches on the same Unix account.
+Wait for a busy operation to finish before trying again.
 External disk paths, suspension blockers and legacy device defaults remain gaps.
 As in Rust, machines set to Ask appear by name and ID. A settings or
 resource read prompts for one-time approval. Deny hides the machine. Disable agent access
@@ -32,9 +37,12 @@ reads the private stderr file and saves it with the command header on shutdown.
 If archiving fails, it retains the private file and reports its path. Blood
 declines offline log requests when the folder contains multiple configurations.
 Screen reads request a fresh QEMU frame and apply the Rust MCP sizing rules in a worker.
-The desktop accepts one capture at a time and stops waiting for the client after ten seconds.
+The desktop accepts one capture at a time. Requests for the same live guest
+can share that capture. The desktop stops waiting for the client after ten seconds.
 If QEMU never replies, the capture slot stays reserved until that VM exits.
-Cursor behavior still needs a live comparison. Requests are limited to 1 MiB and replies to 8 MiB.
+Cursor behavior still needs a live comparison. The desktop bridge serves up
+to 16 clients. Requests are limited to 1 MiB, replies to 8 MiB, and queued
+replies to 16 MiB across clients.
 
 The comparison suite exercises permissions with temporary files and machine
 IDs. Blood refuses resolved paths that cannot be represented as UTF-8.

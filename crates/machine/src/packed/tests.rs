@@ -126,7 +126,10 @@ fn tidying_drops_what_is_no_longer_used() {
     writer.put(1, vec![0; BLOCK]).unwrap();
     writer.commit().unwrap();
     let (before, id) = (std::fs::metadata(&path).unwrap().len(), Image::open(&path).unwrap().id());
-    assert!(tidy(&path, &AtomicBool::new(true), &|_| {}).is_err());
+    let data = std::fs::read(&path).unwrap();
+    let cancelled = AtomicBool::new(false);
+    assert!(tidy(&path, &cancelled, &|_| cancelled.store(true, Ordering::Relaxed)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), data);
     tidy(&path, &AtomicBool::new(false), &|_| {}).unwrap();
     let image = Image::open(&path).unwrap();
     let after = std::fs::metadata(&path).unwrap().len();

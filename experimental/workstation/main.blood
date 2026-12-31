@@ -1346,6 +1346,7 @@ pub fn main() -> u8 needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clo
                     }
                 }
                 stop_storage.store(true, .Release)
+                usage.compact.stop.store(true, .Release)
                 probes.drain_with { move task => let _ = task.join_ok() }
                 compacting.drain_with { move task => let _ = task.join_ok() }
                 captures.drain_with { move task => let _ = task.join_ok() }
