@@ -31,6 +31,25 @@ fn read_message(reader: &mut impl BufRead, line: &mut String, limit: u64) -> io:
     Ok(count)
 }
 
+// A reconnect can receive the previous display's disconnect event before
+// the new greeting. Discard stale events without extending the byte budget.
+fn read_greeting(reader: &mut impl BufRead) -> Result<()> {
+    let mut line = String::new();
+    let mut remaining = 1 << 20;
+    for _ in 0..=8 {
+        let count = read_message(reader, &mut line, remaining).context("waiting for the QEMU monitor greeting")?;
+        remaining -= count as u64;
+        let greeting: Value = serde_json::from_str(&line).context("QEMU monitor sent an invalid greeting")?;
+        if greeting.get("QMP").is_some() {
+            return Ok(());
+        }
+        if !greeting["event"].is_string() {
+            bail!("QEMU monitor sent an unexpected greeting: {}", line.trim());
+        }
+    }
+    bail!("Too many events before the QEMU monitor greeting")
+}
+
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value>>>>>;
 
 pub struct Qmp {
@@ -54,12 +73,7 @@ impl Qmp {
         // The greeting is read under a deadline: a socket that accepts but never speaks belongs to a
         // monitor that already has another client.
         reader.get_ref().set_read_timeout(Some(Duration::from_secs(10)))?;
-        let mut line = String::new();
-        read_message(&mut reader, &mut line, 1 << 20).context("waiting for the QEMU monitor greeting")?;
-        let greeting: Value = serde_json::from_str(&line).context("QEMU monitor sent an invalid greeting")?;
-        if greeting.get("QMP").is_none() {
-            bail!("QEMU monitor sent an unexpected greeting: {}", line.trim());
-        }
+        read_greeting(&mut reader)?;
         reader.get_ref().set_read_timeout(None)?;
 
         let pending = Pending::default();
@@ -197,6 +211,17 @@ fn decode_reply(mut message: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_accepts_a_late_display_event_before_the_greeting() {
+        let event = "{\"event\":\"VNC_DISCONNECTED\"}\n";
+        let input = format!("{event}{{\"QMP\":{{}}}}\nnext\n");
+        let mut stream = input.as_bytes();
+        read_greeting(&mut stream).unwrap();
+        assert_eq!(stream, b"next\n");
+        assert!(read_greeting(&mut event.repeat(9).as_bytes()).is_err());
+        assert!(read_greeting(&mut b"{\"return\":{}}\n".as_slice()).is_err());
+    }
 
     #[test]
     fn monitor_reader_bounds_unterminated_messages_and_preserves_framing() {

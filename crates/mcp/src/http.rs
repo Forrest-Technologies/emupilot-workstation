@@ -583,6 +583,9 @@ impl House {
         thread::Builder::new().spawn(move || {
             let say = |message: Value| drop(tell.send(Word::Said(message)));
             let answer = server.run(&worker, &work, message, &say);
+            // The writer still owns the permit. Release the worker's copy before
+            // publishing completion so the next request can reuse the same id.
+            drop(work);
             let _ = tell.send(Word::Done(answer));
         })?;
         let start = Instant::now();

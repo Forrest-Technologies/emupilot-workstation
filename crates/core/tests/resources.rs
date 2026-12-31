@@ -60,7 +60,7 @@ fn repeated_detach_keeps_the_guest_alive_and_releases_its_slot_on_exit() {
         vm.detach();
         assert!(vm.session().is_none());
         vm.reattach();
-        assert_eq!(vm.status().accel, Some(accelerator));
+        assert_eq!(vm.status().accel, Some(accelerator), "{:?}", lab.problems.lock().unwrap());
         vm.pause().unwrap();
         lab::until("paused after reconnect", || vm.power() == Power::Paused);
         vm.resume().unwrap();

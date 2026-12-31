@@ -75,6 +75,8 @@ fn response(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut ports:
 
 fn monitor_result(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut ports: Ports, id: u64, raw: bool) -> str
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let early: u64 = 0
+    let budget: u64 = 1048576
     while true {
         let end: u64 = 0
         while true {
@@ -86,7 +88,15 @@ fn monitor_result(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut 
         let line = take_line(mut pending, end)?
         let msg = std.json.Cursor.new(line)
         if id == 0 {
-            let _ = msg.field("QMP")?
+            // The previous display may disconnect before the new greeting.
+            if end + 1 > budget { fail std.Malformed { at: id } }
+            budget -= end + 1
+            if (try msg.field("QMP")).is_err() {
+                let _ = msg.field("event")?.as_str()?
+                early += 1
+                if early > 8 { fail std.Malformed { at: id } }
+                continue
+            }
             return ""
         }
         if (try msg.field("event")).is_ok() { ports.event(msg)?; continue }
