@@ -38,7 +38,7 @@ linear struct Bridge {
 }
 
 fn Bridge.close(move b: Bridge) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
-    let Bridge { path, guard, listener, clients } = move b
+    let Bridge { path, guard, listener, clients, .. } = move b
     clients.drain_with { move client => client.close() }
     std.sys.Net.close_quiet(move listener)
     if (try std.sys.Fs.lstat(path)) is .Ok(meta) && meta.mode & 61440 == 49152 {
