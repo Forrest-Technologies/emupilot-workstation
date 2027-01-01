@@ -20,3 +20,12 @@ positions, pane sizes, spacing, visibility, navigation and resize behavior.
 Confine Blood identity to color, icon artwork and text in existing controls
 and the window title. Do not add branding rows, rails or overlays. Report
 any remaining layout or interaction differences in the pre-PR gap analysis.
+
+# Link pull requests to the planning board
+
+Work is planned on the EmuPilot board, where cards have IDs such as `EMUPILOT-12`.
+When a PR finishes a card, write `Fixes EMUPILOT-12` in its description. The card
+moves to Done when the PR merges into `develop`. Use `Refs EMUPILOT-12` when the PR
+only does part of it. Never make up an ID. If there is no card, leave it out.
+
+Cards with the Roadmap label are public. Keep private details out of them.
