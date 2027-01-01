@@ -1,0 +1,102 @@
+namespace emupilot
+
+priv fn less_shared(total: MapCount, common: MapCount) -> MapCount {
+    if common.full { return MapCount {} }
+    if common.bytes == 0 { return total }
+    if total.full { return MapCount { bytes: std.u64.MAX - common.bytes + 1 } }
+    MapCount { bytes: total.bytes - common.bytes }
+}
+
+priv fn decimal_count(count: MapCount) -> str {
+    if count.full { "18446744073709551616" } else { "${count.bytes}" }
+}
+
+struct MapBaseline {
+    program: HwGuestProcess,
+    pinned: MapFootprint,
+    peak: MapCount,
+}
+
+priv fn pin_map(program: HwGuestProcess, sample: MapFootprint) -> Option<MapBaseline> {
+    if sample.partial { return .None }
+    .Some(MapBaseline { program: program.clone(), pinned: sample.clone(), peak: sample.mapped })
+}
+
+priv fn map_changes(mut base: MapBaseline, program: HwGuestProcess, sample: MapFootprint)
+    -> Option<(MapCount, MapCount)> {
+    let old = base.program
+    if sample.partial || old.id != program.id || old.table != program.table ||
+        old.record != program.record || old.image != program.image || old.length != program.length ||
+        old.command != program.command || old.name != program.name { return .None }
+    let common = MapCount {}
+    let i = 0u64
+    let j = 0u64
+    while i < base.pinned.spans.len() && j < sample.spans.len() {
+        let a = base.pinned.spans[i]
+        let b = sample.spans[j]
+        let start = std.num.max(a.start, b.start)
+        let last = std.num.min(a.last, b.last)
+        if start <= last { add_span(mut common, start, last) }
+        if a.last <= b.last { i += 1 }
+        if b.last <= a.last { j += 1 }
+    }
+    if sample.mapped.full || (!base.peak.full && sample.mapped.bytes > base.peak.bytes) {
+        base.peak = sample.mapped
+    }
+    .Some((less_shared(sample.mapped, common), less_shared(base.pinned.mapped, common)))
+}
+
+priv fn parse_footprint(line: str) -> Option<MapFootprint> {
+    let fields = line.split(" ")
+    if fields.is_empty() || (fields[0] != "full" && fields[0] != "partial") { return .None }
+    let ranges = Vec.new<AddressSpan>()
+    for i in 1..fields.len() {
+        let pair = fields[i].split("-")
+        if pair.len() != 2 { return .None }
+        let start = std.text.parse_u64(pair[0]) ?? { return .None }
+        let last = std.text.parse_u64(pair[1]) ?? { return .None }
+        ranges.push(AddressSpan { start, last })
+    }
+    .Some(map_footprint(ranges, fields[0] == "partial"))
+}
+
+fn footprint_report(input: str) -> str {
+    let lines = input.split("\n")
+    if lines.len() != 2 { return "invalid" }
+    let first = parse_footprint(lines[0]) ?? { return "invalid" }
+    let now = parse_footprint(lines[1]) ?? { return "invalid" }
+    let program = HwGuestProcess { name: "fixture", record: 1 }
+    let summary = "${decimal_count(now.mapped)} ${now.spans.len()} ${now.gaps} ${decimal_count(now.largest)}"
+    let base = pin_map(program, first) ?? { return "$summary unavailable" }
+    let changes = map_changes(mut base, program, now) ?? { return "$summary unavailable" }
+    "$summary ${decimal_count(changes.0)} ${decimal_count(changes.1)} ${decimal_count(base.peak)}"
+}
+
+test "Footprint separates map churn from gaps and rejects partial comparisons" {
+    assert footprint_report("full 0-3 5-8\nfull 1-4") == "4 1 0 4 1 5 8"
+    assert footprint_report("full 0-2\nfull 5-5 3-4 9-11 10-11") == "6 2 3 3 6 3 6"
+    assert footprint_report("partial 0-1\nfull") == "0 0 0 0 unavailable"
+    assert footprint_report("full\npartial 1-1") == "1 1 0 1 unavailable"
+    assert footprint_report("full 0-b\nfull") == "invalid"
+}
+
+test "A full address map and its last byte remain distinct" {
+    let all = "full 0-18446744073709551615"
+    let end = "full 18446744073709551615-18446744073709551615"
+    assert footprint_report("$all\n$end") == "1 1 0 1 0 18446744073709551615 18446744073709551616"
+    assert footprint_report("$end\n$all") == "18446744073709551616 1 0 18446744073709551616 18446744073709551615 0 18446744073709551616"
+}
+
+test "Only complete samples from the pinned program can increase the peak" {
+    let program = HwGuestProcess { name: "fixture", record: 1, id: .Some(9) }
+    let first = parse_footprint("full 0-9") ?? { assert false; return }
+    let large = parse_footprint("full 0-19") ?? { assert false; return }
+    let base = pin_map(program, first) ?? { assert false; return }
+    program.record = 2
+    assert map_changes(mut base, program, large).is_none()
+    assert base.peak.bytes == 10
+    program.record = 1
+    assert map_changes(mut base, program, large).is_some()
+    assert map_changes(mut base, program, first).is_some()
+    assert base.peak.bytes == 20
+}

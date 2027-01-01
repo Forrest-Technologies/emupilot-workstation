@@ -3163,6 +3163,12 @@ def compare_inspector():
     compare("inspect-pci", json.dumps([dict(devices=[bridge]), dict(devices=[{}])]).encode())
     ports = 'FlatView #0\n AS "I/O", root: io\n  0-7 (prio 0, i/o): dma\n'
     compare("inspect-map", ports.encode())
+    compare("inspect-map", b'FlatView #0\n AS "memory", root: system\n  0-ffffffffffffffff (prio 0, ram): all\n')
+    for pair in [b"full\nfull", b"full 0-3 5-8\nfull 1-4", b"full 0-3\nfull 4-7",
+                 b"full 4-6 2-8 9-12\nfull 7-18 3-4", b"partial 0-1\nfull 0-9",
+                 b"full 0-1\npartial 2-3", b"full\nfull 0-18446744073709551615",
+                 b"full\nfull bad", b"unknown\nfull"]:
+        compare("hw-footprint", pair)
     regions = ['FlatView #1', ' AS "memory", root: system',
                "  ffff0000-ffffffff (prio 0, container): pcie-mmcfg-mmio",
                "  1-2 (prio 0, container): unused", "  a-f (prio 0, container): ecam",

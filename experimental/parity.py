@@ -8,6 +8,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "experimental/parity.json"
 PORTS = {
+    "crates/core/src/hardware/running/footprint.rs": "footprint.blood",
+    "crates/core/src/hardware/memory.rs": "memory_map.blood",
+    "crates/desktop/src/inspector.rs": "memory_map.blood",
     "crates/machine/src/agents.rs": "agents.blood",
     "crates/core/src/remote.rs": "files.blood",
     "crates/core/src/transfer.rs": "files.blood",
@@ -55,6 +58,7 @@ PORTS = {
 
 def port_units(port):
     shared = {
+        "footprint.blood": ["memory_map.blood"],
         "runtime.blood": ["host_env.blood", "resources.blood", "launch.blood", "snapshot.blood"],
         "writer.blood": ["export.blood", "snapshot.blood", "packed.blood", "nbd.blood"],
         "resources.blood": ["host_env.blood", "runtime.blood", "launch.blood", "lan.blood"],

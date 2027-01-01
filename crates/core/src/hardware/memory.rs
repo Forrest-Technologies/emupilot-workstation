@@ -38,6 +38,50 @@ pub struct Region {
     pub name: String,
 }
 
+/// Unique physical addresses, counted once overall and once within each region type.
+pub struct RegionCoverage {
+    pub total: u128,
+    pub overlap: bool,
+    pub kinds: [(Kind, u128); 4],
+}
+
+impl RegionCoverage {
+    pub fn new(regions: &[Region]) -> Self {
+        let mut ordered: Vec<_> = regions.iter().filter(|r| r.start <= r.last).collect();
+        ordered.sort_unstable_by_key(|region| region.start);
+        let (total, overlap) = coverage(ordered.iter().copied());
+        let kinds = [Kind::Ram, Kind::Rom, Kind::Flash, Kind::Device].map(|kind| {
+            let (bytes, _) = coverage(ordered.iter().copied().filter(|region| region.kind == kind));
+            (kind, bytes)
+        });
+        Self { total, overlap, kinds }
+    }
+}
+
+/// Use an exclusive end one bit wider than a physical address so the last byte counts too.
+/// Regions must be in ascending order by start address.
+fn coverage<'a>(regions: impl Iterator<Item = &'a Region>) -> (u128, bool) {
+    let (mut bytes, mut end, mut overlap) = (0, 0, false);
+    for region in regions {
+        let start = u128::from(region.start);
+        let next = u128::from(region.last) + 1;
+        overlap |= start < end;
+        bytes += next.saturating_sub(start.max(end));
+        end = end.max(next);
+    }
+    (bytes, overlap)
+}
+
+/// Keep byte counts exact, including small device windows inside large maps.
+pub fn mapped_size(bytes: u128) -> String {
+    for (shift, unit) in [(60, "EiB"), (50, "PiB"), (40, "TiB"), (30, "GiB"), (20, "MiB"), (10, "KiB")] {
+        if bytes >= 1 << shift && bytes.is_multiple_of(1 << shift) {
+            return format!("{} {unit}", bytes >> shift);
+        }
+    }
+    format!("{bytes} B")
+}
+
 /// Which addresses are meant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Space {
@@ -544,6 +588,20 @@ FlatView #1
   0000000040000000-000000007fffffff (prio 0, ram): mach-virt.ram
   0000000100000000-00000001bfffffff (prio 0, ram): pc.ram @0000000080000000
 "#;
+
+    #[test]
+    fn region_totals_do_not_double_count_overlapping_views() {
+        let map = parse_map(MAP, false);
+        let once = RegionCoverage::new(&map);
+        assert!(!once.overlap);
+        let twice = RegionCoverage::new(&[map.clone(), map].concat());
+        assert!(twice.overlap);
+        assert_eq!(twice.total, once.total);
+        assert_eq!(twice.kinds, once.kinds);
+        assert_eq!(once.total, (4 << 30) + (80 << 20) + (64 << 10));
+        assert_eq!(mapped_size(once.kinds[0].1), "4 GiB");
+        assert_eq!(mapped_size(1 << 64), "16 EiB");
+    }
 
     #[test]
     fn reads_the_address_map() {

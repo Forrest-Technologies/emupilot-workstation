@@ -31,7 +31,7 @@ use atlas::Home;
 pub use code::Instruction;
 pub use cpu::{Registers, Stop, can_change_register};
 pub use gdb::Trap;
-pub use memory::{Glance, Kind, MAX_READ, Region, Space, View};
+pub use memory::{Glance, Kind, MAX_READ, Region, RegionCoverage, Space, View, mapped_size};
 use probe::Probe;
 pub use trace::Recording;
 

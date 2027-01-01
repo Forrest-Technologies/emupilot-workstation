@@ -1,6 +1,7 @@
 namespace workstation
 
 pub enum Msg {
+    ReviewLog, OpenLog, CloseLog, LogLoaded { value: LogReview }, LogQuery { value: str }, LogStep { next: bool },
     Seamless { index: u64 }, Applications, Mirror { epoch: u64, action: MirrorAction }, MirrorEvent { epoch: u64, id: u64, event: ConsoleEvent },
     SearchFocus { focused: bool }, CaptureGuest, CaptureOptions { value: Capture },
     ClosePolicy { choice: OnClose }, Networks, NetworkField { index: u64, value: str }, ApplyNetworks, CloseNetworks,
@@ -38,8 +39,9 @@ pub enum Msg {
     Select { index: u64 }, Search { value: str }, Sidebar, Tabs, Status, Resize { width: f32 },
     Menu { index: u64 }, Cycle { reverse: bool }, Dismiss, Pending { name: str },
 }
-@derive(Copy, Eq) pub enum Page { Networks, MachineSettings, Home, Create, Machine, Snapshots, Inspector, Files, Agents, Settings }
+@derive(Copy, Eq) pub enum Page { ReviewLog, Networks, MachineSettings, Home, Create, Machine, Snapshots, Inspector, Files, Agents, Settings }
 pub struct State {
+    log_review: LogReview = LogReview {},
     agent_config: str = "",
     permissions_epoch: u64 = 0,
     question: Option<AgentRequest> = .None,
@@ -357,6 +359,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     } else {
                         v.scroll("surface", ui.Box { h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
                             match s.page {
+                                .ReviewLog => log_page(mut v, s.log_review),
                                 .Home => workspace(mut v, s),
                                 .Inspector => { if s.viewing is .Some(i) { inspector_view(mut v, s, i) } },
                                 .Snapshots => { if s.viewing is .Some(i) { snapshots_view(mut v, s, i) } },
@@ -724,6 +727,21 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ClosePolicy { choice } => { s.on_close = choice; s.save_preferences = true },
         .PickerFailed => report_error(mut s, "Could not open the selection dialog. Check permissions and try again."),
         .Choose { folder } => s.chooser = .Some(if folder { Chooser.Scan } else { Chooser.Open }),
+        .ReviewLog => s.page = .ReviewLog,
+        .OpenLog => { if s.page == .ReviewLog { s.chooser = .Some(.Log) } },
+        .CloseLog => s.log_review = LogReview {},
+        .LogLoaded { value } => {
+            if value.error.is_empty() {
+                let query = s.log_review.query.clone()
+                s.log_review = move value
+                search_log(mut s.log_review, query)
+            } else { s.log_review.error = value.error.clone() }
+        },
+        .LogQuery { value } => search_log(mut s.log_review, value),
+        .LogStep { next } => {
+            if next && s.log_review.current + 1 < s.log_review.hits.len() { s.log_review.current += 1 }
+            if !next && s.log_review.current > 0 { s.log_review.current -= 1 }
+        },
         .ChooseQemu => { if s.page == .Settings { s.chooser = .Some(.Qemu) } },
         .QemuFolder { path, status } => {
             if s.page == .Settings && !status.is_empty() {

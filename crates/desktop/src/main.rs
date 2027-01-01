@@ -8,6 +8,7 @@ mod icons;
 mod import;
 mod inspector;
 mod integration;
+mod log_review;
 mod machine;
 mod schedule;
 mod seamless;
@@ -141,6 +142,7 @@ enum Page {
     Networks,
     Snapshots,
     Inspector,
+    LogReview,
     Files,
 }
 enum Reply {
@@ -185,6 +187,7 @@ struct Desktop {
     linked: bool,
     inspector: inspector::Inspector,
     inspection: String,
+    log_review: log_review::Review,
     guest_folder: String,
     files: Vec<emupilot_tools_proto::FileEntry>,
     status: String,
@@ -308,6 +311,7 @@ impl Desktop {
             linked: false,
             inspector: Default::default(),
             inspection: String::new(),
+            log_review: Default::default(),
             guest_folder: String::new(),
             files: vec![],
             status: String::new(),
@@ -685,6 +689,7 @@ impl Desktop {
                 _ => {
                     ScrollArea::vertical().show(ui, |ui| match self.page {
                         Page::Create => self.create(ui),
+                        Page::LogReview => self.log_review.show(ui),
                         Page::Agents | Page::Preferences => self.preferences(ui),
                         _ => {
                             if let Some(vm) = self.vm() {

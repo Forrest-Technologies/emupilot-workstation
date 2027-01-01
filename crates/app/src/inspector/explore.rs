@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use emupilot_core::hardware::atlas::{Change, Difference, Field, Place, Plan, Slide};
-use emupilot_core::hardware::{Hardware, parse_address};
+use emupilot_core::hardware::running::Baseline;
+use emupilot_core::hardware::{Hardware, mapped_size, parse_address};
 use emupilot_core::model::Arch;
 
 use super::hex::GLOW;
@@ -24,6 +25,9 @@ pub(super) struct Explorer {
     /// The one on display.
     step: usize,
     pub place: Option<Place>,
+    /// One pinned map per inspector. Compute differences on refresh, not on every repaint.
+    baseline: Option<Baseline>,
+    pub coverage: String,
     /// Why there is nothing to see.
     pub problem: String,
     /// The place is a list of what was found.
@@ -48,6 +52,8 @@ impl Default for Explorer {
             trail: vec![String::new()],
             step: 0,
             place: None,
+            baseline: None,
+            coverage: String::new(),
             problem: String::new(),
             is_result: false,
             was_touched: false,
@@ -86,6 +92,7 @@ impl Explorer {
         (self.is_result, self.was_touched) = (false, false);
         self.problem.clear();
         self.lit.clear();
+        self.coverage.clear();
     }
 
     /// Takes in what is there now. What was different before starts to glow.
@@ -100,7 +107,33 @@ impl Explorer {
         // It can have been asked for by a shorter name.
         self.trail[self.step] = place.path.clone();
         self.place = Some(place);
+        self.compare_coverage();
         self.problem.clear();
+    }
+
+    pub fn has_baseline(&self) -> bool {
+        self.baseline.is_some()
+    }
+
+    pub fn pin_baseline(&mut self) {
+        let Some(sample) = self.place.as_ref().and_then(|p| p.footprint.as_ref()) else { return };
+        if let Some(base) = Baseline::pin(sample) {
+            self.baseline = Some(base);
+            self.compare_coverage();
+        }
+    }
+
+    pub fn clear_baseline(&mut self) {
+        self.baseline = None;
+        self.coverage.clear();
+    }
+
+    fn compare_coverage(&mut self) {
+        self.coverage.clear();
+        let Some(current) = self.place.as_ref().and_then(|p| p.footprint.as_ref()) else { return };
+        let Some(base) = &mut self.baseline else { return };
+        let changes = base.observe(current);
+        self.coverage = coverage_text(base.mapped(), base.peak(), current.footprint.partial, changes);
     }
 
     pub fn field(&self) -> Option<&Field> {
@@ -140,6 +173,22 @@ impl Explorer {
             _ => None,
         }
     }
+}
+
+fn coverage_text(mapped: u128, peak: u128, partial: bool, changes: Option<(u128, u128)>) -> String {
+    if partial {
+        return "Comparison paused until a complete map is available.".into();
+    }
+    let Some((added, removed)) = changes else {
+        return "The current program does not match the baseline.".into();
+    };
+    format!(
+        "Baseline {}   ·   Peak {}   ·   Added {}   ·   Removed {}",
+        mapped_size(mapped),
+        mapped_size(peak),
+        mapped_size(added),
+        mapped_size(removed)
+    )
 }
 
 /// The parts of a path with the path up to each.
@@ -510,6 +559,10 @@ impl Inspector {
         (s.explorer.path().to_owned(), fields.map(|f| (f.name.clone(), f.value.clone())).collect())
     }
 
+    pub fn coverage(&self) -> String {
+        self.state.borrow().explorer.coverage.clone()
+    }
+
     pub fn plans(&self) -> usize {
         self.state.borrow().explorer.plans.len()
     }
@@ -538,6 +591,18 @@ mod tests {
         place.fields.push(field);
         place.inside.push(Entry { path: "x/y".into(), name: "y".into(), about: about.into() });
         place
+    }
+
+    #[test]
+    fn baseline_distinguishes_churn_from_missing_comparisons() {
+        assert_eq!(
+            coverage_text(8192, 16384, false, Some((4096, 4096))),
+            "Baseline 8 KiB   ·   Peak 16 KiB   ·   Added 4 KiB   ·   Removed 4 KiB"
+        );
+        assert!(coverage_text(8192, 16384, false, Some((1, 0))).contains("Added 1 B   ·   Removed 0 B"));
+        assert!(coverage_text(8192, 16384, true, None).contains("paused"));
+        assert!(coverage_text(8192, 16384, false, None).contains("does not match"));
+        assert!(coverage_text(1 << 64, 1 << 64, false, Some((0, 0))).contains("16 EiB"));
     }
 
     #[test]

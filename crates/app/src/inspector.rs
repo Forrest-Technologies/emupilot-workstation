@@ -123,6 +123,8 @@ pub enum Spot {
     TeachLinux,
     Undo(u32),
     Mark,
+    PinBaseline,
+    ClearBaseline,
     /// What is different from a mark.
     Compare(String),
     AllChanges,
@@ -1038,6 +1040,8 @@ impl Inspector {
             Spot::TeachLinux => self.learn_linux(),
             Spot::Undo(id) => self.undo(id),
             Spot::Mark => self.mark(),
+            Spot::PinBaseline => self.state.borrow_mut().explorer.pin_baseline(),
+            Spot::ClearBaseline => self.state.borrow_mut().explorer.clear_baseline(),
             Spot::Compare(name) => self.compare(name),
             Spot::AllChanges => self.state.borrow_mut().explorer.compared = None,
             Spot::SelectTo => self.offer(Offer::Ends),

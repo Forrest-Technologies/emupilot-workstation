@@ -76,7 +76,7 @@ fn snapshot(input: &str) -> Result<(), String> {
 }
 
 mod inspector {
-    use emupilot_core::hardware::{Kind, Property, Region, Registers};
+    use emupilot_core::hardware::{Kind, Property, Region, RegionCoverage, Registers, mapped_size};
     use serde_json::Value;
 
     include!(concat!(env!("OUT_DIR"), "/inspector.rs"));
@@ -170,6 +170,37 @@ fn inventory_reference(input: &str) {
     server.close(&link);
 }
 
+fn footprint_report(input: &str) -> Option<String> {
+    use emupilot_core::hardware::running::{Area, Footprint};
+    let parse = |line: &str| {
+        let mut words = line.split_whitespace();
+        let partial = match words.next()? {
+            "full" => false,
+            "partial" => true,
+            _ => return None,
+        };
+        let mut areas = Vec::new();
+        for pair in words {
+            let (start, last) = pair.split_once('-')?;
+            areas.push(Area {
+                start: start.parse().ok()?,
+                last: last.parse().ok()?,
+                rights: String::new(),
+                what: String::new(),
+            });
+        }
+        Some(Footprint::from_areas(&areas, partial))
+    };
+    let (before, after) = input.split_once('\n')?;
+    let base = parse(before)?;
+    let current = parse(after)?;
+    let changes = match current.changes_since(&base) {
+        Some((added, removed)) => format!("{added} {removed} {}", base.mapped.max(current.mapped)),
+        None => "unavailable".into(),
+    };
+    Some(format!("{} {} {} {} {changes}", current.mapped, current.spans, current.gaps, current.largest))
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     if mode == "--lan-switch" {
@@ -211,6 +242,7 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = || std::str::from_utf8(&input).unwrap();
     match mode.as_str() {
+        "hw-footprint" => print!("{}", footprint_report(text()).unwrap_or_else(|| "invalid".into())),
         "overlay-size" => {
             let config = serde_json::from_slice(&input).unwrap();
             print!("{}", emupilot_core::compress::overlay_bytes(std::path::Path::new("."), &config));

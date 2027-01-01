@@ -7,6 +7,7 @@
 pub mod dos;
 mod extender;
 mod files;
+mod footprint;
 mod layout;
 mod linux;
 mod nt;
@@ -21,8 +22,9 @@ use anyhow::{Context, Result, ensure};
 
 use super::atlas::{Atlas, Entry, Place, Scheme, size};
 use super::extract::{Eyes, Image, Nature, Source};
-use super::{Hardware, Space, parse_address};
+use super::{Hardware, Space, mapped_size, parse_address};
 use crate::model::Arch;
+pub use footprint::Footprint;
 pub(super) use layout::Known;
 pub use layout::{Area, Caller, Module, Modules};
 pub use unpack::{Kept, Stage, Unpacked};
@@ -258,6 +260,81 @@ impl Hardware {
     }
 }
 
+/// A baseline belongs to one observed program. CPU scheduling can change between samples.
+#[derive(Debug, Clone)]
+pub struct Sample {
+    program: Running,
+    pub footprint: Footprint,
+}
+
+/// The pinned map and high-water mark for one inspector. No history of guest bytes is kept.
+pub struct Baseline {
+    sample: Sample,
+    peak: u128,
+}
+
+impl Baseline {
+    pub fn pin(sample: &Sample) -> Option<Self> {
+        (!sample.footprint.partial).then(|| Self { sample: sample.clone(), peak: sample.footprint.mapped })
+    }
+
+    pub fn mapped(&self) -> u128 {
+        self.sample.footprint.mapped
+    }
+
+    pub fn peak(&self) -> u128 {
+        self.peak
+    }
+
+    /// Only comparable samples contribute to the peak.
+    pub fn observe(&mut self, current: &Sample) -> Option<(u128, u128)> {
+        let changes = current.changes_since(&self.sample)?;
+        self.peak = self.peak.max(current.footprint.mapped);
+        Some(changes)
+    }
+}
+
+impl Sample {
+    /// Bytes mapped and unmapped since the baseline, if the samples are comparable.
+    pub fn changes_since(&self, baseline: &Self) -> Option<(u128, u128)> {
+        let (a, b) = (&self.program, &baseline.program);
+        if a.id != b.id
+            || a.name != b.name
+            || a.table() != b.table()
+            || a.record != b.record
+            || a.part != b.part
+            || a.image != b.image
+            || a.command != b.command
+        {
+            return None;
+        }
+        self.footprint.changes_since(&baseline.footprint)
+    }
+
+    fn place(self, path: &str) -> Place {
+        let f = &self.footprint;
+        let title = format!("Memory footprint of {}", self.program.name);
+        let about = if f.partial {
+            "Partial map. Counts cover only the ranges read. Baseline comparison is unavailable."
+        } else {
+            "Mapped bytes exclude gaps. Resident RAM use can differ."
+        };
+        let mut place = Place::new(format!("{path}/footprint"), title, about);
+        place.add("coverage", if f.partial { "Partial" } else { "Complete" }, "Map scan");
+        place.add("mapped", mapped_size(f.mapped), "Each mapped address counts once");
+        place.add("spans", f.spans.to_string(), "Contiguous runs of mapped addresses");
+        place.add("largest", mapped_size(f.largest), "Largest contiguous span");
+        place.add("gaps", mapped_size(f.gaps), "Unmapped space between spans");
+        place.inside.push(Entry {
+            path: format!("{path}/areas"),
+            name: "areas".into(),
+            about: "Inspect individual ranges".into(),
+        });
+        place.footprint = Some(self);
+        place
+    }
+}
+
 impl Atlas<'_> {
     pub(super) fn program_places(&self, rest: &[&str]) -> Result<Option<Place>> {
         let system = self.hardware.programs()?;
@@ -305,6 +382,13 @@ impl Atlas<'_> {
                 }
                 let about = "all of its memory in order, and what each piece belongs to";
                 place.inside.push(Entry { path: format!("{path}/areas"), name: "areas".into(), about: about.into() });
+                if running.table().is_some() || running.part.is_some() {
+                    place.inside.push(Entry {
+                        path: format!("{path}/footprint"),
+                        name: "footprint".into(),
+                        about: "Mapped bytes, contiguous spans and gaps".into(),
+                    });
+                }
                 let about = "what its libraries offer by name, and where that is now";
                 place.inside.push(Entry {
                     path: format!("{path}/functions"),
@@ -326,12 +410,19 @@ impl Atlas<'_> {
                 }
                 Ok(Some(place))
             }
+            ["footprint"] => {
+                let footprint = self.hardware.footprint(&running)?;
+                Ok(Some(Sample { program: running, footprint }.place(&path)))
+            }
             ["areas"] => {
                 let (areas, is_cut) = self.hardware.areas(&running)?;
                 let about =
                     "Its memory in order. Each piece is of one kind, and says what it belongs to if that is known.";
                 let mut place = Place::new(format!("{path}/areas"), format!("Memory of {}", running.name), about);
-                if is_cut || areas.len() > MOST_SHOWN {
+                if is_cut {
+                    place.notes.push("Partial map. Some ranges could not be included.".into());
+                }
+                if areas.len() > MOST_SHOWN {
                     place.notes.push(format!("These are the first {MOST_SHOWN}. There are more."));
                 }
                 for area in areas.into_iter().take(MOST_SHOWN) {
@@ -421,6 +512,57 @@ mod tests {
 
     fn running(name: &str, id: u32) -> Running {
         Running { id: Some(id), ..Running::new(name, Space::Virtual { cpu: 0, table: Some(0x1000) }) }
+    }
+
+    #[test]
+    fn footprint_tracks_the_program_across_cpu_changes_but_rejects_reused_ids() {
+        let base = Sample { program: running("worker", 7), footprint: Footprint::from_ranges([(0, 4095)], false) };
+        let mut next = base.clone();
+        next.program.cpu = Some(2);
+        next.program.space = Space::Virtual { cpu: 2, table: Some(0x1000) };
+        next.footprint = Footprint::from_ranges([(4096, 8191)], false);
+        assert_eq!(next.changes_since(&base), Some((4096, 4096)));
+        next.program.space = Space::Virtual { cpu: 2, table: Some(0x2000) };
+        assert_eq!(next.changes_since(&base), None);
+        next.program = running("worker", 8);
+        assert_eq!(next.changes_since(&base), None);
+        next.program = running("other", 7);
+        assert_eq!(next.changes_since(&base), None);
+        next.program = base.program.clone();
+        next.program.record = Some(0x100);
+        assert_eq!(next.changes_since(&base), None);
+    }
+
+    #[test]
+    fn baseline_retains_only_comparable_peaks_and_resets_on_replacement() {
+        let sample = |id, end, partial| Sample {
+            program: running("worker", id),
+            footprint: Footprint::from_ranges([(0, end)], partial),
+        };
+        let start = sample(1, 99, false);
+        let mut base = Baseline::pin(&start).unwrap();
+        assert_eq!(base.observe(&sample(1, 199, false)), Some((100, 0)));
+        assert_eq!(base.observe(&sample(1, 49, false)), Some((0, 50)));
+        assert_eq!(base.observe(&sample(2, 299, false)), None);
+        assert_eq!(base.observe(&sample(1, 399, true)), None);
+        assert_eq!((base.mapped(), base.peak()), (100, 200));
+        assert!(Baseline::pin(&sample(1, 399, true)).is_none());
+        assert_eq!(Baseline::pin(&start).unwrap().peak(), 100);
+    }
+
+    #[test]
+    fn footprint_counts_beyond_the_display_limit_and_links_back_to_areas() {
+        let ranges = (0..=MOST_SHOWN as u64).map(|i| (i * 2, i * 2));
+        let footprint = Footprint::from_ranges(ranges, true);
+        let sample = Sample { program: running("worker", 7), footprint };
+        let page = sample.place("programs/7");
+        assert_eq!(page.path, "programs/7/footprint");
+        assert_eq!(page.inside[0].path, "programs/7/areas");
+        assert_eq!(page.fields[0].value, "Partial");
+        assert_eq!(page.fields[1].value, mapped_size(MOST_SHOWN as u128 + 1));
+        assert_eq!(page.fields[2].value, (MOST_SHOWN + 1).to_string());
+        let saved = page.footprint.unwrap();
+        assert_eq!(saved.changes_since(&saved), None);
     }
 
     #[test]

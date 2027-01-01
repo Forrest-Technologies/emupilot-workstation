@@ -71,6 +71,7 @@ impl Painter<'_> {
         for note in place.notes.iter().take(3) {
             y += self.paragraph(note, Rect { y, ..r }, color::FADED);
         }
+        y += self.paragraph(&e.coverage, Rect { y, ..r }, color::HEADING);
         y = self.offers(place, Rect::new(r.x, y, r.w, c.u(28.0)));
         if let Some((raw, width)) = place.raw.filter(|_| place.fields.iter().any(|f| !f.bits().is_empty())) {
             y = self.bits(place, raw, width, Rect { y: y + c.u(8.0), ..r });
@@ -182,6 +183,16 @@ impl Painter<'_> {
         }
         if place.fields.iter().any(|f| f.value == "not read") {
             offers.push(("Read Registers", Spot::Touch, "Read this device once, which can change what it does"));
+        }
+        if let Some(sample) = &place.footprint {
+            let pinned = self.s.explorer.has_baseline();
+            if !sample.footprint.partial {
+                let label = if pinned { "Replace Baseline" } else { "Pin Baseline" };
+                offers.push((label, Spot::PinBaseline, "Compare future maps with the addresses mapped now"));
+            }
+            if pinned {
+                offers.push(("Clear Baseline", Spot::ClearBaseline, "Discard the pinned map and stop comparing"));
+            }
         }
         if self.s.explorer.memory().is_some() {
             offers.push(("Show Bytes", Spot::Bytes, "Show this place on the Memory page"));

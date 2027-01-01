@@ -80,6 +80,10 @@ pub fn main() needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Stdio, st
         return
     }
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    if mode == "hw-footprint" {
+        std.sys.Stdio.write_out(footprint_report(input.to_str()?))?
+        return
+    }
     if mode == "reserve-guest" {
         let key = std.text.from_utf8_slice(input.view_of())?
         let usage = guest_usage(std.sys.Fs.read_text("saved.ftvm")?, true, 0)?

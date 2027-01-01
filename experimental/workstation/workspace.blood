@@ -129,6 +129,10 @@ fn menu(mut v: ui.View<Msg>, s: State, index: u64) {
                     button(mut v, "Next Tab    Ctrl+Tab", false, .Cycle { reverse: false })
                     button(mut v, "Previous Tab    Ctrl+Shift+Tab", false, .Cycle { reverse: true })
                 },
+                5 => {
+                    button(mut v, "Review Log", s.page == .ReviewLog, .ReviewLog)
+                    text(mut v, "EmuPilot Workstation • Blood Experimental", 15.0, DIM, ui.FACE_REGULAR)
+                },
                 6 => {
                     let profiles = emupilot.catalog()
                     v.scroll("guests", ui.Box { w: .Fixed(290.0), h: .Fixed(choice_height(6)) }) { mut v =>

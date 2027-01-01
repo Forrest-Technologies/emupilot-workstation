@@ -41,6 +41,8 @@ pub struct Place {
     /// What can be looked at next.
     pub inside: Vec<Entry>,
     pub notes: Vec<String>,
+    /// Local comparison data for the program footprint page.
+    pub footprint: Option<super::running::Sample>,
     whole: Option<Site>,
 }
 
